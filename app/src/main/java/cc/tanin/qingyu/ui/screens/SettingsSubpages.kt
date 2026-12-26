@@ -1,0 +1,860 @@
+package cc.tanin.qingyu.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.BrightnessAuto
+import androidx.compose.material.icons.rounded.BugReport
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Checklist
+import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Extension
+import androidx.compose.material.icons.rounded.Lan
+import androidx.compose.material.icons.rounded.Layers
+import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import cc.tanin.qingyu.core.engine.MihomoRuntime
+import cc.tanin.qingyu.core.model.AppState
+import cc.tanin.qingyu.core.model.Defaults
+import cc.tanin.qingyu.core.model.RunMode
+import cc.tanin.qingyu.core.model.SsidRule
+import cc.tanin.qingyu.core.model.SsidTrigger
+import cc.tanin.qingyu.core.net.GithubRelease
+import cc.tanin.qingyu.core.net.UpdateManager
+import cc.tanin.qingyu.ui.UpdateUiState
+import cc.tanin.qingyu.ui.components.EmptyState
+import cc.tanin.qingyu.ui.components.GlassGroup
+import cc.tanin.qingyu.ui.components.InfoNote
+import cc.tanin.qingyu.ui.components.PillChip
+import cc.tanin.qingyu.ui.components.QyButton
+import cc.tanin.qingyu.ui.components.QyField
+import cc.tanin.qingyu.ui.components.QyProgress
+import cc.tanin.qingyu.ui.components.QySwitch
+import cc.tanin.qingyu.ui.components.QyTopBar
+import cc.tanin.qingyu.ui.components.SectionHeader
+import cc.tanin.qingyu.ui.components.SettingsGroupRow
+import cc.tanin.qingyu.ui.components.StatusPill
+import cc.tanin.qingyu.ui.components.Tag
+import cc.tanin.qingyu.ui.components.glassGroupItem
+import cc.tanin.qingyu.ui.theme.LocalQyColors
+import java.util.Locale
+
+private val SubBadgeBlue = Color(0xFF5AC8FA) to Color(0xFF0A84FF)
+private val SubBadgeIndigo = Color(0xFF7B8CFF) to Color(0xFF4F46E5)
+private val SubBadgePurple = Color(0xFFB07CFF) to Color(0xFF7C3AED)
+private val SubBadgeGreen = Color(0xFF5BE584) to Color(0xFF16A34A)
+private val SubBadgeSlate = Color(0xFF8E9AAF) to Color(0xFF5B6475)
+private val SubBadgeTeal = Color(0xFF40E0D0) to Color(0xFF0EA5A4)
+private val SubBadgeOrange = Color(0xFFFFB340) to Color(0xFFF97316)
+private val SubBadgeRed = Color(0xFFFF7A7A) to Color(0xFFDC2626)
+
+private val ThemeOptions = listOf("auto", "light", "dark")
+private val ThemeLabels = listOf("跟随系统", "浅色", "深色")
+private val ThemeSubs = listOf("根据系统深浅色自动切换", "始终使用浅色界面", "始终使用深色界面（OLED 纯黑底）")
+
+private val WifiModeOptions = listOf("自动分流", "全局代理", "全局直连")
+private val WifiModeKeys = listOf("rule", "global", "direct")
+private val WifiDialogModes = listOf("direct", "rule", "global")
+
+// ---------------------------------------------------------------------------------------------
+// 桌面图标（app_icon）
+// ---------------------------------------------------------------------------------------------
+
+@Composable
+fun AppIconScreen(
+    selected: String,
+    onBack: () -> Unit,
+    onSetAppIcon: (String) -> Unit,
+) {
+    val c = LocalQyColors.current
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(c.bg)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp)
+            .padding(top = 8.dp, bottom = 24.dp),
+    ) {
+        QyTopBar(title = "桌面图标", onBack = onBack)
+        SectionHeader(title = "选择桌面图标")
+        AppIconPicker(selected = selected, onSelect = onSetAppIcon)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 外观主题（appearance_theme）
+// ---------------------------------------------------------------------------------------------
+
+@Composable
+fun AppearanceThemeScreen(
+    theme: String,
+    onBack: () -> Unit,
+    onSetTheme: (String) -> Unit,
+) {
+    val c = LocalQyColors.current
+    val icons = listOf(Icons.Rounded.BrightnessAuto, Icons.Rounded.LightMode, Icons.Rounded.DarkMode)
+    val badges = listOf(SubBadgeIndigo, SubBadgeOrange, SubBadgeSlate)
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(c.bg)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp)
+            .padding(top = 8.dp, bottom = 24.dp),
+    ) {
+        QyTopBar(title = "外观主题", onBack = onBack)
+        SectionHeader(title = "深浅色模式")
+        GlassGroup {
+            ThemeOptions.forEachIndexed { index, key ->
+                val active = theme == key || (index == 0 && theme !in ThemeOptions)
+                SettingsGroupRow(
+                    title = ThemeLabels[index],
+                    sub = ThemeSubs[index],
+                    icon = icons[index],
+                    iconStart = badges[index].first,
+                    iconEnd = badges[index].second,
+                    titleColor = if (active) c.accent else c.text,
+                    showDivider = index < ThemeOptions.lastIndex,
+                    trailing = if (active) {
+                        { Icon(imageVector = Icons.Rounded.Check, contentDescription = "已选", tint = c.accent, modifier = Modifier.width(20.dp).height(20.dp)) }
+                    } else null,
+                    onClick = { onSetTheme(key) },
+                )
+            }
+        }
+        InfoNote("主题即时生效：跟随系统会随系统深浅色自动切换；深色主题使用 OLED 纯黑底，浅色主题为 iOS 27 液态玻璃浅色卡片。")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 常用网络开关（network_switches）
+// ---------------------------------------------------------------------------------------------
+
+@Composable
+fun NetworkSwitchesScreen(
+    state: AppState,
+    onBack: () -> Unit,
+    onToggleOption: (String) -> Unit,
+) {
+    val c = LocalQyColors.current
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(c.bg)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp)
+            .padding(top = 8.dp, bottom = 24.dp),
+    ) {
+        QyTopBar(title = "常用网络开关", onBack = onBack)
+        SectionHeader(title = "网络开关")
+        GlassGroup {
+            SettingsGroupRow(
+                title = "局域网共享",
+                sub = "允许同 Wi-Fi 设备走本机代理（allow-lan · 端口 ${MihomoRuntime.MIXED_PORT}）",
+                icon = Icons.Rounded.Wifi,
+                iconStart = SubBadgeGreen.first,
+                iconEnd = SubBadgeGreen.second,
+                trailing = { QySwitch(checked = state.general.allowWifiAccess, onCheckedChange = { onToggleOption("lan") }) },
+            )
+            SettingsGroupRow(
+                title = "IPv6 路由",
+                sub = "接管 IPv6 流量，防止 IPv6 绕过代理泄漏",
+                icon = Icons.Rounded.Public,
+                iconStart = SubBadgeBlue.first,
+                iconEnd = SubBadgeBlue.second,
+                trailing = { QySwitch(checked = state.options["ipv6"] ?: false, onCheckedChange = { onToggleOption("ipv6") }) },
+            )
+            SettingsGroupRow(
+                title = "绕过私有地址",
+                sub = "内网路由器与 NAS 默认直连（写入 bypass-tun / route-exclude-address）",
+                icon = Icons.Rounded.Lan,
+                iconStart = SubBadgePurple.first,
+                iconEnd = SubBadgePurple.second,
+                showDivider = false,
+                trailing = { QySwitch(checked = state.options["bypass_lan"] ?: false, onCheckedChange = { onToggleOption("bypass_lan") }) },
+            )
+        }
+        InfoNote("局域网共享会把本机混合端口 127.0.0.1:${MihomoRuntime.MIXED_PORT} 对外开放给同 Wi-Fi 设备；绕过私有地址会把内网网段写入 bypass-tun（Root 模式同时写入 tun.route-exclude-address）。修改后在仪表盘重新连接内核生效。")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 分应用代理（per_app）
+// ---------------------------------------------------------------------------------------------
+
+@Composable
+fun PerAppScreen(
+    state: AppState,
+    onBack: () -> Unit,
+    onToggleAppBypass: (String) -> Unit,
+) {
+    val c = LocalQyColors.current
+    val rows = Defaults.sampleApps
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(c.bg)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp)
+            .padding(top = 8.dp, bottom = 24.dp),
+    ) {
+        QyTopBar(title = "分应用代理", onBack = onBack)
+        SectionHeader(title = "绕过走直连的应用")
+        GlassGroup {
+            rows.forEachIndexed { index, app ->
+                val label = app.second
+                val pkg = if (label.contains(" (")) label.substringAfter(" (").trimEnd(')') else ""
+                SettingsGroupRow(
+                    title = label.substringBefore(" ("),
+                    sub = pkg.ifBlank { app.first },
+                    icon = Icons.Rounded.Apps,
+                    iconStart = SubBadgePurple.first,
+                    iconEnd = SubBadgePurple.second,
+                    showDivider = index < rows.lastIndex,
+                    trailing = {
+                        QySwitch(
+                            checked = state.appBypass[app.first] ?: app.third,
+                            onCheckedChange = { onToggleAppBypass(app.first) },
+                        )
+                    },
+                )
+            }
+        }
+        InfoNote("开启后该应用走直连（免 Root 模式按 UID 在 VpnService 的 addDisallowedApplication 中排除）。当前为示例应用清单，修改后重新连接生效。")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Wi-Fi 自动化（wifi_auto）
+// ---------------------------------------------------------------------------------------------
+
+@Composable
+fun WifiAutoScreen(
+    state: AppState,
+    onBack: () -> Unit,
+    onSetSsidTrigger: (SsidTrigger) -> Unit,
+    onAddSsid: (String, String) -> Unit,
+    onToggleSsid: (String) -> Unit,
+    onDeleteSsid: (String) -> Unit,
+) {
+    val c = LocalQyColors.current
+    var showAddSsid by remember { mutableStateOf(false) }
+    val enabledCount = remember(state.ssids) { state.ssids.count { it.on } }
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(c.bg),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
+    ) {
+        item(key = "topbar", contentType = "header") {
+            QyTopBar(title = "Wi-Fi 自动化", onBack = onBack)
+        }
+        item(key = "ssid_header", contentType = "header") {
+            SectionHeader(
+                title = "Wi-Fi SSID 规则 · $enabledCount 条启用 / ${state.ssids.size} 条",
+                actionText = "+ Wi-Fi 规则",
+                onAction = { showAddSsid = true },
+            )
+        }
+        item(key = "ssid_defaults", contentType = "form") {
+            GlassGroup {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    WifiPickerRow(
+                        label = "默认网络（default）",
+                        options = WifiModeOptions,
+                        keys = WifiModeKeys,
+                        selected = state.ssidTrigger.default,
+                        onSelect = { onSetSsidTrigger(state.ssidTrigger.copy(default = it)) },
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    WifiPickerRow(
+                        label = "蜂窝网络（cellular）",
+                        options = WifiModeOptions,
+                        keys = WifiModeKeys,
+                        selected = state.ssidTrigger.cellular,
+                        onSelect = { onSetSsidTrigger(state.ssidTrigger.copy(cellular = it)) },
+                    )
+                }
+            }
+        }
+        if (state.ssids.isEmpty()) {
+            item(key = "ssid_empty", contentType = "form") {
+                Column {
+                    Spacer(Modifier.height(10.dp))
+                    GlassGroup { EmptyState("暂无 Wi-Fi 规则，点「+ Wi-Fi 规则」添加") }
+                }
+            }
+        } else {
+            item(key = "ssid_gap", contentType = "spacer") { Spacer(Modifier.height(10.dp)) }
+            itemsIndexed(
+                items = state.ssids,
+                key = { _, rule -> "ssid_${rule.id}" },
+                contentType = { _, _ -> "ssid" },
+            ) { index, rule ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .glassGroupItem(index, state.ssids.size, c),
+                ) {
+                    WifiSsidRow(rule = rule, onToggle = { onToggleSsid(rule.id) }, onDelete = { onDeleteSsid(rule.id) })
+                }
+            }
+        }
+        item(key = "note", contentType = "footer") {
+            Column {
+                Spacer(Modifier.height(6.dp))
+                InfoNote("按当前 Wi-Fi SSID 切换分流模式由 App 侧用 ConnectivityManager / WifiManager 实现（真机阶段接入）。停用的 Wi-Fi 规则不会写入 ssid-trigger。")
+            }
+        }
+    }
+
+    if (showAddSsid) {
+        WifiAddSsidDialog(
+            onDismiss = { showAddSsid = false },
+            onConfirm = { ssid, mode ->
+                onAddSsid(ssid, mode)
+                showAddSsid = false
+            },
+        )
+    }
+}
+
+@Composable
+private fun WifiSsidRow(rule: SsidRule, onToggle: () -> Unit, onDelete: () -> Unit) {
+    val c = LocalQyColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 15.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = rule.ssid,
+                color = c.text,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = "切到 · ${Defaults.modeLabels[rule.mode] ?: rule.mode}",
+                color = c.text2,
+                fontSize = 12.sp,
+            )
+        }
+        if (!rule.on) {
+            Tag(text = "停用", kind = "muted")
+        }
+        QySwitch(checked = rule.on, onCheckedChange = { onToggle() })
+        Text(
+            text = "✕",
+            color = c.bad,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .clickable { onDelete() }
+                .padding(horizontal = 8.dp, vertical = 8.dp),
+        )
+    }
+}
+
+@Composable
+private fun WifiPickerRow(
+    label: String,
+    options: List<String>,
+    keys: List<String>,
+    selected: String,
+    onSelect: (String) -> Unit,
+) {
+    val c = LocalQyColors.current
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Text(text = label, color = c.text2, fontSize = 12.5.sp)
+        Spacer(Modifier.height(6.dp))
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            options.forEachIndexed { i, opt ->
+                PillChip(text = opt, selected = selected == keys[i], onClick = { onSelect(keys[i]) })
+            }
+        }
+    }
+}
+
+@Composable
+private fun WifiAddSsidDialog(onDismiss: () -> Unit, onConfirm: (String, String) -> Unit) {
+    val c = LocalQyColors.current
+    var ssid by remember { mutableStateOf("") }
+    var mode by remember { mutableStateOf("direct") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = c.surface,
+        titleContentColor = c.text,
+        title = { Text(text = "添加 Wi-Fi 规则", fontSize = 17.sp, fontWeight = FontWeight.Bold) },
+        text = {
+            Column {
+                QyField(value = ssid, onValueChange = { ssid = it }, label = "Wi-Fi SSID 名称", placeholder = "如：Home_5G")
+                Spacer(Modifier.height(10.dp))
+                Text(text = "切到模式", color = c.text2, fontSize = 12.5.sp)
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    WifiDialogModes.forEach { m ->
+                        PillChip(text = Defaults.modeLabels[m] ?: m, selected = mode == m, onClick = { mode = m })
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(ssid, mode) }) {
+                Text(text = "添加", color = c.accent, fontWeight = FontWeight.SemiBold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(text = "取消", color = c.text2, fontWeight = FontWeight.SemiBold)
+            }
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// 软件更新（software_update）
+// ---------------------------------------------------------------------------------------------
+
+@Composable
+fun SoftwareUpdateScreen(
+    state: AppState,
+    updateState: UpdateUiState,
+    onBack: () -> Unit,
+    onCheckUpdate: () -> Unit,
+    onToggleAutoCheck: (Boolean) -> Unit,
+    onDownloadUpdate: (GithubRelease) -> Unit,
+    onInstallUpdate: (Boolean) -> Unit,
+    onDismissUpdate: () -> Unit,
+    onDiscardUpdate: () -> Unit,
+) {
+    val c = LocalQyColors.current
+    val busy = updateState is UpdateUiState.Checking || updateState is UpdateUiState.Downloading || updateState is UpdateUiState.InstallingRoot
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(c.bg)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp)
+            .padding(top = 8.dp, bottom = 24.dp),
+    ) {
+        QyTopBar(title = "软件更新", onBack = onBack)
+
+        GlassGroup {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(text = "轻羽", color = c.text2, fontSize = 12.5.sp)
+                        Spacer(Modifier.height(2.dp))
+                        Text(text = "v${Defaults.APP_VERSION}", color = c.text, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                    }
+                    StatusPill(text = updateStatusLabel(updateState), active = updateState is UpdateUiState.UpToDate)
+                }
+                Spacer(Modifier.height(10.dp))
+                Text(text = updateSubtitle(updateState), color = c.text2, fontSize = 13.sp, lineHeight = 18.sp)
+                Spacer(Modifier.height(14.dp))
+                QyButton(
+                    text = when (updateState) {
+                        is UpdateUiState.Checking -> "正在检查…"
+                        is UpdateUiState.Downloading -> "正在下载 ${(updateState.progress * 100).toInt()}%"
+                        is UpdateUiState.InstallingRoot -> "Root 静默安装中…"
+                        else -> "检查更新"
+                    },
+                    onClick = onCheckUpdate,
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+        GlassGroup {
+            SettingsGroupRow(
+                title = "启动时自动检查更新",
+                sub = "每次启动静默查询 GitHub Releases，离线时不打扰",
+                icon = Icons.Rounded.Sync,
+                iconStart = SubBadgeTeal.first,
+                iconEnd = SubBadgeTeal.second,
+                showDivider = false,
+                trailing = { QySwitch(checked = state.autoCheckUpdate, onCheckedChange = onToggleAutoCheck) },
+            )
+        }
+
+        InfoNote("更新器通过 releases/latest 的 302 重定向读取最新 tag（绕开 GitHub API 403 限流）；下载完成后 Root 模式可静默安装（pm install -r），免 Root 调起系统安装器；授权「安装未知应用」被系统重启后也能恢复已下载的更新包。")
+        InfoNote("轻羽 ${Defaults.APP_VERSION} · 内置 MetaCubeX/mihomo ${MihomoRuntime.BUNDLED_CORE_VERSION} · 沿用同一把签名 keystore，可直接覆盖安装。")
+    }
+
+    when (val u = updateState) {
+        is UpdateUiState.Available,
+        is UpdateUiState.Downloading,
+        is UpdateUiState.ReadyToInstall,
+        is UpdateUiState.InstallingRoot,
+        is UpdateUiState.Error -> UpdateDialog(
+            state = u,
+            runMode = state.runMode,
+            onDownload = onDownloadUpdate,
+            onInstallSystem = { onInstallUpdate(false) },
+            onInstallRoot = { onInstallUpdate(true) },
+            onRetry = onCheckUpdate,
+            onDismiss = onDismissUpdate,
+            onDiscard = onDiscardUpdate,
+        )
+        else -> Unit
+    }
+}
+
+private fun updateStatusLabel(state: UpdateUiState): String = when (state) {
+    is UpdateUiState.Idle -> "未检查"
+    is UpdateUiState.Checking -> "检查中"
+    is UpdateUiState.UpToDate -> "已是最新"
+    is UpdateUiState.Available -> "发现新版"
+    is UpdateUiState.Downloading -> "下载中"
+    is UpdateUiState.ReadyToInstall -> "待安装"
+    is UpdateUiState.InstallingRoot -> "安装中"
+    is UpdateUiState.Error -> "检查失败"
+}
+
+private fun formatBytes(bytes: Long): String = when {
+    bytes <= 0L -> "未知大小"
+    bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+    bytes >= 1024L -> String.format(Locale.US, "%.0f KB", bytes / 1024.0)
+    else -> "$bytes B"
+}
+
+@Composable
+private fun UpdateDialog(
+    state: UpdateUiState,
+    runMode: RunMode,
+    onDownload: (GithubRelease) -> Unit,
+    onInstallSystem: () -> Unit,
+    onInstallRoot: () -> Unit,
+    onRetry: () -> Unit,
+    onDismiss: () -> Unit,
+    onDiscard: () -> Unit,
+) {
+    val c = LocalQyColors.current
+    val title = when (state) {
+        is UpdateUiState.Error -> "检查更新失败"
+        is UpdateUiState.Available -> "发现新版本 ${UpdateManager.versionLabel(state.release.tag_name)}"
+        is UpdateUiState.Downloading -> "正在下载 ${UpdateManager.versionLabel(state.release.tag_name)}"
+        is UpdateUiState.ReadyToInstall -> "更新包已就绪 ${UpdateManager.versionLabel(state.release.tag_name)}"
+        is UpdateUiState.InstallingRoot -> "正在 Root 静默安装"
+        else -> "软件更新"
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = c.surface,
+        titleContentColor = c.text,
+        title = { Text(text = title, fontSize = 17.sp, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(modifier = Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
+                when (state) {
+                    is UpdateUiState.Available -> {
+                        ReleaseNotesBody(state.release)
+                        Spacer(Modifier.height(8.dp))
+                        InfoNote(
+                            if (runMode == RunMode.ROOT) "当前为 Root 模式：下载完成后可 Root 静默安装（pm install -r 免弹窗覆盖）。"
+                            else "下载完成后将调起系统安装器，按提示确认即可。"
+                        )
+                    }
+                    is UpdateUiState.Downloading -> {
+                        val progress = state.progress
+                        Text(
+                            text = if (state.total > 0L) {
+                                "正在下载 ${(progress * 100).toInt()}% · ${formatBytes(state.downloaded)} / ${formatBytes(state.total)}"
+                            } else {
+                                "正在下载 · ${formatBytes(state.downloaded)}"
+                            },
+                            color = c.text,
+                            fontSize = 13.5.sp,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        QyProgress(progress)
+                    }
+                    is UpdateUiState.ReadyToInstall -> {
+                        ReleaseNotesBody(state.release)
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = "更新包已就绪：${state.file.name}（${formatBytes(state.file.length())}）",
+                            color = c.ok,
+                            fontSize = 13.sp,
+                        )
+                        if (runMode == RunMode.ROOT) {
+                            InfoNote("Root 静默安装会通过 su 执行 pm install -r 覆盖安装，完成后应用重启到新版本。")
+                        } else {
+                            InfoNote("点击安装将调起系统安装器；若尚未授权「安装未知应用」，会先跳到系统设置页，授权后返回可直接继续安装（安装包已保存在本机，无需重新下载）。")
+                        }
+                    }
+                    is UpdateUiState.InstallingRoot -> {
+                        Text(text = "正在通过 Root 静默安装…", color = c.text, fontSize = 14.sp)
+                        Spacer(Modifier.height(10.dp))
+                        QyProgress(1f)
+                        InfoNote("pm install -r 完成后应用会自动重启到新版本；若长时间无响应，请检查 Root 授权弹窗。")
+                    }
+                    is UpdateUiState.Error -> {
+                        Text(text = state.message, color = c.bad, fontSize = 14.sp, lineHeight = 20.sp)
+                    }
+                    else -> Unit
+                }
+            }
+        },
+        confirmButton = {
+            when (state) {
+                is UpdateUiState.Available -> TextButton(onClick = { onDownload(state.release) }) {
+                    Text(text = "下载更新", color = c.accent, fontWeight = FontWeight.SemiBold)
+                }
+                is UpdateUiState.ReadyToInstall -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (runMode == RunMode.ROOT) {
+                        TextButton(onClick = onInstallSystem) {
+                            Text(text = "安装", color = c.text2, fontWeight = FontWeight.SemiBold)
+                        }
+                        TextButton(onClick = onInstallRoot) {
+                            Text(text = "Root 静默安装", color = c.accent, fontWeight = FontWeight.SemiBold)
+                        }
+                    } else {
+                        TextButton(onClick = onInstallSystem) {
+                            Text(text = "安装", color = c.accent, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+                is UpdateUiState.Error -> TextButton(onClick = onRetry) {
+                    Text(text = "重试", color = c.accent, fontWeight = FontWeight.SemiBold)
+                }
+                else -> Unit
+            }
+        },
+        dismissButton = {
+            when (state) {
+                is UpdateUiState.Downloading -> TextButton(onClick = onDismiss) {
+                    Text(text = "取消下载", color = c.text2, fontWeight = FontWeight.SemiBold)
+                }
+                is UpdateUiState.InstallingRoot -> Unit
+                is UpdateUiState.ReadyToInstall -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = onDiscard) {
+                        Text(text = "删除安装包", color = c.bad, fontWeight = FontWeight.SemiBold)
+                    }
+                    TextButton(onClick = onDismiss) {
+                        Text(text = "稍后", color = c.text2, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                else -> TextButton(onClick = onDismiss) {
+                    Text(text = "稍后", color = c.text2, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        },
+    )
+}
+
+@Composable
+private fun ReleaseNotesBody(release: GithubRelease) {
+    val c = LocalQyColors.current
+    val notes = remember(release.tag_name, release.body) {
+        release.body.trim().ifBlank { release.name.trim().ifBlank { "该版本没有附带更新说明" } }
+    }
+    Text(text = notes, color = c.text2, fontSize = 13.sp, lineHeight = 19.sp)
+    val asset = remember(release.assets) { UpdateManager.pickApkAsset(release.assets) }
+    if (asset != null) {
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = "安装包：${asset.name} · ${formatBytes(asset.size)}",
+            color = c.text3,
+            fontSize = 12.sp,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 数据与重置（data_reset）
+// ---------------------------------------------------------------------------------------------
+
+@Composable
+fun DataResetScreen(
+    state: AppState,
+    logCount: Int,
+    onBack: () -> Unit,
+    onReset: () -> Unit,
+) {
+    val c = LocalQyColors.current
+    var armed by remember { mutableStateOf(false) }
+    val extCount = state.rewrites.size + state.scripts.size + state.plugins.size
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(c.bg)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp)
+            .padding(top = 8.dp, bottom = 24.dp),
+    ) {
+        QyTopBar(title = "数据与重置", onBack = onBack)
+
+        SectionHeader(title = "当前数据摘要")
+        GlassGroup {
+            SettingsGroupRow(
+                title = "节点与策略组",
+                sub = "${state.nodes.size} 个节点 · ${state.groups.size} 个策略组",
+                icon = Icons.Rounded.Layers,
+                iconStart = SubBadgeBlue.first,
+                iconEnd = SubBadgeBlue.second,
+            )
+            SettingsGroupRow(
+                title = "规则与规则集",
+                sub = "${state.rules.size} 条规则 · ${state.ruleSets.size} 个规则集",
+                icon = Icons.Rounded.Checklist,
+                iconStart = SubBadgeIndigo.first,
+                iconEnd = SubBadgeIndigo.second,
+            )
+            SettingsGroupRow(
+                title = "订阅",
+                sub = "${state.subs.size} 个订阅",
+                icon = Icons.Rounded.Cloud,
+                iconStart = SubBadgeGreen.first,
+                iconEnd = SubBadgeGreen.second,
+            )
+            SettingsGroupRow(
+                title = "扩展配置",
+                sub = "$extCount 项（Rewrite ${state.rewrites.size} · 脚本 ${state.scripts.size} · 插件 ${state.plugins.size}）",
+                icon = Icons.Rounded.Extension,
+                iconStart = SubBadgeOrange.first,
+                iconEnd = SubBadgeOrange.second,
+            )
+            SettingsGroupRow(
+                title = "内核基础配置来源",
+                sub = if (state.useCustomYaml) {
+                    "自定义 Clash YAML：${state.customYamlName.ifBlank { "custom_config.yaml" }}"
+                } else "内置配置（按界面状态实时生成）",
+                icon = Icons.Rounded.Description,
+                iconStart = SubBadgeTeal.first,
+                iconEnd = SubBadgeTeal.second,
+            )
+            SettingsGroupRow(
+                title = "诊断日志",
+                sub = "最多保留 300 条",
+                icon = Icons.Rounded.BugReport,
+                iconStart = SubBadgeSlate.first,
+                iconEnd = SubBadgeSlate.second,
+                showDivider = false,
+                trailing = { Text(text = "$logCount 条", color = c.text3, fontSize = 12.5.sp) },
+            )
+        }
+
+        SectionHeader(title = "危险操作")
+        GlassGroup {
+            if (!armed) {
+                SettingsGroupRow(
+                    title = "重置示例配置",
+                    sub = "恢复默认全部数据（保留主题与图表偏好）",
+                    titleColor = c.bad,
+                    icon = Icons.Rounded.DeleteSweep,
+                    iconStart = SubBadgeRed.first,
+                    iconEnd = SubBadgeRed.second,
+                    showChevron = true,
+                    showDivider = false,
+                    onClick = { armed = true },
+                )
+            } else {
+                Column(modifier = Modifier.padding(15.dp)) {
+                    Text(text = "确认重置示例配置？", color = c.bad, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "会清空当前全部节点、策略组、规则、订阅、扩展配置与已导入的自定义 Clash YAML，并恢复默认示例数据；远程连接与 Root 守护也会一并关闭 / 卸载。",
+                        color = c.text2,
+                        fontSize = 12.5.sp,
+                        lineHeight = 18.sp,
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        QyButton(
+                            text = "取消",
+                            onClick = { armed = false },
+                            primary = false,
+                            modifier = Modifier.weight(1f),
+                        )
+                        DangerButton(
+                            text = "确认重置",
+                            onClick = {
+                                armed = false
+                                onReset()
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+        }
+        InfoNote("重置会删除 filesDir/mihomo/custom_config.yaml，并把运行模式、DNS、通用参数、网络开关与分应用代理恢复默认；仅保留外观主题、图表类型与启动自动检查更新偏好。")
+    }
+}
+
+@Composable
+private fun DangerButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val c = LocalQyColors.current
+    val shape = RoundedCornerShape(14.dp)
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(c.bad)
+            .border(0.5.dp, Color.Transparent, shape)
+            .clickable { onClick() }
+            .padding(vertical = 13.dp, horizontal = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(text = text, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+    }
+}

@@ -35,19 +35,27 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import cc.tanin.qingyu.core.engine.DiagLog
+import cc.tanin.qingyu.ui.screens.AppearanceThemeScreen
+import cc.tanin.qingyu.ui.screens.AppIconScreen
 import cc.tanin.qingyu.ui.screens.ConnectionsScreen
 import cc.tanin.qingyu.ui.screens.DashboardScreen
+import cc.tanin.qingyu.ui.screens.DataResetScreen
 import cc.tanin.qingyu.ui.screens.DiagLogScreen
 import cc.tanin.qingyu.ui.screens.DnsScreen
 import cc.tanin.qingyu.ui.screens.ExtensionsScreen
 import cc.tanin.qingyu.ui.screens.GeneralScreen
+import cc.tanin.qingyu.ui.screens.ImportYamlScreen
+import cc.tanin.qingyu.ui.screens.NetworkSwitchesScreen
 import cc.tanin.qingyu.ui.screens.NodesScreen
+import cc.tanin.qingyu.ui.screens.PerAppScreen
 import cc.tanin.qingyu.ui.screens.PoliciesScreen
 import cc.tanin.qingyu.ui.screens.RemoteControlScreen
 import cc.tanin.qingyu.ui.screens.RootModeScreen
 import cc.tanin.qingyu.ui.screens.RulesScreen
 import cc.tanin.qingyu.ui.screens.SettingsScreen
+import cc.tanin.qingyu.ui.screens.SoftwareUpdateScreen
 import cc.tanin.qingyu.ui.screens.UriImportScreen
+import cc.tanin.qingyu.ui.screens.WifiAutoScreen
 import cc.tanin.qingyu.ui.screens.YamlPreviewScreen
 import cc.tanin.qingyu.ui.theme.LocalQyColors
 import kotlinx.coroutines.flow.collect
@@ -197,6 +205,7 @@ fun QingyuNavHost(
                     onDeleteSub = { viewModel.deleteSub(it) },
                     onGoUriImport = { navController.navigate("uri_import") },
                     onGoYaml = { navController.navigate("yaml_preview") },
+                    onGoImportYaml = { navController.navigate("import_yaml") { launchSingleTop = true } },
                     onToggleFilter = { viewModel.toggleFilter(it) },
                     onToggleChain = { viewModel.toggleChain(it) },
                     onAddNode = { viewModel.addNode(it) },
@@ -221,20 +230,8 @@ fun QingyuNavHost(
                     engineVersion = engineVersion,
                     updateState = updateState,
                     remoteState = remoteState,
-                    onSetTheme = { viewModel.setTheme(it) },
-                    onSetAppIcon = { viewModel.setAppIcon(it) },
-                    onSetRunMode = { viewModel.setRunMode(it) },
-                    onToggleOption = { viewModel.toggleOption(it) },
-                    onToggleAppBypass = { viewModel.toggleAppBypass(it) },
                     onOpenRoute = { route -> navController.navigate(route) { launchSingleTop = true } },
                     onSetMcp = { viewModel.setMcp(it) },
-                    onReset = { viewModel.resetAll() },
-                    onCheckUpdate = { viewModel.checkForUpdates(manual = true) },
-                    onToggleAutoCheck = { viewModel.setAutoCheckUpdate(it) },
-                    onDownloadUpdate = { viewModel.downloadUpdate(it) },
-                    onInstallUpdate = { viaRoot -> viewModel.installUpdate(viaRoot) },
-                    onDismissUpdate = { viewModel.dismissUpdate() },
-                    onDiscardUpdate = { viewModel.discardUpdate() },
                 )
             }
 
@@ -292,6 +289,7 @@ fun QingyuNavHost(
                     state = state,
                     onBack = { navController.popBackStack() },
                     onToast = { viewModel.showToast(it) },
+                    onGoImportYaml = { navController.navigate("import_yaml") { launchSingleTop = true } },
                 )
             }
             composable("diag_log") {
@@ -320,10 +318,6 @@ fun QingyuNavHost(
                     state = state,
                     onBack = { navController.popBackStack() },
                     onSave = { viewModel.setGeneral(it) },
-                    onSetSsidTrigger = { viewModel.setSsidTrigger(it) },
-                    onAddSsid = { ssid, mode -> viewModel.addSsidRule(ssid, mode) },
-                    onToggleSsid = { viewModel.toggleSsidRule(it) },
-                    onDeleteSsid = { viewModel.deleteSsidRule(it) },
                 )
             }
             composable("extensions") {
@@ -337,6 +331,93 @@ fun QingyuNavHost(
                     onDeleteScript = { viewModel.deleteScript(it) },
                     onTogglePlugin = { viewModel.togglePlugin(it) },
                     onDeletePlugin = { viewModel.deletePlugin(it) },
+                    onToast = { viewModel.showToast(it) },
+                )
+            }
+
+            // ------------------------------------------------ 设置子页（v0.2.2 Loon / iOS 27 分级设置）
+            composable("per_app") {
+                val state by viewModel.state.collectAsState()
+                PerAppScreen(
+                    state = state,
+                    onBack = { navController.popBackStack() },
+                    onToggleAppBypass = { viewModel.toggleAppBypass(it) },
+                )
+            }
+            composable("wifi_auto") {
+                val state by viewModel.state.collectAsState()
+                WifiAutoScreen(
+                    state = state,
+                    onBack = { navController.popBackStack() },
+                    onSetSsidTrigger = { viewModel.setSsidTrigger(it) },
+                    onAddSsid = { ssid, mode -> viewModel.addSsidRule(ssid, mode) },
+                    onToggleSsid = { viewModel.toggleSsidRule(it) },
+                    onDeleteSsid = { viewModel.deleteSsidRule(it) },
+                )
+            }
+            composable("network_switches") {
+                val state by viewModel.state.collectAsState()
+                NetworkSwitchesScreen(
+                    state = state,
+                    onBack = { navController.popBackStack() },
+                    onToggleOption = { viewModel.toggleOption(it) },
+                )
+            }
+            composable("app_icon") {
+                val state by viewModel.state.collectAsState()
+                AppIconScreen(
+                    selected = state.appIcon,
+                    onBack = { navController.popBackStack() },
+                    onSetAppIcon = { viewModel.setAppIcon(it) },
+                )
+            }
+            composable("appearance_theme") {
+                val state by viewModel.state.collectAsState()
+                AppearanceThemeScreen(
+                    theme = state.theme,
+                    onBack = { navController.popBackStack() },
+                    onSetTheme = { viewModel.setTheme(it) },
+                )
+            }
+            composable("software_update") {
+                val state by viewModel.state.collectAsState()
+                val updateState by viewModel.updateState.collectAsState()
+                SoftwareUpdateScreen(
+                    state = state,
+                    updateState = updateState,
+                    onBack = { navController.popBackStack() },
+                    onCheckUpdate = { viewModel.checkForUpdates(manual = true) },
+                    onToggleAutoCheck = { viewModel.setAutoCheckUpdate(it) },
+                    onDownloadUpdate = { viewModel.downloadUpdate(it) },
+                    onInstallUpdate = { viaRoot -> viewModel.installUpdate(viaRoot) },
+                    onDismissUpdate = { viewModel.dismissUpdate() },
+                    onDiscardUpdate = { viewModel.discardUpdate() },
+                )
+            }
+            composable("data_reset") {
+                val state by viewModel.state.collectAsState()
+                val logCount by remember {
+                    DiagLog.lines.map { it.size }.distinctUntilChanged()
+                }.collectAsState(initial = DiagLog.lines.value.size)
+                DataResetScreen(
+                    state = state,
+                    logCount = logCount,
+                    onBack = { navController.popBackStack() },
+                    onReset = { viewModel.resetAll() },
+                )
+            }
+            // ------------------------------------------------ 导入 Clash YAML（v0.2.2）
+            composable("import_yaml") {
+                val state by viewModel.state.collectAsState()
+                val importing by viewModel.yamlImporting.collectAsState()
+                ImportYamlScreen(
+                    state = state,
+                    importing = importing,
+                    onBack = { navController.popBackStack() },
+                    onDownload = { url -> viewModel.importCustomYamlFromUrl(url) },
+                    onImportText = { name, text -> viewModel.importCustomYamlText(name, text) },
+                    onSetUseCustomYaml = { viewModel.setUseCustomYaml(it) },
+                    onDeleteCustomYaml = { viewModel.deleteCustomYaml() },
                     onToast = { viewModel.showToast(it) },
                 )
             }

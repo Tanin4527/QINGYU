@@ -54,16 +54,17 @@ fun RootModeScreen(
             .padding(horizontal = 16.dp)
             .padding(top = 8.dp, bottom = 24.dp),
     ) {
-        QyTopBar(title = "Root 与 MITM 选项", onBack = onBack)
+        QyTopBar(title = "运行模式", onBack = onBack)
 
+        SectionHeader(title = "运行模式")
         SegmentedToggle(
-            options = listOf("免 Root", "Root"),
+            options = listOf("免 Root · VpnService", "Root · KernelSU / 直开 TUN"),
             selectedIndex = if (isRoot) 1 else 0,
             onSelect = { onSetRunMode(if (it == 0) RunMode.VPN else RunMode.ROOT) },
         )
         Spacer(Modifier.height(6.dp))
         Text(
-            text = if (isRoot) "当前：Root 模式（Magisk / KernelSU）" else "当前：免 Root 模式（VpnService）",
+            text = if (isRoot) "当前：Root 模式（Magisk / KernelSU）· 直开 /dev/tun，不占用系统 VPN 槽位" else "当前：免 Root 模式（VpnService）· 本机混合端口 127.0.0.1:${MihomoRuntime.MIXED_PORT}",
             color = c.text3,
             fontSize = 12.sp,
             modifier = Modifier.padding(start = 4.dp),

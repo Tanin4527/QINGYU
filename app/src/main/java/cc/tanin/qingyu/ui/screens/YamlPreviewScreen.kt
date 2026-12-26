@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -40,6 +41,7 @@ fun YamlPreviewScreen(
     state: AppState,
     onBack: () -> Unit,
     onToast: (String) -> Unit,
+    onGoImportYaml: () -> Unit,
 ) {
     val c = LocalQyColors.current
     val clipboard = LocalClipboardManager.current
@@ -63,6 +65,11 @@ fun YamlPreviewScreen(
             title = "mihomo YAML 配置",
             onBack = onBack,
             actions = {
+                TopActionButton(
+                    text = "导入 Clash YAML",
+                    onClick = onGoImportYaml,
+                )
+                Spacer(Modifier.width(6.dp))
                 TopActionButton(
                     text = "复制",
                     primary = true,
@@ -129,5 +136,13 @@ fun YamlPreviewScreen(
         )
         Spacer(Modifier.height(4.dp))
         InfoNote("导出内容以当前应用状态为准；文件保存在应用专属目录，可用系统文件管理器/分享发送。")
+        Spacer(Modifier.height(8.dp))
+        QyButton(
+            text = "导入 Clash / Mihomo YAML 并启用",
+            onClick = onGoImportYaml,
+            primary = false,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        InfoNote("也可以直接导入机场 Clash YAML 作为内核基础配置：从链接下载或粘贴文本，保存后切回仪表盘重新连接即可运行。")
     }
 }

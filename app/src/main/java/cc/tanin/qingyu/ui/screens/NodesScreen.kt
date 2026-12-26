@@ -20,6 +20,8 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
@@ -32,6 +34,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -54,6 +57,7 @@ import cc.tanin.qingyu.ui.components.QyProgress
 import cc.tanin.qingyu.ui.components.QySwitch
 import cc.tanin.qingyu.ui.components.QyTopBar
 import cc.tanin.qingyu.ui.components.SectionHeader
+import cc.tanin.qingyu.ui.components.SettingsGroupRow
 import cc.tanin.qingyu.ui.components.Tag
 import cc.tanin.qingyu.ui.components.TopActionButton
 import cc.tanin.qingyu.ui.components.glassGroupItem
@@ -73,6 +77,7 @@ fun NodesScreen(
     onDeleteSub: (String) -> Unit,
     onGoUriImport: () -> Unit,
     onGoYaml: () -> Unit,
+    onGoImportYaml: () -> Unit,
     onToggleFilter: (String) -> Unit,
     onToggleChain: (String) -> Unit,
     onAddNode: (NodeItem) -> Unit,
@@ -144,6 +149,32 @@ fun NodesScreen(
                         value = "$enabledChains/${state.chains.size} ›",
                         modifier = Modifier.weight(1f),
                         onClick = { showChains = true },
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+            }
+        }
+
+        // 导入 Clash YAML（v0.2.2：直接把机场 Clash / Mihomo YAML 作为内核基础配置）
+        item(key = "import_yaml_entry", contentType = "header") {
+            Column {
+                GlassGroup {
+                    SettingsGroupRow(
+                        title = "导入 Clash YAML",
+                        sub = if (state.useCustomYaml && state.customYamlName.isNotBlank()) {
+                            "正在使用自定义 YAML：${state.customYamlName}"
+                        } else {
+                            "从链接下载 / 粘贴 Clash YAML，直接跑真实机场配置"
+                        },
+                        icon = Icons.Rounded.Description,
+                        iconStart = Color(0xFF5AC8FA),
+                        iconEnd = Color(0xFF0A84FF),
+                        showChevron = true,
+                        showDivider = false,
+                        trailing = if (state.useCustomYaml) {
+                            { Tag(text = "已启用", kind = "ok") }
+                        } else null,
+                        onClick = onGoImportYaml,
                     )
                 }
                 Spacer(Modifier.height(12.dp))

@@ -5,6 +5,7 @@ import androidx.compose.runtime.Stable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import cc.tanin.qingyu.QingyuApp
+import cc.tanin.qingyu.core.engine.CustomYaml
 import cc.tanin.qingyu.core.engine.DiagLog
 import cc.tanin.qingyu.core.engine.MihomoConnections
 import cc.tanin.qingyu.core.engine.MihomoRuntime
@@ -174,6 +175,10 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     /** Root 开机常驻守护的实时探测结果（su 探测，不缓存）。 */
     private val _rootDaemonStatus = MutableStateFlow<RootDaemonInstaller.DaemonStatus?>(null)
     val rootDaemonStatus: StateFlow<RootDaemonInstaller.DaemonStatus?> = _rootDaemonStatus.asStateFlow()
+
+    /** v0.2.2：是否正在从链接下载 Clash YAML（导入页按钮状态）。 */
+    private val _yamlImporting = MutableStateFlow(false)
+    val yamlImporting: StateFlow<Boolean> = _yamlImporting.asStateFlow()
 
     private val _routeRequests = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val routeRequests: SharedFlow<String> = _routeRequests.asSharedFlow()
@@ -1034,6 +1039,89 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    // ------------------------------------------------------------ 自定义 Clash YAML（v0.2.2）
+
+    /** 从链接下载 Clash / Mihomo YAML（UA: clash-verge/v1.7.7）并保存启用。 */
+    fun importCustomYamlFromUrl(url: String) {
+        val u = url.trim()
+        if (!u.startsWith("http://") && !u.startsWith("https://")) {
+            showToast("链接需以 http(s):// 开头")
+            return
+        }
+        if (_yamlImporting.value) return
+        _yamlImporting.value = true
+        addLog("YAML", "开始下载 Clash YAML：$u")
+        viewModelScope.launch {
+            val res = SubscriptionFetcher.fetchClashYaml(u)
+            _yamlImporting.value = false
+            res.onSuccess { body ->
+                val name = runCatching { java.net.URI(u).host }.getOrNull()?.ifBlank { null } ?: "订阅 Clash YAML"
+                saveCustomYaml(name, body)
+            }.onFailure { e ->
+                val msg = e.message ?: "网络错误"
+                addLog("YAML", "下载 Clash YAML 失败：$msg")
+                showToast("下载失败：$msg")
+            }
+        }
+    }
+
+    /** 粘贴 YAML 文本导入并启用。 */
+    fun importCustomYamlText(name: String, text: String) {
+        saveCustomYaml(name.ifBlank { "本地粘贴的 Clash YAML" }, text)
+    }
+
+    private fun saveCustomYaml(name: String, raw: String) {
+        if (raw.isBlank()) {
+            showToast("YAML 内容为空")
+            return
+        }
+        val cleanName = name.trim().take(60).ifBlank { "自定义 Clash YAML" }
+        viewModelScope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching { CustomYaml.write(qingyuApp, raw) to CustomYaml.stats(qingyuApp) }
+            }
+            outcome.onSuccess { (_, stats) ->
+                mutate { it.copy(useCustomYaml = true, customYamlName = cleanName) }
+                addLog(
+                    "YAML",
+                    "已导入并启用自定义 Clash YAML：$cleanName（${stats.sizeLabel} · ${stats.lines} 行 · proxies ${stats.proxies} · proxy-groups ${stats.groups} · rules ${stats.rules}）"
+                )
+                showToast("已导入并启用自定义 YAML，点仪表盘开启即可运行！")
+            }.onFailure { e ->
+                val msg = e.message ?: "未知错误"
+                addLog("YAML", "保存自定义 YAML 失败：$msg")
+                showToast("保存失败：$msg")
+            }
+        }
+    }
+
+    /** 启用 / 切回自定义 Clash YAML（重连内核后生效）。 */
+    fun setUseCustomYaml(enabled: Boolean) {
+        if (enabled && !CustomYaml.exists(qingyuApp)) {
+            showToast("还没有导入 Clash YAML，请先下载或粘贴")
+            return
+        }
+        if (_state.value.useCustomYaml == enabled) return
+        mutate { it.copy(useCustomYaml = enabled) }
+        val name = _state.value.customYamlName.ifBlank { CustomYaml.FILE_NAME }
+        addLog(
+            "YAML",
+            if (enabled) "已启用自定义 Clash YAML：$name（重连内核后生效）"
+            else "已切回内置配置（按界面状态生成，重连内核后生效）"
+        )
+        showToast(if (enabled) "已启用自定义 YAML：$name" else "已切回内置配置")
+    }
+
+    /** 删除已保存的自定义 YAML（同时切回内置配置）。 */
+    fun deleteCustomYaml() {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { CustomYaml.delete(qingyuApp) }
+            mutate { it.copy(useCustomYaml = false, customYamlName = "") }
+            addLog("YAML", "已删除自定义 Clash YAML（切回内置配置）")
+            showToast("已删除自定义 Clash YAML")
+        }
+    }
+
     // ------------------------------------------------------------ 软件更新
 
     fun setAutoCheckUpdate(enabled: Boolean) {
@@ -1202,10 +1290,14 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             if (cur.remoteDaemonInstalled) {
                 withContext(Dispatchers.IO) { RootDaemonInstaller.uninstall() }
             }
+            // v0.2.2：已导入的自定义 Clash YAML 一并删除（AppState 默认 useCustomYaml=false）
+            val hadCustomYaml = cur.useCustomYaml || CustomYaml.exists(qingyuApp)
+            withContext(Dispatchers.IO) { CustomYaml.delete(qingyuApp) }
             _rootDaemonStatus.value = null
             DiagLog.clear()
             DiagLog.add("APP", "已重置示例配置（保留主题与图表偏好）")
             if (cur.remoteDaemonInstalled) DiagLog.add("REMOTE", "重置：已卸载 Root 开机常驻守护")
+            if (hadCustomYaml) DiagLog.add("YAML", "重置：已删除自定义 Clash YAML")
             _toast.value = "已重置示例配置"
         }
     }

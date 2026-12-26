@@ -25,7 +25,7 @@ import java.util.Locale
  */
 object YamlExporter {
 
-    private const val VERSION_LABEL = "v0.2.1"
+    private const val VERSION_LABEL = "v0.2.2"
 
     fun buildYaml(state: AppState, now: String = defaultTime()): String {
         val out = ArrayList<String>()

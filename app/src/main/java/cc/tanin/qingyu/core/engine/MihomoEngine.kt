@@ -151,7 +151,7 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         DiagLog.add("ENGINE", "启动 mihomo（$modeLabel）：${bin.absolutePath}")
 
         if (!bin.exists()) {
-            return fail("未找到内置内核 ${MihomoRuntime.BIN_NAME}（${bin.absolutePath}）；请确认安装的是含 arm64-v8a 内核的 0.2.1 安装包")
+            return fail("未找到内置内核 ${MihomoRuntime.BIN_NAME}（${bin.absolutePath}）；请确认安装的是含 arm64-v8a 内核的 0.2.2 安装包")
         }
         if (!bin.canExecute()) {
             runCatching { bin.setExecutable(true, false) }
@@ -473,11 +473,29 @@ class MihomoEngine(private val context: Context) : CoreEngine {
     }
 
     /**
-     * 把 [YamlExporter] 导出的 YAML 去掉我们自己管理的顶层段（tun / 端口 / 控制器），
-     * 再按当前运行模式注入实际生效的运行时配置。
+     * 生成运行时配置：
+     * - v0.2.2：若 `state.useCustomYaml == true` 且 `filesDir/mihomo/custom_config.yaml` 存在非空，
+     *   则以导入的 Clash / Mihomo YAML 为基础配置（否则回落 [YamlExporter.buildYaml]）；
+     * - 无论来源为何，都去掉我们自己管理的顶层段（tun / 端口 / 控制器 / allow-lan），
+     *   再按当前运行模式注入实际生效的运行时配置（控制器 + 随机 secret + 混合端口 + Root tun）。
      */
     private fun buildRuntimeYaml(state: AppState, secret: String): String {
-        val body = stripManagedTopLevel(YamlExporter.buildYaml(state))
+        val base: String = if (state.useCustomYaml) {
+            val custom = CustomYaml.read(context)
+            if (custom.isNotBlank()) {
+                DiagLog.add(
+                    "ENGINE",
+                    "使用自定义 Clash YAML 作为基础配置：${state.customYamlName.ifBlank { CustomYaml.FILE_NAME }}（${custom.toByteArray(Charsets.UTF_8).size} 字节）",
+                )
+                custom
+            } else {
+                DiagLog.add("ENGINE", "已启用自定义 YAML 但 custom_config.yaml 不存在或为空，回落内置配置（按界面状态生成）")
+                YamlExporter.buildYaml(state)
+            }
+        } else {
+            YamlExporter.buildYaml(state)
+        }
+        val body = stripManagedTopLevel(base)
         val sb = StringBuilder()
         sb.append(body.trimEnd())
         if (sb.isNotEmpty()) sb.append("\n\n")

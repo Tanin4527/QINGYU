@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -39,9 +40,11 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.VisualTransformation
@@ -643,6 +646,108 @@ fun InfoNote(text: String, modifier: Modifier = Modifier) {
             .fillMaxWidth()
             .padding(horizontal = 6.dp, vertical = 8.dp),
     )
+}
+
+/**
+ * iOS / Loon 风格彩色圆角方形图标徽章：30dp、8.5dp 圆角、竖向微渐变底 + 白色 Material 矢量图标。
+ */
+@Composable
+fun SettingIconBadge(
+    icon: ImageVector,
+    start: Color,
+    end: Color,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .size(30.dp)
+            .clip(RoundedCornerShape(8.5.dp))
+            .background(Brush.verticalGradient(listOf(start, end))),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = Color.White,
+            modifier = Modifier.size(17.dp),
+        )
+    }
+}
+
+/**
+ * Loon / iOS 27 风格设置行：可选彩色图标徽章 + 标题 + 副标题 + 右侧槽位 / ›。
+ * 发丝分隔线从图标之后（58dp）开始对齐（无图标行从 15dp 开始）。
+ */
+@Composable
+fun SettingsGroupRow(
+    title: String,
+    modifier: Modifier = Modifier,
+    sub: String? = null,
+    icon: ImageVector? = null,
+    iconStart: Color = Color(0xFF5AC8FA),
+    iconEnd: Color = Color(0xFF0A84FF),
+    titleColor: Color = LocalQyColors.current.text,
+    onClick: (() -> Unit)? = null,
+    showChevron: Boolean = false,
+    showDivider: Boolean = true,
+    trailing: (@Composable () -> Unit)? = null,
+) {
+    val c = LocalQyColors.current
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .then(if (onClick != null) Modifier.clickable { onClick() } else Modifier),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 56.dp)
+                .padding(horizontal = 15.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (icon != null) {
+                SettingIconBadge(icon = icon, start = iconStart, end = iconEnd)
+                Spacer(Modifier.width(13.dp))
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    color = titleColor,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (!sub.isNullOrBlank()) {
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = sub,
+                        color = c.text2,
+                        fontSize = 12.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (trailing != null) {
+                Spacer(Modifier.width(8.dp))
+                trailing()
+            }
+            if (showChevron) {
+                Spacer(Modifier.width(4.dp))
+                Text(text = "›", color = c.text3, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+        if (showDivider) {
+            Box(
+                modifier = Modifier
+                    .padding(start = if (icon != null) 58.dp else 15.dp)
+                    .fillMaxWidth()
+                    .height(0.5.dp)
+                    .background(c.line),
+            )
+        }
+    }
 }
 
 @Composable

@@ -83,6 +83,8 @@ fun DnsScreen(
 
     var showAddHm by remember { mutableStateOf(false) }
     var pendingDeleteHm by remember { mutableStateOf<HostMapEntry?>(null) }
+    // v0.2.2：DNS 服务器 / Host Map 映射 同页两段标签
+    var tab by remember { mutableStateOf(0) }
 
     LazyColumn(
         modifier = Modifier
@@ -92,10 +94,21 @@ fun DnsScreen(
     ) {
         item(key = "topbar", contentType = "header") {
             Column {
-                QyTopBar(title = "DNS 设置 · Host Map", onBack = onBack)
-                SectionHeader(title = "DNS")
+                QyTopBar(title = "DNS 与 Host Map", onBack = onBack)
+                SegmentedToggle(
+                    options = listOf("DNS 服务器", "Host Map 映射"),
+                    selectedIndex = tab,
+                    onSelect = { tab = it },
+                )
             }
         }
+        if (tab == 0) {
+            item(key = "dns_header", contentType = "header") {
+                Column {
+                    Spacer(Modifier.height(6.dp))
+                    SectionHeader(title = "DNS 服务器")
+                }
+            }
         item(key = "dns_form", contentType = "form") {
             GlassGroup {
                 Column(modifier = Modifier.padding(14.dp)) {
@@ -186,7 +199,22 @@ fun DnsScreen(
                 }
             }
         }
-
+        item(key = "dns_summary", contentType = "footer") {
+            Column {
+                Spacer(Modifier.height(6.dp))
+                GlassGroup {
+                    GlassRow(
+                        title = "当前 DNS 摘要",
+                        sub = "${if (state.dns.mode == "fake-ip") "Fake-IP" else "Redir-Host"} · ${state.dns.dnsServer.size} 个 UDP · " +
+                            "${state.dns.dohServer.size} 个 DoH · ${state.dns.doqServer.size} 个 DoQ · ${state.dns.doh3Server.size} 个 DoH3",
+                        showDivider = false,
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                InfoNote("修改 DNS 后在仪表盘重新连接内核生效；Host Map 的 ip / ip2ip 类型会写入 mihomo YAML 的 hosts:。")
+            }
+        }
+        } else {
         item(key = "hostmap_header", contentType = "header") {
             Column {
                 Spacer(Modifier.height(6.dp))
@@ -223,15 +251,6 @@ fun DnsScreen(
                 Spacer(Modifier.height(8.dp))
             }
         }
-        item(key = "dns_summary", contentType = "footer") {
-            GlassGroup {
-                GlassRow(
-                    title = "当前 DNS 摘要",
-                    sub = "${if (state.dns.mode == "fake-ip") "Fake-IP" else "Redir-Host"} · ${state.dns.dnsServer.size} 个 UDP · " +
-                        "${state.dns.dohServer.size} 个 DoH · ${state.dns.doqServer.size} 个 DoQ · ${state.dns.doh3Server.size} 个 DoH3",
-                    showDivider = false,
-                )
-            }
         }
     }
 

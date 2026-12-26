@@ -374,8 +374,8 @@ else:
 app_gradle = (ROOT / "app/build.gradle.kts").read_text(encoding="utf-8")
 for needle in [
     'applicationId = "cc.tanin.qingyu"',
-    'versionName = "0.2.1"',
-    "versionCode = 5",
+    'versionName = "0.2.2"',
+    "versionCode = 6",
     "compileSdk = 35",
     "minSdk = 26",
     "targetSdk = 35",
@@ -400,9 +400,9 @@ for needle in ["cc.tanin.qingyu.core.model.**", "cc.tanin.qingyu.core.net.**", "
 
 # 版本号一致性（gradle / Defaults.APP_VERSION / YamlExporter / SubscriptionFetcher UA）
 ver_files = {
-    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.2.1"',
-    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.2.1"',
-    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.2.1 (Android)",
+    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.2.2"',
+    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.2.2"',
+    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.2.2 (Android)",
 }
 for rel_path, needle in ver_files.items():
     p = ROOT / rel_path
@@ -511,7 +511,10 @@ if nav_host.exists():
             errors.append(f"QingyuNavHost.kt 未使用 {needle}（切 Tab 叠影修复）")
 screens_dir = ROOT / "app/src/main/java/cc/tanin/qingyu/ui/screens"
 bg_missing = []
-for p in sorted(screens_dir.glob("*Screen.kt")):
+bg_targets = sorted(screens_dir.glob("*Screen.kt")) + [screens_dir / "SettingsSubpages.kt"]
+for p in bg_targets:
+    if not p.exists():
+        continue
     if ".background(c.bg)" not in p.read_text(encoding="utf-8"):
         bg_missing.append(p.name)
 if bg_missing:
@@ -683,11 +686,26 @@ else:
             errors.append(f"RemoteControlScreen.kt 缺少：{needle}")
 
 settings_src = (ROOT / "app/src/main/java/cc/tanin/qingyu/ui/screens/SettingsScreen.kt").read_text(encoding="utf-8")
-for needle in ["AI / MCP 远程连接", "remote_control", "AppIconPicker"]:
+for needle in [
+    "AI / MCP 远程连接", "remote_control", "AppIconPicker",
+    # v0.2.2 Loon / iOS 27 分级设置：身份卡片 + 彩色图标徽章 + 5 分组 + 子页路由
+    "SettingsHeroCard", "SettingsGroupRow", "activity-alias",
+    "核心与网络", "外观与体验", "扩展与自动化", "远程与诊断", "关于与更新",
+    "root_mode", "general", "dns", "per_app", "wifi_auto", "network_switches",
+    "app_icon", "appearance_theme", "extensions", "diag_log", "software_update", "data_reset",
+]:
     if needle not in settings_src:
         errors.append(f"SettingsScreen.kt 缺少：{needle}")
 nh_text2 = (ROOT / "app/src/main/java/cc/tanin/qingyu/ui/QingyuNavHost.kt").read_text(encoding="utf-8")
-for needle in ['composable("remote_control")', "RemoteControlScreen", "onSetAppIcon"]:
+for needle in [
+    'composable("remote_control")', "RemoteControlScreen", "onSetAppIcon",
+    # v0.2.2 设置子页 + 导入 Clash YAML
+    'composable("per_app")', 'composable("wifi_auto")', 'composable("network_switches")',
+    'composable("app_icon")', 'composable("appearance_theme")', 'composable("software_update")',
+    'composable("data_reset")', 'composable("import_yaml")', "ImportYamlScreen",
+    "PerAppScreen", "WifiAutoScreen", "NetworkSwitchesScreen", "AppIconScreen",
+    "AppearanceThemeScreen", "SoftwareUpdateScreen", "DataResetScreen",
+]:
     if needle not in nh_text2:
         errors.append(f"QingyuNavHost.kt 缺少：{needle}")
 icon_mgr = ROOT / "app/src/main/java/cc/tanin/qingyu/core/icon/AppIconManager.kt"
@@ -698,6 +716,125 @@ else:
     for needle in ["setComponentEnabledSetting", "COMPONENT_ENABLED_STATE_ENABLED", "COMPONENT_ENABLED_STATE_DISABLED", "DONT_KILL_APP", "MainActivityDark", "MainActivityLight", "MainActivityGlass", "MainActivityGold"]:
         if needle not in im_text:
             errors.append(f"AppIconManager.kt 缺少：{needle}")
+
+# ---------------------------------------------------------------- v0.2.2 Loon / iOS 27 分级设置 + 自定义 Clash YAML + 图标安全区
+subpages = screens_dir / "SettingsSubpages.kt"
+if not subpages.exists():
+    errors.append("缺少 ui/screens/SettingsSubpages.kt（v0.2.2 设置子页）")
+else:
+    sp_text = subpages.read_text(encoding="utf-8")
+    for needle in [
+        "fun AppIconScreen", "fun AppearanceThemeScreen", "fun NetworkSwitchesScreen",
+        "fun PerAppScreen", "fun WifiAutoScreen", "fun SoftwareUpdateScreen", "fun DataResetScreen",
+        "确认重置示例配置", "UpdateDialog", "AppIconPicker", "SoftwareUpdateScreen",
+    ]:
+        if needle not in sp_text:
+            errors.append(f"SettingsSubpages.kt 缺少：{needle}")
+
+glass_text = (ROOT / "app/src/main/java/cc/tanin/qingyu/ui/components/Glass.kt").read_text(encoding="utf-8")
+for needle in ["fun SettingIconBadge", "fun SettingsGroupRow", "RoundedCornerShape(8.5.dp)"]:
+    if needle not in glass_text:
+        errors.append(f"Glass.kt 缺少（v0.2.2 彩色图标徽章）：{needle}")
+
+dns_src = (screens_dir / "DnsScreen.kt").read_text(encoding="utf-8")
+for needle in ["DNS 服务器", "Host Map 映射", "SegmentedToggle"]:
+    if needle not in dns_src:
+        errors.append(f"DnsScreen.kt 缺少（DNS / Host Map 双标签）：{needle}")
+
+general_src = (screens_dir / "GeneralScreen.kt").read_text(encoding="utf-8")
+if "AddSsidDialog" in general_src or "onAddSsid" in general_src or "SsidRule" in general_src:
+    errors.append("GeneralScreen.kt 仍内联 Wi-Fi SSID 自动化（v0.2.2 应已移至 WifiAutoScreen）")
+
+import_ui = screens_dir / "ImportYamlScreen.kt"
+if not import_ui.exists():
+    errors.append("缺少 ui/screens/ImportYamlScreen.kt（导入 Clash YAML）")
+else:
+    iy_text = import_ui.read_text(encoding="utf-8")
+    for needle in [
+        "fun ImportYamlScreen", "从 URL 下载", "粘贴 Clash YAML 文本", "从剪贴板粘贴",
+        "启用自定义 YAML 作为基础配置", "删除已保存的自定义 YAML", "结构检测", "CustomYaml",
+    ]:
+        if needle not in iy_text:
+            errors.append(f"ImportYamlScreen.kt 缺少：{needle}")
+
+custom_yaml = ROOT / "app/src/main/java/cc/tanin/qingyu/core/engine/CustomYaml.kt"
+if not custom_yaml.exists():
+    errors.append("缺少 core/engine/CustomYaml.kt（自定义 Clash YAML 存储）")
+else:
+    cy_text = custom_yaml.read_text(encoding="utf-8")
+    for needle in ["custom_config.yaml", "MAX_BYTES", "fun read", "fun write", "fun delete", "fun analyze", "proxies", "proxy-groups", "rules", "dns"]:
+        if needle not in cy_text:
+            errors.append(f"CustomYaml.kt 缺少：{needle}")
+
+for needle in ['useCustomYaml: Boolean = false', 'customYamlName: String = ""']:
+    if needle not in models_text:
+        errors.append(f"Models.kt AppState 缺少（v0.2.2 自定义 YAML）：{needle}")
+
+engine_text = (engine_dir / "MihomoEngine.kt").read_text(encoding="utf-8") if (engine_dir / "MihomoEngine.kt").exists() else ""
+for needle in ["useCustomYaml", "CustomYaml.read", "stripManagedTopLevel(base)", "使用自定义 Clash YAML 作为基础配置"]:
+    if needle not in engine_text:
+        errors.append(f"MihomoEngine.kt 缺少（自定义 YAML 基底）：{needle}")
+
+sub_text = (ROOT / "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt").read_text(encoding="utf-8")
+for needle in ["fetchClashYaml", "clash-verge/v1.7.7"]:
+    if needle not in sub_text:
+        errors.append(f"SubscriptionFetcher.kt 缺少（Clash YAML 下载）：{needle}")
+
+vm_text = (ROOT / "app/src/main/java/cc/tanin/qingyu/ui/QingyuViewModel.kt").read_text(encoding="utf-8")
+for needle in ["yamlImporting", "importCustomYamlFromUrl", "importCustomYamlText", "setUseCustomYaml", "deleteCustomYaml", "已导入并启用自定义 YAML，点仪表盘开启即可运行！", "CustomYaml.delete"]:
+    if needle not in vm_text:
+        errors.append(f"QingyuViewModel.kt 缺少（自定义 YAML）：{needle}")
+
+nodes_src = (screens_dir / "NodesScreen.kt").read_text(encoding="utf-8")
+for needle in ["导入 Clash YAML", "onGoImportYaml"]:
+    if needle not in nodes_src:
+        errors.append(f"NodesScreen.kt 缺少（导入 Clash YAML 入口）：{needle}")
+yaml_prev_src = (screens_dir / "YamlPreviewScreen.kt").read_text(encoding="utf-8")
+for needle in ["导入 Clash YAML", "onGoImportYaml"]:
+    if needle not in yaml_prev_src:
+        errors.append(f"YamlPreviewScreen.kt 缺少（导入 Clash YAML 入口）：{needle}")
+
+# 主题图标安全区：自适应前景（108dp 画布）羽毛宽度 ≈ 50%，且不超出 36dp 圆形可见区（144px@432）
+try:
+    from PIL import Image  # type: ignore
+    import numpy as np  # type: ignore
+
+    for k in ICON_KEYS:
+        fg_p = ROOT / f"app/src/main/res/mipmap-xxxhdpi/ic_launcher_{k}_fg.webp"
+        fg_im = Image.open(fg_p).convert("RGB")
+        if fg_im.size != (432, 432):
+            errors.append(f"ic_launcher_{k}_fg.webp 尺寸应为 432x432（108dp@xxxhdpi），实际 {fg_im.size}")
+            continue
+        fg_arr = np.asarray(fg_im).astype(int)
+        fg_bg = fg_arr[0, 0]
+        fg_mask = np.abs(fg_arr - fg_bg).sum(axis=2) > 80
+        fy, fx = np.where(fg_mask)
+        fw = (fx.max() - fx.min() + 1) / 432.0
+        fh = (fy.max() - fy.min() + 1) / 432.0
+        max_r = float(np.sqrt(((fx - 215.5) ** 2 + (fy - 215.5) ** 2)).max())
+        if not (0.44 <= fw <= 0.56):
+            errors.append(f"ic_launcher_{k}_fg.webp 羽毛宽度占比 {fw:.1%} 不在 44%~56%（期望 ~50%，自适应安全区）")
+        if fh > 0.56:
+            errors.append(f"ic_launcher_{k}_fg.webp 羽毛高度占比 {fh:.1%} 过大")
+        if max_r > 144.0:
+            errors.append(f"ic_launcher_{k}_fg.webp 羽毛最大半径 {max_r:.1f}px 超出 36dp 圆形可见区 144px（会被裁切）")
+
+        leg_p = ROOT / f"app/src/main/res/mipmap-xxxhdpi/ic_launcher_{k}.webp"
+        leg_im = Image.open(leg_p).convert("RGBA")
+        leg_arr = np.asarray(leg_im).astype(int)
+        opaque = leg_arr[:, :, 3] > 250
+        leg_bg = np.median(leg_arr[:, 96][opaque[:, 96]][:, :3], axis=0)
+        leg_mask = (leg_arr[:, :, 3] > 200) & (np.abs(leg_arr[:, :, :3] - leg_bg).sum(axis=2) > 80)
+        ly, lx = np.where(leg_mask)
+        lw = (lx.max() - lx.min() + 1) / 192.0
+        if not (0.64 <= lw <= 0.80):
+            errors.append(f"ic_launcher_{k}.webp 传统图标羽毛宽度占比 {lw:.1%} 不在 64%~80%（期望 ~72%）")
+
+        prev_im = Image.open(ROOT / f"app/src/main/res/drawable-nodpi/ic_preview_{k}.webp")
+        if prev_im.size[0] < 320:
+            errors.append(f"ic_preview_{k}.webp 分辨率过低 {prev_im.size}（期望 ≥320px 保持高清）")
+except ImportError:
+    warnings.append("Pillow / numpy 未安装，跳过图标安全区像素检查")
 
 # ---------------------------------------------------------------- 汇总
 if warnings:

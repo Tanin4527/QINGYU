@@ -353,4 +353,9 @@ data class AppState(
     // ---- v0.2.1 可切换桌面图标（activity-alias）：dark / light / glass / gold，默认 dark ----
     /** 当前桌面图标：dark（冰蓝暗夜）| light（纯白浅昼）| glass（液态玻璃）| gold（曜石香槟金） */
     val appIcon: String = "dark",
+    // ---- v0.2.2 自定义 Clash / Mihomo YAML（原文存 filesDir/mihomo/custom_config.yaml，不进 DataStore JSON） ----
+    /** 是否用导入的 Clash / Mihomo YAML 作为内核基础配置（默认 false：按界面状态实时生成） */
+    val useCustomYaml: Boolean = false,
+    /** 自定义 YAML 的显示名（如订阅域名 / 本地粘贴） */
+    val customYamlName: String = "",
 )

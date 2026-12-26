@@ -3,7 +3,7 @@
 「轻羽」原生安卓工程：与 `projects/qingyu/LOON-SPEC.md` 和 v0.8.1 原型（`projects/qingyu/prototype/index.html`）一一对齐，
 用 Kotlin + Jetpack Compose 实现 iOS 27 Liquid Glass 界面、5 个底部 Tab 与全屏子页，并通过 **GitHub Actions** 自动打出可安装的 `.apk`。
 
-> **诚实边界（v0.2.1）**
+> **诚实边界（v0.2.2）**
 > - 工程可以干净编译、安装、打开，界面上的节点 / 策略 / 规则 / 订阅 / DNS / Host Map / Root 双模式 / 深链均可交互并持久化到 DataStore。
 > - **已接入 MetaCubeX/mihomo（Clash.Meta）真内核**：CI 构建时下载官方 `v1.19.36` 的 android-arm64-v8 可执行文件，解压为 `jniLibs/arm64-v8a/libmihomo.so` 打进 APK；启动后以 `GET http://127.0.0.1:9090/version`（Bearer 随机 secret）验证内核真实在跑才显示「已连接」。
 > - **Root 模式**：`su -c` 以 root 运行 mihomo，`tun.enable: true`（`stack: mixed` · `auto-route` · `auto-detect-interface` · `dns-hijack any:53`）直开 `/dev/tun`，不占用系统 VPN 槽位；TPROXY 选项仅写入 `tproxy-port: 7893`，**不执行 iptables TPROXY 规则**（回落直开 TUN）。
@@ -12,6 +12,7 @@
 > - 演示数据全部是 `example.com` 占位，不含任何真实节点凭据；默认示例节点没有真实凭据，用示例配置点连接时 mihomo 会如实报错（诊断日志 / 弹窗展示真实错误），导入真实节点或订阅后才会真正转发。
 > - 连接后测速（`GET /proxies/{node}/delay`）、切换节点（`PUT /proxies/{group}`）、实时流量（`/traffic`）、连接列表（`/connections`）均为 mihomo 控制器真实数据；未连接时测速仍为本地估算，日志里如实标注。
 > - **节点 / 规则 / DNS 的修改在下次连接时生效**（运行时只有策略组成员与分流模式可即时通过控制器切换）。
+> - **v0.2.2 自定义 Clash YAML**：可把机场 Clash / Mihomo YAML（下载或粘贴）存到 `filesDir/mihomo/custom_config.yaml` 并作为内核基础配置；运行时仍会注入 `external-controller` / `secret` / `mixed-port` / `allow-lan` / Root `tun`，保证仪表盘、实时连接、策略切换与远程中继照常工作。自定义 YAML 运行期间，界面里的节点 / 规则页仍显示内置示例数据，实际转发完全按自定义 YAML。
 
 ---
 
@@ -27,7 +28,7 @@
 | Compose BOM | 2024.11.00（Material 3 + material-icons-extended） |
 | 仓库 | `projects/qingyu/android/` 整个目录作为 GitHub 仓库根目录 |
 
-`applicationId = "cc.tanin.qingyu"`，`versionName = "0.2.1"`，`versionCode = 5`（`minSdk 26 · targetSdk 35 · 仅 arm64-v8a`）。
+`applicationId = "cc.tanin.qingyu"`，`versionName = "0.2.2"`，`versionCode = 6`（`minSdk 26 · targetSdk 35 · 仅 arm64-v8a`）。
 
 ---
 
@@ -309,3 +310,29 @@ python3 tools/sanity_check.py   # 校验 XML / YAML / 括号配平 / 无硬编�
 - **构建 / 自检**：`versionCode = 5` / `versionName = "0.2.1"`，`Defaults.APP_VERSION` / `YamlExporter.VERSION_LABEL` / `SubscriptionFetcher` UA 同步；Manifest 新增 `RECEIVE_BOOT_COMPLETED`、`REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`、`QingyuRemoteService`（specialUse）、`BootReceiver`、4 个 `activity-alias`；`proguard-rules.pro` 保留 `cc.tanin.qingyu.core.remote.**`；`sanity_check.py` 新增远程 / 守护 / 图标 / 别名 / 零硬编码断言。
 - **本地验证**：Gradle 8.10.2 + JDK 17 + Android SDK 35 实跑 `:app:compileDebugKotlin`、`:app:testDebugUnitTest`（`YamlExporterTest` 4/4 + `RemoteSanitizerTest` 3/3 通过）、`:app:assembleRelease`（R8 + 资源压缩，`app-release.apk` 1.9 MB，`raw/qingyu_remote_daemon`、4 套图标与别名均保留）；`python3 tools/sanity_check.py` exit 0；守护脚本经 mock 中继仿真验证（心跳 / 脱敏 / logs / stop_core / ack / --stop）。
 - **真机待验证项**：`am start-foreground-service` 在 Android 14/15 上由 root 守护复活 App 与拉起 `QingyuVpnService` 的厂商放行差异；部分 ROM 需同时允许「自启动」；activity-alias 切换后桌面图标刷新时间；升级安装后旧桌面快捷方式（指向 `MainActivity`）需重新添加。
+
+---
+
+## 12. v0.2.2 更新（Loon / iOS 27 分级设置重设 + 自适应图标安全区修复 + 导入并运行 Clash YAML）
+
+> 全部 0.2.1 能力保持不变（mihomo v1.19.36、Root 直开 `/dev/tun`、远程诊断 + Root `service.d` 守护、4 套可切换图标、403 绕过更新器 + 重启恢复、零叠影切 Tab、同一把 `keystore/qingyu-debug.p12`）。
+
+- **设置页重构（`ui/screens/SettingsScreen.kt` + 新增 `ui/screens/SettingsSubpages.kt`）**：
+  - 顶部身份卡片 `SettingsHeroCard`：当前 8K 羽毛缩略图（`ic_preview_*`，圆角 14dp + 细边/轻阴影）+「轻羽」+ `0.2.2` 胶囊 + `mihomo v1.19.36 · 对齐 Loon 3.5.5`（连接后显示真实 `/version`）+ 运行模式胶囊（`Root · 直开 /dev/tun` / `免 Root · VpnService`）+ 实时远程胶囊（在线绿色圆点 / 未开启灰色）；点一下进入「桌面图标」子页。
+  - 彩色图标徽章 `SettingIconBadge`（`ui/components/Glass.kt`，30dp · `RoundedCornerShape(8.5.dp)` · 竖向渐变 + 白色 `Icons.Rounded.*`）与 `SettingsGroupRow`（发丝分隔线从图标后 58dp 对齐）。
+  - 5 个分组（主界面不再内联开关）：**核心与网络**（运行模式 / 通用参数 / DNS 与 Host Map / 分应用代理 / Wi-Fi 自动化 / 常用网络开关）、**外观与体验**（桌面图标 / 外观主题）、**扩展与自动化**（Rewrite / 脚本 / 插件 / 快捷指令与深链）、**远程与诊断**（AI / MCP 远程连接 + Root 守护徽标 / MCP 控制口 / 诊断日志）、**关于与更新**（软件更新 + 新版红点 / 数据与重置）。
+  - 新增路由与页面：`per_app`（分应用代理）、`wifi_auto`（Wi-Fi 自动化，从 `GeneralScreen` 拆出独立成页）、`network_switches`（常用网络开关）、`app_icon`（桌面图标 2×2 大网格 + 勾选 + activity-alias 备注）、`appearance_theme`（3 行勾选）、`software_update`（版本卡 + 状态胶囊 + 检查更新 + 自动检查开关 + 原 `UpdateDialog`）、`data_reset`（数据摘要 + 两步确认的危险重置按钮）。所有页面根容器 `.background(c.bg)`，NavHost 无过渡动画保持不变。
+  - `DnsScreen` 新增两段标签 **`DNS 服务器` / `Host Map 映射`**；`RootModeScreen` 顶部改为清晰的「免 Root · VpnService / Root · KernelSU / 直开 TUN」分段切换。
+- **自适应图标安全区修复（4 套图标全部重新生成）**：原自适应前景羽毛宽约 64%（超出 66dp 安全圆，桌面被裁掉左下 / 右上羽尖）。现前景按 108dp 画布把羽毛收到 **≈50%（最大半径 ≈33.4dp ≤ 36dp 圆形可见区）**，其余用源图边缘像素延展填充保留原有光晕；传统方形 / 圆形图标羽毛 ≈72%；`ic_preview_*.webp` 重新生成为 384px 高清（羽毛 65%，圆角 19%）。`sanity_check.py` 新增像素级安全区断言（Pillow 可用时）。
+- **导入并运行 Clash / Mihomo YAML（`core/engine/CustomYaml.kt` + `ui/screens/ImportYamlScreen.kt`，路由 `import_yaml`）**：
+  - `AppState` 新增 `useCustomYaml = false`、`customYamlName = ""`；YAML 原文保存在 `filesDir/mihomo/custom_config.yaml`（不进 DataStore JSON，大文件也快）。
+  - 入口：节点 Tab 快速入口下方「导入 Clash YAML」卡片（启用时显示 `已启用` 徽标与当前名称）、`YamlPreviewScreen` 顶部「导入 Clash YAML」与底部按钮。
+  - 导入页：**从 URL 下载**（OkHttp，`User-Agent: clash-verge/v1.7.7`，机场才会返回 Clash YAML）、**粘贴 Clash YAML 文本**（多行输入 + 从剪贴板粘贴）、**当前状态**（是否正在使用自定义 YAML、名称 / 大小 / 行数、`proxies` / `proxy-groups` / `rules` / `dns` 结构检测）、**启用开关**（关闭即切回内置配置）、**删除已保存的自定义 YAML**（ConfirmDialog）。
+  - `MihomoEngine.buildRuntimeYaml()`：`useCustomYaml == true` 且文件非空时以该 YAML 为基础（否则回落 `YamlExporter.buildYaml`），仍剥离并注入轻羽管理的顶层键（`external-controller: 127.0.0.1:9090`、随机 `secret`、`mixed-port: 7890`、`allow-lan`、Root `tun: {enable: true, stack: mixed, auto-route: true, auto-detect-interface: true, dns-hijack: [...]}`），仪表盘 / 实时连接 / 策略切换 / 远程中继在任意 Clash YAML 上照常工作；保存后 toast「已导入并启用自定义 YAML，点仪表盘开启即可运行！」并写 DiagLog。
+  - `resetAll()` 会同时删除 `custom_config.yaml` 并把 `useCustomYaml` 复位。
+- **版本与校验**：`versionCode = 6` / `versionName = "0.2.2"`，`Defaults.APP_VERSION` / `YamlExporter.VERSION_LABEL` / `SubscriptionFetcher` UA / `MihomoEngine` 文案同步；`sanity_check.py` 新增设置重构 / 自定义 YAML / 图标安全区断言。
+- **本地验证（沙箱临时 JDK 17 + Gradle 8.10.2 + Android SDK 35，验证后已清理工具链）**：
+  - `python3 tools/sanity_check.py` → exit 0（47 个 .kt/.kts）。
+  - `:app:compileDebugKotlin` 一次通过；`:app:testDebugUnitTest` 9/9 通过（新增 `CustomYamlTest` 2/2）。
+  - `:app:assembleDebug` 与 `:app:assembleRelease`（R8 + 资源压缩，lintVital 因沙箱内存限制跳过）成功：`app-release.apk` 约 2.0 MB，`aapt2 dump badging` 确认 `versionCode=6 / versionName=0.2.2`，`ic_preview_*`、4 套 `ic_launcher_*_fg` 与 `raw/qingyu_remote_daemon` 均保留（本地无 `libmihomo.so`，由 CI 下载）。
+- **真机待验证项**：4 套图标在桌面（圆角方形 / 圆形 / 水滴形）的最终观感；自定义 Clash YAML 连接后节点 / 流量 / 连接列表是否按导入配置工作；Root 模式下自定义 YAML 的 `tun` 注入与实际 `/dev/tun` 转发。

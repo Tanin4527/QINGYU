@@ -39,7 +39,7 @@ object SubscriptionFetcher {
             require(url.startsWith("http://") || url.startsWith("https://")) { "订阅链接需以 http(s):// 开头" }
             val request = Request.Builder()
                 .url(url)
-                .header("User-Agent", "QingYu/0.2.1 (Android)")
+                .header("User-Agent", "QingYu/0.2.2 (Android)")
                 .build()
             client.newCall(request).execute().use { resp ->
                 if (!resp.isSuccessful) error("HTTP ${resp.code}")
@@ -53,6 +53,27 @@ object SubscriptionFetcher {
                     totalGb = parsed.totalGb,
                     expire = parsed.expire,
                 )
+            }
+        }
+    }
+
+    /**
+     * v0.2.2 下载 Clash / Mihomo YAML（导入自定义配置用）。
+     * 带 `User-Agent: clash-verge/v1.7.7`：机场 / 订阅面板据此返回完整 Clash YAML，而不是 Base64 节点列表。
+     */
+    suspend fun fetchClashYaml(url: String): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(url.startsWith("http://") || url.startsWith("https://")) { "链接需以 http(s):// 开头" }
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", "clash-verge/v1.7.7")
+                .header("Accept", "*/*")
+                .build()
+            client.newCall(request).execute().use { resp ->
+                if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                val body = resp.body?.string().orEmpty()
+                if (body.isBlank()) error("返回内容为空")
+                body
             }
         }
     }
