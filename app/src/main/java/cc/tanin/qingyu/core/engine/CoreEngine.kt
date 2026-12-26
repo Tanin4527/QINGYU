@@ -1,5 +1,6 @@
 package cc.tanin.qingyu.core.engine
 
+import cc.tanin.qingyu.core.model.AppState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -15,23 +16,22 @@ data class TrafficSnapshot(
 )
 
 /**
- * 代理内核抽象。真机阶段由 mihomo（Clash.Meta）Go 内核实现这一层：
+ * 代理内核抽象。v0.2.0 由 [MihomoEngine]（MetaCubeX/mihomo 真内核，可执行文件 libmihomo.so）实现：
  *
- * - 把 GitHub Actions / 本地构建出的 `libclash.aar` 放进 `app/libs/libclash.aar`，
- *   在 `app/build.gradle.kts` 里加 `implementation(files("libs/libclash.aar"))`；
- * - 用 `MihomoEngine` 实现本接口：把 [start] 的 YAML 写入
- *   `context.filesDir/mihomo/config.yaml`，调用 Go 侧的 `startCore(homeDir, configPath, fd)`，
- *   再把 [QingyuVpnService] establish() 得到的 TUN fd 通过 `detachFd()` 交给内核；
- * - [stop] 调 `stopCore()` 并关闭 fd；[queryTraffic] 从内核 `/traffic` / `clash.traffic` 回调读取。
+ * - [start]：把当前 [AppState] 导出为 mihomo YAML 写入 `filesDir/mihomo/config.yaml`，
+ *   注入 `external-controller: 127.0.0.1:9090` 与随机 per-install `secret`；
+ *   Root 模式通过 `su -c` 直开 `/dev/tun`，免 Root 模式以应用进程运行本地混合端口 7890；
+ *   启动后必须轮询 `GET /version` 验证内核真的在跑，成功才返回 true。
+ * - [stop]：按 PID / 进程句柄停止内核并清理。
+ * - [queryTraffic]：读取 [MihomoRuntime.traffic]（由 `/traffic` 流式推送更新）。
  *
- * 在 v0.1.0 里只有 [MihomoEngineStub]：它**不会**处理任何真实流量，只负责把
- * 「内核尚未接入」的事实如实写进诊断日志，保证界面与 VPN 生命周期能跑通且不误导用户。
+ * 旧版 v0.1.x 的 `MihomoEngineStub`（占位、不处理流量）已随 0.2.0 移除。
  */
 interface CoreEngine {
     val name: String
     val available: Boolean
 
-    fun start(configYaml: String, tunFd: Int?): Boolean
+    fun start(state: AppState, tunFd: Int?): Boolean
 
     fun stop()
 
@@ -40,28 +40,6 @@ interface CoreEngine {
     fun queryTraffic(): TrafficSnapshot
 
     fun close() {}
-}
-
-/** v0.1.0 占位实现：不启动任何真实代理，不夸大能力。 */
-class MihomoEngineStub : CoreEngine {
-    override val name: String = "mihomo (stub)"
-    override val available: Boolean = false
-    private var running: Boolean = false
-
-    override fun start(configYaml: String, tunFd: Int?): Boolean {
-        running = false
-        DiagLog.add("ENGINE", "mihomo 内核尚未接入（libclash.aar 未绑定）；本次配置 ${configYaml.length} 字节，未处理真实流量")
-        return false
-    }
-
-    override fun stop() {
-        if (running) DiagLog.add("ENGINE", "mihomo 内核已停止")
-        running = false
-    }
-
-    override fun isRunning(): Boolean = running
-
-    override fun queryTraffic(): TrafficSnapshot = TrafficSnapshot()
 }
 
 /**

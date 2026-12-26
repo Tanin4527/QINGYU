@@ -1,0 +1,552 @@
+package cc.tanin.qingyu.core.engine
+
+import android.content.Context
+import cc.tanin.qingyu.core.loon.YamlExporter
+import cc.tanin.qingyu.core.model.AppState
+import cc.tanin.qingyu.core.model.RunMode
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import okhttp3.Call
+import java.io.File
+import java.security.SecureRandom
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+
+/**
+ * 进程级 mihomo 运行时状态（VpnService / ViewModel / UI 共享）。
+ *
+ * 只有 [MihomoEngine] 会写这些状态；UI 只读。
+ * - [running]：内核是否真实在跑（以 `/version` 探测成功 / 进程存活为准，绝不伪造）；
+ * - [version]：`GET /version` 返回的真实 mihomo 版本号；
+ * - [statusText]：当前运行模式的一句话描述（如 `Root · 直开 /dev/tun · mihomo v1.19.36`）；
+ * - [traffic]：`/traffic` 流式推送的上下行速率；
+ * - [connections]：`/connections` 轮询到的活跃连接；
+ * - [lastError]：最近一次启动 / 运行失败的真实错误文本。
+ */
+object MihomoRuntime {
+    const val API_HOST = "127.0.0.1"
+    const val API_PORT = 9090
+    const val MIXED_PORT = 7890
+    const val TPROXY_PORT = 7893
+    /** 与 CI 下载步骤锁定的 MetaCubeX/mihomo 版本一致（仅用于界面展示；真实版本以 /version 为准）。 */
+    const val BUNDLED_CORE_VERSION = "v1.19.36"
+    const val BIN_NAME = "libmihomo.so"
+
+    private val _running = MutableStateFlow(false)
+    val running: StateFlow<Boolean> = _running.asStateFlow()
+
+    private val _version = MutableStateFlow("")
+    val version: StateFlow<String> = _version.asStateFlow()
+
+    private val _statusText = MutableStateFlow("")
+    val statusText: StateFlow<String> = _statusText.asStateFlow()
+
+    private val _lastError = MutableStateFlow("")
+    val lastError: StateFlow<String> = _lastError.asStateFlow()
+
+    private val _traffic = MutableStateFlow(TrafficSnapshot())
+    val traffic: StateFlow<TrafficSnapshot> = _traffic.asStateFlow()
+
+    private val _connections = MutableStateFlow(MihomoConnections())
+    val connections: StateFlow<MihomoConnections> = _connections.asStateFlow()
+
+    @Volatile
+    var api: MihomoApiClient? = null
+        private set
+
+    internal fun setRunning(running: Boolean) {
+        _running.value = running
+        if (!running) {
+            _traffic.value = TrafficSnapshot()
+            _connections.value = MihomoConnections()
+        }
+    }
+
+    internal fun setVersion(version: String) {
+        _version.value = version
+    }
+
+    internal fun setStatus(text: String) {
+        _statusText.value = text
+    }
+
+    internal fun setError(message: String) {
+        _lastError.value = message
+    }
+
+    internal fun setApi(client: MihomoApiClient?) {
+        api = client
+    }
+
+    internal fun setTraffic(snapshot: TrafficSnapshot) {
+        _traffic.value = snapshot
+    }
+
+    internal fun setConnections(value: MihomoConnections) {
+        _connections.value = value
+    }
+
+    /** 控制器操作（切节点 / 切模式）用；内核未运行或未就绪时返回 null。 */
+    fun activeApi(): MihomoApiClient? = if (_running.value) api else null
+}
+
+/**
+ * mihomo（MetaCubeX/mihomo · Clash.Meta）真内核实现。
+ *
+ * 二进制来源：GitHub Actions 从 MetaCubeX/mihomo releases 下载 android-arm64-v8a 可执行文件，
+ * 以 `jniLibs/arm64-v8a/libmihomo.so` + `useLegacyPackaging = true` / `extractNativeLibs = "true"`
+ * 打进 APK，安装后由系统解压到 `applicationInfo.nativeLibraryDir/libmihomo.so`
+ * （该目录允许 execve；Android 10+ 应用私有目录里的文件不允许执行）。
+ *
+ * - **Root 模式**：`su -c` 以 root 身份运行 `libmihomo.so -d <workdir> -f config.yaml`，配置里
+ *   `tun.enable: true`（`stack: mixed`、`auto-route: true`、`auto-detect-interface: true`、`dns-hijack: ["any:53"]`），
+ *   由 mihomo 自己直开 `/dev/tun`，不占用 Android VPN 槽位；PID 写入 `filesDir/mihomo/mihomo.pid`，断开按 PID 停止。
+ * - **免 Root 模式**：以应用进程运行 `libmihomo.so -d <workdir> -f config.yaml`，开启本机
+ *   `mixed-port: 7890` 与本地控制器 `127.0.0.1:9090`。官方 Android 二进制在非 Root 下无法读取
+ *   `/data/system/packages.xml` 构建 TUN 规则，因此免 Root 不启用 mihomo 自己的 TUN；系统级流量接管需要 Root 模式。
+ * - **启动校验**：启动后轮询 `GET /version`（免 Root 5 秒 / Root 8 秒，含授权弹窗时间），
+ *   只有真实拿到版本号才把状态切为已连接；任何失败（二进制缺失、不可执行、su 被拒、配置错误、超时）
+ *   都会把真实错误写入诊断日志并返回 false。
+ */
+class MihomoEngine(private val context: Context) : CoreEngine {
+
+    override val name: String = "mihomo"
+
+    private val workDir: File get() = File(context.filesDir, WORK_DIR)
+    private val binFile: File get() = File(context.applicationInfo.nativeLibraryDir ?: "", MihomoRuntime.BIN_NAME)
+
+    private var appProcess: Process? = null
+    private var rootProcess: Process? = null
+    private var trafficCall: Call? = null
+    private var watchThread: Thread? = null
+    @Volatile private var active = false
+    @Volatile private var lastTrafficAt = 0L
+
+    /** 内核在运行中被观察到退出时回调（VpnService 用来把 UI 状态改回未连接）。 */
+    @Volatile
+    var onUnexpectedExit: (() -> Unit)? = null
+
+    override val available: Boolean
+        get() = runCatching { binFile.exists() }.getOrDefault(false)
+
+    /** 内核二进制的可读摘要（诊断 / 界面用）。 */
+    val binarySummary: String
+        get() {
+            val f = binFile
+            if (!f.exists()) return "未找到 libmihomo.so（nativeLibraryDir=${f.parent}）"
+            val mb = f.length() / (1024.0 * 1024.0)
+            val mode = if (f.canExecute()) "可执行" else "无执行权限"
+            return String.format(Locale.US, "libmihomo.so · %.1f MB · %s", mb, mode)
+        }
+
+    // ------------------------------------------------------------ 连接生命周期
+
+    @Synchronized
+    override fun start(state: AppState, tunFd: Int?): Boolean {
+        if (active || appProcess != null || rootProcess != null) stopInternal()
+        val bin = binFile
+        val root = state.runMode == RunMode.ROOT
+        val modeLabel = if (root) "Root · 直开 /dev/tun" else "免 Root · 本机混合端口 ${MihomoRuntime.MIXED_PORT}"
+        DiagLog.add("ENGINE", "启动 mihomo（$modeLabel）：${bin.absolutePath}")
+
+        if (!bin.exists()) {
+            return fail("未找到内置内核 ${MihomoRuntime.BIN_NAME}（${bin.absolutePath}）；请确认安装的是含 arm64-v8a 内核的 0.2.0 安装包")
+        }
+        if (!bin.canExecute()) {
+            runCatching { bin.setExecutable(true, false) }
+        }
+        if (!bin.canExecute()) {
+            return fail("内核文件不可执行：${bin.absolutePath}（需要 extractNativeLibs=true + useLegacyPackaging=true）")
+        }
+        val dir = workDir
+        if (!dir.exists() && !dir.mkdirs()) {
+            return fail("无法创建内核工作目录：${dir.absolutePath}")
+        }
+
+        val secret = ensureSecret()
+        val api = MihomoApiClient("http://${MihomoRuntime.API_HOST}:${MihomoRuntime.API_PORT}") { secret }
+        MihomoRuntime.setApi(api)
+        MihomoRuntime.setVersion("")
+
+        val configFile = File(dir, CONFIG_NAME)
+        val yaml = buildRuntimeYaml(state, secret)
+        val written = runCatching {
+            val tmp = File(dir, "$CONFIG_NAME.tmp")
+            tmp.writeText(yaml)
+            if (configFile.exists()) configFile.delete()
+            if (!tmp.renameTo(configFile)) {
+                tmp.copyTo(configFile, overwrite = true)
+                tmp.delete()
+            }
+        }
+        if (written.isFailure) {
+            val err = written.exceptionOrNull()?.message ?: "未知错误"
+            MihomoRuntime.setApi(null)
+            return fail("写入 mihomo 配置失败：$err")
+        }
+        DiagLog.add(
+            "ENGINE",
+            "配置已写入 ${configFile.absolutePath}（${yaml.length} 字节）· 控制器 127.0.0.1:${MihomoRuntime.API_PORT}（Bearer 随机 secret 已持久化于 controller.secret）"
+        )
+        if (root && state.rootOpts.tproxy) {
+            DiagLog.add(
+                "ENGINE",
+                "Root TPROXY：已写入 tproxy-port ${MihomoRuntime.TPROXY_PORT}；本版本不执行 iptables TPROXY 规则（xt_TPROXY 不可用时回落直开 TUN），流量仍由 mihomo /dev/tun 接管"
+            )
+        }
+        runCatching { File(dir, PID_NAME).delete() }
+        runCatching { File(dir, LOG_NAME).writeText("") }
+        runCatching { File(dir, SU_LOG_NAME).writeText("") }
+
+        val launched = if (root) launchViaRoot(bin, dir, configFile) else launchAsApp(bin, dir, configFile)
+        if (!launched) return false
+
+        return waitUntilReady(api, root, dir, modeLabel)
+    }
+
+    @Synchronized
+    override fun stop() {
+        if (!active && appProcess == null && rootProcess == null) {
+            MihomoRuntime.setRunning(false)
+            MihomoRuntime.setApi(null)
+            return
+        }
+        stopInternal()
+    }
+
+    override fun isRunning(): Boolean = active || MihomoRuntime.running.value
+
+    override fun queryTraffic(): TrafficSnapshot = MihomoRuntime.traffic.value
+
+    override fun close() {
+        stop()
+    }
+
+    // ------------------------------------------------------------ 启动方式
+
+    private fun launchAsApp(bin: File, dir: File, configFile: File): Boolean {
+        return try {
+            val log = File(dir, LOG_NAME)
+            val pb = ProcessBuilder(bin.absolutePath, "-d", dir.absolutePath, "-f", configFile.absolutePath)
+                .directory(dir)
+                .redirectErrorStream(true)
+                .redirectOutput(ProcessBuilder.Redirect.appendTo(log))
+            val p = pb.start()
+            appProcess = p
+            DiagLog.add("ENGINE", "免 Root：以应用进程启动 ${bin.name} -d ${dir.absolutePath} -f config.yaml")
+            true
+        } catch (e: Exception) {
+            fail("无法执行内核进程：${e.message ?: e.javaClass.simpleName}（${bin.absolutePath}）")
+            false
+        }
+    }
+
+    private fun launchViaRoot(bin: File, dir: File, configFile: File): Boolean {
+        return try {
+            val script = File(dir, RUN_SCRIPT_NAME)
+            val log = File(dir, LOG_NAME)
+            val pid = File(dir, PID_NAME)
+            val scriptText = buildString {
+                appendLine("#!/system/bin/sh")
+                appendLine("cd ${shQuote(dir.absolutePath)} || exit 1")
+                appendLine("${shQuote(bin.absolutePath)} -d ${shQuote(dir.absolutePath)} -f ${shQuote(configFile.absolutePath)} >> ${shQuote(log.absolutePath)} 2>&1 &")
+                appendLine("echo \$! > ${shQuote(pid.absolutePath)}")
+                appendLine("wait \$!")
+            }
+            script.writeText(scriptText)
+            runCatching { script.setExecutable(true, false) }
+            val suLog = File(dir, SU_LOG_NAME)
+            val pb = ProcessBuilder("su", "-c", "sh ${shQuote(script.absolutePath)}")
+                .redirectErrorStream(true)
+                .redirectOutput(ProcessBuilder.Redirect.appendTo(suLog))
+            val p = pb.start()
+            rootProcess = p
+            DiagLog.add("ENGINE", "Root：已通过 su 启动 libmihomo.so（PID 写入 mihomo.pid）")
+            true
+        } catch (e: Exception) {
+            fail("su 启动失败：${e.message ?: "su 不可用或未授权 Root"}")
+            false
+        }
+    }
+
+    private fun shQuote(raw: String): String = "'" + raw.replace("'", "'\\''") + "'"
+
+    // ------------------------------------------------------------ 启动校验（/version）
+
+    private fun waitUntilReady(api: MihomoApiClient, root: Boolean, dir: File, modeLabel: String): Boolean {
+        val timeoutMs = if (root) 8000L else 5000L
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var lastProbe = "connection refused"
+        var version = ""
+        while (System.currentTimeMillis() < deadline) {
+            if (!isProcessAlive()) {
+                lastProbe = exitReason()
+                break
+            }
+            val probe = api.fetchVersion()
+            if (probe.isSuccess) {
+                version = probe.getOrThrow()
+                break
+            }
+            lastProbe = probe.exceptionOrNull()?.message ?: "无响应"
+            try {
+                Thread.sleep(250)
+            } catch (e: InterruptedException) {
+                break
+            }
+        }
+        if (version.isBlank()) {
+            val detail = collectFailureDetail(dir)
+            stopInternal(keepError = true)
+            MihomoRuntime.setApi(null)
+            val reason = "mihomo 内核未就绪：${lastProbe.ifBlank { "5 秒内 /version 无响应" }}"
+            return fail(if (detail.isBlank()) reason else "$reason · $detail")
+        }
+        active = true
+        lastTrafficAt = 0L
+        MihomoRuntime.setRunning(true)
+        MihomoRuntime.setVersion(version)
+        MihomoRuntime.setStatus("$modeLabel · mihomo $version")
+        MihomoRuntime.setError("")
+        DiagLog.add(
+            "ENGINE",
+            "mihomo 内核已就绪：$version · $modeLabel · GET /version 校验通过（控制器 127.0.0.1:${MihomoRuntime.API_PORT}）"
+        )
+        startStreaming(api)
+        startWatch(api)
+        return true
+    }
+
+    private fun startStreaming(api: MihomoApiClient) {
+        trafficCall?.cancel()
+        trafficCall = api.openTrafficStream { snapshot ->
+            lastTrafficAt = System.currentTimeMillis()
+            MihomoRuntime.setTraffic(snapshot)
+        }
+    }
+
+    private fun startWatch(api: MihomoApiClient) {
+        watchThread?.interrupt()
+        val t = Thread({
+            while (active) {
+                try {
+                    Thread.sleep(2000)
+                } catch (e: InterruptedException) {
+                    break
+                }
+                if (!active) break
+                if (!isProcessAlive()) {
+                    if (active) handleUnexpectedExit()
+                    break
+                }
+                api.fetchConnections().onSuccess { MihomoRuntime.setConnections(it) }
+                if (System.currentTimeMillis() - lastTrafficAt > 4000) {
+                    api.fetchTrafficOnce().onSuccess {
+                        lastTrafficAt = System.currentTimeMillis()
+                        MihomoRuntime.setTraffic(it)
+                    }
+                }
+            }
+        }, "qingyu-mihomo-watch")
+        t.isDaemon = true
+        watchThread = t
+        t.start()
+    }
+
+    private fun handleUnexpectedExit() {
+        val wasActive = active
+        active = false
+        trafficCall?.cancel()
+        trafficCall = null
+        val code = runCatching { (appProcess ?: rootProcess)?.exitValue() }.getOrNull()
+        val detail = collectFailureDetail(workDir)
+        val msg = "mihomo 进程已退出${if (code != null) "（exit=$code）" else ""}${if (detail.isNotBlank()) " · $detail" else ""}"
+        DiagLog.add("ENGINE", msg)
+        appProcess = null
+        rootProcess = null
+        runCatching { File(workDir, PID_NAME).delete() }
+        MihomoRuntime.setRunning(false)
+        MihomoRuntime.setApi(null)
+        MihomoRuntime.setError(msg)
+        if (wasActive) runCatching { onUnexpectedExit?.invoke() }
+    }
+
+    private fun isProcessAlive(): Boolean {
+        val p = appProcess ?: rootProcess ?: return false
+        return runCatching { p.isAlive }.getOrDefault(false)
+    }
+
+    private fun exitReason(): String {
+        val p = appProcess ?: rootProcess
+        val code = runCatching { p?.exitValue() }.getOrNull()
+        val base = if (code != null) "内核进程已退出（exit=$code）" else "内核进程已退出"
+        val su = tailOf(File(workDir, SU_LOG_NAME))
+        return if (su.isNotBlank()) "$base · su 输出：$su" else base
+    }
+
+    private fun collectFailureDetail(dir: File): String {
+        val su = tailOf(File(dir, SU_LOG_NAME))
+        val log = tailOf(File(dir, LOG_NAME))
+        val parts = ArrayList<String>()
+        if (su.isNotBlank()) parts.add("su: $su")
+        if (log.isNotBlank()) parts.add("mihomo: $log")
+        return parts.joinToString(" | ")
+    }
+
+    private fun tailOf(file: File, maxLines: Int = 4): String = runCatching {
+        if (!file.exists()) {
+            ""
+        } else {
+            file.readLines().filter { it.isNotBlank() }.takeLast(maxLines).joinToString(" / ") { it.take(180) }
+        }
+    }.getOrDefault("")
+
+    // ------------------------------------------------------------ 停止
+
+    private fun stopInternal(keepError: Boolean = false) {
+        val wasRunning = active || appProcess != null || rootProcess != null
+        active = false
+        watchThread?.interrupt()
+        watchThread = null
+        trafficCall?.cancel()
+        trafficCall = null
+
+        val root = rootProcess
+        if (root != null) {
+            val pid = readPid()
+            if (pid > 0) runSuQuiet("kill $pid")
+            val exited = runCatching { root.waitFor(1200, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+            if (!exited) {
+                if (pid > 0) runSuQuiet("kill -9 $pid")
+                runCatching { root.destroy() }
+            }
+            rootProcess = null
+        }
+        val app = appProcess
+        if (app != null) {
+            runCatching { app.destroy() }
+            val exited = runCatching { app.waitFor(1000, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+            if (!exited) runCatching { app.destroyForcibly() }
+            appProcess = null
+        }
+        runCatching { File(workDir, PID_NAME).delete() }
+        MihomoRuntime.setApi(null)
+        MihomoRuntime.setRunning(false)
+        if (!keepError) MihomoRuntime.setError("")
+        if (wasRunning) DiagLog.add("ENGINE", "mihomo 内核已停止")
+    }
+
+    private fun readPid(): Int = runCatching {
+        File(workDir, PID_NAME).readText().trim().toIntOrNull()
+    }.getOrNull() ?: 0
+
+    private fun runSuQuiet(command: String) {
+        runCatching {
+            val p = ProcessBuilder("su", "-c", command).redirectErrorStream(true).start()
+            val finished = p.waitFor(2, TimeUnit.SECONDS)
+            if (!finished) p.destroy()
+        }
+    }
+
+    private fun fail(message: String): Boolean {
+        DiagLog.add("ENGINE", "启动失败：$message")
+        MihomoRuntime.setRunning(false)
+        MihomoRuntime.setError(message)
+        return false
+    }
+
+    // ------------------------------------------------------------ 配置注入
+
+    private fun ensureSecret(): String {
+        val file = File(workDir, SECRET_NAME)
+        if (file.exists()) {
+            val existing = runCatching { file.readText().trim() }.getOrDefault("")
+            if (existing.length >= 16) return existing
+        }
+        val bytes = ByteArray(24)
+        SecureRandom().nextBytes(bytes)
+        val secret = bytes.joinToString("") { "%02x".format(it) }
+        workDir.mkdirs()
+        runCatching { file.writeText(secret) }
+        return secret
+    }
+
+    /**
+     * 把 [YamlExporter] 导出的 YAML 去掉我们自己管理的顶层段（tun / 端口 / 控制器），
+     * 再按当前运行模式注入实际生效的运行时配置。
+     */
+    private fun buildRuntimeYaml(state: AppState, secret: String): String {
+        val body = stripManagedTopLevel(YamlExporter.buildYaml(state))
+        val sb = StringBuilder()
+        sb.append(body.trimEnd())
+        if (sb.isNotEmpty()) sb.append("\n\n")
+        sb.append("# ===== 轻羽运行时注入：控制器 / 本地端口 / TUN（mihomo 内核实际生效） =====\n")
+        sb.append("external-controller: ${MihomoRuntime.API_HOST}:${MihomoRuntime.API_PORT}\n")
+        sb.append("secret: ${YamlExporter.yamlStr(secret)}\n")
+        sb.append("mixed-port: ${MihomoRuntime.MIXED_PORT}\n")
+        sb.append("allow-lan: ${state.general.allowWifiAccess}\n")
+        if (state.general.allowWifiAccess) sb.append("bind-address: \"*\"\n")
+        if (state.runMode == RunMode.ROOT) {
+            val hijack = state.general.hijackDns.split(Regex("[,\\n]+"))
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .map { if (it == "*:53") "any:53" else it }
+                .ifEmpty { listOf("any:53") }
+            val bypass = state.general.bypassTun.split(Regex("[,\\n]+"))
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            sb.append("tun:\n")
+            sb.append("  enable: true\n")
+            sb.append("  stack: mixed\n")
+            sb.append("  auto-route: true\n")
+            sb.append("  auto-detect-interface: true\n")
+            sb.append("  dns-hijack:\n")
+            hijack.forEach { sb.append("    - ${YamlExporter.yamlStr(it)}\n") }
+            if (bypass.isNotEmpty()) {
+                sb.append("  route-exclude-address:\n")
+                bypass.forEach { sb.append("    - ${YamlExporter.yamlStr(it)}\n") }
+            }
+            if (state.rootOpts.tproxy) sb.append("tproxy-port: ${MihomoRuntime.TPROXY_PORT}\n")
+        } else {
+            sb.append("# 免 Root：不启用 tun（官方 Android 二进制在非 Root 下无法读取 /data/system/packages.xml 构建 TUN 规则）；\n")
+            sb.append("# 本机 HTTP/SOCKS5 混合代理监听 127.0.0.1:${MihomoRuntime.MIXED_PORT}（开启局域网共享时对外网卡可访问）。\n")
+        }
+        return sb.toString()
+    }
+
+    private fun stripManagedTopLevel(yaml: String): String {
+        val managed = setOf(
+            "tun", "external-controller", "secret", "mixed-port", "allow-lan", "bind-address", "tproxy-port",
+            "port", "socks-port", "redir-port", "external-controller-tls", "external-controller-unix", "external-controller-pipe",
+        )
+        val out = ArrayList<String>()
+        var skipping = false
+        val topKey = Regex("^([A-Za-z0-9_-]+):")
+        for (line in yaml.split('\n')) {
+            val m = topKey.find(line)
+            if (m != null) {
+                val key = m.groupValues[1]
+                skipping = key in managed
+                if (skipping) continue
+            } else if (skipping) {
+                if (line.isBlank() || line.startsWith(" ") || line.startsWith("\t") || line.startsWith("#")) {
+                    continue
+                }
+                skipping = false
+            }
+            out.add(line)
+        }
+        return out.joinToString("\n")
+    }
+
+    companion object {
+        const val WORK_DIR = "mihomo"
+        const val CONFIG_NAME = "config.yaml"
+        const val SECRET_NAME = "controller.secret"
+        const val PID_NAME = "mihomo.pid"
+        const val LOG_NAME = "mihomo.log"
+        const val SU_LOG_NAME = "su.log"
+        const val RUN_SCRIPT_NAME = "run.sh"
+    }
+}

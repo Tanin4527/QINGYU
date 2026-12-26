@@ -13,3 +13,6 @@ local.properties
 *.jks
 
 .kotlin/
+
+# mihomo 真内核二进制（68 MB，由 GitHub Actions 下载，不进 git 历史）
+/app/src/main/jniLibs/

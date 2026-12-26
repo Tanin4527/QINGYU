@@ -139,7 +139,7 @@ fun UriImportScreen(
                         )
                         Tag(text = "真机接入", kind = "warn")
                     }
-                    Text(text = "需要安卓真机相机与二维码解析接入（v0.1.2 未包含）", color = c.text3, fontSize = 11.5.sp)
+                    Text(text = "需要安卓真机相机与二维码解析接入（v0.2.0 未包含）", color = c.text3, fontSize = 11.5.sp)
                 }
             }
         }

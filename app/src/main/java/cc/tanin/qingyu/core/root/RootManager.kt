@@ -4,10 +4,12 @@ import cc.tanin.qingyu.core.engine.DiagLog
 import java.util.concurrent.TimeUnit
 
 /**
- * Root 模式能力（Magisk / KernelSU）的检测与「计划文本」生成。
+ * Root 模式能力（Magisk / KernelSU）的检测、授权请求与「计划文本」生成。
  *
- * v0.1.0 只做只读的 `su` 检测与命令计划生成，**不执行**任何 CA 挂载、
- * iptables / TPROXY 规则或 MITM 解密——这些都要等真机阶段（Phase 2）接入：
+ * - [requestRoot]：主动执行 `su -c id`（最长 30 秒），让 Magisk / KernelSU 真正弹出授权提示；
+ * - [checkRoot]：只读检测 su 是否可用（状态展示 / 兜底）；
+ * - 以下「计划文本」只生成将要执行的命令，**不执行**任何 CA 挂载、iptables / TPROXY 规则或 MITM 解密
+ *   （0.2.0 的 mihomo 真内核只在 Root 模式下直开 /dev/tun；TPROXY 仅写入 tproxy-port，规则未执行）：
  *
  * 1. 系统级 CA 自动挂载（Magisk / KernelSU 模块）：
  *    - 证书需要同时覆盖 `/system/etc/security/cacerts/<hash>.0` 与
@@ -62,23 +64,17 @@ object RootManager {
     )
 
     /**
-     * 只读检测 Magisk / KernelSU 的 `su` 是否可用。
-     * 会真正尝试 `su -v` 与 `su -c id`（带 2 秒超时），不会修改任何系统文件。
+     * 只读检测 Magisk / KernelSU 的 `su` 是否可用（用于状态展示 / 兜底）。
+     * 会尝试 `su -v` 与 `su -c id`（各 2 秒超时），不会修改任何系统文件。
      */
     fun checkRoot(): RootStatus {
         val found = suPaths.firstOrNull { path -> runCatching { java.io.File(path).exists() }.getOrDefault(false) }
-        val versionOut = runSu(listOf("su", "-v"))
-        val idOut = runSu(listOf("su", "-c", "id"))
+        val versionOut = runSu(listOf("su", "-v"), timeoutSeconds = 2)
+        val idOut = runSu(listOf("su", "-c", "id"), timeoutSeconds = 2)
         val hasId = idOut.contains("uid=0")
         val available = hasId || versionOut.isNotBlank()
 
-        val manager = when {
-            versionOut.contains("KernelSU", ignoreCase = true) || idOut.contains("KSU") -> "KernelSU"
-            versionOut.contains("Magisk", ignoreCase = true) || found?.contains("magisk") == true -> "Magisk"
-            versionOut.contains("APatch", ignoreCase = true) || found?.contains("/ap") == true -> "APatch"
-            available -> "superuser"
-            else -> "none"
-        }
+        val manager = managerName(versionOut, idOut, found, available)
         val detail = when {
             available -> "已获得 root（$manager${if (versionOut.isNotBlank()) " · ${versionOut.lineSequence().first()}" else ""}）"
             else -> "未检测到可用的 su（Magisk / KernelSU 均未响应）"
@@ -87,15 +83,57 @@ object RootManager {
         return RootStatus(available, manager, found ?: "su", detail)
     }
 
-    private fun runSu(cmd: List<String>): String {
+    /**
+     * 主动请求 Root 授权：执行 `su -c id`（最长等 30 秒），让 Magisk / KernelSU 真正弹出授权提示。
+     *
+     * 只有输出里出现 `uid=0` 才算授权成功；被拒绝 / 超时 / 无 su 都会如实返回 available=false 与原因。
+     * 切换到 Root 模式、以 Root 模式启动应用、以及 Root 模式连接前都会调用它。
+     */
+    fun requestRoot(): RootStatus {
+        DiagLog.add("ROOT", "正在请求 Root 授权（su -c id，请留意 Magisk / KernelSU 弹窗）…")
+        val found = suPaths.firstOrNull { path -> runCatching { java.io.File(path).exists() }.getOrDefault(false) }
+        val idOut = runSu(listOf("su", "-c", "id"), timeoutSeconds = 30)
+        val granted = idOut.contains("uid=0")
+        val versionOut = if (granted) runSu(listOf("su", "-v"), timeoutSeconds = 5) else ""
+        val manager = managerName(versionOut, idOut, found, granted)
+        val detail = if (granted) {
+            "已获得 Root 权限（$manager${if (versionOut.isNotBlank()) " · ${versionOut.lineSequence().first()}" else ""}）"
+        } else {
+            val reason = idOut.lineSequence().firstOrNull { it.isNotBlank() } ?: "su 无响应或已超时"
+            "Root 授权未通过：$reason"
+        }
+        DiagLog.add("ROOT", "Root 授权结果：$detail")
+        return RootStatus(granted, manager, found ?: "su", detail)
+    }
+
+    private fun managerName(versionOut: String, idOut: String, found: String?, available: Boolean): String = when {
+        versionOut.contains("KernelSU", ignoreCase = true) || idOut.contains("KSU") -> "KernelSU"
+        versionOut.contains("Magisk", ignoreCase = true) || found?.contains("magisk") == true -> "Magisk"
+        versionOut.contains("APatch", ignoreCase = true) || found?.contains("/ap") == true -> "APatch"
+        available -> "superuser"
+        else -> "none"
+    }
+
+    private fun runSu(cmd: List<String>, timeoutSeconds: Long = 2): String {
         return runCatching {
             val process = ProcessBuilder(cmd).redirectErrorStream(true).start()
-            val finished = process.waitFor(2, TimeUnit.SECONDS)
+            val output = StringBuilder()
+            val drain = Thread {
+                runCatching {
+                    process.inputStream.bufferedReader().use { reader ->
+                        reader.forEachLine { line -> output.appendLine(line) }
+                    }
+                }
+            }
+            drain.isDaemon = true
+            drain.start()
+            val finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
             if (!finished) {
                 process.destroy()
-                return ""
+                return@runCatching ""
             }
-            process.inputStream.bufferedReader().use { it.readText() }.trim()
+            drain.join(800)
+            output.toString().trim()
         }.getOrDefault("")
     }
 

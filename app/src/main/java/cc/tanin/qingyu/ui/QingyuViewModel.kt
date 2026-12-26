@@ -6,6 +6,9 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import cc.tanin.qingyu.QingyuApp
 import cc.tanin.qingyu.core.engine.DiagLog
+import cc.tanin.qingyu.core.engine.MihomoConnections
+import cc.tanin.qingyu.core.engine.MihomoRuntime
+import cc.tanin.qingyu.core.engine.TrafficSnapshot
 import cc.tanin.qingyu.core.loon.UriParser
 import cc.tanin.qingyu.core.loon.YamlExporter
 import cc.tanin.qingyu.core.model.AppState
@@ -29,13 +32,17 @@ import cc.tanin.qingyu.core.net.UpdateManager
 import cc.tanin.qingyu.core.root.RootManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -127,10 +134,28 @@ fun currentExitNode(state: AppState): NodeItem? {
 @Stable
 class QingyuViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val store = (application as QingyuApp).configStore
+    private val qingyuApp = application as QingyuApp
+    private val store = qingyuApp.configStore
 
     private val _state = MutableStateFlow(AppState())
     val state: StateFlow<AppState> = _state.asStateFlow()
+
+    /** 正在启动内核（等待 su 授权 / /version 校验）的过渡状态；不等于已连接。 */
+    private val _connecting = MutableStateFlow(false)
+    val connecting: StateFlow<Boolean> = _connecting.asStateFlow()
+
+    /** mihomo 真实流量（/traffic 流式推送）。 */
+    val traffic: StateFlow<TrafficSnapshot> = MihomoRuntime.traffic
+
+    /** 最近 24 个流量采样（仪表盘速率图）；未连接时为空。 */
+    private val _trafficHistory = MutableStateFlow<List<TrafficSnapshot>>(emptyList())
+    val trafficHistory: StateFlow<List<TrafficSnapshot>> = _trafficHistory.asStateFlow()
+
+    /** mihomo 内核真实版本（GET /version）。 */
+    val engineVersion: StateFlow<String> = MihomoRuntime.version
+
+    /** mihomo 实时连接（/connections 每 2 秒刷新）。 */
+    val connections: StateFlow<MihomoConnections> = MihomoRuntime.connections
 
     private val _toast = MutableStateFlow<String?>(null)
     val toast: StateFlow<String?> = _toast.asStateFlow()
@@ -159,16 +184,39 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         // 在 IO 线程收集，JSON 解码不占用主线程。
         viewModelScope.launch(Dispatchers.IO) {
             val loaded = runCatching { store.state.first() }.getOrNull()
-            if (loaded != null && loaded != _state.value) _state.value = loaded
+            if (loaded != null && loaded != _state.value) {
+                val running = MihomoRuntime.running.value
+                // 连接状态以真实内核为准：上次退出时残留的 connected=true 不保留
+                _state.value = loaded.copy(connected = running, engineReady = running)
+                qingyuApp.updateState(_state.value)
+            }
             // 启动静默检查更新（只跑一次；离线或失败只记日志，不弹窗不打扰）
             if (_state.value.autoCheckUpdate && !autoCheckDone) {
                 checkForUpdates(manual = false)
             }
+            // 以 Root 模式启动时主动请求 Root 授权（Magisk / KernelSU 弹窗）
+            if (_state.value.runMode == RunMode.ROOT) requestRootInternal()
         }
         viewModelScope.launch(Dispatchers.IO) {
             while (true) {
                 val snapshot = saveRequests.receive()
                 runCatching { store.save(snapshot) }
+            }
+        }
+        // 内核真实状态是唯一真相：/version 验证成功 → connected=true；进程退出 / 停止 → connected=false
+        viewModelScope.launch {
+            MihomoRuntime.running.collect { running ->
+                _connecting.value = false
+                if (!running) _trafficHistory.value = emptyList()
+                if (_state.value.connected != running || _state.value.engineReady != running) {
+                    mutate { it.copy(connected = running, engineReady = running) }
+                }
+            }
+        }
+        viewModelScope.launch {
+            MihomoRuntime.traffic.collect { sample ->
+                if (!MihomoRuntime.running.value) return@collect
+                _trafficHistory.value = (_trafficHistory.value + sample).takeLast(24)
             }
         }
     }
@@ -188,6 +236,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         // 避免「点了没变化」也生成新状态对象、触发整屏重组与写盘。
         if (next == current) return
         _state.value = next
+        qingyuApp.updateState(next)
         saveRequests.trySend(next)
     }
 
@@ -195,10 +244,19 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setConnected(connected: Boolean) = mutate { it.copy(connected = connected) }
 
-    fun onVpnStatus(connected: Boolean, engine: Boolean) {
-        val prev = _state.value.connected
-        if (prev != connected || _state.value.engineReady != engine) {
+    fun setConnecting(connecting: Boolean) {
+        _connecting.value = connecting
+    }
+
+    fun onVpnStatus(connected: Boolean, engine: Boolean, message: String = "") {
+        _connecting.value = false
+        val prev = _state.value
+        if (prev.connected != connected || prev.engineReady != engine) {
             mutate { it.copy(connected = connected, engineReady = engine) }
+        }
+        if (message.isNotBlank()) {
+            addLog("VPN", message)
+            showToast(message)
         }
     }
 
@@ -207,6 +265,13 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         mutate { it.copy(mode = mode) }
         addLog("MODE", "分流模式 → ${Defaults.modeLabels[mode] ?: mode}")
         showToast("已切换：${Defaults.modeLabels[mode] ?: mode}")
+        // 内核运行中：同步 PATCH /configs，使分流模式立即生效
+        val api = MihomoRuntime.activeApi() ?: return
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { api.updateMode(mode) }
+            res.onSuccess { addLog("MODE", "mihomo 控制器已切换 mode → $mode") }
+                .onFailure { e -> addLog("MODE", "mihomo 控制器切换模式失败：${e.message ?: "控制器无响应"}") }
+        }
     }
 
     fun setTheme(theme: String) {
@@ -228,6 +293,8 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         mutate { it.copy(runMode = runMode) }
         addLog("MODE", "运行模式 → ${if (runMode == RunMode.ROOT) "Root" else "免 Root"}")
         showToast("运行模式：${if (runMode == RunMode.ROOT) "Root" else "免 Root"}")
+        // 切到 Root 模式时主动请求授权（Magisk / KernelSU 弹窗）
+        if (runMode == RunMode.ROOT) requestRoot()
     }
 
     fun setRootOpt(key: String, value: Boolean) {
@@ -258,13 +325,43 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    /** 主动请求 Root 授权：执行 su -c id，Magisk / KernelSU 会弹出授权提示（最长等 30 秒）。 */
+    fun requestRoot() {
+        showToast("正在请求 Root 授权（请留意 Magisk / KernelSU 弹窗）…")
+        viewModelScope.launch {
+            val status = withContext(Dispatchers.IO) { RootManager.requestRoot() }
+            _rootStatus.value = status
+            showToast(status.detail)
+        }
+    }
+
+    private fun requestRootInternal() {
+        viewModelScope.launch {
+            val status = withContext(Dispatchers.IO) { RootManager.requestRoot() }
+            _rootStatus.value = status
+        }
+    }
+
     // ------------------------------------------------------------ 策略组
 
     fun selectGroupItem(groupId: String, itemId: String) {
         val group = _state.value.groups.firstOrNull { it.id == groupId } ?: return
         mutate { it.copy(groupSelections = it.groupSelections + (groupId to itemId)) }
-        addLog("POLICY", "${group.name} → ${YamlExporter.itemLabel(_state.value, itemId)}")
-        showToast("${group.name} 已切至 ${YamlExporter.itemLabel(_state.value, itemId)}")
+        val label = YamlExporter.itemLabel(_state.value, itemId)
+        addLog("POLICY", "${group.name} → $label")
+        showToast("${group.name} 已切至 $label")
+        // 内核运行中：通过 REST 控制器 PUT /proxies/{group} 实时切换
+        val api = MihomoRuntime.activeApi() ?: return
+        val memberName = YamlExporter.groupItemLabel(_state.value, itemId)
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { api.selectProxy(group.name, memberName) }
+            res.onSuccess {
+                addLog("POLICY", "mihomo 控制器已切换 ${group.name} → $memberName")
+            }.onFailure { e ->
+                addLog("POLICY", "mihomo 控制器切换失败：${e.message ?: "控制器无响应"}")
+                showToast("内核切换失败：${e.message ?: "控制器无响应"}")
+            }
+        }
     }
 
     fun selectNode(id: String) {
@@ -474,21 +571,77 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     fun testLatency(nodeId: String) {
         val node = _state.value.nodes.firstOrNull { it.id == nodeId } ?: return
         if (node.builtin) { showToast("${node.name} 为内置策略，无需测速"); return }
-        val ms = UriParser.estimateLatency(node.code, node.name + System.currentTimeMillis())
-        mutate { s -> s.copy(nodes = s.nodes.map { if (it.id == nodeId) it.copy(ms = ms) else it }) }
-        addLog("TEST", "本地估算 ${node.name} → ${ms}ms（内核未接入，非真实测速）")
-        showToast("${node.name} ${ms} ms（本地估算）")
+        val api = MihomoRuntime.activeApi()
+        if (api == null) {
+            val ms = UriParser.estimateLatency(node.code, node.name + System.currentTimeMillis())
+            mutate { s -> s.copy(nodes = s.nodes.map { if (it.id == nodeId) it.copy(ms = ms) else it }) }
+            addLog("TEST", "内核未运行：${node.name} 使用本地估算 ${ms}ms（非真实测速）")
+            showToast("${node.name} ${ms} ms（本地估算，连接后才是真实延迟）")
+            return
+        }
+        val url = _state.value.general.proxyTestUrl
+        val timeoutMs = (_state.value.general.testTimeout.coerceIn(1, 15)) * 1000
+        addLog("TEST", "真实延迟测试：${node.name} → $url（超时 ${timeoutMs / 1000}s）")
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) { api.testDelay(node.name, url, timeoutMs) }
+            result.onSuccess { ms ->
+                mutate { s -> s.copy(nodes = s.nodes.map { if (it.id == nodeId) it.copy(ms = ms) else it }) }
+                addLog("TEST", "${node.name} → ${ms}ms（mihomo 实测）")
+                showToast("${node.name} ${ms} ms")
+            }.onFailure { e ->
+                val msg = e.message ?: "超时"
+                mutate { s -> s.copy(nodes = s.nodes.map { if (it.id == nodeId) it.copy(ms = 0) else it }) }
+                addLog("TEST", "${node.name} 实测失败：$msg")
+                showToast("${node.name} 测速失败：$msg")
+            }
+        }
     }
 
     fun testAllLatency() {
-        val now = System.currentTimeMillis()
-        mutate { s ->
-            s.copy(nodes = s.nodes.map { n ->
-                if (n.builtin) n else n.copy(ms = UriParser.estimateLatency(n.code, n.name + now))
-            })
+        val nodes = _state.value.nodes.filter { !it.builtin }
+        if (nodes.isEmpty()) { showToast("没有可测速的节点"); return }
+        val api = MihomoRuntime.activeApi()
+        if (api == null) {
+            val now = System.currentTimeMillis()
+            mutate { s ->
+                s.copy(nodes = s.nodes.map { n ->
+                    if (n.builtin) n else n.copy(ms = UriParser.estimateLatency(n.code, n.name + now))
+                })
+            }
+            addLog("TEST", "内核未运行：全部节点使用本地估算（非真实测速；连接后才是 mihomo 实测延迟）")
+            showToast("已完成本地估算测速（连接后才是真实延迟）")
+            return
         }
-        addLog("TEST", "全部节点完成本地估算测速（内核未接入，非真实测速）")
-        showToast("已完成本地估算测速（内核接入后才是真实延迟）")
+        val url = _state.value.general.proxyTestUrl
+        val timeoutMs = (_state.value.general.testTimeout.coerceIn(1, 15)) * 1000
+        addLog("TEST", "开始真实延迟测试：${nodes.size} 个节点 · $url（超时 ${timeoutMs / 1000}s，并发 4）")
+        showToast("正在实测 ${nodes.size} 个节点延迟…")
+        viewModelScope.launch {
+            val results: List<Pair<String, Int?>> = withContext(Dispatchers.IO) {
+                coroutineScope {
+                    val out = ArrayList<Pair<String, Int?>>(nodes.size)
+                    for (chunk in nodes.chunked(4)) {
+                        val deferred = chunk.map { node ->
+                            async {
+                                node.id to api.testDelay(node.name, url, timeoutMs).getOrNull()
+                            }
+                        }
+                        out.addAll(deferred.awaitAll())
+                    }
+                    out
+                }
+            }
+            val msById = results.toMap()
+            val okCount = msById.values.count { it != null }
+            mutate { s ->
+                s.copy(nodes = s.nodes.map { n ->
+                    if (n.builtin) n
+                    else if (msById.containsKey(n.id)) n.copy(ms = msById[n.id] ?: 0) else n
+                })
+            }
+            addLog("TEST", "真实延迟测试完成：$okCount/${nodes.size} 成功（失败按 0 显示）")
+            showToast("实测完成：$okCount/${nodes.size} 成功")
+        }
     }
 
     fun addSub(name: String, url: String, interval: String, usedGb: Double, totalGb: Double, expire: String) {
@@ -824,6 +977,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             val fresh = AppState(theme = cur.theme, chartType = cur.chartType, autoCheckUpdate = cur.autoCheckUpdate)
             // 先落新状态并排队写盘（CONFLATED 通道会冲掉尚未写入的旧快照），再清日志。
             _state.value = fresh
+            qingyuApp.updateState(fresh)
             saveRequests.trySend(fresh)
             DiagLog.clear()
             DiagLog.add("APP", "已重置示例配置（保留主题与图表偏好）")

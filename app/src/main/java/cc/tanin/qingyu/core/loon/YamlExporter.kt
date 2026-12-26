@@ -25,7 +25,7 @@ import java.util.Locale
  */
 object YamlExporter {
 
-    private const val VERSION_LABEL = "v0.1.2"
+    private const val VERSION_LABEL = "v0.2.0"
 
     fun buildYaml(state: AppState, now: String = defaultTime()): String {
         val out = ArrayList<String>()
@@ -249,7 +249,9 @@ object YamlExporter {
         state.groups.forEach { g ->
             push("  - name: ${yamlStr(g.name)}")
             push("    type: ${typeMap[g.type] ?: "select"}")
-            push("    proxies: [${g.items.joinToString(", ") { yamlStr(itemLabel(state, it)) }}]")
+            // mihomo 内置出站只认 DIRECT / REJECT / REJECT-DROP：内置策略节点折叠为真实名称并去重，避免真内核加载时报「proxy not found」
+            val members = g.items.map { groupItemLabel(state, it) }.distinct()
+            push("    proxies: [${members.joinToString(", ") { yamlStr(it) }}]")
             if (g.type == "url-test") {
                 push("    url: ${yamlStr(g.url.ifBlank { "http://cp.cloudflare.com/generate_204" })}")
                 push("    interval: ${g.interval.takeIf { it != 0 } ?: 600}")
@@ -388,9 +390,9 @@ object YamlExporter {
         else -> p.lowercase()
     }
 
+    /** mihomo 只有 REJECT / REJECT-DROP 两种拒绝策略；Loon 的 REJECT-IMG / VIDEO / DICT / ARRAY 统一折叠为 REJECT。 */
     fun yamlReject(p: String): String = when (p) {
         "REJECT-DROP" -> "REJECT-DROP"
-        "REJECT-IMG" -> "REJECT-TINYGIF"
         else -> "REJECT"
     }
 
@@ -413,6 +415,26 @@ object YamlExporter {
         state.nodes.firstOrNull { it.id == id }?.let { return it.name }
         state.groups.firstOrNull { it.id == id }?.let { return it.name }
         return id
+    }
+
+    /**
+     * 策略组成员在 mihomo YAML / REST 控制器里的真实名称：内置策略节点映射为 mihomo 内置出站
+     * （DIRECT / REJECT / REJECT-DROP），其余用节点或策略组名称。
+     * 导出 YAML 与「连接状态下切换节点（PUT /proxies/{group}）」都必须使用这个名称。
+     */
+    fun groupItemLabel(state: AppState, id: String): String {
+        val node = state.nodes.firstOrNull { it.id == id }
+        if (node != null && node.builtin) {
+            val policy = node.policy.ifBlank { node.name }
+            val upper = policy.uppercase()
+            return when {
+                upper == "DIRECT" -> "DIRECT"
+                upper == "REJECT-DROP" -> "REJECT-DROP"
+                upper.startsWith("REJECT") -> "REJECT"
+                else -> itemLabel(state, id)
+            }
+        }
+        return itemLabel(state, id)
     }
 
     fun yamlRuleTarget(state: AppState, r: RuleItem): String {

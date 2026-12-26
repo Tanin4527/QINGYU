@@ -40,6 +40,11 @@
 # FileProvider 由 Manifest 注册（androidx.core 自带 consumer 规则，这里显式保留更稳妥）
 -keep class androidx.core.content.FileProvider { *; }
 
+# ---------------------------------------------------------------- 内核引擎（0.2.0 mihomo 真内核）
+# CoreEngine / MihomoEngine / MihomoApiClient / MihomoRuntime：JNI 无关但保留整包，避免 R8 裁剪协程/OkHttp 回调内联后行为变化
+-keep class cc.tanin.qingyu.core.engine.** { *; }
+-dontwarn okhttp3.internal.platform.**
+
 # ---------------------------------------------------------------- 应用入口组件
 # MainActivity（launcher / qingyu:// 深链 / VPN 授权结果回调）
 -keep class cc.tanin.qingyu.MainActivity { *; }

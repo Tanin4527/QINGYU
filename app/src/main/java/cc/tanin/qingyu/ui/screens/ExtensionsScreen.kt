@@ -148,7 +148,7 @@ fun ExtensionsScreen(
             }
         }
         item(key = "scripts_note", contentType = "footer") {
-            InfoNote("v0.1.2 仅做配置管理：QuickJS / 原生 JS 执行运行时与 MITM 引擎属于真机阶段（Phase 2），本版本不执行任何脚本。")
+            InfoNote("v0.2.0 仅做配置管理：QuickJS / 原生 JS 执行运行时与 MITM 引擎尚未实现，本版本不执行任何脚本。")
         }
 
         // -------------------------------------------------- 插件

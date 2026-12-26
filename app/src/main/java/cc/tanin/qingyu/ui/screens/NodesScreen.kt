@@ -295,7 +295,7 @@ fun NodesScreen(
         item(key = "footer_note", contentType = "footer") {
             Column {
                 Spacer(Modifier.height(8.dp))
-                InfoNote("测速在内核接入前为按地区估算的本地数值，不代表真实延迟；订阅更新通过 OkHttp 拉取真实链接。")
+                InfoNote("连接 mihomo 内核后测速为真实延迟（GET /proxies/{node}/delay）；未连接时为按地区估算的本地数值，不代表真实延迟。订阅更新通过 OkHttp 拉取真实链接。")
             }
         }
     }

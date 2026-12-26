@@ -311,6 +311,9 @@ for needle in [
     "androidx.core.content.FileProvider",
     'android:authorities="${applicationId}.fileprovider"',
     '@xml/file_paths',
+    # v0.2.0 mihomo 真内核：libmihomo.so 解压到 nativeLibraryDir 可执行 + 本机回环明文控制器
+    'android:extractNativeLibs="true"',
+    'android:networkSecurityConfig="@xml/network_security_config"',
 ]:
     if needle not in manifest:
         errors.append(f"AndroidManifest 缺少：{needle}")
@@ -348,14 +351,18 @@ else:
 app_gradle = (ROOT / "app/build.gradle.kts").read_text(encoding="utf-8")
 for needle in [
     'applicationId = "cc.tanin.qingyu"',
-    'versionName = "0.1.2"',
-    "versionCode = 3",
+    'versionName = "0.2.0"',
+    "versionCode = 4",
     "compileSdk = 35",
     "minSdk = 26",
     "targetSdk = 35",
     "isMinifyEnabled = true",
     "isShrinkResources = true",
     "signingConfig = if (hasReleaseKeystore)",
+    # v0.2.0：legacy packaging + arm64-v8a-only + mihomo 内核解压可执行
+    "useLegacyPackaging = true",
+    "abiFilters += listOf(\"arm64-v8a\")",
+    "jniLibs {",
 ]:
     if needle not in app_gradle:
         errors.append(f"app/build.gradle.kts 缺少：{needle}")
@@ -364,20 +371,113 @@ for needle in [
 if not (ROOT / "keystore/qingyu-debug.p12").exists():
     errors.append("缺少确定性签名 keystore/qingyu-debug.p12")
 proguard = (ROOT / "app/proguard-rules.pro").read_text(encoding="utf-8")
-for needle in ["cc.tanin.qingyu.core.model.**", "cc.tanin.qingyu.core.net.**", "cc.tanin.qingyu.MainActivity", "QingyuVpnService", "kotlinx.serialization"]:
+for needle in ["cc.tanin.qingyu.core.model.**", "cc.tanin.qingyu.core.net.**", "cc.tanin.qingyu.core.engine.**", "cc.tanin.qingyu.MainActivity", "QingyuVpnService", "kotlinx.serialization"]:
     if needle not in proguard:
         errors.append(f"proguard-rules.pro 缺少保留规则：{needle}")
 
 # 版本号一致性（gradle / Defaults.APP_VERSION / YamlExporter / SubscriptionFetcher UA）
 ver_files = {
-    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.1.2"',
-    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.1.2"',
-    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.1.2 (Android)",
+    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.2.0"',
+    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.2.0"',
+    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.2.0 (Android)",
 }
 for rel_path, needle in ver_files.items():
     p = ROOT / rel_path
     if not p.exists() or needle not in p.read_text(encoding="utf-8"):
         errors.append(f"版本号未同步（期望 {needle}）：{rel_path}")
+
+# ---------------------------------------------------------------- v0.2.0 mihomo 真内核
+engine_dir = ROOT / "app/src/main/java/cc/tanin/qingyu/core/engine"
+for name, needles in {
+    "MihomoEngine.kt": [
+        "external-controller",
+        "controller.secret",
+        "dns-hijack",
+        "tproxy-port",
+        "auto-route: true",
+        "auto-detect-interface: true",
+        "stack: mixed",
+        "libmihomo.so",
+        "su",
+        "mihomo.pid",
+        "fetchVersion",
+        "onUnexpectedExit",
+    ],
+    "MihomoApiClient.kt": [
+        "fetchVersion",
+        "fetchTrafficOnce",
+        "openTrafficStream",
+        "fetchConnections",
+        "selectProxy",
+        "testDelay",
+        "Authorization",
+        "Bearer ",
+        "/proxies/",
+        "/version",
+        "/traffic",
+        "/connections",
+    ],
+    "CoreEngine.kt": [
+        "interface CoreEngine",
+        "fun start(state: AppState, tunFd: Int?): Boolean",
+    ],
+}.items():
+    p = engine_dir / name
+    if not p.exists():
+        errors.append(f"缺少 core/engine/{name}")
+        continue
+    text = p.read_text(encoding="utf-8")
+    for needle in needles:
+        if needle not in text:
+            errors.append(f"{name} 缺少：{needle}")
+
+core_engine_text = (engine_dir / "CoreEngine.kt").read_text(encoding="utf-8") if (engine_dir / "CoreEngine.kt").exists() else ""
+if "class MihomoEngineStub" in core_engine_text:
+    errors.append("CoreEngine.kt 仍存在占位类 MihomoEngineStub（0.2.0 应已替换为 MihomoEngine）")
+
+vpn_file = ROOT / "app/src/main/java/cc/tanin/qingyu/core/vpn/QingyuVpnService.kt"
+vpn_text = vpn_file.read_text(encoding="utf-8") if vpn_file.exists() else ""
+for needle in ["MihomoEngine", "MihomoRuntime", "requestRoot", "EXTRA_MESSAGE", "EXTRA_VERSION"]:
+    if needle not in vpn_text:
+        errors.append(f"QingyuVpnService.kt 缺少：{needle}")
+if "MihomoEngineStub" in vpn_text:
+    errors.append("QingyuVpnService.kt 仍引用 MihomoEngineStub")
+
+root_mgr = ROOT / "app/src/main/java/cc/tanin/qingyu/core/root/RootManager.kt"
+root_text = root_mgr.read_text(encoding="utf-8") if root_mgr.exists() else ""
+for needle in ["fun requestRoot", "su -c id", "fun checkRoot"]:
+    if needle not in root_text:
+        errors.append(f"RootManager.kt 缺少：{needle}")
+
+# 内核二进制只由 CI 下载，不进 git
+gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8") if (ROOT / ".gitignore").exists() else ""
+if "/app/src/main/jniLibs/" not in gitignore:
+    errors.append(".gitignore 缺少 /app/src/main/jniLibs/（mihomo 二进制不得进 git）")
+
+workflow = (ROOT / ".github/workflows/build-apk.yml").read_text(encoding="utf-8") if (ROOT / ".github/workflows/build-apk.yml").exists() else ""
+for needle in [
+    "MIHOMO_VERSION: v1.19.36",
+    "mihomo-android-arm64-v8",
+    "libmihomo.so",
+    "jniLibs/arm64-v8a",
+    "sha256sum",
+    "chmod +x",
+    "gzip -dc",
+]:
+    if needle not in workflow:
+        errors.append(f"build-apk.yml 缺少 mihomo 下载/解压步骤内容：{needle}")
+
+nsc = ROOT / "app/src/main/res/xml/network_security_config.xml"
+if not nsc.exists():
+    errors.append("缺少 app/src/main/res/xml/network_security_config.xml（本机 127.0.0.1 控制器明文 HTTP）")
+else:
+    nsc_text = nsc.read_text(encoding="utf-8")
+    for needle in ["127.0.0.1", "cleartextTrafficPermitted=\"true\""]:
+        if needle not in nsc_text:
+            errors.append(f"network_security_config.xml 缺少：{needle}")
+
+if not (ROOT / "app/src/main/java/cc/tanin/qingyu/ui/screens/ConnectionsScreen.kt").exists():
+    errors.append("缺少 ui/screens/ConnectionsScreen.kt（实时连接页）")
 
 # 切 Tab 叠影修复：NavHost 使用无过渡动画 + 每个页面根容器有 background(c.bg)
 nav_host = ROOT / "app/src/main/java/cc/tanin/qingyu/ui/QingyuNavHost.kt"

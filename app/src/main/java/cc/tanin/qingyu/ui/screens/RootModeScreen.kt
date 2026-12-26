@@ -17,6 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import cc.tanin.qingyu.core.engine.MihomoRuntime
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.Defaults
 import cc.tanin.qingyu.core.model.RunMode
@@ -73,13 +74,13 @@ fun RootModeScreen(
             Column(modifier = Modifier.padding(14.dp)) {
                 CapabilityRow(
                     title = "免 Root（默认）",
-                    desc = "VpnService + mihomo 内核；支持策略分流、规则集、节点 / 链式代理 / 订阅、DNS / Host Map、分应用代理、Cron 与面板脚本。不含 MITM、系统级 CA 与 TPROXY；改包脚本与 Rewrite 仅保存配置不生效。",
+                    desc = "mihomo 内核以应用进程运行：本机混合端口 127.0.0.1:${MihomoRuntime.MIXED_PORT}（HTTP/SOCKS5）+ 本地控制器 127.0.0.1:${MihomoRuntime.API_PORT}；VpnService 只建立无路由占位 TUN（官方 Android 二进制非 Root 无法读取 packages.xml 构建 TUN 规则），系统流量不会自动接管；不含 MITM、系统级 CA 与 TPROXY。",
                     current = !isRoot,
                 )
                 Spacer(Modifier.height(10.dp))
                 CapabilityRow(
                     title = "Root（Magisk / KernelSU）",
-                    desc = "同一 mihomo 内核，可选 TPROXY 透明代理（不占用 VPN 图标）；解锁系统级 CA 自动挂载、本地 MITM 代理层 + QuickJS 改包脚本 / Rewrite；银行与支付类 App 默认绕过 MITM。",
+                    desc = "同一 mihomo 内核通过 su 运行，直开 /dev/tun（stack: mixed · auto-route · auto-detect-interface · dns-hijack any:53），不占用系统 VPN 槽位；TPROXY 仅写入 tproxy-port ${MihomoRuntime.TPROXY_PORT}，iptables 规则未执行（回落直开 TUN）；MITM / 系统级 CA 仍仅保存选项。",
                     current = isRoot,
                 )
             }
@@ -112,21 +113,21 @@ fun RootModeScreen(
         }
         Spacer(Modifier.height(6.dp))
         InfoNote(
-            if (isRoot) "Root 模式下可自由开关以上选项，配置会实时保存；真正的 CA 挂载、MITM 与 TPROXY 规则在真机检测到 su 可用后生效。"
-            else "当前为免 Root 模式，以上选项已置灰；切换到 Root 后可配置。"
+            if (isRoot) "Root 模式下可自由开关以上选项，配置会实时保存；连接时 mihomo 直开 /dev/tun，TPROXY 只写入 tproxy-port（不执行 iptables 规则），MITM / 系统 CA 仍仅保存选项。"
+            else "当前为免 Root 模式，以上选项已置灰；切换到 Root 后会主动请求 Root 授权（Magisk / KernelSU 弹窗）。"
         )
 
-        SectionHeader(title = "su 检测")
+        SectionHeader(title = "Root 授权（su）")
         GlassGroup {
             GlassRow(
-                title = "检测 Root（su）",
-                sub = rootStatus?.detail ?: "只读检测 Magisk / KernelSU 的 su 是否可用",
+                title = "请求 Root 授权",
+                sub = rootStatus?.detail ?: "主动执行 su -c id，弹出 Magisk / KernelSU 授权提示（最长等 30 秒）",
                 showDivider = false,
-                trailing = { TopActionButton(text = "检测", onClick = onCheckRoot) },
+                trailing = { TopActionButton(text = "授权", onClick = onCheckRoot) },
             )
         }
         Spacer(Modifier.height(6.dp))
-        InfoNote("诚实说明：SSL Pinning 严格的 App 仍需另行处理（如 frida / 定制模块），轻羽不承诺绕过所有 Pinning；系统 CA 会同时挂载到 /system/etc/security/cacerts 与 APEX Conscrypt 目录。")
+        InfoNote("诚实说明：SSL Pinning 严格的 App 仍需另行处理（如 frida / 定制模块），轻羽不承诺绕过所有 Pinning；系统 CA 自动挂载（/system/etc/security/cacerts 与 APEX Conscrypt）与 MITM 在 0.2.0 仅生成计划文本、不执行。")
     }
 }
 

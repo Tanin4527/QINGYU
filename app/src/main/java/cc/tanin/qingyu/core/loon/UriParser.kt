@@ -324,7 +324,7 @@ object UriParser {
 
     /**
      * 本地延迟估算（原型 fakeLatency 的移植）：
-     * 内核未接入前不可能真测速，这里按地区给出估算值并在日志里如实标注「本地估算」。
+     * 仅在 mihomo 内核未运行时作为「本地估算」兜底（日志会如实标注）；连接后测速由 /proxies/{node}/delay 实测。
      */
     fun estimateLatency(code: String, seed: String): Int {
         val base = when (code.uppercase()) {

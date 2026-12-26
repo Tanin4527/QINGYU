@@ -29,7 +29,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -43,11 +43,14 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import cc.tanin.qingyu.core.engine.MihomoConnections
+import cc.tanin.qingyu.core.engine.MihomoRuntime
+import cc.tanin.qingyu.core.engine.TrafficSnapshot
+import cc.tanin.qingyu.core.loon.YamlExporter
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.Defaults
 import cc.tanin.qingyu.core.model.ProxyGroup
 import cc.tanin.qingyu.core.model.RunMode
-import cc.tanin.qingyu.core.loon.YamlExporter
 import cc.tanin.qingyu.ui.components.EmptyState
 import cc.tanin.qingyu.ui.components.GlassGroup
 import cc.tanin.qingyu.ui.components.GlassRow
@@ -59,6 +62,7 @@ import cc.tanin.qingyu.ui.currentExitLabel
 import cc.tanin.qingyu.ui.currentExitNode
 import cc.tanin.qingyu.ui.selectedItemId
 import cc.tanin.qingyu.ui.theme.LocalQyColors
+import java.util.Locale
 
 private val dashModes = listOf("rule", "global", "direct")
 private val dashModeLabels = listOf("自动分流", "全局代理", "全局直连")
@@ -69,12 +73,17 @@ private val SpeedShape = RoundedCornerShape(14.dp)
 @Composable
 fun DashboardScreen(
     state: AppState,
+    connecting: Boolean,
+    traffic: TrafficSnapshot,
+    trafficHistory: List<TrafficSnapshot>,
+    engineVersion: String,
+    connections: MihomoConnections,
     onToggleConnect: () -> Unit,
     onSelectMode: (String) -> Unit,
     onToggleChart: () -> Unit,
     onGoPolicies: () -> Unit,
     onGoRules: () -> Unit,
-    onGoLog: () -> Unit,
+    onGoConnections: () -> Unit,
     onTestAll: () -> Unit,
 ) {
     val c = LocalQyColors.current
@@ -88,6 +97,7 @@ fun DashboardScreen(
             " · " + if ((state.dns.dohServer + state.dns.doh3Server + state.dns.doqServer).isNotEmpty()) "DoH" else "UDP"
     }
     val quickGroups = remember(state.groups) { state.groups.take(3) }
+    val activeConnections = connections.connections.size
 
     Column(
         modifier = Modifier
@@ -107,11 +117,22 @@ fun DashboardScreen(
             Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                 Text(text = "轻羽", color = c.accent, fontSize = 26.sp, fontWeight = FontWeight.Bold)
             }
-            StatusPill(text = if (state.connected) "已连接" else "未连接", active = state.connected)
+            StatusPill(
+                text = when {
+                    state.connected -> "已连接"
+                    connecting -> "连接中…"
+                    else -> "未连接"
+                },
+                active = state.connected,
+            )
         }
 
         HeroCard(
             state = state,
+            connecting = connecting,
+            traffic = traffic,
+            trafficHistory = trafficHistory,
+            engineVersion = engineVersion,
             exitLabel = exitLabel,
             onToggleConnect = onToggleConnect,
             onToggleChart = onToggleChart,
@@ -148,7 +169,7 @@ fun DashboardScreen(
                 BentoCard(
                     title = "节点延迟",
                     value = if (ms == 0) "—" else "$ms ms",
-                    sub = "点击全部测速（本地估算）",
+                    sub = if (state.connected) "点击全部测速（mihomo 实测）" else "点击全部测速（本地估算）",
                     valueColor = msColor,
                     modifier = Modifier.weight(1f),
                     onClick = onTestAll,
@@ -157,10 +178,16 @@ fun DashboardScreen(
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 BentoCard(
                     title = "实时连接",
-                    value = if (state.engineReady) "内核运行中" else "内核待接入",
-                    sub = if (state.engineReady) "域名 / 规则 / 断开" else "未接管流量 · 查看日志",
+                    value = when {
+                        state.connected -> "$activeConnections 条连接"
+                        connecting -> "启动中…"
+                        else -> "未连接"
+                    },
+                    sub = if (state.connected) {
+                        "累计 ↓ ${formatTotalBytes(connections.downloadTotal)} · ↑ ${formatTotalBytes(connections.uploadTotal)}"
+                    } else "查看实时连接与内核状态",
                     modifier = Modifier.weight(1f),
-                    onClick = onGoLog,
+                    onClick = onGoConnections,
                 )
                 BentoCard(
                     title = "分流规则",
@@ -188,7 +215,8 @@ fun DashboardScreen(
 
         Spacer(Modifier.height(10.dp))
         Text(
-            text = "当前版本 ${Defaults.APP_VERSION} · 免 Root（VpnService）/ Root（TPROXY · MITM 预留）双模式",
+            text = "当前版本 ${Defaults.APP_VERSION} · 内置 mihomo ${MihomoRuntime.BUNDLED_CORE_VERSION}（arm64-v8a）· " +
+                "Root 直开 TUN / 免 Root 本机混合端口 ${MihomoRuntime.MIXED_PORT}",
             color = c.text3,
             fontSize = 11.5.sp,
             textAlign = TextAlign.Center,
@@ -215,14 +243,21 @@ private fun QuickPolicyRow(state: AppState, group: ProxyGroup, showDivider: Bool
 @Composable
 private fun HeroCard(
     state: AppState,
+    connecting: Boolean,
+    traffic: TrafficSnapshot,
+    trafficHistory: List<TrafficSnapshot>,
+    engineVersion: String,
     exitLabel: String,
     onToggleConnect: () -> Unit,
     onToggleChart: () -> Unit,
 ) {
     val c = LocalQyColors.current
     val connected = state.connected
+    val engineReady = state.engineReady
     val shape = HeroShape
     val isRoot = state.runMode == RunMode.ROOT
+    val modeText = Defaults.modeLabels[state.mode] ?: state.mode
+    val versionText = if (engineVersion.isNotBlank()) "mihomo $engineVersion" else "mihomo 内核"
 
     Column(
         modifier = Modifier
@@ -236,7 +271,11 @@ private fun HeroCard(
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = if (connected) "轻羽已连接" else "轻羽已就绪",
+                        text = when {
+                            connected -> "轻羽已连接"
+                            connecting -> "轻羽连接中…"
+                            else -> "轻羽已就绪"
+                        },
                         color = c.text,
                         fontSize = 20.sp,
                         fontWeight = FontWeight.Bold,
@@ -254,14 +293,17 @@ private fun HeroCard(
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = if (connected) {
-                        "${Defaults.modeLabels[state.mode] ?: state.mode} · " +
-                            if (state.engineReady) "mihomo 运行中" else "内核待接入（未接管流量）"
-                    } else "点击右侧开关开启连接",
+                    text = when {
+                        connected && engineReady && isRoot -> "$modeText · $versionText · Root 直开 /dev/tun"
+                        connected && engineReady -> "$modeText · $versionText · 本机 :${MihomoRuntime.MIXED_PORT}（VpnService 未接管路由）"
+                        connected -> "$modeText · $versionText"
+                        connecting -> "正在启动内核并验证 GET /version …"
+                        else -> "点击右侧开关开启连接"
+                    },
                     color = if (connected) c.accent else c.text3,
                     fontSize = 12.5.sp,
                     fontWeight = FontWeight.SemiBold,
-                    maxLines = 2,
+                    maxLines = 3,
                 )
             }
             Spacer(Modifier.width(12.dp))
@@ -295,22 +337,32 @@ private fun HeroCard(
         ) {
             Column {
                 Text(text = "↓ 下行", color = c.text3, fontSize = 11.5.sp)
-                Text(text = "0.0 KB/s", color = c.text, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    text = formatSpeed(if (connected && engineReady) traffic.downBytesPerSec else 0L),
+                    color = c.text,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                )
             }
             Spacer(Modifier.width(22.dp))
             Column {
                 Text(text = "↑ 上行", color = c.text3, fontSize = 11.5.sp)
-                Text(text = "0.0 KB/s", color = c.text, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    text = formatSpeed(if (connected && engineReady) traffic.upBytesPerSec else 0L),
+                    color = c.text,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                )
             }
             Spacer(Modifier.weight(1f))
             Text(
-                text = if (state.engineReady) "实时速率" else "尚未接管流量",
+                text = if (connected && engineReady) "实时速率 · /traffic" else "尚未接管流量",
                 color = c.text3,
                 fontSize = 11.sp,
             )
         }
 
-        // 图表头：图例 + 折线/柱状切换
+        // 图表头：图例 + 折线 / 柱状切换
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -343,7 +395,8 @@ private fun HeroCard(
 
         SpeedChart(
             chartType = state.chartType,
-            active = state.connected && state.engineReady,
+            active = connected && engineReady,
+            history = trafficHistory,
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(top = 8.dp)
@@ -363,73 +416,103 @@ private fun LegendDot(color: Color) {
     Spacer(Modifier.width(4.dp))
 }
 
-/** 速率图：内核未接入时画一条贴着底部的零基线并标注「内核接入后显示实时速率」。
- * Path / 柱高数组用 drawWithCache + remember 预计算，绘制阶段不分配对象、不触发重组。 */
+/**
+ * 速率图：数据来自 mihomo `/traffic` 流（最近 24 个采样点，按当前最大值归一化）。
+ * 未连接时画一条贴着底部的零基线并标注「连接并验证内核后显示实时速率」。
+ */
 @Composable
-private fun SpeedChart(chartType: String, active: Boolean, modifier: Modifier = Modifier) {
+private fun SpeedChart(chartType: String, active: Boolean, history: List<TrafficSnapshot>, modifier: Modifier = Modifier) {
     val c = LocalQyColors.current
     val gridColor = c.line
-    val lineColor = c.accent
-    val barA = c.accent.copy(alpha = 0.75f)
-    val barB = c.accent2.copy(alpha = 0.75f)
-    // 24 根柱/折线的高度比例只与 active 有关
-    val fractions = remember(active) {
-        FloatArray(24) { i -> if (active) 0.08f + ((i * 37) % 40) / 200f else 0f }
+    val lineDown = c.accent
+    val lineUp = c.accent2
+
+    val data = remember(active, history) {
+        val down = LongArray(24)
+        val up = LongArray(24)
+        if (active && history.isNotEmpty()) {
+            val offset = 24 - history.size.coerceAtMost(24)
+            history.takeLast(24).forEachIndexed { idx, s ->
+                val pos = (offset + idx).coerceIn(0, 23)
+                down[pos] = s.downBytesPerSec
+                up[pos] = s.upBytesPerSec
+            }
+        }
+        var max = 1L
+        for (v in down) if (v > max) max = v
+        for (v in up) if (v > max) max = v
+        FloatArray(24) { down[it].toFloat() / max } to FloatArray(24) { up[it].toFloat() / max }
     }
+    val downFractions = data.first
+    val upFractions = data.second
+
     Box(
         modifier = modifier
             .clip(SpeedShape)
             .background(c.surface2)
             .border(0.5.dp, c.line, SpeedShape)
-            .drawWithCache {
+            .drawBehind {
                 val pad = 6.dp.toPx()
                 val w = size.width
                 val h = size.height
                 val cw = (w - pad * 2f).coerceAtLeast(0f)
                 val ch = (h - pad * 2f).coerceAtLeast(0f)
                 val isBar = chartType == "bar"
-                val linePath = if (!isBar) {
-                    Path().apply {
-                        val steps = 24
-                        moveTo(pad, pad + ch - 2f)
-                        for (i in 0..steps) {
-                            val x = pad + cw * i / steps
-                            val f = fractions[i % fractions.size]
-                            val y = if (active) pad + ch - ch * f else pad + ch - 2f
-                            lineTo(x, y)
-                        }
+
+                // 三条水平网格线
+                for (i in 1..3) {
+                    val y = pad + ch * i / 4f
+                    drawLine(color = gridColor, start = Offset(pad, y), end = Offset(pad + cw, y), strokeWidth = 1f)
+                }
+
+                if (isBar) {
+                    val gap = cw / 24f
+                    val barW = (gap * 0.34f).coerceAtLeast(1f)
+                    for (i in 0 until 24) {
+                        val base = pad + ch
+                        val dF = if (active) downFractions[i] else 0f
+                        val uF = if (active) upFractions[i] else 0f
+                        val x0 = pad + i * gap + gap * 0.12f
+                        val dH = if (active) (ch * dF).coerceAtLeast(1f) else 1f
+                        val uH = if (active) (ch * uF).coerceAtLeast(1f) else 1f
+                        drawRoundRect(
+                            color = lineDown,
+                            topLeft = Offset(x0, base - dH),
+                            size = Size(barW, dH),
+                            cornerRadius = CornerRadius(1.5f, 1.5f),
+                        )
+                        drawRoundRect(
+                            color = lineUp,
+                            topLeft = Offset(x0 + barW, base - uH),
+                            size = Size(barW, uH),
+                            cornerRadius = CornerRadius(1.5f, 1.5f),
+                        )
                     }
                 } else {
-                    null
-                }
-                onDrawBehind {
-                    // 三条水平网格线
-                    for (i in 1..3) {
-                        val y = pad + ch * i / 4f
-                        drawLine(color = gridColor, start = Offset(pad, y), end = Offset(pad + cw, y), strokeWidth = 1f)
-                    }
-                    if (isBar) {
-                        val gap = cw / fractions.size
-                        val barW = gap * 0.55f
-                        fractions.forEachIndexed { i, f ->
-                            val barH = if (active) ch * f else 2f
-                            val x = pad + i * gap + (gap - barW) / 2f
-                            drawRoundRect(
-                                color = if (i % 2 == 0) barA else barB,
-                                topLeft = Offset(x, pad + ch - barH),
-                                size = Size(barW, barH),
-                                cornerRadius = CornerRadius(2f, 2f),
-                            )
+                    val pDown = Path()
+                    val pUp = Path()
+                    for (i in 0 until 24) {
+                        val x = pad + cw * i / 23f
+                        val dF = if (active) downFractions[i] else 0f
+                        val uF = if (active) upFractions[i] else 0f
+                        val yD = pad + ch - (if (active) ch * dF else 2f)
+                        val yU = pad + ch - (if (active) ch * uF else 2f)
+                        if (i == 0) {
+                            pDown.moveTo(x, yD)
+                            pUp.moveTo(x, yU)
+                        } else {
+                            pDown.lineTo(x, yD)
+                            pUp.lineTo(x, yU)
                         }
-                    } else if (linePath != null) {
-                        drawPath(linePath, color = lineColor, style = Stroke(width = 2.5f))
                     }
+                    drawPath(pUp, color = lineUp, style = Stroke(width = 2f))
+                    drawPath(pDown, color = lineDown, style = Stroke(width = 2.5f))
                 }
             },
     ) {
         if (!active) {
             Text(
-                text = "内核接入后显示实时速率",
+                text = "连接并验证内核后显示实时速率",
                 color = c.text3,
                 fontSize = 11.5.sp,
                 modifier = Modifier.align(Alignment.Center),
@@ -483,4 +566,17 @@ private fun BentoCard(
             overflow = TextOverflow.Ellipsis,
         )
     }
+}
+
+private fun formatSpeed(bytesPerSec: Long): String = when {
+    bytesPerSec >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB/s", bytesPerSec / (1024.0 * 1024.0))
+    bytesPerSec >= 1024L -> String.format(Locale.US, "%.1f KB/s", bytesPerSec / 1024.0)
+    else -> "$bytesPerSec B/s"
+}
+
+private fun formatTotalBytes(bytes: Long): String = when {
+    bytes >= 1024L * 1024L * 1024L -> String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
+    bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+    bytes >= 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+    else -> "$bytes B"
 }

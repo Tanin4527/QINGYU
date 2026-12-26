@@ -24,6 +24,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import cc.tanin.qingyu.core.engine.MihomoRuntime
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.Defaults
 import cc.tanin.qingyu.core.model.McpConfig
@@ -51,6 +52,7 @@ private val PerAppRows = Defaults.sampleApps
 fun SettingsScreen(
     state: AppState,
     logCount: Int,
+    engineVersion: String,
     updateState: UpdateUiState,
     onSetTheme: (String) -> Unit,
     onSetRunMode: (RunMode) -> Unit,
@@ -217,6 +219,14 @@ fun SettingsScreen(
         SecTitle("AI 与诊断")
         GlassGroup {
             GlassRow(
+                title = "mihomo 内核",
+                sub = if (state.engineReady) {
+                    "运行中 · ${engineVersion.ifBlank { MihomoRuntime.BUNDLED_CORE_VERSION }} · 控制器 127.0.0.1:${MihomoRuntime.API_PORT}"
+                } else {
+                    "未运行 · 内置 ${MihomoRuntime.BUNDLED_CORE_VERSION}（arm64-v8a）· 连接后以 /version 实测为准"
+                },
+            )
+            GlassRow(
                 title = "MCP / AI 控制口",
                 sub = if (state.mcp.enabled) {
                     "已启用（${if (state.mcp.readonly) "只读" else "读写"}，${state.mcp.listen}）"
@@ -241,7 +251,7 @@ fun SettingsScreen(
             )
         }
 
-        InfoNote("轻羽 ${Defaults.APP_VERSION} · 对齐 Loon 3.5.5 / Mac 0.6.0 · 免 Root / Root 双模式（含 MITM / TPROXY 预留）")
+        InfoNote("轻羽 ${Defaults.APP_VERSION} · 内置 MetaCubeX/mihomo ${MihomoRuntime.BUNDLED_CORE_VERSION} 真内核 · 免 Root 本机混合端口 ${MihomoRuntime.MIXED_PORT} / Root 直开 /dev/tun")
     }
 
     if (showPerApp) {
@@ -520,7 +530,7 @@ private fun McpDialog(initial: McpConfig, onDismiss: () -> Unit, onSave: (McpCon
                 Spacer(Modifier.height(8.dp))
                 QyField(value = listen, onValueChange = { listen = it }, label = "监听地址", placeholder = "127.0.0.1:9090")
                 Spacer(Modifier.height(6.dp))
-                InfoNote("v0.1.2 仅保存配置，不启动任何监听端口；原生 MCP 工具与 Bearer 鉴权在真机阶段接入。")
+                InfoNote("v0.2.0 仅保存 MCP 配置，不启动 MCP 监听端口；本地 REST 控制器 127.0.0.1:${MihomoRuntime.API_PORT} 由 mihomo 内核提供并启用 Bearer 随机 secret 鉴权。")
             }
         },
         confirmButton = {

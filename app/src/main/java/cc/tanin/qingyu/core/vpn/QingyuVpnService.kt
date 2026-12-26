@@ -9,29 +9,36 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import cc.tanin.qingyu.MainActivity
+import cc.tanin.qingyu.QingyuApp
 import cc.tanin.qingyu.R
-import cc.tanin.qingyu.core.engine.CoreEngine
 import cc.tanin.qingyu.core.engine.DiagLog
-import cc.tanin.qingyu.core.engine.MihomoEngineStub
+import cc.tanin.qingyu.core.engine.MihomoEngine
+import cc.tanin.qingyu.core.engine.MihomoRuntime
+import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.RunMode
 import cc.tanin.qingyu.core.root.RootManager
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * 轻羽 Android `VpnService` 生命周期脚手架（免 Root 模式）。
+ * 轻羽连接服务（v0.2.0 · mihomo 真内核）。
  *
- * 当前 v0.1.0 的诚实边界：
- * - 只建立 VPN 接口（TUN）与前台通知，**不添加任何路由**，因此不会接管/劫持用户流量；
- * - 内核 [MihomoEngineStub] 尚未接入 `libclash.aar`，不会处理真实流量；
- * - 接入 mihomo 后，把 `tunInterface.detachFd()` 交给 Go 内核并在 `Builder` 里
- *   `addRoute("0.0.0.0", 0)` / `addAddress(...)` 即可接管全部流量。
- *
- * Root 模式下真机阶段走 TPROXY / iptables（[RootManager]），不占用 VPN 图标。
+ * - **Root 模式**：先 [RootManager.requestRoot] 主动请求授权，再由 [MihomoEngine] 通过 `su -c` 启动
+ *   `libmihomo.so`，配置 `tun.enable: true` 由 mihomo 直开 `/dev/tun`（不占用系统 VPN 槽位）。
+ * - **免 Root 模式**：用 `VpnService.Builder` 建立无路由占位 TUN（`addAddress("172.19.0.1", 30)`，
+ *   不添加默认路由、不劫持流量；按 `state.appBypass` 排除应用），再由 [MihomoEngine] 以应用进程启动
+ *   `libmihomo.so`，提供本机 `mixed-port: 7890` 与本地控制器 `127.0.0.1:9090`。
+ * - 启动、停止全部在单线程 [worker] 上执行（su / 进程等待不能阻塞主线程）。
+ * - 只有 [MihomoEngine.start] 内部轮询 `GET /version` 成功后才广播 `connected=true`；
+ *   失败时广播真实错误文本（[EXTRA_MESSAGE]），绝不伪造已连接。
  */
 class QingyuVpnService : VpnService() {
 
@@ -42,13 +49,24 @@ class QingyuVpnService : VpnService() {
         const val BROADCAST_STATUS = "cc.tanin.qingyu.broadcast.VPN_STATUS"
         const val EXTRA_CONNECTED = "connected"
         const val EXTRA_ENGINE = "engine"
+        const val EXTRA_VERSION = "engine_version"
+        const val EXTRA_MESSAGE = "message"
 
         private const val CHANNEL_ID = "qingyu_vpn"
         private const val NOTIFICATION_ID = 1001
 
+        /** 分应用代理样例 key → 真实包名（Settings 里的「分应用代理」开关）。 */
+        private val bypassPackages = mapOf(
+            "wechat" to "com.tencent.mm",
+            "amap" to "com.autonavi.minimap",
+            "chrome" to "com.android.chrome",
+            "telegram" to "org.telegram.messenger",
+            "youtube" to "com.google.android.youtube",
+        )
+
         private var instance: QingyuVpnService? = null
 
-        fun isRunning(): Boolean = instance?.established == true
+        fun isRunning(): Boolean = instance?.connected == true
 
         fun start(context: Context, runMode: String) {
             val intent = Intent(context, QingyuVpnService::class.java).apply {
@@ -66,88 +84,208 @@ class QingyuVpnService : VpnService() {
         }
     }
 
-    private val engine: CoreEngine = MihomoEngineStub()
-    private var established: Boolean = false
+    private val engine: MihomoEngine by lazy { MihomoEngine(applicationContext) }
+    private val worker = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val stopping = AtomicBoolean(false)
+
+    @Volatile
+    private var connected: Boolean = false
     private var tunInterface: ParcelFileDescriptor? = null
+
+    @Volatile
     private var currentRunMode: RunMode = RunMode.VPN
 
     override fun onCreate() {
         super.onCreate()
         instance = this
         createNotificationChannel()
+        engine.onUnexpectedExit = {
+            mainHandler.post {
+                if (connected) {
+                    connected = false
+                    runCatching { tunInterface?.close() }
+                    tunInterface = null
+                    DiagLog.add("VPN", "mihomo 内核已退出，连接断开")
+                    broadcastStatus(message = "mihomo 内核已退出，连接已断开")
+                    updateNotification()
+                }
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                stopVpn()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                stopVpnAsync(stopSelfAfter = true)
                 return START_NOT_STICKY
             }
-            else -> startVpn(RunMode.fromKey(intent?.getStringExtra(EXTRA_RUN_MODE)))
+            else -> {
+                val runMode = RunMode.fromKey(intent?.getStringExtra(EXTRA_RUN_MODE))
+                startVpn(runMode)
+            }
         }
         return START_STICKY
     }
 
     override fun onRevoke() {
         DiagLog.add("VPN", "系统或其他 VPN 应用撤销了轻羽的 VPN 权限")
-        stopVpn()
-        stopSelf()
+        stopVpnAsync(stopSelfAfter = true)
         super.onRevoke()
     }
 
     override fun onDestroy() {
-        stopVpn()
+        runCatching { engine.stop() }
+        runCatching { tunInterface?.close() }
+        tunInterface = null
+        connected = false
+        MihomoRuntime.setRunning(false)
+        engine.onUnexpectedExit = null
         instance = null
+        runCatching { worker.shutdownNow() }
         super.onDestroy()
     }
 
+    // ------------------------------------------------------------ 启动
+
     private fun startVpn(runMode: RunMode) {
         currentRunMode = runMode
+        stopping.set(false)
         startForegroundCompat()
+        runCatching {
+            worker.execute {
+                runCatching { startInternal(runMode) }.onFailure { e ->
+                    DiagLog.add("VPN", "启动异常：${e.message ?: e.javaClass.simpleName}")
+                    connected = false
+                    runCatching { engine.stop() }
+                    mainHandler.post {
+                        broadcastStatus(message = "启动失败：${e.message ?: "未知错误"}")
+                        updateNotification()
+                    }
+                }
+            }
+        }.onFailure { e ->
+            DiagLog.add("VPN", "无法调度启动任务：${e.message}")
+        }
+    }
 
-        if (!established) {
-            if (runMode == RunMode.VPN) {
-                val builder = Builder()
-                    .setSession("轻羽")
-                    .setMtu(1500)
-                // 无路由占位：TUN 接口存在但不捕获任何流量，直到 mihomo 内核接入。
-                val pfd = runCatching { builder.establish() }.getOrNull()
-                tunInterface = pfd
-                established = pfd != null
-            } else {
-                // Root 模式：真机阶段走 TPROXY / iptables；v0.1.0 只检测 su。
-                established = RootManager.checkRoot().available
+    private fun startInternal(runMode: RunMode) {
+        val app = application as? QingyuApp
+        val state: AppState = app?.latestState ?: AppState()
+        DiagLog.add(
+            "VPN",
+            "开始连接：${if (runMode == RunMode.ROOT) "Root 模式（mihomo 直开 /dev/tun）" else "免 Root 模式（mihomo 本机混合端口 ${MihomoRuntime.MIXED_PORT}）"}"
+        )
+
+        // 先干净停掉上一轮
+        if (connected || MihomoRuntime.running.value) runCatching { engine.stop() }
+        runCatching { tunInterface?.close() }
+        tunInterface = null
+        connected = false
+
+        if (runMode == RunMode.ROOT) {
+            val root = RootManager.requestRoot()
+            mainHandler.post { broadcastStatus(message = root.detail) }
+            if (!root.available) {
+                DiagLog.add("VPN", "Root 模式连接中止：${root.detail}")
+                mainHandler.post { updateNotification() }
+                return
             }
         }
 
-        val configNote = if (engine.available) "mihomo 已启动" else "内核待接入"
-        DiagLog.add(
-            "VPN",
-            when (runMode) {
-                RunMode.VPN -> "免 Root 模式：VpnService ${if (established) "已建立（无路由占位）" else "建立失败"} · $configNote"
-                RunMode.ROOT -> "Root 模式：${if (established) "已检测到 su" else "未检测到 su（仅保存配置）"} · $configNote"
+        var pfd: ParcelFileDescriptor? = null
+        if (runMode == RunMode.VPN) {
+            pfd = establishPlaceholderTun(state)
+            if (pfd != null) {
+                DiagLog.add(
+                    "VPN",
+                    "免 Root：VpnService TUN 占位接口已建立（172.19.0.1/30，不添加路由、不接管流量）；mihomo 以应用进程运行于 127.0.0.1:${MihomoRuntime.MIXED_PORT}"
+                )
+            } else {
+                DiagLog.add("VPN", "VpnService TUN 占位接口建立失败；mihomo 仍会尝试以本机混合端口运行")
             }
-        )
-        updateNotification()
-        broadcastStatus()
+        }
+
+        val ok = engine.start(state, pfd?.fd)
+        if (!ok) {
+            runCatching { pfd?.close() }
+            val err = MihomoRuntime.lastError.value.ifBlank { "mihomo 内核启动失败" }
+            DiagLog.add("VPN", "连接失败：$err")
+            mainHandler.post {
+                broadcastStatus(message = err)
+                updateNotification()
+            }
+            return
+        }
+        tunInterface = pfd
+        connected = true
+        val ver = MihomoRuntime.version.value.ifBlank { "?" }
+        val modeText = if (runMode == RunMode.ROOT) "Root 直开 /dev/tun" else "本机混合端口 ${MihomoRuntime.MIXED_PORT}"
+        DiagLog.add("VPN", "连接成功：mihomo $ver · $modeText")
+        mainHandler.post {
+            broadcastStatus(message = "已连接 · mihomo $ver · $modeText")
+            updateNotification()
+        }
     }
 
-    private fun stopVpn() {
-        engine.stop()
-        runCatching { tunInterface?.close() }
-        tunInterface = null
-        if (established) DiagLog.add("VPN", "轻羽连接已断开")
-        established = false
-        broadcastStatus()
+    private fun establishPlaceholderTun(state: AppState): ParcelFileDescriptor? {
+        return runCatching {
+            val builder = Builder()
+                .setSession("轻羽 · mihomo")
+                .setMtu(1500)
+                .addAddress("172.19.0.1", 30)
+            // 排除自身，避免本应用的控制器 / 下载流量进入 TUN
+            runCatching { builder.addDisallowedApplication(packageName) }
+            // 分应用绕过（true = 走直连）
+            state.appBypass.forEach { (key, bypass) ->
+                if (bypass) {
+                    val pkg = bypassPackages[key] ?: return@forEach
+                    runCatching { builder.addDisallowedApplication(pkg) }
+                }
+            }
+            builder.establish()
+        }.onFailure { e ->
+            DiagLog.add("VPN", "TUN 建立异常：${e.message ?: e.javaClass.simpleName}")
+        }.getOrNull()
     }
 
-    private fun broadcastStatus() {
+    // ------------------------------------------------------------ 停止
+
+    private fun stopVpnAsync(stopSelfAfter: Boolean) {
+        if (!stopping.compareAndSet(false, true)) return
+        runCatching {
+            worker.execute {
+                runCatching { engine.stop() }.onFailure { e -> DiagLog.add("VPN", "停止内核异常：${e.message}") }
+                runCatching { tunInterface?.close() }
+                tunInterface = null
+                val wasConnected = connected
+                connected = false
+                if (wasConnected) DiagLog.add("VPN", "轻羽连接已断开")
+                mainHandler.post {
+                    broadcastStatus()
+                    updateNotification()
+                    if (stopSelfAfter) {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                    }
+                    stopping.set(false)
+                }
+            }
+        }.onFailure {
+            stopping.set(false)
+            if (stopSelfAfter) stopSelf()
+        }
+    }
+
+    // ------------------------------------------------------------ 状态广播 / 通知
+
+    private fun broadcastStatus(message: String = "") {
         val intent = Intent(BROADCAST_STATUS)
             .setPackage(packageName)
-            .putExtra(EXTRA_CONNECTED, established)
-            .putExtra(EXTRA_ENGINE, engine.available)
+            .putExtra(EXTRA_CONNECTED, connected)
+            .putExtra(EXTRA_ENGINE, MihomoRuntime.running.value)
+            .putExtra(EXTRA_VERSION, MihomoRuntime.version.value)
+            .putExtra(EXTRA_MESSAGE, message)
         sendBroadcast(intent)
     }
 
@@ -175,7 +313,12 @@ class QingyuVpnService : VpnService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val modeLabel = if (currentRunMode == RunMode.ROOT) "Root 模式" else "免 Root 模式"
-        val engineLabel = if (engine.available) "mihomo 运行中" else "内核待接入（未接管流量）"
+        val ver = MihomoRuntime.version.value
+        val engineLabel = when {
+            connected && ver.isNotBlank() -> "mihomo $ver 运行中"
+            connected -> "mihomo 运行中"
+            else -> "未连接"
+        }
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_qingyu)
             .setContentTitle(getString(R.string.vpn_notification_title))

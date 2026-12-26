@@ -35,6 +35,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import cc.tanin.qingyu.core.engine.DiagLog
+import cc.tanin.qingyu.ui.screens.ConnectionsScreen
 import cc.tanin.qingyu.ui.screens.DashboardScreen
 import cc.tanin.qingyu.ui.screens.DiagLogScreen
 import cc.tanin.qingyu.ui.screens.DnsScreen
@@ -136,14 +137,24 @@ fun QingyuNavHost(
             // ------------------------------------------------ 5 个底部 Tab
             composable("home") {
                 val state by viewModel.state.collectAsState()
+                val connecting by viewModel.connecting.collectAsState()
+                val traffic by viewModel.traffic.collectAsState()
+                val trafficHistory by viewModel.trafficHistory.collectAsState()
+                val engineVersion by viewModel.engineVersion.collectAsState()
+                val connections by viewModel.connections.collectAsState()
                 DashboardScreen(
                     state = state,
+                    connecting = connecting,
+                    traffic = traffic,
+                    trafficHistory = trafficHistory,
+                    engineVersion = engineVersion,
+                    connections = connections,
                     onToggleConnect = onToggleConnect,
                     onSelectMode = { viewModel.setMode(it) },
                     onToggleChart = { viewModel.toggleChartType() },
                     onGoPolicies = { switchTab("policy") },
                     onGoRules = { switchTab("rules") },
-                    onGoLog = { navController.navigate("diag_log") { launchSingleTop = true } },
+                    onGoConnections = { navController.navigate("connections") { launchSingleTop = true } },
                     onTestAll = { viewModel.testAllLatency() },
                 )
             }
@@ -201,9 +212,11 @@ fun QingyuNavHost(
                 val logCount by remember {
                     DiagLog.lines.map { it.size }.distinctUntilChanged()
                 }.collectAsState(initial = DiagLog.lines.value.size)
+                val engineVersion by viewModel.engineVersion.collectAsState()
                 SettingsScreen(
                     state = state,
                     logCount = logCount,
+                    engineVersion = engineVersion,
                     updateState = updateState,
                     onSetTheme = { viewModel.setTheme(it) },
                     onSetRunMode = { viewModel.setRunMode(it) },
@@ -230,7 +243,18 @@ fun QingyuNavHost(
                     onBack = { navController.popBackStack() },
                     onSetRunMode = { viewModel.setRunMode(it) },
                     onSetRootOpt = { key, value -> viewModel.setRootOpt(key, value) },
-                    onCheckRoot = { viewModel.checkRoot() },
+                    onCheckRoot = { viewModel.requestRoot() },
+                )
+            }
+            composable("connections") {
+                val state by viewModel.state.collectAsState()
+                val connections by viewModel.connections.collectAsState()
+                val engineVersion by viewModel.engineVersion.collectAsState()
+                ConnectionsScreen(
+                    connections = connections,
+                    engineVersion = engineVersion,
+                    connected = state.connected && state.engineReady,
+                    onBack = { navController.popBackStack() },
                 )
             }
             composable("uri_import") {

@@ -20,6 +20,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import cc.tanin.qingyu.core.engine.DiagLog
+import cc.tanin.qingyu.core.model.RunMode
 import cc.tanin.qingyu.core.vpn.QingyuVpnService
 import cc.tanin.qingyu.ui.QingyuNavHost
 import cc.tanin.qingyu.ui.QingyuViewModel
@@ -87,7 +88,11 @@ class MainActivity : ComponentActivity() {
 
     private fun connectNow() {
         val runMode = viewModel.state.value.runMode
-        viewModel.setConnected(true)
+        // 不在启动前就把状态置为已连接：必须等内核 /version 验证通过后由服务广播回真实状态
+        viewModel.setConnecting(true)
+        viewModel.showToast(
+            if (runMode == RunMode.ROOT) "正在请求 Root 并启动 mihomo 内核…" else "正在启动 mihomo 内核…"
+        )
         QingyuVpnService.start(this, runMode.storageKey)
     }
 
@@ -147,6 +152,7 @@ private fun QingyuRoot(
                     viewModel.onVpnStatus(
                         connected = intent.getBooleanExtra(QingyuVpnService.EXTRA_CONNECTED, false),
                         engine = intent.getBooleanExtra(QingyuVpnService.EXTRA_ENGINE, false),
+                        message = intent.getStringExtra(QingyuVpnService.EXTRA_MESSAGE).orEmpty(),
                     )
                 }
             }

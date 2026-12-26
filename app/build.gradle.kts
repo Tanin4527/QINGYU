@@ -20,11 +20,16 @@ android {
         applicationId = "cc.tanin.qingyu"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.1.2"
+        versionCode = 4
+        versionName = "0.2.0"
 
         vectorDrawables {
             useSupportLibrary = true
+        }
+
+        // 内置 mihomo 真内核只提供 arm64-v8a（libmihomo.so 由 CI 从 MetaCubeX/mihomo 下载后解压到 jniLibs/arm64-v8a/）
+        ndk {
+            abiFilters += listOf("arm64-v8a")
         }
     }
 
@@ -76,6 +81,13 @@ android {
     }
 
     packaging {
+        // legacy packaging：libmihomo.so 以可执行文件形式解压到 applicationInfo.nativeLibraryDir/libmihomo.so
+        // （Android 10+ 只有 APK 解压出的 nativeLibraryDir 允许 execve，应用私有目录不允许）
+        jniLibs {
+            useLegacyPackaging = true
+            // Go 二进制已 strip 且必须是可执行 ELF（PIE），跳过 AGP 的调试符号裁剪
+            keepDebugSymbols += "**/libmihomo.so"
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }

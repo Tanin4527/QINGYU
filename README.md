@@ -3,11 +3,15 @@
 「轻羽」原生安卓工程：与 `projects/qingyu/LOON-SPEC.md` 和 v0.8.1 原型（`projects/qingyu/prototype/index.html`）一一对齐，
 用 Kotlin + Jetpack Compose 实现 iOS 27 Liquid Glass 界面、5 个底部 Tab 与全屏子页，并通过 **GitHub Actions** 自动打出可安装的 `.apk`。
 
-> **诚实边界（v0.1.2）**
+> **诚实边界（v0.2.0）**
 > - 工程可以干净编译、安装、打开，界面上的节点 / 策略 / 规则 / 订阅 / DNS / Host Map / Root 双模式 / 深链均可交互并持久化到 DataStore。
-> - **mihomo（Clash.Meta）Go 内核尚未接入**：`CoreEngine` 目前是 `MihomoEngineStub`，不会处理真实流量；`VpnService` 只建立无路由占位 TUN（不接管网络）。
-> - 演示数据全部是 `example.com` 占位，不含任何真实节点凭据。
-> - 界面里的「测速」是本地按地区估算，日志里如实标注「本地估算（内核未接入，非真实测速）」。
+> - **已接入 MetaCubeX/mihomo（Clash.Meta）真内核**：CI 构建时下载官方 `v1.19.36` 的 android-arm64-v8 可执行文件，解压为 `jniLibs/arm64-v8a/libmihomo.so` 打进 APK；启动后以 `GET http://127.0.0.1:9090/version`（Bearer 随机 secret）验证内核真实在跑才显示「已连接」。
+> - **Root 模式**：`su -c` 以 root 运行 mihomo，`tun.enable: true`（`stack: mixed` · `auto-route` · `auto-detect-interface` · `dns-hijack any:53`）直开 `/dev/tun`，不占用系统 VPN 槽位；TPROXY 选项仅写入 `tproxy-port: 7893`，**不执行 iptables TPROXY 规则**（回落直开 TUN）。
+> - **免 Root 模式**：mihomo 以应用进程运行，提供本机 `mixed-port: 7890`（HTTP/SOCKS5）+ 本地控制器；`VpnService` 只建立无路由占位 TUN（`172.19.0.1/30`），**不接管系统流量**——官方 Android 二进制在非 Root 下无法读取 `/data/system/packages.xml` 构建 TUN 规则，全系统自动接管需要 Root 模式。
+> - MITM / 系统级 CA 挂载 / QuickJS 改包脚本 / Rewrite 仍**只保存配置不执行**；MCP 不启动监听端口。
+> - 演示数据全部是 `example.com` 占位，不含任何真实节点凭据；默认示例节点没有真实凭据，用示例配置点连接时 mihomo 会如实报错（诊断日志 / 弹窗展示真实错误），导入真实节点或订阅后才会真正转发。
+> - 连接后测速（`GET /proxies/{node}/delay`）、切换节点（`PUT /proxies/{group}`）、实时流量（`/traffic`）、连接列表（`/connections`）均为 mihomo 控制器真实数据；未连接时测速仍为本地估算，日志里如实标注。
+> - **节点 / 规则 / DNS 的修改在下次连接时生效**（运行时只有策略组成员与分流模式可即时通过控制器切换）。
 
 ---
 
@@ -23,7 +27,7 @@
 | Compose BOM | 2024.11.00（Material 3 + material-icons-extended） |
 | 仓库 | `projects/qingyu/android/` 整个目录作为 GitHub 仓库根目录 |
 
-`applicationId = "cc.tanin.qingyu"`，`versionName = "0.1.2"`，`versionCode = 3`。
+`applicationId = "cc.tanin.qingyu"`，`versionName = "0.2.0"`，`versionCode = 4`（`minSdk 26 · targetSdk 35 · 仅 arm64-v8a`）。
 
 ---
 
@@ -60,9 +64,11 @@ projects/qingyu/android/
             │   │   ├── YamlExporter.kt # 原型 buildYaml() 的 Kotlin 移植（proxies/groups/rule-providers/rules/hosts/dns/tun…）
             │   │   ├── UriParser.kt    # ss:// vmess:// vless:// trojan:// hysteria2://(hy2://) 解析
             │   │   └── RouteTester.kt  # 路由命中测试（域名/通配符/CIDR/端口/逻辑规则/Host Map）
-            │   ├── engine/CoreEngine.kt       # CoreEngine 接口 + MihomoEngineStub + DiagLog 环形缓冲
-            │   ├── vpn/QingyuVpnService.kt    # VpnService 生命周期脚手架（前台通知 / 无路由占位 TUN / 状态广播）
-            │   ├── root/RootManager.kt        # su 只读检测、CA 挂载计划、TPROXY 计划、Pinning 默认绕过名单
+            │   ├── engine/CoreEngine.kt        # CoreEngine 接口 + TrafficSnapshot + DiagLog 环形缓冲（MihomoEngineStub 已移除）
+            │   ├── engine/MihomoEngine.kt      # 真内核：写 config.yaml + 注入控制器/secret/tun，Root su / 免 Root 进程启动，/version 轮询验证；MihomoRuntime 进程级状态
+            │   ├── engine/MihomoApiClient.kt   # 本地 REST 控制器：/version /traffic /connections /proxies/{group} /proxies/{node}/delay /configs
+            │   ├── vpn/QingyuVpnService.kt    # 连接服务：单线程 worker 启停内核，免 Root 占位 TUN，状态广播（connected/engine/version/message）
+            │   ├── root/RootManager.kt        # requestRoot()（su -c id 主动弹窗）/ checkRoot() / CA 挂载与 TPROXY 计划文本 / Pinning 绕过名单
             │   └── net/SubscriptionFetcher.kt # OkHttp 拉取订阅 + Subscription-Userinfo 解析
             └── ui/
                 ├── QingyuViewModel.kt  # StateFlow<AppState> + 所有操作（持久化 / 规则 / 节点 / 订阅 / 设置 / 重置）
@@ -70,7 +76,8 @@ projects/qingyu/android/
                 ├── theme/Theme.kt      # iOS 27 Liquid Glass 颜色令牌（light / dark / auto）
                 ├── components/Glass.kt # GlassGroup / GlassRow / StatusPill / SectionHeader / SegmentedToggle 等
                 └── screens/
-                    ├── DashboardScreen.kt  # 仪表盘：连接大开关 + 免 Root/Root 胶囊 + 模式切换 + bento + 快捷策略
+                    ├── DashboardScreen.kt  # 仪表盘：连接大开关（连接中… / 已连接 / 未连接）+ 实时上下行速率（/traffic）+ 真实采样速率图 + bento + 快捷策略
+                    ├── ConnectionsScreen.kt# 子页 connections：mihomo 内核状态 + 活跃连接列表（/connections 每 2 秒）
                     ├── PoliciesScreen.kt   # 策略：策略组列表（类型徽标 / 成员选择 / 配置文本 / 删除）
                     ├── RulesScreen.kt      # 规则：分流规则 / 远程规则集、路由命中测试、搜索、筛选、增删改、优先级
                     ├── NodesScreen.kt      # 节点：订阅节点 + 本地节点、搜索、延迟排序、测速、URI 导入入口、YAML 入口
@@ -120,11 +127,12 @@ Workflow 做了什么：
 2. `actions/setup-java@v4`（temurin 17）
 3. `android-actions/setup-android@v3` + `sdkmanager` 安装 `platforms;android-35`、`build-tools;35.0.0`、`platform-tools`
 4. `gradle/actions/setup-gradle@v4`（`gradle-version: 8.10.2`，带 Gradle 缓存）
-5. `python3 tools/sanity_check.py`（XML / YAML / Kotlin 括号 / import / 密钥扫描 / 版本号）
-6. `gradle assembleRelease --no-daemon --stacktrace`（`isMinifyEnabled = true` + `isShrinkResources = true`，R8 代码 + 资源压缩）
-7. `gradle assembleDebug --no-daemon --stacktrace`（不依赖提交 `gradle-wrapper.jar`）
-8. `apksigner verify --print-certs` 校验 `app/build/outputs/apk/release/app-release.apk` 已正确签名
-9. `actions/upload-artifact@v4` 上传 `qingyu-release-apk` 与 `qingyu-debug-apk`
+5. `python3 tools/sanity_check.py`（XML / YAML / Kotlin 括号 / import / 密钥扫描 / 版本号 / 内核与 CI 断言）
+6. **Fetch mihomo core**：下载 `MetaCubeX/mihomo` `v1.19.36` 的 `mihomo-android-arm64-v8-v1.19.36.gz`，`gzip -dc` 解压为 `app/src/main/jniLibs/arm64-v8a/libmihomo.so`，`chmod +x`，打印 `sha256sum` / `file`（该目录在 `.gitignore`，不进 git）
+7. `gradle assembleRelease --no-daemon --stacktrace`（`isMinifyEnabled = true` + `isShrinkResources = true`，R8 代码 + 资源压缩；`useLegacyPackaging = true` 把 libmihomo.so 解压为可执行文件）
+8. `gradle assembleDebug --no-daemon --stacktrace`（不依赖提交 `gradle-wrapper.jar`）
+9. `apksigner verify --print-certs` 校验 `app/build/outputs/apk/release/app-release.apk` 已正确签名，并 `unzip -l` 确认包含 `lib/arm64-v8a/libmihomo.so`
+10. `actions/upload-artifact@v4` 上传 `qingyu-release-apk` 与 `qingyu-debug-apk`
 
 > 若要在本地构建：安装 JDK 17 与 Android SDK（API 35，build-tools 35.0.0），配好 `ANDROID_HOME`，然后运行 `gradle assembleDebug`（或先生成 wrapper：`gradle wrapper --gradle-version 8.10.2` 后用 `./gradlew assembleDebug`）。
 >
@@ -219,3 +227,40 @@ python3 tools/sanity_check.py   # 校验 XML / YAML / 括号配平 / 无硬编�
   - **切 Tab 叠影**：`QingyuNavHost` 的 `enterTransition / exitTransition / popEnterTransition / popExitTransition` 全部改为 `EnterTransition.None` / `ExitTransition.None`（瞬时切换），并给 **全部 12 个页面**（5 个 Tab + 7 个全屏子页）的根容器加上不透明 `.background(c.bg)`，旧页与新页不再同时绘制叠在一起；
   - **策略页副标题截断**：`PoliciesScreen` 折叠卡片改为「第一行：策略组名 + 类型徽章 + 展开箭头；第二行：`当前：<选中节点/子策略组>`」，去掉 `fallback · 故障转移（第一个可用） · ` 这类冗长说明，当前节点名不再被截断。
 - **构建**：`versionCode = 3` / `versionName = "0.1.2"`，`Defaults.APP_VERSION = "0.1.2"`、`YamlExporter.VERSION_LABEL = "v0.1.2"`、`SubscriptionFetcher` UA 同步；`tools/sanity_check.py` 增加版本一致性、Manifest/FileProvider、`UpdateManager` 关键入口、无过渡动画与全页面不透明背景检查，本地 `python3 tools/sanity_check.py` 通过（本工作区无 JDK，gradle 编译由 GitHub Actions 完成）。
+
+---
+
+## 9. v0.2.0 更新（接入 MetaCubeX/mihomo 真内核 · Root 直开 TUN）
+
+- **真内核接入（`core/engine/MihomoEngine.kt` + `MihomoApiClient.kt`）**：
+  - 已核实 `MetaCubeX/mihomo` 最新 Release：`v1.19.36`（2026-12-24），android arm64 资产名为 **`mihomo-android-arm64-v8-v1.19.36.gz`**（24,044,862 字节；注意官方命名是 `arm64-v8` 而不是 `arm64-v8a`）。CI 下载后 `gzip -dc` 解压为 `libmihomo.so`（68 MB，ELF 64-bit ARM aarch64 PIE 可执行文件，interpreter `/system/bin/linker64`）。
+    - `mihomo-android-arm64-v8-v1.19.36.gz` sha256：`940699606b2e00110db6190615cac44201b7bc58ad3dac9bf5e0466a112782e2`
+    - 解压后 `libmihomo.so` sha256：`c6ed981640f62fe43befc6c455558c1b594869ee152199764465ef9b660f0f40`
+  - `.github/workflows/build-apk.yml` 新增 `env.MIHOMO_VERSION: v1.19.36` 与 `Fetch mihomo core` 步骤（下载 → 解压到 `app/src/main/jniLibs/arm64-v8a/libmihomo.so` → `chmod +x` → 打印 `sha256sum` / `file`）；`app/src/main/jniLibs/` 已加入 `.gitignore`，二进制不进 git。
+  - `app/build.gradle.kts`：`versionCode = 4` / `versionName = "0.2.0"`；`ndk { abiFilters += listOf("arm64-v8a") }`；`packaging { jniLibs { useLegacyPackaging = true } }`；`AndroidManifest.xml` 加 `android:extractNativeLibs="true"` 与 `android:networkSecurityConfig="@xml/network_security_config"`（只对 `127.0.0.1` / `localhost` 放行明文 HTTP，供本地控制器使用）。
+  - 安装后内核位于 `applicationInfo.nativeLibraryDir/libmihomo.so`（Android 10+ 只有 APK 解压出的 nativeLibraryDir 允许 `execve`，应用私有目录不允许）。
+- **运行时配置注入（`filesDir/mihomo/config.yaml`）**：
+  - 先由 `YamlExporter.buildYaml(state)` 导出，再剥掉我们自己管理的顶层段（`tun` / `mixed-port` / `allow-lan` / `external-controller` / `secret` 等）并追加真实生效值：
+    - `external-controller: 127.0.0.1:9090`；`secret` 为首次运行用 `SecureRandom` 生成的 48 位 hex（保存于 `filesDir/mihomo/controller.secret`，绝不硬编码）；
+    - `mixed-port: 7890`、`allow-lan` = 设置里的「局域网共享」（开时再加 `bind-address: "*"`）；
+    - **Root 模式**：`tun: { enable: true, stack: mixed, auto-route: true, auto-detect-interface: true, dns-hijack: [...any:53] }`（保留用户 `bypass-tun` 为 `route-exclude-address`、`hijackDns` 配置）；`rootOpts.tproxy` 开启时写入顶层 `tproxy-port: 7893` 并在日志里明确说明不执行 iptables TPROXY 规则（回落直开 TUN）；
+    - **免 Root 模式**：不写 `tun`（mihomo 只能以本机混合端口运行，见下方诚实边界）。
+  - `YamlExporter` 顺带修正：策略组里的内置策略节点映射为 mihomo 真实内置出站名（`DIRECT` / `REJECT` / `REJECT-DROP`）并去重，`yamlReject` 把 Loon 的 `REJECT-IMG/VIDEO/DICT/ARRAY` 折叠为 `REJECT`（mihomo 只认 `REJECT` / `REJECT-DROP`），避免真内核加载时报 `proxy not found`；`YamlExporter.groupItemLabel()` 同时供 `PUT /proxies/{group}` 使用。
+- **真内核启动 / 停止 / 校验**：
+  - Root 模式：`ProcessBuilder("su", "-c", "sh run.sh")`，`run.sh` 内 `libmihomo.so -d <workdir> -f config.yaml &` 并把 `$!` 写入 `filesDir/mihomo/mihomo.pid`，`wait $!` 让 su 进程保持存活；停止时按 PID `su -c kill <pid>`（1.2 秒未退出再 `kill -9`）。
+  - 免 Root 模式：`ProcessBuilder(libmihomo.so, "-d", <workdir>, "-f", config.yaml)` 以应用进程运行，输出追加到 `filesDir/mihomo/mihomo.log`；停止用 `Process.destroy()` / `destroyForcibly()`。
+  - 启动后轮询 `GET /version`（带 `Authorization: Bearer <secret>`，免 Root 最多 5 秒、Root 最多 8 秒含授权弹窗时间）；只有拿到真实版本号才把 `MihomoRuntime.running` 置 true 并广播 `connected=true`。失败（二进制缺失 / 不可执行 / su 被拒 / 配置错误 / 超时）会把 `su.log` 与 `mihomo.log` 末尾真实错误写进诊断日志并弹 Toast，绝不伪造「已连接」。
+  - `MainActivity.connectNow()` 不再提前 `setConnected(true)`，改为「连接中…」过渡态；`QingyuViewModel` 订阅 `MihomoRuntime.running` 作为连接状态的唯一真相（进程意外退出由 watch 线程发现并自动断开）。
+- **Root 授权（`RootManager.requestRoot()`）**：主动执行 `su -c id`（最长等 30 秒，独立线程排空输出）让 Magisk / KernelSU 真正弹授权框；切换到 Root 模式、以 Root 模式启动应用、Root 模式连接前都会调用。`checkRoot()` 保留为只读兜底。
+- **真实控制器功能（`MihomoApiClient`）**：
+  - `fetchVersion()` → 仪表盘 / 设置 / 通知栏显示真实 mihomo 版本；
+  - `openTrafficStream()` / `fetchTrafficOnce()` → 仪表盘实时上下行速率（`/traffic` 每秒推送）+ 最近 24 个真实采样的折线/柱状速率图（不再是假波形）；
+  - `fetchConnections()` → 新子页 `connections`（仪表盘「实时连接」bento 点击进入）：活跃连接列表、累计上下行、内存，每 2 秒刷新；
+  - `selectProxy(group, node)` → 连接状态下切换策略组成员（`PUT /proxies/{group}`，成员名用 `YamlExporter.groupItemLabel`）；
+  - `testDelay(node, url, timeoutMs)` → 连接状态下节点 / 全部测速为真实延迟（`GET /proxies/{node}/delay`，并发 4，失败显示 0 并写日志）；未连接仍为本地估算并如实标注；
+  - `updateMode(mode)` → 连接状态下切换分流模式（`PATCH /configs`）。
+- **构建 / 自检**：`proguard-rules.pro` 新增 `-keep class cc.tanin.qingyu.core.engine.** { *; }`；`tools/sanity_check.py` 新增版本 0.2.0 / versionCode 4、`useLegacyPackaging` / `abiFilters`、`extractNativeLibs` / `networkSecurityConfig`、`MihomoEngine.kt` / `MihomoApiClient.kt` 关键内容、`requestRoot`、`.gitignore` 与 CI 下载步骤断言；版本号同步到 `Defaults.APP_VERSION` / `YamlExporter.VERSION_LABEL` / `SubscriptionFetcher` UA（`UpdateManager` UA 动态读取 `Defaults.APP_VERSION`）；文档 / UI 中残留的 `v0.1.2` 字样已更新。
+- **诚实边界 / 真机待验证项**：
+  - 免 Root 模式**不能**把 VpnService 的 TUN fd 交给 mihomo：官方 Android 二进制在非 Root 下读取 `/data/system/packages.xml` 失败（`build android rules: read packages list: permission denied`），这是上游已知限制；因此免 Root 仅提供 `127.0.0.1:7890` 本机混合代理 + 控制器，VpnService 只建立无路由占位 TUN。全系统自动接管流量请用 Root 模式。
+  - Root 模式直开 `/dev/tun`、`su.c` 授权、`libmihomo.so` 在 nativeLibraryDir 的 `execve`、R8 Release 包运行、以及 mihomo 对真实订阅 YAML 的兼容性（例如 mihomo 规则集首拉失败只记日志不阻止启动）需要真机 / CI 实测确认；本工作区无 JDK 与 Android 设备，未在本地跑 gradle。
+  - 默认示例数据（example.com 节点、无凭据）用真内核加载会如实失败并显示错误；导入真实分享 URI / 订阅节点后才可实际转发。

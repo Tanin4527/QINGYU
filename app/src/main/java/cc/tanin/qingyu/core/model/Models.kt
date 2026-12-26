@@ -339,6 +339,6 @@ data class AppState(
     val options: Map<String, Boolean> = Defaults.options,
     /** 分应用代理：appId -> 是否绕过（直连） */
     val appBypass: Map<String, Boolean> = Defaults.appBypass,
-    /** 内核是否已接入（v0.1.0 恒为 false，等 libclash.aar 绑定） */
+    /** 内核是否已接入并在运行（0.2.0：以 mihomo GET /version 校验通过为准，不再恒为 false） */
     val engineReady: Boolean = false,
 )
