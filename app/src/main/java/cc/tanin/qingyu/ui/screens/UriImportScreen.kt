@@ -77,7 +77,9 @@ fun UriImportScreen(
     val okNodes = remember(parsed) { parsed.filter { it.ok }.mapNotNull { it.node } }
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .background(c.bg),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
     ) {
         item(key = "topbar", contentType = "header") {
@@ -137,7 +139,7 @@ fun UriImportScreen(
                         )
                         Tag(text = "真机接入", kind = "warn")
                     }
-                    Text(text = "需要安卓真机相机与二维码解析接入（v0.1.1 未包含）", color = c.text3, fontSize = 11.5.sp)
+                    Text(text = "需要安卓真机相机与二维码解析接入（v0.1.2 未包含）", color = c.text3, fontSize = 11.5.sp)
                 }
             }
         }

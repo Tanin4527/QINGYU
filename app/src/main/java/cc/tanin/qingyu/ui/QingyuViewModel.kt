@@ -23,9 +23,12 @@ import cc.tanin.qingyu.core.model.RunMode
 import cc.tanin.qingyu.core.model.SsidRule
 import cc.tanin.qingyu.core.model.SsidTrigger
 import cc.tanin.qingyu.core.model.SubItem
+import cc.tanin.qingyu.core.net.GithubRelease
 import cc.tanin.qingyu.core.net.SubscriptionFetcher
+import cc.tanin.qingyu.core.net.UpdateManager
 import cc.tanin.qingyu.core.root.RootManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,7 +39,46 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import kotlin.random.Random
+
+/**
+ * 应用内更新的轻量 UI 状态。
+ *
+ * 与 [AppState] 分开存放：下载进度每秒要变多次，放进持久化 AppState 会触发整页重组与写盘。
+ */
+sealed interface UpdateUiState {
+    /** 空闲 / 对话框已关闭 */
+    data object Idle : UpdateUiState
+
+    /** 正在请求 GitHub Releases */
+    data object Checking : UpdateUiState
+
+    /** 当前已是最新版本 */
+    data object UpToDate : UpdateUiState
+
+    /** 发现可比当前更新的版本 */
+    data class Available(val release: GithubRelease) : UpdateUiState
+
+    /** 正在下载 APK */
+    data class Downloading(
+        val release: GithubRelease,
+        val downloaded: Long = 0L,
+        val total: Long = 0L,
+    ) : UpdateUiState {
+        val progress: Float
+            get() = if (total > 0L) (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+    }
+
+    /** 下载完成，等待安装 */
+    data class ReadyToInstall(val file: File, val release: GithubRelease) : UpdateUiState
+
+    /** 正在通过 Root 静默安装（pm install -r） */
+    data class InstallingRoot(val release: GithubRelease) : UpdateUiState
+
+    /** 检查 / 下载 / 安装失败 */
+    data class Error(val message: String) : UpdateUiState
+}
 
 /** id → 显示名映射（节点与策略组）。列表逐项查表用，避免每次重组都线性扫描 nodes/groups。 */
 fun buildItemLabels(state: AppState): Map<String, String> {
@@ -99,6 +141,13 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     private val _routeRequests = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val routeRequests: SharedFlow<String> = _routeRequests.asSharedFlow()
 
+    private val _updateState = MutableStateFlow<UpdateUiState>(UpdateUiState.Idle)
+    val updateState: StateFlow<UpdateUiState> = _updateState.asStateFlow()
+
+    /** 启动自动检查在每个进程里只跑一次（手动检查不受限制）。 */
+    private var autoCheckDone = false
+    private var updateJob: Job? = null
+
     /**
      * 持久化写入通道（CONFLATED）：连续快速操作只保留最新快照，且在 IO 线程写入 DataStore，
      * 不再每次 mutate 都在主线程发起一次 JSON 序列化 + 磁盘写。
@@ -111,6 +160,10 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch(Dispatchers.IO) {
             val loaded = runCatching { store.state.first() }.getOrNull()
             if (loaded != null && loaded != _state.value) _state.value = loaded
+            // 启动静默检查更新（只跑一次；离线或失败只记日志，不弹窗不打扰）
+            if (_state.value.autoCheckUpdate && !autoCheckDone) {
+                checkForUpdates(manual = false)
+            }
         }
         viewModelScope.launch(Dispatchers.IO) {
             while (true) {
@@ -647,10 +700,128 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         showToast("已删除插件")
     }
 
+    // ------------------------------------------------------------ 软件更新
+
+    fun setAutoCheckUpdate(enabled: Boolean) {
+        mutate { it.copy(autoCheckUpdate = enabled) }
+        addLog("UPDATE", "启动时自动检查更新 → ${if (enabled) "开" else "关"}")
+    }
+
+    /** 检查 GitHub Releases 最新版本。manual=false 为启动静默检查（失败只写日志，不弹错误）。 */
+    fun checkForUpdates(manual: Boolean) {
+        val cur = _updateState.value
+        if (cur is UpdateUiState.Checking || cur is UpdateUiState.Downloading || cur is UpdateUiState.InstallingRoot) return
+        if (!manual) {
+            if (autoCheckDone) return
+            autoCheckDone = true
+        }
+        val current = Defaults.APP_VERSION
+        _updateState.value = UpdateUiState.Checking
+        if (manual) addLog("UPDATE", "手动检查更新（当前 v$current）")
+        viewModelScope.launch {
+            UpdateManager.fetchLatestRelease(current).onSuccess { release ->
+                if (UpdateManager.isNewerVersion(release.tag_name, current)) {
+                    _updateState.value = UpdateUiState.Available(release)
+                    addLog("UPDATE", "发现新版本 ${release.tag_name}（当前 v$current）")
+                    if (manual) showToast("发现新版本 ${UpdateManager.versionLabel(release.tag_name)}")
+                } else {
+                    _updateState.value = UpdateUiState.UpToDate
+                    addLog("UPDATE", "已是最新版本 v$current（远端 ${release.tag_name}）")
+                    if (manual) showToast("已是最新版本 v$current")
+                }
+            }.onFailure { e ->
+                val msg = e.message ?: "检查更新失败"
+                addLog("UPDATE", "检查更新失败：$msg")
+                if (manual) {
+                    _updateState.value = UpdateUiState.Error(msg)
+                    showToast(msg)
+                } else {
+                    // 启动静默检查失败：回到空闲，不弹错误对话框
+                    _updateState.value = UpdateUiState.Idle
+                }
+            }
+        }
+    }
+
+    /** 下载新版本 APK 到 cacheDir/updates。 */
+    fun downloadUpdate(release: GithubRelease) {
+        if (_updateState.value is UpdateUiState.Downloading) return
+        val asset = UpdateManager.pickApkAsset(release.assets)
+        if (asset == null) {
+            val msg = "${UpdateManager.versionLabel(release.tag_name)} 没有可下载的 APK 安装包"
+            _updateState.value = UpdateUiState.Error(msg)
+            addLog("UPDATE", "下载失败：$msg")
+            showToast(msg)
+            return
+        }
+        _updateState.value = UpdateUiState.Downloading(release, 0L, asset.size)
+        addLog("UPDATE", "开始下载 ${release.tag_name}：${asset.name}（${asset.size} 字节）")
+        updateJob?.cancel()
+        updateJob = viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = UpdateManager.downloadApk(app, asset) { downloaded, total ->
+                val state = _updateState.value
+                if (state is UpdateUiState.Downloading) {
+                    _updateState.value = state.copy(downloaded = downloaded, total = if (total > 0L) total else asset.size)
+                }
+            }
+            result.onSuccess { file ->
+                _updateState.value = UpdateUiState.ReadyToInstall(file, release)
+                addLog("UPDATE", "下载完成：${file.name}（${file.length()} 字节），可安装")
+                showToast("更新包已下载完成")
+            }.onFailure { e ->
+                val msg = e.message ?: "下载失败"
+                _updateState.value = UpdateUiState.Error(msg)
+                addLog("UPDATE", "下载失败：$msg")
+                showToast(msg)
+            }
+        }
+    }
+
+    /** 安装已下载的更新包：viaRoot=true 走 `su -c pm install -r`，否则调起系统安装器。 */
+    fun installUpdate(viaRoot: Boolean) {
+        val ready = _updateState.value as? UpdateUiState.ReadyToInstall ?: return
+        val app = getApplication<Application>()
+        if (viaRoot) {
+            _updateState.value = UpdateUiState.InstallingRoot(ready.release)
+            addLog("UPDATE", "准备 Root 静默安装 ${ready.release.tag_name}：${ready.file.name}")
+            viewModelScope.launch {
+                val outcome = UpdateManager.installViaRoot(ready.file)
+                if (outcome.started) {
+                    addLog("UPDATE", "Root 静默安装已提交：${outcome.message}")
+                    showToast(outcome.message)
+                    _updateState.value = UpdateUiState.Idle
+                } else {
+                    addLog("UPDATE", "Root 静默安装失败：${outcome.message}")
+                    showToast(outcome.message)
+                    _updateState.value = UpdateUiState.Error(outcome.message)
+                }
+            }
+        } else {
+            val outcome = UpdateManager.installViaSystem(app, ready.file)
+            addLog("UPDATE", "系统安装器：${outcome.message}")
+            showToast(outcome.message)
+            _updateState.value = if (outcome.started) UpdateUiState.Idle else UpdateUiState.Error(outcome.message)
+        }
+    }
+
+    /** 关闭更新对话框（下载中则取消下载；安装中不允许关闭）。 */
+    fun dismissUpdate() {
+        when (_updateState.value) {
+            is UpdateUiState.Downloading -> {
+                updateJob?.cancel()
+                addLog("UPDATE", "已取消下载更新")
+                _updateState.value = UpdateUiState.Idle
+            }
+            is UpdateUiState.InstallingRoot, is UpdateUiState.Checking -> Unit
+            else -> _updateState.value = UpdateUiState.Idle
+        }
+    }
+
     fun resetAll() {
         viewModelScope.launch {
             val cur = _state.value
-            val fresh = AppState(theme = cur.theme, chartType = cur.chartType)
+            val fresh = AppState(theme = cur.theme, chartType = cur.chartType, autoCheckUpdate = cur.autoCheckUpdate)
             // 先落新状态并排队写盘（CONFLATED 通道会冲掉尚未写入的旧快照），再清日志。
             _state.value = fresh
             saveRequests.trySend(fresh)

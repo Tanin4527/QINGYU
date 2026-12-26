@@ -3,7 +3,7 @@
 「轻羽」原生安卓工程：与 `projects/qingyu/LOON-SPEC.md` 和 v0.8.1 原型（`projects/qingyu/prototype/index.html`）一一对齐，
 用 Kotlin + Jetpack Compose 实现 iOS 27 Liquid Glass 界面、5 个底部 Tab 与全屏子页，并通过 **GitHub Actions** 自动打出可安装的 `.apk`。
 
-> **诚实边界（v0.1.1）**
+> **诚实边界（v0.1.2）**
 > - 工程可以干净编译、安装、打开，界面上的节点 / 策略 / 规则 / 订阅 / DNS / Host Map / Root 双模式 / 深链均可交互并持久化到 DataStore。
 > - **mihomo（Clash.Meta）Go 内核尚未接入**：`CoreEngine` 目前是 `MihomoEngineStub`，不会处理真实流量；`VpnService` 只建立无路由占位 TUN（不接管网络）。
 > - 演示数据全部是 `example.com` 占位，不含任何真实节点凭据。
@@ -23,7 +23,7 @@
 | Compose BOM | 2024.11.00（Material 3 + material-icons-extended） |
 | 仓库 | `projects/qingyu/android/` 整个目录作为 GitHub 仓库根目录 |
 
-`applicationId = "cc.tanin.qingyu"`，`versionName = "0.1.1"`，`versionCode = 2`。
+`applicationId = "cc.tanin.qingyu"`，`versionName = "0.1.2"`，`versionCode = 3`。
 
 ---
 
@@ -198,3 +198,24 @@ python3 tools/sanity_check.py   # 校验 XML / YAML / 括号配平 / 无硬编�
   - `QingyuNavHost` 不再在顶层收集 `state` / `DiagLog` / `rootStatus`，改由各目的地页面在自身作用域收集，状态或日志变化只重组当前一屏；NavHost 过渡由默认 700ms 慢淡入改为 150ms / 90ms 纯淡入淡出（无 alpha+scale 叠层），Tab 切换 `saveState + restoreState + launchSingleTop` 不重建页面；
   - `QingyuViewModel` 标 `@Stable`，`mutate` 遇到相同状态直接跳过；DataStore 写入改为 `Channel(CONFLATED)` + IO 线程合并写盘；初始状态只读取首次落盘快照，避免回显覆盖；`YamlExporter.buildYaml()`、YAML 导出写文件、URI 解析全部移出主线程。
 - **构建**：`release` 开启 `isMinifyEnabled = true` + `isShrinkResources = true`（R8），`proguard-rules.pro` 保留 kotlinx.serialization 模型 / MainActivity / QingyuApp / QingyuVpnService / QingyuViewModel；`release` 使用仓库内 `keystore/qingyu-debug.p12` 确定性签名（缺失时回落 AGP debug 签名），CI 上传 `app-release.apk` 与 `app-debug.apk`。
+
+
+---
+
+## 8. v0.1.2 更新（应用内自动检查更新 · Root 静默安装 · 真机视觉修复）
+
+- **应用内更新 `core/net/UpdateManager.kt`**：
+  - 检查 `https://api.github.com/repos/Tanin4527/QINGYU/releases/latest`（OkHttp，`Accept: application/vnd.github+json` + `User-Agent: QingYu/0.1.2 (Android)`，10s 连接 / 20s 读取超时，断网/超时/限流都有中文错误提示）；
+  - 解析 `tag_name` / `name` / `body` / `html_url` / `assets`，`pickApkAsset()` 只认 `.apk` 且优先文件名不带 `debug`（release 包）、其次含 `release` 的；
+  - `isNewerVersion(remoteTag, currentVersion)` 纯整数段语义比较（`v0.1.2 > 0.1.1`、`v0.2.0 > 0.1.9`，缺位按 0）；
+  - `downloadApk()` 流式写入 `cacheDir/updates/<assetName>.part`，带 `onProgress(downloaded, total)`，下载完校验字节数后原子重命名为正式文件；
+  - **免 Root** `installViaSystem()`：检查 `canRequestPackageInstalls()`，未授权时跳 `Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES`（`package:cc.tanin.qingyu`）并返回「请先允许『安装未知应用』」；已授权时走 `FileProvider`（`cc.tanin.qingyu.fileprovider`）+ `ACTION_VIEW`（`application/vnd.android.package-archive`、`FLAG_GRANT_READ_URI_PERMISSION | FLAG_ACTIVITY_NEW_TASK`）调起系统安装器；
+  - **Root** `installViaRoot()`：`su -c pm install -r "<apkPath>"`，60 秒超时，独立线程排空输出、返回真实退出码与输出摘要；执行前先写诊断日志（覆盖安装会结束并重启本应用进程）。
+  - Manifest 新增 `REQUEST_INSTALL_PACKAGES` 权限与 `androidx.core.content.FileProvider`（`res/xml/file_paths.xml` 只暴露 `cacheDir/updates/`）；`proguard-rules.pro` 保留 `cc.tanin.qingyu.core.net.**`。
+- **状态与设置页**：`AppState.autoCheckUpdate: Boolean = true`（旧 DataStore JSON 缺字段自动回落 true，**不污染持久化状态**）；`QingyuViewModel` 暴露独立的 `updateState: StateFlow<UpdateUiState>`（`Idle / Checking / UpToDate / Available / Downloading / ReadyToInstall / InstallingRoot / Error`）与 `checkForUpdates(manual)`、`downloadUpdate(release)`、`installUpdate(viaRoot)`、`dismissUpdate()`；启动时若 `autoCheckUpdate` 则静默检查一次（每进程仅一次，失败只写日志不弹窗）。
+  - 设置页新增「软件更新」分组：`检查更新`（右侧显示当前 `v0.1.2`，副标题实时显示 `检查中… / 已是最新版本 / 发现新版 vX.Y.Z / 下载中 N%` 等）+ `启动时自动检查更新` 开关；
+  - 更新对话框用 Liquid Glass `AlertDialog`：展示 Release 说明与安装包大小、下载进度条、`下载更新` / `安装`（系统安装器）/ Root 模式下的 `Root 静默安装`、失败可 `重试`。
+- **真机视觉修复（来自 0.1.1 录屏）**：
+  - **切 Tab 叠影**：`QingyuNavHost` 的 `enterTransition / exitTransition / popEnterTransition / popExitTransition` 全部改为 `EnterTransition.None` / `ExitTransition.None`（瞬时切换），并给 **全部 12 个页面**（5 个 Tab + 7 个全屏子页）的根容器加上不透明 `.background(c.bg)`，旧页与新页不再同时绘制叠在一起；
+  - **策略页副标题截断**：`PoliciesScreen` 折叠卡片改为「第一行：策略组名 + 类型徽章 + 展开箭头；第二行：`当前：<选中节点/子策略组>`」，去掉 `fallback · 故障转移（第一个可用） · ` 这类冗长说明，当前节点名不再被截断。
+- **构建**：`versionCode = 3` / `versionName = "0.1.2"`，`Defaults.APP_VERSION = "0.1.2"`、`YamlExporter.VERSION_LABEL = "v0.1.2"`、`SubscriptionFetcher` UA 同步；`tools/sanity_check.py` 增加版本一致性、Manifest/FileProvider、`UpdateManager` 关键入口、无过渡动画与全页面不透明背景检查，本地 `python3 tools/sanity_check.py` 通过（本工作区无 JDK，gradle 编译由 GitHub Actions 完成）。

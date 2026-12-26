@@ -8,6 +8,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 应用内更新：下载 APK 后调起系统安装器（需用户授权「安装未知应用」；Root 静默安装不走此权限） -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- 分应用代理需要列出已安装应用（仅本机使用，不上传） -->
     <uses-permission
         android:name="android.permission.QUERY_ALL_PACKAGES"
@@ -47,6 +49,17 @@
                 <data android:scheme="qingyu" />
             </intent-filter>
         </activity>
+
+        <!-- 应用内更新：把 cacheDir/updates 下的 APK 以 content:// 授权给系统安装器 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
         <service
             android:name=".core.vpn.QingyuVpnService"

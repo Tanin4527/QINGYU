@@ -71,7 +71,9 @@ fun PoliciesScreen(
     val labels = remember(state.nodes, state.groups) { buildItemLabels(state) }
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .background(c.bg),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
     ) {
         item(key = "topbar", contentType = "header") {
@@ -181,24 +183,30 @@ private fun GroupCard(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(modifier = Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = group.name,
+                        color = c.text,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    ModePill(text = typeShort, isRoot = group.type == "fallback")
+                }
+                Spacer(Modifier.height(3.dp))
+                // 只展示当前生效的节点 / 子策略组：去掉冗长的类型说明，保证节点名不被截断
                 Text(
-                    text = group.name,
-                    color = c.text,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    text = "$typeLabel · 当前：$selectedLabel",
+                    text = "当前：$selectedLabel",
                     color = c.text2,
-                    fontSize = 12.5.sp,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            ModePill(text = typeShort, isRoot = group.type == "fallback")
             Spacer(Modifier.width(8.dp))
             Text(
                 text = if (expanded) "⌃" else "⌄",

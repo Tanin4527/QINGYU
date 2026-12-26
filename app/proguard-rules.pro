@@ -34,6 +34,12 @@
 # 数据模型按原名/原字段序列化（旧 JSON 反序列化与持久化兼容）
 -keep class cc.tanin.qingyu.core.model.** { *; }
 
+# ---------------------------------------------------------------- 应用内更新
+# UpdateManager 的 GitHub Release JSON 模型（GithubRelease / GithubAsset）用 kotlinx.serialization 解析
+-keep class cc.tanin.qingyu.core.net.** { *; }
+# FileProvider 由 Manifest 注册（androidx.core 自带 consumer 规则，这里显式保留更稳妥）
+-keep class androidx.core.content.FileProvider { *; }
+
 # ---------------------------------------------------------------- 应用入口组件
 # MainActivity（launcher / qingyu:// 深链 / VPN 授权结果回调）
 -keep class cc.tanin.qingyu.MainActivity { *; }

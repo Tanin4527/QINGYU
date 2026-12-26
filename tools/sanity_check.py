@@ -306,15 +306,50 @@ for needle in [
     "android.permission.POST_NOTIFICATIONS",
     "android.permission.ACCESS_NETWORK_STATE",
     "android.permission.ACCESS_WIFI_STATE",
+    # v0.1.2 应用内更新：安装 APK 权限 + FileProvider（cacheDir/updates）
+    "android.permission.REQUEST_INSTALL_PACKAGES",
+    "androidx.core.content.FileProvider",
+    'android:authorities="${applicationId}.fileprovider"',
+    '@xml/file_paths',
 ]:
     if needle not in manifest:
         errors.append(f"AndroidManifest 缺少：{needle}")
 
+# v0.1.2 应用内更新：FileProvider 路径与 UpdateManager 关键入口
+file_paths = ROOT / "app/src/main/res/xml/file_paths.xml"
+if not file_paths.exists():
+    errors.append("缺少 app/src/main/res/xml/file_paths.xml（FileProvider 路径配置）")
+else:
+    fp_text = file_paths.read_text(encoding="utf-8")
+    for needle in ['<cache-path name="updates" path="updates/" />']:
+        if needle not in fp_text:
+            errors.append(f"file_paths.xml 缺少：{needle}")
+update_mgr = ROOT / "app/src/main/java/cc/tanin/qingyu/core/net/UpdateManager.kt"
+if not update_mgr.exists():
+    errors.append("缺少 core/net/UpdateManager.kt（应用内更新）")
+else:
+    um_text = update_mgr.read_text(encoding="utf-8")
+    for needle in [
+        "releases/latest",
+        "QingYu/$currentVersion (Android)",
+        "fun isNewerVersion",
+        "fun fetchLatestRelease",
+        "fun downloadApk",
+        "fun installViaSystem",
+        "fun installViaRoot",
+        "canRequestPackageInstalls",
+        "ACTION_MANAGE_UNKNOWN_APP_SOURCES",
+        "pm install -r",
+        "FileProvider.getUriForFile",
+    ]:
+        if needle not in um_text:
+            errors.append(f"UpdateManager.kt 缺少：{needle}")
+
 app_gradle = (ROOT / "app/build.gradle.kts").read_text(encoding="utf-8")
 for needle in [
     'applicationId = "cc.tanin.qingyu"',
-    'versionName = "0.1.1"',
-    "versionCode = 2",
+    'versionName = "0.1.2"',
+    "versionCode = 3",
     "compileSdk = 35",
     "minSdk = 26",
     "targetSdk = 35",
@@ -329,9 +364,35 @@ for needle in [
 if not (ROOT / "keystore/qingyu-debug.p12").exists():
     errors.append("缺少确定性签名 keystore/qingyu-debug.p12")
 proguard = (ROOT / "app/proguard-rules.pro").read_text(encoding="utf-8")
-for needle in ["cc.tanin.qingyu.core.model.**", "cc.tanin.qingyu.MainActivity", "QingyuVpnService", "kotlinx.serialization"]:
+for needle in ["cc.tanin.qingyu.core.model.**", "cc.tanin.qingyu.core.net.**", "cc.tanin.qingyu.MainActivity", "QingyuVpnService", "kotlinx.serialization"]:
     if needle not in proguard:
         errors.append(f"proguard-rules.pro 缺少保留规则：{needle}")
+
+# 版本号一致性（gradle / Defaults.APP_VERSION / YamlExporter / SubscriptionFetcher UA）
+ver_files = {
+    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.1.2"',
+    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.1.2"',
+    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.1.2 (Android)",
+}
+for rel_path, needle in ver_files.items():
+    p = ROOT / rel_path
+    if not p.exists() or needle not in p.read_text(encoding="utf-8"):
+        errors.append(f"版本号未同步（期望 {needle}）：{rel_path}")
+
+# 切 Tab 叠影修复：NavHost 使用无过渡动画 + 每个页面根容器有 background(c.bg)
+nav_host = ROOT / "app/src/main/java/cc/tanin/qingyu/ui/QingyuNavHost.kt"
+if nav_host.exists():
+    nh_text = nav_host.read_text(encoding="utf-8")
+    for needle in ["EnterTransition.None", "ExitTransition.None"]:
+        if needle not in nh_text:
+            errors.append(f"QingyuNavHost.kt 未使用 {needle}（切 Tab 叠影修复）")
+screens_dir = ROOT / "app/src/main/java/cc/tanin/qingyu/ui/screens"
+bg_missing = []
+for p in sorted(screens_dir.glob("*Screen.kt")):
+    if ".background(c.bg)" not in p.read_text(encoding="utf-8"):
+        bg_missing.append(p.name)
+if bg_missing:
+    errors.append("以下页面根容器缺少不透明背景 .background(c.bg)：" + "、".join(bg_missing))
 
 # 启动图标：羽毛前景 + 渐变背景 + 自适应图标引用 + 通知小图标
 launcher_icon = (ROOT / "app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml").read_text(encoding="utf-8")

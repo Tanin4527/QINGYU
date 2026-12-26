@@ -327,6 +327,8 @@ data class AppState(
     val mode: String = "rule",
     /** auto | light | dark */
     val theme: String = "auto",
+    /** 启动时静默检查 GitHub Releases 更新（默认开，旧 JSON 缺失时回落为 true） */
+    val autoCheckUpdate: Boolean = true,
     /** line | bar */
     val chartType: String = "line",
     val runMode: RunMode = RunMode.VPN,

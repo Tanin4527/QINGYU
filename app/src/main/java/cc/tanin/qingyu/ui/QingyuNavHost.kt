@@ -1,11 +1,8 @@
 package cc.tanin.qingyu.ui
 
 import android.widget.Toast
-import androidx.compose.animation.core.FastOutLinearInEasing
-import androidx.compose.animation.core.LinearOutSlowInEasing
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
@@ -67,9 +64,13 @@ private val bottomTabs = listOf(
     BottomTab("settings", "设置", Icons.Filled.Settings),
 )
 
-/** 页面切换动画：轻量淡入淡出（150ms / 90ms），取代 navigation-compose 默认的 700ms 慢淡入。 */
-private const val NAV_ENTER_MS = 150
-private const val NAV_EXIT_MS = 90
+/**
+ * 页面切换过渡：全部使用 [EnterTransition.None] / [ExitTransition.None]（瞬时切换）。
+ *
+ * 之前的 150ms / 90ms 淡入淡出在真机录屏里出现了「两个 Tab 叠影」：
+ * 淡出中的旧页与淡入中的新页同时绘制且背景透明，切 Tab 时能看到两屏内容重影。
+ * 改为无过渡动画 + 每个页面根容器自身不透明背景（colors.bg），切换瞬时、干净、无叠影。
+ */
 
 /**
  * 根导航。
@@ -79,7 +80,7 @@ private const val NAV_EXIT_MS = 90
  *   任何一次状态或日志变化只重组当前可见的那一屏，不会重建 NavHost / NavGraph，也不会连带重组其它 Tab；
  * - 5 个底部 Tab 切换使用 `popUpTo + saveState + restoreState + launchSingleTop`，切回时直接恢复已保存的列表滚动位置，
  *   不重建页面、不闪屏；
- * - 过渡动画为短时长纯淡入淡出，不做 alpha + scale 叠层（避免大列表页面切换时整屏重绘两次）。
+ * - 所有页面过渡为 None（瞬时），不再使用 alpha 叠加淡入淡出（避免旧页/新页同时绘制造成叠影）。
  */
 @Composable
 fun QingyuNavHost(
@@ -127,30 +128,10 @@ fun QingyuNavHost(
             navController = navController,
             startDestination = "home",
             modifier = Modifier.padding(innerPadding),
-            enterTransition = {
-                fadeIn(
-                    animationSpec = tween(durationMillis = NAV_ENTER_MS, easing = LinearOutSlowInEasing),
-                    initialAlpha = 0.72f,
-                )
-            },
-            exitTransition = {
-                fadeOut(
-                    animationSpec = tween(durationMillis = NAV_EXIT_MS, easing = FastOutLinearInEasing),
-                    targetAlpha = 0.5f,
-                )
-            },
-            popEnterTransition = {
-                fadeIn(
-                    animationSpec = tween(durationMillis = NAV_ENTER_MS, easing = LinearOutSlowInEasing),
-                    initialAlpha = 0.72f,
-                )
-            },
-            popExitTransition = {
-                fadeOut(
-                    animationSpec = tween(durationMillis = NAV_EXIT_MS, easing = FastOutLinearInEasing),
-                    targetAlpha = 0.5f,
-                )
-            },
+            enterTransition = { EnterTransition.None },
+            exitTransition = { ExitTransition.None },
+            popEnterTransition = { EnterTransition.None },
+            popExitTransition = { ExitTransition.None },
         ) {
             // ------------------------------------------------ 5 个底部 Tab
             composable("home") {
@@ -215,6 +196,7 @@ fun QingyuNavHost(
             }
             composable("settings") {
                 val state by viewModel.state.collectAsState()
+                val updateState by viewModel.updateState.collectAsState()
                 // 只在日志条数真正变化时重组设置页（而不是每来一条日志就重组整页）
                 val logCount by remember {
                     DiagLog.lines.map { it.size }.distinctUntilChanged()
@@ -222,6 +204,7 @@ fun QingyuNavHost(
                 SettingsScreen(
                     state = state,
                     logCount = logCount,
+                    updateState = updateState,
                     onSetTheme = { viewModel.setTheme(it) },
                     onSetRunMode = { viewModel.setRunMode(it) },
                     onToggleOption = { viewModel.toggleOption(it) },
@@ -229,6 +212,11 @@ fun QingyuNavHost(
                     onOpenRoute = { route -> navController.navigate(route) { launchSingleTop = true } },
                     onSetMcp = { viewModel.setMcp(it) },
                     onReset = { viewModel.resetAll() },
+                    onCheckUpdate = { viewModel.checkForUpdates(manual = true) },
+                    onToggleAutoCheck = { viewModel.setAutoCheckUpdate(it) },
+                    onDownloadUpdate = { viewModel.downloadUpdate(it) },
+                    onInstallUpdate = { viaRoot -> viewModel.installUpdate(viaRoot) },
+                    onDismissUpdate = { viewModel.dismissUpdate() },
                 )
             }
 

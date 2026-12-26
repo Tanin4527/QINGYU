@@ -63,7 +63,9 @@ fun ExtensionsScreen(
     val hintShape = RoundedCornerShape(14.dp)
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .background(c.bg),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
     ) {
         item(key = "topbar", contentType = "header") {
@@ -146,7 +148,7 @@ fun ExtensionsScreen(
             }
         }
         item(key = "scripts_note", contentType = "footer") {
-            InfoNote("v0.1.1 仅做配置管理：QuickJS / 原生 JS 执行运行时与 MITM 引擎属于真机阶段（Phase 2），本版本不执行任何脚本。")
+            InfoNote("v0.1.2 仅做配置管理：QuickJS / 原生 JS 执行运行时与 MITM 引擎属于真机阶段（Phase 2），本版本不执行任何脚本。")
         }
 
         // -------------------------------------------------- 插件

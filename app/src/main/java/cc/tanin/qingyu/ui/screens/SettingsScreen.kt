@@ -1,11 +1,13 @@
 package cc.tanin.qingyu.ui.screens
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -26,15 +28,20 @@ import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.Defaults
 import cc.tanin.qingyu.core.model.McpConfig
 import cc.tanin.qingyu.core.model.RunMode
+import cc.tanin.qingyu.core.net.GithubRelease
+import cc.tanin.qingyu.core.net.UpdateManager
+import cc.tanin.qingyu.ui.UpdateUiState
 import cc.tanin.qingyu.ui.components.ConfirmDialog
 import cc.tanin.qingyu.ui.components.GlassGroup
 import cc.tanin.qingyu.ui.components.GlassRow
 import cc.tanin.qingyu.ui.components.InfoNote
 import cc.tanin.qingyu.ui.components.QyField
+import cc.tanin.qingyu.ui.components.QyProgress
 import cc.tanin.qingyu.ui.components.QySwitch
 import cc.tanin.qingyu.ui.components.QyTopBar
 import cc.tanin.qingyu.ui.components.SegmentedToggle
 import cc.tanin.qingyu.ui.theme.LocalQyColors
+import java.util.Locale
 
 private val SettingsThemes = listOf("auto", "light", "dark")
 private val SettingsThemeLabels = listOf("跟随系统", "浅色", "深色")
@@ -44,6 +51,7 @@ private val PerAppRows = Defaults.sampleApps
 fun SettingsScreen(
     state: AppState,
     logCount: Int,
+    updateState: UpdateUiState,
     onSetTheme: (String) -> Unit,
     onSetRunMode: (RunMode) -> Unit,
     onToggleOption: (String) -> Unit,
@@ -51,6 +59,11 @@ fun SettingsScreen(
     onOpenRoute: (String) -> Unit,
     onSetMcp: (McpConfig) -> Unit,
     onReset: () -> Unit,
+    onCheckUpdate: () -> Unit,
+    onToggleAutoCheck: (Boolean) -> Unit,
+    onDownloadUpdate: (GithubRelease) -> Unit,
+    onInstallUpdate: (Boolean) -> Unit,
+    onDismissUpdate: () -> Unit,
 ) {
     val c = LocalQyColors.current
     var showPerApp by remember { mutableStateOf(false) }
@@ -67,6 +80,7 @@ fun SettingsScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .background(c.bg)
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
             .padding(top = 8.dp, bottom = 24.dp),
@@ -183,6 +197,23 @@ fun SettingsScreen(
             )
         }
 
+        SecTitle("软件更新")
+        GlassGroup {
+            GlassRow(
+                title = "检查更新",
+                sub = updateSubtitle(updateState),
+                showChevron = true,
+                onClick = onCheckUpdate,
+                trailing = { Text(text = "v${Defaults.APP_VERSION}", color = c.text3, fontSize = 12.5.sp) },
+            )
+            GlassRow(
+                title = "启动时自动检查更新",
+                sub = "每次启动静默查询 GitHub Releases，离线时不打扰",
+                showDivider = false,
+                trailing = { QySwitch(checked = state.autoCheckUpdate, onCheckedChange = onToggleAutoCheck) },
+            )
+        }
+
         SecTitle("AI 与诊断")
         GlassGroup {
             GlassRow(
@@ -239,6 +270,174 @@ fun SettingsScreen(
             confirmText = "确认重置",
             onConfirm = onReset,
             onDismiss = { showReset = false },
+        )
+    }
+
+    when (val u = updateState) {
+        is UpdateUiState.Available,
+        is UpdateUiState.Downloading,
+        is UpdateUiState.ReadyToInstall,
+        is UpdateUiState.InstallingRoot,
+        is UpdateUiState.Error -> UpdateDialog(
+            state = u,
+            runMode = state.runMode,
+            onDownload = onDownloadUpdate,
+            onInstallSystem = { onInstallUpdate(false) },
+            onInstallRoot = { onInstallUpdate(true) },
+            onRetry = onCheckUpdate,
+            onDismiss = onDismissUpdate,
+        )
+        else -> Unit
+    }
+}
+
+private fun updateSubtitle(state: UpdateUiState): String = when (state) {
+    is UpdateUiState.Idle -> "v${Defaults.APP_VERSION} · 点一下立即检查"
+    is UpdateUiState.Checking -> "检查中…"
+    is UpdateUiState.UpToDate -> "已是最新版本"
+    is UpdateUiState.Available -> "发现新版 ${UpdateManager.versionLabel(state.release.tag_name)}"
+    is UpdateUiState.Downloading -> "下载中 ${(state.progress * 100).toInt()}%"
+    is UpdateUiState.ReadyToInstall -> "更新包已就绪，点一下安装"
+    is UpdateUiState.InstallingRoot -> "Root 静默安装中…"
+    is UpdateUiState.Error -> "检查失败：${state.message}"
+}
+
+private fun formatBytes(bytes: Long): String = when {
+    bytes <= 0L -> "未知大小"
+    bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+    bytes >= 1024L -> String.format(Locale.US, "%.0f KB", bytes / 1024.0)
+    else -> "$bytes B"
+}
+
+@Composable
+private fun UpdateDialog(
+    state: UpdateUiState,
+    runMode: RunMode,
+    onDownload: (GithubRelease) -> Unit,
+    onInstallSystem: () -> Unit,
+    onInstallRoot: () -> Unit,
+    onRetry: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val c = LocalQyColors.current
+    val title = when (state) {
+        is UpdateUiState.Error -> "检查更新失败"
+        is UpdateUiState.Available -> "发现新版本 ${UpdateManager.versionLabel(state.release.tag_name)}"
+        is UpdateUiState.Downloading -> "正在下载 ${UpdateManager.versionLabel(state.release.tag_name)}"
+        is UpdateUiState.ReadyToInstall -> "更新包已就绪 ${UpdateManager.versionLabel(state.release.tag_name)}"
+        is UpdateUiState.InstallingRoot -> "正在 Root 静默安装"
+        else -> "软件更新"
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = c.surface,
+        titleContentColor = c.text,
+        title = { Text(text = title, fontSize = 17.sp, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(modifier = Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
+                when (state) {
+                    is UpdateUiState.Available -> {
+                        ReleaseNotesBody(state.release)
+                        Spacer(Modifier.height(8.dp))
+                        InfoNote(
+                            if (runMode == RunMode.ROOT) "当前为 Root 模式：下载完成后可 Root 静默安装（pm install -r 免弹窗覆盖）。"
+                            else "下载完成后将调起系统安装器，按提示确认即可。"
+                        )
+                    }
+                    is UpdateUiState.Downloading -> {
+                        val progress = state.progress
+                        Text(
+                            text = if (state.total > 0L) {
+                                "正在下载 ${(progress * 100).toInt()}% · ${formatBytes(state.downloaded)} / ${formatBytes(state.total)}"
+                            } else {
+                                "正在下载 · ${formatBytes(state.downloaded)}"
+                            },
+                            color = c.text,
+                            fontSize = 13.5.sp,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        QyProgress(progress)
+                    }
+                    is UpdateUiState.ReadyToInstall -> {
+                        ReleaseNotesBody(state.release)
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = "更新包已就绪：${state.file.name}（${formatBytes(state.file.length())}）",
+                            color = c.ok,
+                            fontSize = 13.sp,
+                        )
+                        if (runMode == RunMode.ROOT) {
+                            InfoNote("Root 静默安装会通过 su 执行 pm install -r 覆盖安装，完成后应用重启到新版本。")
+                        } else {
+                            InfoNote("点击安装将调起系统安装器；若尚未授权「安装未知应用」，会先跳到系统设置页。")
+                        }
+                    }
+                    is UpdateUiState.InstallingRoot -> {
+                        Text(text = "正在通过 Root 静默安装…", color = c.text, fontSize = 14.sp)
+                        Spacer(Modifier.height(10.dp))
+                        QyProgress(1f)
+                        InfoNote("pm install -r 完成后应用会自动重启到新版本；若长时间无响应，请检查 Root 授权弹窗。")
+                    }
+                    is UpdateUiState.Error -> {
+                        Text(text = state.message, color = c.bad, fontSize = 14.sp, lineHeight = 20.sp)
+                    }
+                    else -> Unit
+                }
+            }
+        },
+        confirmButton = {
+            when (state) {
+                is UpdateUiState.Available -> TextButton(onClick = { onDownload(state.release) }) {
+                    Text(text = "下载更新", color = c.accent, fontWeight = FontWeight.SemiBold)
+                }
+                is UpdateUiState.ReadyToInstall -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (runMode == RunMode.ROOT) {
+                        TextButton(onClick = onInstallSystem) {
+                            Text(text = "安装", color = c.text2, fontWeight = FontWeight.SemiBold)
+                        }
+                        TextButton(onClick = onInstallRoot) {
+                            Text(text = "Root 静默安装", color = c.accent, fontWeight = FontWeight.SemiBold)
+                        }
+                    } else {
+                        TextButton(onClick = onInstallSystem) {
+                            Text(text = "安装", color = c.accent, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+                is UpdateUiState.Error -> TextButton(onClick = onRetry) {
+                    Text(text = "重试", color = c.accent, fontWeight = FontWeight.SemiBold)
+                }
+                else -> Unit
+            }
+        },
+        dismissButton = {
+            when (state) {
+                is UpdateUiState.Downloading -> TextButton(onClick = onDismiss) {
+                    Text(text = "取消下载", color = c.text2, fontWeight = FontWeight.SemiBold)
+                }
+                is UpdateUiState.InstallingRoot -> Unit
+                else -> TextButton(onClick = onDismiss) {
+                    Text(text = "稍后", color = c.text2, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        },
+    )
+}
+
+@Composable
+private fun ReleaseNotesBody(release: GithubRelease) {
+    val c = LocalQyColors.current
+    val notes = remember(release.tag_name, release.body) {
+        release.body.trim().ifBlank { release.name.trim().ifBlank { "该版本没有附带更新说明" } }
+    }
+    Text(text = notes, color = c.text2, fontSize = 13.sp, lineHeight = 19.sp)
+    val asset = remember(release.assets) { UpdateManager.pickApkAsset(release.assets) }
+    if (asset != null) {
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = "安装包：${asset.name} · ${formatBytes(asset.size)}",
+            color = c.text3,
+            fontSize = 12.sp,
         )
     }
 }
@@ -321,7 +520,7 @@ private fun McpDialog(initial: McpConfig, onDismiss: () -> Unit, onSave: (McpCon
                 Spacer(Modifier.height(8.dp))
                 QyField(value = listen, onValueChange = { listen = it }, label = "监听地址", placeholder = "127.0.0.1:9090")
                 Spacer(Modifier.height(6.dp))
-                InfoNote("v0.1.1 仅保存配置，不启动任何监听端口；原生 MCP 工具与 Bearer 鉴权在真机阶段接入。")
+                InfoNote("v0.1.2 仅保存配置，不启动任何监听端口；原生 MCP 工具与 Bearer 鉴权在真机阶段接入。")
             }
         },
         confirmButton = {

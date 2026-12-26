@@ -1,5 +1,6 @@
 package cc.tanin.qingyu.ui.screens
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -36,7 +37,7 @@ fun DiagLogScreen(
     // 最新日志在最上方：只在日志变化时反转一次，滚动/重组不再重复复制列表
     val newestFirst = remember(lines) { lines.asReversed() }
 
-    Column(modifier = Modifier.fillMaxSize()) {
+    Column(modifier = Modifier.fillMaxSize().background(c.bg)) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
