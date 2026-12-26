@@ -66,6 +66,7 @@ fun SettingsScreen(
     onDownloadUpdate: (GithubRelease) -> Unit,
     onInstallUpdate: (Boolean) -> Unit,
     onDismissUpdate: () -> Unit,
+    onDiscardUpdate: () -> Unit,
 ) {
     val c = LocalQyColors.current
     var showPerApp by remember { mutableStateOf(false) }
@@ -296,6 +297,7 @@ fun SettingsScreen(
             onInstallRoot = { onInstallUpdate(true) },
             onRetry = onCheckUpdate,
             onDismiss = onDismissUpdate,
+            onDiscard = onDiscardUpdate,
         )
         else -> Unit
     }
@@ -328,6 +330,7 @@ private fun UpdateDialog(
     onInstallRoot: () -> Unit,
     onRetry: () -> Unit,
     onDismiss: () -> Unit,
+    onDiscard: () -> Unit,
 ) {
     val c = LocalQyColors.current
     val title = when (state) {
@@ -379,7 +382,7 @@ private fun UpdateDialog(
                         if (runMode == RunMode.ROOT) {
                             InfoNote("Root 静默安装会通过 su 执行 pm install -r 覆盖安装，完成后应用重启到新版本。")
                         } else {
-                            InfoNote("点击安装将调起系统安装器；若尚未授权「安装未知应用」，会先跳到系统设置页。")
+                            InfoNote("点击安装将调起系统安装器；若尚未授权「安装未知应用」，会先跳到系统设置页，授权后返回可直接继续安装（安装包已保存在本机，无需重新下载）。")
                         }
                     }
                     is UpdateUiState.InstallingRoot -> {
@@ -426,6 +429,14 @@ private fun UpdateDialog(
                     Text(text = "取消下载", color = c.text2, fontWeight = FontWeight.SemiBold)
                 }
                 is UpdateUiState.InstallingRoot -> Unit
+                is UpdateUiState.ReadyToInstall -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = onDiscard) {
+                        Text(text = "删除安装包", color = c.bad, fontWeight = FontWeight.SemiBold)
+                    }
+                    TextButton(onClick = onDismiss) {
+                        Text(text = "稍后", color = c.text2, fontWeight = FontWeight.SemiBold)
+                    }
+                }
                 else -> TextButton(onClick = onDismiss) {
                     Text(text = "稍后", color = c.text2, fontWeight = FontWeight.SemiBold)
                 }

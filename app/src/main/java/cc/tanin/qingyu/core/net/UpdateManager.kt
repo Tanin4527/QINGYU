@@ -20,14 +20,19 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
+import java.net.URLDecoder
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 
 /**
  * 应用内更新：检查 GitHub Releases（Tanin4527/QINGYU）→ 下载 APK → 安装。
  *
- * - [fetchLatestRelease]：读取 `releases/latest`，返回最新正式版（GitHub 的 latest 接口不会返回 pre-release / draft）；
+ * - [fetchLatestRelease]：**先**请求网页 `https://github.com/<repo>/releases/latest` 并关闭自动跟随重定向，
+ *   从 `302 Location: .../releases/tag/<tag>` 取出最新版本（不消耗 api.github.com 匿名配额，避免 HTTP 403）；
+ *   再尽力用 `api.github.com/.../releases/latest` 增强更新说明与资产信息，API 被限流 / 失败时静默回落到跳转结果的精简 Release；
  * - [downloadApk]：流式下载到 `cacheDir/updates/<assetName>`，先写 `.part` 临时文件，完成后原子重命名；
+ * - [savePendingUpdate] / [findPendingDownloadedUpdate] / [clearPendingUpdate]：把「已下载待安装」的元数据
+ *   （`cacheDir/updates/pending.json`：tag / assetName / expectedSize 等）落盘，进程被系统回收（如授权「安装未知应用」）后重启仍可恢复安装；
  * - [installViaSystem]：免 Root，调起系统安装器（Android 8+ 需「安装未知应用」授权，未授权时跳到系统设置页）；
  * - [installViaRoot]：已获 Root 时执行 `su -c pm install -r "<apkPath>"`（60 秒超时，如实返回退出码与输出）。
  */
@@ -51,10 +56,38 @@ data class GithubRelease(
     val assets: List<GithubAsset> = emptyList(),
 )
 
+/** 已下载待安装的更新包元数据（cacheDir/updates/pending.json），进程被重启后靠它恢复 ReadyToInstall。 */
+@Serializable
+data class PendingUpdateMeta(
+    val tag: String = "",
+    val assetName: String = "",
+    val expectedSize: Long = 0L,
+    val downloadUrl: String = "",
+    val releaseName: String = "",
+    val releaseBody: String = "",
+    val htmlUrl: String = "",
+    val publishedAt: String = "",
+)
+
+/** 启动时恢复出来的「已下载、待安装」更新：本地 APK 文件 + 还原出的 Release 信息。 */
+data class PendingUpdate(
+    val file: File,
+    val release: GithubRelease,
+)
+
 object UpdateManager {
 
     const val REPO = "Tanin4527/QINGYU"
     const val LATEST_RELEASE_URL = "https://api.github.com/repos/$REPO/releases/latest"
+
+    /** 网页版 releases/latest：GitHub 返回 302 → /releases/tag/<tag>，不消耗 API 匿名配额。 */
+    const val RELEASES_LATEST_PAGE_URL = "https://github.com/$REPO/releases/latest"
+    const val RELEASES_TAG_PAGE_PREFIX = "https://github.com/$REPO/releases/tag/"
+    const val RELEASES_DOWNLOAD_PREFIX = "https://github.com/$REPO/releases/download/"
+
+    /** cacheDir/updates/ 下的待安装元数据文件名 / 更新包命名模板。 */
+    const val PENDING_META_NAME = "pending.json"
+    const val RELEASE_APK_NAME_TEMPLATE = "qingyu-release-%s.apk"
 
     /** 安装动作的结果：started=true 表示安装流程已启动（系统安装器已拉起 / pm install 返回成功）。 */
     data class InstallOutcome(
@@ -67,6 +100,15 @@ object UpdateManager {
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
             .callTimeout(60, TimeUnit.SECONDS)
+            .build()
+    }
+
+    /** 可选步骤（HEAD 探测大小 / api.github.com 增强）用的短超时客户端：卡住也不拖慢检查更新。 */
+    private val quickClient: OkHttpClient by lazy {
+        client.newBuilder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .callTimeout(10, TimeUnit.SECONDS)
             .build()
     }
 
@@ -119,31 +161,146 @@ object UpdateManager {
 
     // ------------------------------------------------------------ 检查更新
 
+    /**
+     * 查询最新正式版 Release。
+     *
+     * 1. **主路径（无限流）**：`GET https://github.com/Tanin4527/QINGYU/releases/latest` 关闭自动跟随重定向，
+     *    从 `302 Location: .../releases/tag/<tag>` 取 tag，拼出直链 `releases/download/<tag>/qingyu-release-<ver>.apk`，
+     *    并用非致命的 HEAD 探测真实 `Content-Length`；
+     * 2. **可选增强**：再试一次 `api.github.com`；200 且 tag 一致、有 APK 资产时用其更完整的更新说明与精确资产元数据，
+     *    403/429/超时/断网一律静默忽略；
+     * 3. 只有两条路都失败才返回错误（且不把裸 HTTP 403 当作最终失败）。
+     */
     suspend fun fetchLatestRelease(currentVersion: String = Defaults.APP_VERSION): Result<GithubRelease> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val request = Request.Builder()
-                    .url(LATEST_RELEASE_URL)
-                    .header("Accept", "application/vnd.github+json")
-                    .header("User-Agent", "QingYu/$currentVersion (Android)")
-                    .build()
-                client.newCall(request).execute().use { resp ->
-                    val body = resp.body?.string().orEmpty()
-                    when {
-                        resp.code == 404 -> error("仓库里还没有已发布的 Release")
-                        resp.code == 403 || resp.code == 429 ->
-                            error("GitHub API 访问受限（HTTP ${resp.code}），请稍后再试")
-                        !resp.isSuccessful -> error("检查更新失败：HTTP ${resp.code}")
-                    }
-                    val release = json.decodeFromString(GithubRelease.serializer(), body)
-                    if (release.tag_name.isBlank()) error("Release 数据缺少版本号")
-                    if (pickApkAsset(release.assets) == null) error("${versionLabel(release.tag_name)} 没有提供可下载的 APK")
-                    release
+                val primary = runCatching { fetchLatestByRedirect(currentVersion) }
+                val fromRedirect = primary.getOrNull()
+                if (fromRedirect != null) {
+                    // API 增强（尽力而为）：失败不阻塞，直接返回跳转推导出的精简 Release
+                    val enriched = runCatching { fetchLatestByApi(currentVersion) }.getOrNull()
+                    val apiUsable = enriched != null &&
+                        enriched.tag_name.isNotBlank() &&
+                        pickApkAsset(enriched.assets) != null &&
+                        enriched.tag_name.trim() == fromRedirect.tag_name.trim()
+                    return@runCatching if (apiUsable) enriched!! else fromRedirect
                 }
+                // 跳转探测失败（代理拦截 302 / 仓库还没有 Release 等）：退回 API
+                val fallback = runCatching { fetchLatestByApi(currentVersion) }
+                fallback.getOrNull()?.let { return@runCatching it }
+                val apiErr = fallback.exceptionOrNull()
+                val redirectErr = primary.exceptionOrNull()
+                if (isRateLimited(apiErr) || isRateLimited(redirectErr)) {
+                    error("GitHub 访问受限（HTTP 403），请稍后再试")
+                }
+                val redirectMsg = redirectErr?.message.orEmpty()
+                if (redirectMsg.contains("还没有已发布")) error(redirectMsg)
+                throw (apiErr ?: IllegalStateException("检查更新失败：未知网络错误"))
             }.recoverCatching { e ->
                 throw IllegalStateException(friendlyCheckError(e))
             }
         }
+
+    private fun isRateLimited(e: Throwable?): Boolean {
+        val msg = e?.message.orEmpty()
+        return msg.contains("HTTP 403") || msg.contains("HTTP 429") || msg.contains("访问受限")
+    }
+
+    /** 主路径：不跟随重定向的 GET `releases/latest` → 从 Location 取最新 tag → 拼出 Release。 */
+    private fun fetchLatestByRedirect(currentVersion: String): GithubRelease {
+        val noRedirectClient = client.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+        val request = Request.Builder()
+            .url(RELEASES_LATEST_PAGE_URL)
+            .header("Accept", "text/html")
+            .header("User-Agent", "QingYu/$currentVersion (Android)")
+            .build()
+        val tag = noRedirectClient.newCall(request).execute().use { resp ->
+            val location = resp.header("Location").orEmpty()
+            val fromLocation = extractTagFromReleaseUrl(location)
+            when {
+                fromLocation != null -> fromLocation
+                resp.code == 404 -> error("仓库里还没有已发布的 Release")
+                resp.isRedirect -> error("仓库里还没有已发布的 Release")
+                resp.code == 403 || resp.code == 429 ->
+                    error("GitHub 访问受限（HTTP ${resp.code}），请稍后再试")
+                !resp.isSuccessful -> error("检查更新失败：HTTP ${resp.code}")
+                else -> error("检查更新失败：未找到最新版本号")
+            }
+        }
+        return buildReleaseFromRedirect(tag, currentVersion)
+    }
+
+    /** 从 `https://github.com/.../releases/tag/<tag>`（或相对/带查询串的 Location）里取出 tag。 */
+    private fun extractTagFromReleaseUrl(url: String): String? {
+        val marker = "/releases/tag/"
+        val idx = url.indexOf(marker)
+        if (idx < 0) return null
+        val raw = url.substring(idx + marker.length)
+            .substringBefore('?')
+            .substringBefore('#')
+            .trim('/')
+        if (raw.isBlank()) return null
+        val decoded = runCatching { URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
+        return decoded.trim().takeIf { it.isNotBlank() }
+    }
+
+    /** 用 tag 拼出直链下载地址并 HEAD 探测大小；HEAD 失败非致命（size 记 0，下载时以实际 Content-Length 为准）。 */
+    private fun buildReleaseFromRedirect(tag: String, currentVersion: String): GithubRelease {
+        val ver = tag.trim().removePrefix("v").removePrefix("V")
+        val assetName = String.format(RELEASE_APK_NAME_TEMPLATE, ver)
+        val downloadUrl = "$RELEASES_DOWNLOAD_PREFIX$tag/$assetName"
+        val size = probeAssetSize(downloadUrl, currentVersion)
+        return GithubRelease(
+            tag_name = tag,
+            name = "轻羽 $ver",
+            body = fallbackReleaseBody(tag),
+            html_url = "$RELEASES_TAG_PAGE_PREFIX$tag",
+            assets = listOf(GithubAsset(name = assetName, browser_download_url = downloadUrl, size = size)),
+        )
+    }
+
+    /** API 被限流（403/429）时展示的简洁更新说明，避免弹出吓人的 HTTP 403 错误。 */
+    fun fallbackReleaseBody(tag: String): String =
+        "发现新版本 ${versionLabel(tag)}，点击下载覆盖安装（不丢配置）。"
+
+    /** 尽力探测直链大小：HEAD 跟随 302 到 release-assets 后取 Content-Length，任何失败返回 0。 */
+    private fun probeAssetSize(downloadUrl: String, currentVersion: String): Long = runCatching {
+        val request = Request.Builder()
+            .url(downloadUrl)
+            .head()
+            .header("Accept", "application/octet-stream")
+            .header("User-Agent", "QingYu/$currentVersion (Android)")
+            .build()
+        quickClient.newCall(request).execute().use { resp ->
+            if (!resp.isSuccessful) return@use 0L
+            resp.header("Content-Length")?.toLongOrNull() ?: 0L
+        }
+    }.getOrDefault(0L)
+
+    /** 可选增强：api.github.com 的最新 Release（200 才用；403/429 会抛错，由调用方 runCatching 静默吞掉）。 */
+    private fun fetchLatestByApi(currentVersion: String): GithubRelease {
+        val request = Request.Builder()
+            .url(LATEST_RELEASE_URL)
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "QingYu/$currentVersion (Android)")
+            .build()
+        quickClient.newCall(request).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            when {
+                resp.code == 404 -> error("仓库里还没有已发布的 Release")
+                resp.code == 403 || resp.code == 429 ->
+                    error("GitHub API 访问受限（HTTP ${resp.code}），请稍后再试")
+                !resp.isSuccessful -> error("检查更新失败：HTTP ${resp.code}")
+            }
+            val release = json.decodeFromString(GithubRelease.serializer(), body)
+            if (release.tag_name.isBlank()) error("Release 数据缺少版本号")
+            if (pickApkAsset(release.assets) == null) error("${versionLabel(release.tag_name)} 没有提供可下载的 APK")
+            return release
+        }
+    }
 
     private fun friendlyCheckError(e: Throwable): String {
         val raw = e.message?.trim().orEmpty()
@@ -154,6 +311,101 @@ object UpdateManager {
             raw.isNotBlank() -> raw
             else -> "检查更新失败：未知网络错误"
         }
+    }
+
+    // ------------------------------------------------------------ 待安装元数据（跨进程重启恢复）
+
+    private fun updatesDir(context: Context): File = File(context.cacheDir, "updates")
+
+    private fun pendingMetaFile(context: Context): File = File(updatesDir(context), PENDING_META_NAME)
+
+    /**
+     * 下载并校验干净后，把「已下载待安装」的元数据写入 `cacheDir/updates/pending.json`。
+     * 记录 tag / assetName / expectedSize（实际文件长度）以及还原 Release 对话框所需的说明信息。
+     */
+    fun savePendingUpdate(context: Context, release: GithubRelease, asset: GithubAsset, file: File) {
+        runCatching {
+            val dir = updatesDir(context)
+            dir.mkdirs()
+            val meta = PendingUpdateMeta(
+                tag = release.tag_name.trim(),
+                assetName = file.name,
+                expectedSize = if (file.length() > 0L) file.length() else asset.size,
+                downloadUrl = asset.browser_download_url,
+                releaseName = release.name,
+                releaseBody = release.body,
+                htmlUrl = release.html_url,
+                publishedAt = release.published_at,
+            )
+            pendingMetaFile(context).writeText(json.encodeToString(PendingUpdateMeta.serializer(), meta))
+        }
+    }
+
+    /** 删除待安装元数据与缓存目录内全部更新包（安装成功 / 用户删除 / 版本已装上）。 */
+    fun clearPendingUpdate(context: Context) {
+        runCatching {
+            val dir = updatesDir(context)
+            dir.listFiles()?.forEach { f -> runCatching { if (f.isFile) f.delete() } }
+            pendingMetaFile(context).delete()
+        }
+    }
+
+    /**
+     * 启动时（以及手动检查更新前）恢复「已下载、待安装」的更新包。
+     *
+     * - 元数据缺失 / 损坏：清理残留文件并返回 null；
+     * - 当前版本已经 >= 待安装 tag（用户已装完新版本）：清理旧包与元数据并返回 null；
+     * - APK 不存在或大小与 expectedSize 对不上：清理残留并返回 null；
+     * - 否则返回 (file, release)，调用方无需联网即可直接进入 ReadyToInstall。
+     */
+    fun findPendingDownloadedUpdate(context: Context, currentVersion: String = Defaults.APP_VERSION): PendingUpdate? {
+        val dir = updatesDir(context)
+        val metaFile = pendingMetaFile(context)
+        if (!metaFile.exists()) {
+            // 没有元数据就没有可信的待安装包：顺手清掉上次中断留下的 .part / .apk
+            clearPendingUpdate(context)
+            return null
+        }
+        val meta = runCatching {
+            json.decodeFromString(PendingUpdateMeta.serializer(), metaFile.readText())
+        }.getOrNull()
+        if (meta == null || meta.tag.isBlank()) {
+            clearPendingUpdate(context)
+            return null
+        }
+        val tag = meta.tag.trim()
+        // 版本已经装上（currentVersion >= tag）或元数据无效：旧包与元数据一并清掉
+        if (!isNewerVersion(tag, currentVersion)) {
+            clearPendingUpdate(context)
+            return null
+        }
+        val safeName = sanitizeFileName(meta.assetName)
+        val apk = File(dir, safeName)
+        val expected = meta.expectedSize
+        val sizeOk = apk.isFile && apk.length() > 0L && (expected <= 0L || apk.length() == expected)
+        if (!sizeOk) {
+            clearPendingUpdate(context)
+            return null
+        }
+        val downloadUrl = meta.downloadUrl.ifBlank {
+            val ver = tag.removePrefix("v").removePrefix("V")
+            "$RELEASES_DOWNLOAD_PREFIX$tag/${String.format(RELEASE_APK_NAME_TEMPLATE, ver)}"
+        }
+        val release = GithubRelease(
+            tag_name = tag,
+            name = meta.releaseName.ifBlank { "轻羽 ${tag.removePrefix("v").removePrefix("V")}" },
+            body = meta.releaseBody.ifBlank { fallbackReleaseBody(tag) },
+            html_url = meta.htmlUrl.ifBlank { "$RELEASES_TAG_PAGE_PREFIX$tag" },
+            published_at = meta.publishedAt,
+            assets = listOf(
+                GithubAsset(
+                    name = safeName,
+                    browser_download_url = downloadUrl,
+                    size = if (expected > 0L) expected else apk.length(),
+                )
+            ),
+        )
+        return PendingUpdate(file = apk, release = release)
     }
 
     // ------------------------------------------------------------ 下载

@@ -190,8 +190,17 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 _state.value = loaded.copy(connected = running, engineReady = running)
                 qingyuApp.updateState(_state.value)
             }
-            // 启动静默检查更新（只跑一次；离线或失败只记日志，不弹窗不打扰）
-            if (_state.value.autoCheckUpdate && !autoCheckDone) {
+            // 先恢复「已下载待安装」的更新包：授权「安装未知应用」时系统会杀进程重启，
+            // 回来后无需联网重查 GitHub，直接回到 ReadyToInstall 继续安装。
+            val pending = runCatching {
+                UpdateManager.findPendingDownloadedUpdate(getApplication<Application>(), Defaults.APP_VERSION)
+            }.getOrNull()
+            if (pending != null) {
+                autoCheckDone = true
+                _updateState.value = UpdateUiState.ReadyToInstall(pending.file, pending.release)
+                DiagLog.add("UPDATE", "恢复已下载的更新包：${pending.release.tag_name}（${pending.file.name}，${pending.file.length()} 字节），可直接安装")
+            } else if (_state.value.autoCheckUpdate && !autoCheckDone) {
+                // 启动静默检查更新（只跑一次；离线或失败只记日志，不弹窗不打扰）
                 checkForUpdates(manual = false)
             }
             // 以 Root 模式启动时主动请求 Root 授权（Magisk / KernelSU 弹窗）
@@ -868,6 +877,18 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             if (autoCheckDone) return
             autoCheckDone = true
         }
+        // 本地已有校验通过的待安装包：手动检查也直接恢复 ReadyToInstall，不再联网重下
+        if (manual) {
+            val pending = runCatching {
+                UpdateManager.findPendingDownloadedUpdate(getApplication<Application>(), Defaults.APP_VERSION)
+            }.getOrNull()
+            if (pending != null) {
+                _updateState.value = UpdateUiState.ReadyToInstall(pending.file, pending.release)
+                addLog("UPDATE", "使用已下载的更新包 ${pending.release.tag_name}（${pending.file.name}）")
+                showToast("更新包已就绪，可直接安装")
+                return
+            }
+        }
         val current = Defaults.APP_VERSION
         _updateState.value = UpdateUiState.Checking
         if (manual) addLog("UPDATE", "手动检查更新（当前 v$current）")
@@ -919,6 +940,8 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
             result.onSuccess { file ->
+                // 先落盘待安装元数据，再进入 ReadyToInstall：即使随后跳系统授权页被系统杀进程，重启也能继续安装
+                UpdateManager.savePendingUpdate(app, release, asset, file)
                 _updateState.value = UpdateUiState.ReadyToInstall(file, release)
                 addLog("UPDATE", "下载完成：${file.name}（${file.length()} 字节），可安装")
                 showToast("更新包已下载完成")
@@ -941,6 +964,8 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             viewModelScope.launch {
                 val outcome = UpdateManager.installViaRoot(ready.file)
                 if (outcome.started) {
+                    // pm install 已成功：新版本装上后旧包与元数据无需保留
+                    UpdateManager.clearPendingUpdate(app)
                     addLog("UPDATE", "Root 静默安装已提交：${outcome.message}")
                     showToast(outcome.message)
                     _updateState.value = UpdateUiState.Idle
@@ -951,11 +976,28 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
         } else {
+            // 免 Root：调起系统安装器（或跳「安装未知应用」设置页）。
+            // 此时不清待安装元数据：若用户取消安装器或授权后进程被重启，仍可从本地恢复继续安装；
+            // 真装上后下一次启动会因 currentVersion >= tag 自动清理旧包与元数据。
             val outcome = UpdateManager.installViaSystem(app, ready.file)
             addLog("UPDATE", "系统安装器：${outcome.message}")
             showToast(outcome.message)
             _updateState.value = if (outcome.started) UpdateUiState.Idle else UpdateUiState.Error(outcome.message)
         }
+    }
+
+    /** 删除已下载的更新包与待安装元数据（对话框里的「删除安装包」）。 */
+    fun discardUpdate() {
+        when (_updateState.value) {
+            is UpdateUiState.Downloading, is UpdateUiState.InstallingRoot -> return
+            else -> Unit
+        }
+        val app = getApplication<Application>()
+        updateJob?.cancel()
+        _updateState.value = UpdateUiState.Idle
+        viewModelScope.launch(Dispatchers.IO) { UpdateManager.clearPendingUpdate(app) }
+        addLog("UPDATE", "已删除已下载的更新包")
+        showToast("已删除更新包")
     }
 
     /** 关闭更新对话框（下载中则取消下载；安装中不允许关闭）。 */

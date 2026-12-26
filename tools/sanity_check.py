@@ -344,6 +344,12 @@ else:
         "ACTION_MANAGE_UNKNOWN_APP_SOURCES",
         "pm install -r",
         "FileProvider.getUriForFile",
+        # 更新器修复：releases/latest 302 取 tag（避开 API 403）+ 待安装元数据跨重启恢复
+        "followRedirects(false)",
+        "findPendingDownloadedUpdate",
+        "savePendingUpdate",
+        "clearPendingUpdate",
+        "pending.json",
     ]:
         if needle not in um_text:
             errors.append(f"UpdateManager.kt 缺少：{needle}")

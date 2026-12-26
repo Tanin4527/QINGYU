@@ -264,3 +264,20 @@ python3 tools/sanity_check.py   # 校验 XML / YAML / 括号配平 / 无硬编�
   - 免 Root 模式**不能**把 VpnService 的 TUN fd 交给 mihomo：官方 Android 二进制在非 Root 下读取 `/data/system/packages.xml` 失败（`build android rules: read packages list: permission denied`），这是上游已知限制；因此免 Root 仅提供 `127.0.0.1:7890` 本机混合代理 + 控制器，VpnService 只建立无路由占位 TUN。全系统自动接管流量请用 Root 模式。
   - Root 模式直开 `/dev/tun`、`su.c` 授权、`libmihomo.so` 在 nativeLibraryDir 的 `execve`、R8 Release 包运行、以及 mihomo 对真实订阅 YAML 的兼容性（例如 mihomo 规则集首拉失败只记日志不阻止启动）需要真机 / CI 实测确认；本工作区无 JDK 与 Android 设备，未在本地跑 gradle。
   - 默认示例数据（example.com 节点、无凭据）用真内核加载会如实失败并显示错误；导入真实分享 URI / 订阅节点后才可实际转发。
+
+---
+
+## 10. 更新器修复（保持 v0.2.0 / versionCode 4，不升版本号）
+
+针对真机截图 3015 暴露的两个更新器问题：
+
+- **`api.github.com` 匿名 HTTP 403 限流不再导致检查更新失败**（`UpdateManager.fetchLatestRelease`）：
+  - 主路径改为 `GET https://github.com/Tanin4527/QINGYU/releases/latest` 并关闭自动跟随重定向，从 `302 Location: .../releases/tag/<tag>` 取最新 tag，拼出直链 `https://github.com/Tanin4527/QINGYU/releases/download/<tag>/qingyu-release-<ver>.apk`，再用短超时（10s）`HEAD` 跟随 302 探测真实 `Content-Length`（失败非致命，size 记 0，下载时以实际响应为准）；
+  - 再尽力请求 `api.github.com/.../releases/latest` 增强更新说明与精确资产信息：只有 200 且 tag 与跳转结果一致、带 APK 资产时才采用；403/429/超时/失败一律静默忽略，改用跳转结果 + 简洁说明「发现新版本 vX.Y.Z，点击下载覆盖安装（不丢配置）。」；
+  - 两条路都失败才报错，且给出可读中文提示，不再把裸 `HTTP 403` 甩给用户。
+- **授权「安装未知应用」后进程被系统重启，不再丢掉已下载的更新包**：
+  - `UpdateManager.savePendingUpdate()` 在下载校验干净后把 `PendingUpdateMeta`（tag / assetName / expectedSize / 下载直链 / 更新说明）写入 `cacheDir/updates/pending.json`；
+  - `findPendingDownloadedUpdate(context, currentVersion)`：启动时（以及手动检查更新前）校验元数据、APK 存在且大小 == expectedSize、且 `isNewerVersion(tag, currentVersion)` 仍为真 → 直接恢复；若当前版本已 >= tag（说明已安装完成）或文件失效 → `clearPendingUpdate()` 清掉旧包与元数据；
+  - `QingyuViewModel.init` 在启动静默检查**之前**先尝试恢复，命中则直接 `updateState = ReadyToInstall(file, release)` 且跳过联网检查，回到设置页即显示「更新包已就绪」可继续安装；
+  - Root 静默安装成功（`pm install` 返回成功）后立即清理；免 Root 调起系统安装器 / 跳授权页时保留，等真正装上后下次启动自动清理；更新对话框对 ReadyToInstall 新增「删除安装包」→ `discardUpdate()` 清文件与元数据。
+- **验证**：`python3 tools/sanity_check.py` 通过（新增 `followRedirects(false)`、`findPendingDownloadedUpdate`、`savePendingUpdate`、`clearPendingUpdate` 断言）；`versionName` 仍为 `"0.2.0"`、`versionCode` 仍为 `4`。

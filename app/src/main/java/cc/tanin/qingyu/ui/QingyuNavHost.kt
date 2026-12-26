@@ -230,6 +230,7 @@ fun QingyuNavHost(
                     onDownloadUpdate = { viewModel.downloadUpdate(it) },
                     onInstallUpdate = { viaRoot -> viewModel.installUpdate(viaRoot) },
                     onDismissUpdate = { viewModel.dismissUpdate() },
+                    onDiscardUpdate = { viewModel.discardUpdate() },
                 )
             }
 
