@@ -35,9 +35,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -46,8 +50,18 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cc.tanin.qingyu.ui.theme.LocalQyColors
+import cc.tanin.qingyu.ui.theme.QyColors
 
-/** iOS 27 Liquid Glass 卡片容器：20–24dp 圆角、0.5dp 细边、顶部内高光、柔和阴影。 */
+private val PillShape = RoundedCornerShape(999.dp)
+private val TagShape = RoundedCornerShape(6.dp)
+
+/**
+ * iOS 27 Liquid Glass 卡片容器（零阴影版）：20–24dp 圆角 + 0.5dp 发丝细边 + 单层裁切。
+ *
+ * 性能说明：去掉了每张卡片各占一个图层的 `shadow()`（RenderNode 阴影 + GPU 模糊）和额外的
+ * `drawBehind` 顶部高光，只保留「单次 clip + background + border」三件套，列表滚动时不再为
+ * 每个分组单独建阴影层，视觉仍是干净的 Liquid Glass 细边卡片。
+ */
 @Composable
 fun GlassGroup(
     modifier: Modifier = Modifier,
@@ -59,20 +73,107 @@ fun GlassGroup(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .shadow(2.dp, shape, clip = false)
             .clip(shape)
             .background(c.surface)
-            .drawBehind {
-                drawLine(
-                    color = c.glassHi,
-                    start = Offset(0f, 0.5f),
-                    end = Offset(size.width, 0.5f),
-                    strokeWidth = 1.dp.toPx(),
-                )
-            }
             .border(0.5.dp, c.glassBorder, shape),
         content = content,
     )
+}
+
+/**
+ * LazyColumn 列表项专用的「零阴影玻璃分组」修饰符。
+ *
+ * 与 [GlassGroup] 视觉一致（20dp 圆角、0.5dp 发丝边框、0.5dp 行间分隔线），但每一行都是独立的
+ * Lazy 项：只有首行/末行画圆角与外沿边框，中间行只画左右细边，不再为整组叠加 clip / shadow
+ * 图层；长列表（节点 / 规则 / 日志）滚动时逐行回收、不重复组合。
+ */
+fun Modifier.glassGroupItem(
+    index: Int,
+    count: Int,
+    colors: QyColors,
+    radius: Dp = 20.dp,
+): Modifier = this.drawBehind {
+    val w = size.width
+    val h = size.height
+    if (w <= 0f || h <= 0f) return@drawBehind
+    val first = index <= 0
+    val last = index >= count - 1
+    val r = radius.toPx().coerceAtMost(minOf(w, h) / 2f)
+    val stroke = 0.5.dp.toPx()
+    val half = stroke / 2f
+    val inset = half
+
+    // 1) 背景：首行 / 末行带圆角，中间行直角延续
+    val bg = Path().apply {
+        addRoundRect(
+            RoundRect(
+                left = 0f,
+                top = 0f,
+                right = w,
+                bottom = h,
+                topLeftCornerRadius = CornerRadius(if (first) r else 0f),
+                topRightCornerRadius = CornerRadius(if (first) r else 0f),
+                bottomRightCornerRadius = CornerRadius(if (last) r else 0f),
+                bottomLeftCornerRadius = CornerRadius(if (last) r else 0f),
+            ),
+        )
+    }
+    drawPath(bg, colors.surface)
+
+    // 2) 外沿 0.5dp 边框（只画整组外轮廓，不画行与行之间的接缝）
+    val ir = (r - inset).coerceAtLeast(0f)
+    val l = inset
+    val t = inset
+    val rr = w - inset
+    val b = h - inset
+    val borderPath = Path().apply {
+        when {
+            first && last -> {
+                addRoundRect(
+                    RoundRect(
+                        left = l, top = t, right = rr, bottom = b,
+                        topLeftCornerRadius = CornerRadius(ir),
+                        topRightCornerRadius = CornerRadius(ir),
+                        bottomRightCornerRadius = CornerRadius(ir),
+                        bottomLeftCornerRadius = CornerRadius(ir),
+                    ),
+                )
+            }
+            first -> {
+                moveTo(l, h)
+                lineTo(l, t + ir)
+                arcTo(Rect(l, t, l + 2 * ir, t + 2 * ir), 180f, 90f, false)
+                lineTo(rr - ir, t)
+                arcTo(Rect(rr - 2 * ir, t, rr, t + 2 * ir), 270f, 90f, false)
+                lineTo(rr, h)
+            }
+            last -> {
+                moveTo(l, 0f)
+                lineTo(l, b - ir)
+                arcTo(Rect(l, b - 2 * ir, l + 2 * ir, b), 180f, -90f, false)
+                lineTo(rr - ir, b)
+                arcTo(Rect(rr - 2 * ir, b - 2 * ir, rr, b), 90f, -90f, false)
+                lineTo(rr, 0f)
+            }
+            else -> {
+                moveTo(l, 0f)
+                lineTo(l, h)
+                moveTo(rr, 0f)
+                lineTo(rr, h)
+            }
+        }
+    }
+    drawPath(borderPath, colors.glassBorder, style = Stroke(width = stroke))
+
+    // 3) 行间 0.5dp 发丝分隔线（最后一行不画）
+    if (!last) {
+        drawLine(
+            color = colors.line,
+            start = Offset(0f, h - half),
+            end = Offset(w, h - half),
+            strokeWidth = stroke,
+        )
+    }
 }
 
 /** 分组行：标题 + 副标题 + 右侧槽位；默认底部 0.5dp 发丝线。 */
@@ -136,20 +237,17 @@ fun GlassRow(
 @Composable
 fun StatusPill(text: String, active: Boolean = false) {
     val c = LocalQyColors.current
-    val shape = RoundedCornerShape(999.dp)
     Row(
         modifier = Modifier
-            .clip(shape)
-            .background(if (active) c.okSoft else c.surface)
-            .border(0.5.dp, if (active) Color.Transparent else c.line, shape)
+            .background(if (active) c.okSoft else c.surface, PillShape)
+            .border(0.5.dp, if (active) Color.Transparent else c.line, PillShape)
             .padding(horizontal = 12.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
             Modifier
                 .size(7.dp)
-                .clip(CircleShape)
-                .background(if (active) c.ok else c.text3),
+                .background(if (active) c.ok else c.text3, CircleShape),
         )
         Spacer(Modifier.width(6.dp))
         Text(
@@ -165,11 +263,9 @@ fun StatusPill(text: String, active: Boolean = false) {
 @Composable
 fun ModePill(text: String, isRoot: Boolean) {
     val c = LocalQyColors.current
-    val shape = RoundedCornerShape(999.dp)
     Box(
         modifier = Modifier
-            .clip(shape)
-            .background(if (isRoot) c.warnSoft else c.accentSoft)
+            .background(if (isRoot) c.warnSoft else c.accentSoft, PillShape)
             .padding(horizontal = 8.dp, vertical = 3.dp),
     ) {
         Text(
@@ -260,12 +356,11 @@ fun SegmentedToggle(
 @Composable
 fun PillChip(text: String, selected: Boolean, onClick: () -> Unit) {
     val c = LocalQyColors.current
-    val shape = RoundedCornerShape(999.dp)
     Box(
         modifier = Modifier
-            .clip(shape)
+            .clip(PillShape)
             .background(if (selected) c.accentSoft else c.surface)
-            .border(0.5.dp, if (selected) c.accent else c.line, shape)
+            .border(0.5.dp, if (selected) c.accent else c.line, PillShape)
             .clickable { onClick() }
             .padding(horizontal = 14.dp, vertical = 7.dp),
     ) {
@@ -288,13 +383,13 @@ fun LatencyBadge(ms: Int, onClick: (() -> Unit)? = null) {
         ms < 260 -> c.warn to c.warnSoft
         else -> c.bad to c.badSoft
     }
-    val shape = RoundedCornerShape(999.dp)
+    val pillModifier = if (onClick != null) {
+        Modifier.clip(PillShape).background(bg).clickable { onClick() }
+    } else {
+        Modifier.background(bg, PillShape)
+    }
     Box(
-        modifier = Modifier
-            .clip(shape)
-            .background(bg)
-            .then(if (onClick != null) Modifier.clickable { onClick() } else Modifier)
-            .padding(horizontal = 9.dp, vertical = 4.dp),
+        modifier = pillModifier.padding(horizontal = 9.dp, vertical = 4.dp),
     ) {
         Text(
             text = if (ms == 0) "拦截" else "$ms ms",
@@ -326,8 +421,7 @@ fun Tag(text: String, kind: String = "muted") {
     }
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(6.dp))
-            .background(bg)
+            .background(bg, TagShape)
             .padding(horizontal = 6.dp, vertical = 2.dp),
     ) {
         Text(text = text, color = fg, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)

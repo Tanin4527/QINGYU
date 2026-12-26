@@ -7,6 +7,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -14,6 +15,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -46,7 +49,6 @@ import cc.tanin.qingyu.ui.components.GlassRow
 import cc.tanin.qingyu.ui.components.InfoNote
 import cc.tanin.qingyu.ui.components.LatencyBadge
 import cc.tanin.qingyu.ui.components.PillChip
-import cc.tanin.qingyu.ui.components.QyButton
 import cc.tanin.qingyu.ui.components.QyField
 import cc.tanin.qingyu.ui.components.QyProgress
 import cc.tanin.qingyu.ui.components.QySwitch
@@ -54,7 +56,14 @@ import cc.tanin.qingyu.ui.components.QyTopBar
 import cc.tanin.qingyu.ui.components.SectionHeader
 import cc.tanin.qingyu.ui.components.Tag
 import cc.tanin.qingyu.ui.components.TopActionButton
+import cc.tanin.qingyu.ui.components.glassGroupItem
 import cc.tanin.qingyu.ui.theme.LocalQyColors
+
+private fun matchesNode(n: NodeItem, q: String): Boolean =
+    q.isEmpty() || n.name.lowercase().contains(q) || n.code.lowercase().contains(q) ||
+        n.proto.lowercase().contains(q) || n.host.lowercase().contains(q)
+
+private val SubIntervals = listOf("6h", "12h", "24h", "手动")
 
 @Composable
 fun NodesScreen(
@@ -83,105 +92,177 @@ fun NodesScreen(
     var showFilters by remember { mutableStateOf(false) }
     var showChains by remember { mutableStateOf(false) }
 
-    val q = search.trim().lowercase()
-    fun matches(n: NodeItem): Boolean =
-        q.isEmpty() || n.name.lowercase().contains(q) || n.code.lowercase().contains(q) ||
-            n.proto.lowercase().contains(q) || n.host.lowercase().contains(q)
+    // ---- 派生数据全部用 remember 缓存：搜索词 / 延迟排序 / 节点列表不变时，滚动与开关切换不重算 ----
+    val q = remember(search) { search.trim().lowercase() }
+    val localAll = remember(state.nodes) { state.nodes.filter { it.source == "local" } }
+    val localNodes = remember(localAll, q, sortByLatency) {
+        localAll.filter { matchesNode(it, q) }.let { list -> if (sortByLatency) list.sortedBy { it.ms } else list }
+    }
+    val subNodesBySub = remember(state.nodes, state.subs, q, sortByLatency) {
+        val grouped = state.nodes.filter { it.source == "sub" }.groupBy { it.subId }
+        state.subs.associate { sub ->
+            val matched = grouped[sub.id].orEmpty().filter { matchesNode(it, q) }
+            sub.id to if (sortByLatency) matched.sortedBy { it.ms } else matched
+        }
+    }
+    val subTotalCounts = remember(state.nodes, state.subs) {
+        val grouped = state.nodes.filter { it.source == "sub" }.groupBy { it.subId }
+        state.subs.associate { it.id to grouped[it.id].orEmpty().size }
+    }
+    val enabledFilters = remember(state.filters) { state.filters.count { it.on } }
+    val enabledChains = remember(state.chains) { state.chains.count { it.on } }
 
-    val localNodes = state.nodes.filter { it.source == "local" && matches(it) }
-        .let { list -> if (sortByLatency) list.sortedBy { it.ms } else list }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp)
-            .padding(top = 8.dp, bottom = 24.dp),
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
     ) {
-        QyTopBar(
-            title = "节点",
-            actions = {
-                TopActionButton(text = "全部更新", onClick = onRefreshSubs)
-                Spacer(Modifier.width(8.dp))
-                TopActionButton(text = "+ 订阅", onClick = { showAddSub = true }, primary = true)
-            },
-        )
+        item(key = "topbar", contentType = "header") {
+            QyTopBar(
+                title = "节点",
+                actions = {
+                    TopActionButton(text = "全部更新", onClick = onRefreshSubs)
+                    Spacer(Modifier.width(8.dp))
+                    TopActionButton(text = "+ 订阅", onClick = { showAddSub = true }, primary = true)
+                },
+            )
+        }
 
         // 快速入口：节点筛选 / 链式代理
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            QuickTile(
-                title = "节点筛选",
-                value = "${state.filters.count { it.on }}/${state.filters.size} ›",
-                modifier = Modifier.weight(1f),
-                onClick = { showFilters = true },
-            )
-            QuickTile(
-                title = "链式代理",
-                value = "${state.chains.count { it.on }}/${state.chains.size} ›",
-                modifier = Modifier.weight(1f),
-                onClick = { showChains = true },
-            )
+        item(key = "quick_tiles", contentType = "header") {
+            Column {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    QuickTile(
+                        title = "节点筛选",
+                        value = "$enabledFilters/${state.filters.size} ›",
+                        modifier = Modifier.weight(1f),
+                        onClick = { showFilters = true },
+                    )
+                    QuickTile(
+                        title = "链式代理",
+                        value = "$enabledChains/${state.chains.size} ›",
+                        modifier = Modifier.weight(1f),
+                        onClick = { showChains = true },
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+            }
         }
-        Spacer(Modifier.height(12.dp))
 
         // 搜索 / 排序 / 测速
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            QyField(
-                value = search,
-                onValueChange = { search = it },
-                label = "搜索节点 / 地区 / 协议",
-                placeholder = "如 HK、Hysteria2",
-                modifier = Modifier.weight(1f),
-            )
-            Spacer(Modifier.width(8.dp))
-            TopActionButton(
-                text = if (sortByLatency) "延迟↑" else "默认排序",
-                onClick = { sortByLatency = !sortByLatency },
-            )
-            Spacer(Modifier.width(8.dp))
-            TopActionButton(text = "测速", onClick = onTestAll, primary = false)
+        item(key = "search_row", contentType = "header") {
+            Column {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    QyField(
+                        value = search,
+                        onValueChange = { search = it },
+                        label = "搜索节点 / 地区 / 协议",
+                        placeholder = "如 HK、Hysteria2",
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    TopActionButton(
+                        text = if (sortByLatency) "延迟↑" else "默认排序",
+                        onClick = { sortByLatency = !sortByLatency },
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    TopActionButton(text = "测速", onClick = onTestAll, primary = false)
+                }
+                Spacer(Modifier.height(12.dp))
+            }
         }
-        Spacer(Modifier.height(12.dp))
 
         // ---------------------------------------------------- 订阅节点
-        SectionHeader(title = "订阅节点", actionText = "${state.subs.size} 个订阅")
+        item(key = "subs_header", contentType = "header") {
+            SectionHeader(title = "订阅节点", actionText = "${state.subs.size} 个订阅")
+        }
         if (state.subs.isEmpty()) {
-            GlassGroup { EmptyState("暂无订阅，点右上角「+ 订阅」添加") }
+            item(key = "subs_empty", contentType = "header") {
+                GlassGroup { EmptyState("暂无订阅，点右上角「+ 订阅」添加") }
+            }
         }
         state.subs.forEach { sub ->
-            val subNodes = state.nodes.filter { it.source == "sub" && it.subId == sub.id && matches(it) }
-                .let { list -> if (sortByLatency) list.sortedBy { it.ms } else list }
-            SubCard(
-                sub = sub,
-                nodes = subNodes,
-                totalNodeCount = state.nodes.count { it.source == "sub" && it.subId == sub.id },
-                searchActive = q.isNotEmpty(),
-                onDelete = { pendingDeleteSub = sub },
-                onEditNode = { editingNode = it },
-                onTestLatency = onTestLatency,
-            )
-            Spacer(Modifier.height(10.dp))
+            val subNodes = subNodesBySub[sub.id].orEmpty()
+            val groupCount = 1 + subNodes.size
+            item(key = "sub_head_${sub.id}", contentType = "sub_header") {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .glassGroupItem(index = 0, count = groupCount, colors = c),
+                ) {
+                    SubCardHeader(
+                        sub = sub,
+                        totalNodeCount = subTotalCounts[sub.id] ?: 0,
+                        searchActive = q.isNotEmpty(),
+                        matchCount = subNodes.size,
+                        hasNodes = subNodes.isNotEmpty(),
+                        onDelete = { pendingDeleteSub = sub },
+                    )
+                }
+            }
+            itemsIndexed(
+                items = subNodes,
+                key = { _, node -> "subnode_${node.id}" },
+                contentType = { _, _ -> "sub_node" },
+            ) { index, node ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .glassGroupItem(index = index + 1, count = groupCount, colors = c),
+                ) {
+                    NodeRow(
+                        node = node,
+                        showDivider = false,
+                        sourceKind = "sub",
+                        onEdit = { editingNode = node },
+                        onTest = { onTestLatency(node.id) },
+                        onDelete = null,
+                    )
+                }
+            }
+            item(key = "sub_gap_${sub.id}", contentType = "spacer") {
+                Spacer(Modifier.height(10.dp))
+            }
         }
 
         // ---------------------------------------------------- 本地节点
-        SectionHeader(
-            title = "本地节点 · ${state.nodes.count { it.source == "local" }} 个",
-            actionText = "粘贴 URI",
-            onAction = onGoUriImport,
-        )
-        // 额外的 "+ 节点" 入口行
-        Row(modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp), horizontalArrangement = Arrangement.End) {
-            TopActionButton(text = "+ 节点", onClick = { showAddNode = true }, primary = true)
+        item(key = "local_header", contentType = "header") {
+            SectionHeader(
+                title = "本地节点 · ${localAll.size} 个",
+                actionText = "粘贴 URI",
+                onAction = onGoUriImport,
+            )
         }
-        GlassGroup {
-            if (localNodes.isEmpty()) {
-                EmptyState(if (q.isNotEmpty()) "没有匹配的本地节点" else "暂无本地节点，点「粘贴 URI」或「+ 节点」添加")
-            } else {
-                localNodes.forEachIndexed { index, node ->
+        // 额外的 "+ 节点" 入口行
+        item(key = "add_node_entry", contentType = "header") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                TopActionButton(text = "+ 节点", onClick = { showAddNode = true }, primary = true)
+            }
+        }
+        if (localNodes.isEmpty()) {
+            item(key = "local_empty", contentType = "header") {
+                GlassGroup {
+                    EmptyState(if (q.isNotEmpty()) "没有匹配的本地节点" else "暂无本地节点，点「粘贴 URI」或「+ 节点」添加")
+                }
+            }
+        } else {
+            itemsIndexed(
+                items = localNodes,
+                key = { _, node -> "localnode_${node.id}" },
+                contentType = { _, _ -> "local_node" },
+            ) { index, node ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .glassGroupItem(index = index, count = localNodes.size, colors = c),
+                ) {
                     NodeRow(
-                        state = state,
                         node = node,
-                        showDivider = index < localNodes.lastIndex,
+                        showDivider = false,
                         sourceKind = "local",
                         onEdit = { editingNode = node },
                         onTest = { onTestLatency(node.id) },
@@ -192,18 +273,29 @@ fun NodesScreen(
         }
 
         // ---------------------------------------------------- 配置导出
-        SectionHeader(title = "配置导出")
-        GlassGroup {
-            GlassRow(
-                title = "mihomo YAML 配置",
-                sub = "实时预览、复制并导出 .yaml 备份",
-                showChevron = true,
-                showDivider = false,
-                onClick = onGoYaml,
-            )
+        item(key = "export_header", contentType = "header") {
+            Column {
+                Spacer(Modifier.height(12.dp))
+                SectionHeader(title = "配置导出")
+            }
         }
-        Spacer(Modifier.height(8.dp))
-        InfoNote("测速在内核接入前为按地区估算的本地数值，不代表真实延迟；订阅更新通过 OkHttp 拉取真实链接。")
+        item(key = "export_group", contentType = "header") {
+            GlassGroup {
+                GlassRow(
+                    title = "mihomo YAML 配置",
+                    sub = "实时预览、复制并导出 .yaml 备份",
+                    showChevron = true,
+                    showDivider = false,
+                    onClick = onGoYaml,
+                )
+            }
+        }
+        item(key = "footer_note", contentType = "footer") {
+            Column {
+                Spacer(Modifier.height(8.dp))
+                InfoNote("测速在内核接入前为按地区估算的本地数值，不代表真实延迟；订阅更新通过 OkHttp 拉取真实链接。")
+            }
+        }
     }
 
     if (showAddSub) {
@@ -294,100 +386,82 @@ private fun QuickTile(title: String, value: String, modifier: Modifier = Modifie
     }
 }
 
+/** 订阅卡片头部（无外框，外框与行背景由 LazyColumn 的 glassGroupItem 逐行绘制）。 */
 @Composable
-private fun SubCard(
+private fun SubCardHeader(
     sub: SubItem,
-    nodes: List<NodeItem>,
     totalNodeCount: Int,
     searchActive: Boolean,
+    matchCount: Int,
+    hasNodes: Boolean,
     onDelete: () -> Unit,
-    onEditNode: (NodeItem) -> Unit,
-    onTestLatency: (String) -> Unit,
 ) {
     val c = LocalQyColors.current
-    GlassGroup {
-        Column(modifier = Modifier.padding(14.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = sub.name,
-                            color = c.text,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
-                        )
-                        if (sub.active) {
-                            Spacer(Modifier.width(6.dp))
-                            Tag(text = "当前", kind = "sub")
-                        }
-                    }
-                    Spacer(Modifier.height(2.dp))
+    Column(modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 14.dp, bottom = if (hasNodes) 10.dp else 14.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = sub.url,
-                        color = c.text3,
-                        fontSize = 11.5.sp,
+                        text = sub.name,
+                        color = c.text,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
                     )
+                    if (sub.active) {
+                        Spacer(Modifier.width(6.dp))
+                        Tag(text = "当前", kind = "sub")
+                    }
                 }
+                Spacer(Modifier.height(2.dp))
                 Text(
-                    text = "✕",
-                    color = c.bad,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { onDelete() }
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    text = sub.url,
+                    color = c.text3,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
-            Spacer(Modifier.height(10.dp))
-            QyProgress(fraction = (sub.usedGb / sub.totalGb.coerceAtLeast(1.0)).toFloat())
-            Spacer(Modifier.height(6.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "已用 ${"%.1f".format(sub.usedGb)} / ${"%.0f".format(sub.totalGb)} GB",
-                    color = c.text2,
-                    fontSize = 12.sp,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    text = "到期 ${sub.expire.ifBlank { "—" }}",
-                    color = c.text2,
-                    fontSize = 12.sp,
-                )
-            }
-            Spacer(Modifier.height(4.dp))
             Text(
-                text = "自动更新 · ${sub.interval} · $totalNodeCount 个节点" + if (searchActive) "（匹配 ${nodes.size} 个）" else "",
-                color = c.text3,
-                fontSize = 11.5.sp,
+                text = "✕",
+                color = c.bad,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { onDelete() }
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
             )
-            if (nodes.isNotEmpty()) {
-                Spacer(Modifier.height(8.dp))
-                HorizontalDivider(thickness = 0.5.dp, color = c.line)
-                nodes.forEachIndexed { index, node ->
-                    NodeRow(
-                        state = null,
-                        node = node,
-                        showDivider = index < nodes.lastIndex,
-                        sourceKind = "sub",
-                        onEdit = { onEditNode(node) },
-                        onTest = { onTestLatency(node.id) },
-                        onDelete = null,
-                    )
-                }
-            }
         }
+        Spacer(Modifier.height(10.dp))
+        QyProgress(fraction = (sub.usedGb / sub.totalGb.coerceAtLeast(1.0)).toFloat())
+        Spacer(Modifier.height(6.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "已用 ${"%.1f".format(sub.usedGb)} / ${"%.0f".format(sub.totalGb)} GB",
+                color = c.text2,
+                fontSize = 12.sp,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = "到期 ${sub.expire.ifBlank { "—" }}",
+                color = c.text2,
+                fontSize = 12.sp,
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = "自动更新 · ${sub.interval} · $totalNodeCount 个节点" + if (searchActive) "（匹配 $matchCount 个）" else "",
+            color = c.text3,
+            fontSize = 11.5.sp,
+        )
     }
 }
 
 @Composable
 private fun NodeRow(
-    state: AppState?,
     node: NodeItem,
     showDivider: Boolean,
     sourceKind: String,
@@ -457,7 +531,6 @@ private fun AddSubDialog(
     var used by remember { mutableStateOf("0") }
     var total by remember { mutableStateOf("100") }
     var expire by remember { mutableStateOf("2027-06-01") }
-    val intervals = listOf("6h", "12h", "24h", "手动")
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -473,7 +546,7 @@ private fun AddSubDialog(
                 Text(text = "自动更新周期", color = c.text2, fontSize = 12.5.sp)
                 Spacer(Modifier.height(6.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    intervals.forEach { i -> PillChip(text = i, selected = interval == i, onClick = { interval = i }) }
+                    SubIntervals.forEach { i -> PillChip(text = i, selected = interval == i, onClick = { interval = i }) }
                 }
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -511,20 +584,40 @@ private fun NodeEditDialog(
     onSave: (NodeItem) -> Unit,
 ) {
     val c = LocalQyColors.current
-    val base = initial ?: NodeItem(id = "", code = "UR", name = "", proto = "VLESS", host = "")
-    var name by remember { mutableStateOf(base.name) }
-    var host by remember { mutableStateOf(if (base.host == "node.example.com:443") "" else base.host) }
-    var proto by remember { mutableStateOf(base.proto) }
-    var sni by remember { mutableStateOf(base.sni) }
-    var alpn by remember { mutableStateOf(base.alpn) }
-    var mport by remember { mutableStateOf(base.mport) }
-    var hop by remember { mutableStateOf(base.hopInterval) }
-    var pin by remember { mutableStateOf(base.pinSHA256) }
-    var udp by remember { mutableStateOf(base.udp) }
-    var skipCert by remember { mutableStateOf(base.skipCert) }
-    var fastOpen by remember { mutableStateOf(base.fastOpen) }
-    var tls by remember { mutableStateOf(base.tls) }
+    val base = remember(initial) { initial ?: NodeItem(id = "", code = "UR", name = "", proto = "VLESS", host = "") }
+    var name by remember(initial) { mutableStateOf(base.name) }
+    var host by remember(initial) { mutableStateOf(if (base.host == "node.example.com:443") "" else base.host) }
+    var proto by remember(initial) { mutableStateOf(base.proto) }
+    var sni by remember(initial) { mutableStateOf(base.sni) }
+    var alpn by remember(initial) { mutableStateOf(base.alpn) }
+    var mport by remember(initial) { mutableStateOf(base.mport) }
+    var hop by remember(initial) { mutableStateOf(base.hopInterval) }
+    var pin by remember(initial) { mutableStateOf(base.pinSHA256) }
+    var udp by remember(initial) { mutableStateOf(base.udp) }
+    var skipCert by remember(initial) { mutableStateOf(base.skipCert) }
+    var fastOpen by remember(initial) { mutableStateOf(base.fastOpen) }
+    var tls by remember(initial) { mutableStateOf(base.tls) }
     var showAdv by remember { mutableStateOf(false) }
+
+    // 配置预览只在相关字段变化时重算，输入其他字段不会重复拼接
+    val previewText = remember(initial, name, host, proto, sni, alpn, mport, hop, pin) {
+        if (initial != null && initial.source == "local") {
+            YamlExporter.buildNodeConfigText(
+                base.copy(
+                    name = name,
+                    host = host.ifBlank { base.host },
+                    proto = proto,
+                    sni = sni,
+                    alpn = alpn,
+                    mport = mport,
+                    hopInterval = hop,
+                    pinSHA256 = pin,
+                ),
+            )
+        } else {
+            null
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -573,10 +666,10 @@ private fun NodeEditDialog(
                     SwitchLine("TCP Fast Open", fastOpen) { fastOpen = it }
                     SwitchLine("启用 TLS", tls) { tls = it }
                 }
-                if (initial != null && initial.source == "local") {
+                if (previewText != null) {
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        text = YamlExporter.buildNodeConfigText(base.copy(name = name, host = host.ifBlank { base.host }, proto = proto, sni = sni, alpn = alpn, mport = mport, hopInterval = hop, pinSHA256 = pin)),
+                        text = previewText,
                         color = c.text3,
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
@@ -638,6 +731,13 @@ private fun FilterChainDialog(
     onDismiss: () -> Unit,
 ) {
     val c = LocalQyColors.current
+    // 配置文本只在对应数据变化时生成，拨动开关不再逐行重拼字符串
+    val filterTexts = remember(state.filters, state.subs) {
+        state.filters.associate { it.id to YamlExporter.buildFilterConfigText(state, it) }
+    }
+    val chainTexts = remember(state.chains, state.nodes, state.groups) {
+        state.chains.associate { it.id to YamlExporter.buildChainConfigText(state, it) }
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = c.surface,
@@ -663,7 +763,7 @@ private fun FilterChainDialog(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(text = f.name, color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                                 Text(
-                                    text = YamlExporter.buildFilterConfigText(state, f),
+                                    text = filterTexts[f.id] ?: "",
                                     color = c.text3,
                                     fontSize = 11.sp,
                                     fontFamily = FontFamily.Monospace,
@@ -687,7 +787,7 @@ private fun FilterChainDialog(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(text = chain.name, color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                                 Text(
-                                    text = YamlExporter.buildChainConfigText(state, chain),
+                                    text = chainTexts[chain.id] ?: "",
                                     color = c.text3,
                                     fontSize = 11.sp,
                                     fontFamily = FontFamily.Monospace,

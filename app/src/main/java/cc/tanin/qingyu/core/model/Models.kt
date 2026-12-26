@@ -1,5 +1,6 @@
 package cc.tanin.qingyu.core.model
 
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -9,6 +10,9 @@ import kotlinx.serialization.Serializable
  * 与 projects/qingyu/LOON-SPEC.md 和 v0.8.1 原型（projects/qingyu/prototype/index.html）
  * 一一对应的 Kotlin 数据类。所有字段都有默认值，DataStore 里的旧 JSON 缺少新字段时
  * 会回落到默认值（kotlinx.serialization 的默认值语义）。
+ *
+ * 所有数据类标注 @Immutable：它们是只读快照（修改一律 copy 生成新对象、从不原地改集合），
+ * 让 Compose 能对列表行 / 卡片做跳过重组（skippable）。
  */
 
 @Serializable
@@ -24,6 +28,7 @@ enum class RunMode(val storageKey: String) {
     }
 }
 
+@Immutable
 @Serializable
 data class RootOptions(
     val mitm: Boolean = false,
@@ -32,6 +37,7 @@ data class RootOptions(
     val pinBypass: Boolean = true,
 )
 
+@Immutable
 @Serializable
 data class GroupSsidConfig(
     val default: String = "",
@@ -39,6 +45,7 @@ data class GroupSsidConfig(
     val wifi: String = "",
 )
 
+@Immutable
 @Serializable
 data class NodeItem(
     val id: String,
@@ -82,6 +89,7 @@ data class NodeItem(
     val tls: Boolean = false,
 )
 
+@Immutable
 @Serializable
 data class ProxyGroup(
     val id: String,
@@ -98,12 +106,14 @@ data class ProxyGroup(
     val ssid: GroupSsidConfig = GroupSsidConfig(),
 )
 
+@Immutable
 @Serializable
 data class SubRule(
     val type: String = "DOMAIN-SUFFIX",
     val pattern: String = "",
 )
 
+@Immutable
 @Serializable
 data class RuleItem(
     val id: String,
@@ -118,6 +128,7 @@ data class RuleItem(
     val subRules: List<SubRule> = emptyList(),
 )
 
+@Immutable
 @Serializable
 data class RuleSetItem(
     val id: String,
@@ -130,6 +141,7 @@ data class RuleSetItem(
     val on: Boolean = true,
 )
 
+@Immutable
 @Serializable
 data class SubItem(
     val id: String,
@@ -142,6 +154,7 @@ data class SubItem(
     val active: Boolean = true,
 )
 
+@Immutable
 @Serializable
 data class HostMapEntry(
     val id: String,
@@ -152,6 +165,7 @@ data class HostMapEntry(
     val useInProxy: Boolean = false,
 )
 
+@Immutable
 @Serializable
 data class RewriteRule(
     val id: String,
@@ -162,6 +176,7 @@ data class RewriteRule(
     val on: Boolean = true,
 )
 
+@Immutable
 @Serializable
 data class ScriptItem(
     val id: String,
@@ -172,6 +187,7 @@ data class ScriptItem(
     val on: Boolean = true,
 )
 
+@Immutable
 @Serializable
 data class PluginItem(
     val id: String,
@@ -184,6 +200,7 @@ data class PluginItem(
         get() = args.split('\n').count { it.isNotBlank() && it.contains('=') }
 }
 
+@Immutable
 @Serializable
 data class ChainItem(
     val id: String,
@@ -193,6 +210,7 @@ data class ChainItem(
     val on: Boolean = true,
 )
 
+@Immutable
 @Serializable
 data class FilterItem(
     val id: String,
@@ -205,6 +223,7 @@ data class FilterItem(
     val on: Boolean = true,
 )
 
+@Immutable
 @Serializable
 data class SsidRule(
     val id: String,
@@ -213,12 +232,14 @@ data class SsidRule(
     val on: Boolean = true,
 )
 
+@Immutable
 @Serializable
 data class SsidTrigger(
     val default: String = "rule",
     val cellular: String = "rule",
 )
 
+@Immutable
 @Serializable
 data class McpConfig(
     val enabled: Boolean = false,
@@ -227,6 +248,7 @@ data class McpConfig(
     val note: String = "留空待接入",
 )
 
+@Immutable
 @Serializable
 data class DnsConfig(
     /** fake-ip | redir-host */
@@ -243,6 +265,7 @@ data class DnsConfig(
     val policy: String = "openai.com → https://cloudflare-dns.com/dns-query",
 )
 
+@Immutable
 @Serializable
 data class GeneralConfig(
     val bypassTun: String = DEFAULT_BYPASS_TUN,
@@ -280,6 +303,7 @@ data class GeneralConfig(
 }
 
 /** 全局应用状态：DataStore 中整体以 JSON 持久化。 */
+@Immutable
 @Serializable
 data class AppState(
     val nodes: List<NodeItem> = Defaults.nodes,

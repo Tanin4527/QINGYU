@@ -1,9 +1,10 @@
 package cc.tanin.qingyu.ui.screens
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -11,10 +12,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -30,7 +31,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.Defaults
+import cc.tanin.qingyu.core.model.RewriteRule
 import cc.tanin.qingyu.core.model.RunMode
+import cc.tanin.qingyu.ui.theme.QyColors
 import cc.tanin.qingyu.ui.components.EmptyState
 import cc.tanin.qingyu.ui.components.GlassGroup
 import cc.tanin.qingyu.ui.components.InfoNote
@@ -39,6 +42,7 @@ import cc.tanin.qingyu.ui.components.QyTopBar
 import cc.tanin.qingyu.ui.components.SectionHeader
 import cc.tanin.qingyu.ui.components.Tag
 import cc.tanin.qingyu.ui.components.TopActionButton
+import cc.tanin.qingyu.ui.components.glassGroupItem
 import cc.tanin.qingyu.ui.theme.LocalQyColors
 
 @Composable
@@ -56,63 +60,78 @@ fun ExtensionsScreen(
     val c = LocalQyColors.current
     val clipboard = LocalClipboardManager.current
     val isRoot = state.runMode == RunMode.ROOT
+    val hintShape = RoundedCornerShape(14.dp)
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp)
-            .padding(top = 8.dp, bottom = 24.dp),
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
     ) {
-        QyTopBar(title = "扩展能力 · 深链", onBack = onBack)
-
-        // 运行模式提示条（对应原型 .mode-hint）
-        val hintShape = RoundedCornerShape(14.dp)
-        Text(
-            text = if (isRoot) {
-                "当前为 Root 模式：真机开启 MITM + QuickJS 后可执行改包脚本与 Rewrite"
-            } else {
-                "当前为免 Root 模式：仅生效分流 / 拒绝 / Cron / 面板类项，改包脚本需切换至 Root 模式"
-            },
-            color = if (isRoot) c.warn else c.accent,
-            fontSize = 12.5.sp,
-            lineHeight = 18.sp,
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(hintShape)
-                .background(if (isRoot) c.warnSoft else c.accentSoft)
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-        )
+        item(key = "topbar", contentType = "header") {
+            Column {
+                QyTopBar(title = "扩展能力 · 深链", onBack = onBack)
+                // 运行模式提示条（对应原型 .mode-hint）
+                Text(
+                    text = if (isRoot) {
+                        "当前为 Root 模式：真机开启 MITM + QuickJS 后可执行改包脚本与 Rewrite"
+                    } else {
+                        "当前为免 Root 模式：仅生效分流 / 拒绝 / Cron / 面板类项，改包脚本需切换至 Root 模式"
+                    },
+                    color = if (isRoot) c.warn else c.accent,
+                    fontSize = 12.5.sp,
+                    lineHeight = 18.sp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(hintShape)
+                        .background(if (isRoot) c.warnSoft else c.accentSoft)
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                )
+            }
+        }
 
         // -------------------------------------------------- Rewrite
-        SectionHeader(title = "Rewrite 复写 · ${state.rewrites.size} 条")
-        GlassGroup {
-            if (state.rewrites.isEmpty()) {
-                EmptyState("暂无 Rewrite")
-            } else {
-                state.rewrites.forEachIndexed { index, r ->
-                    ExtensionRow(
-                        title = r.name,
-                        lines = listOf(
-                            "${Defaults.rewriteActions[r.action] ?: r.action} · /${r.pattern}/" +
-                                if (r.value.isNotBlank()) " → ${r.value.lineSequence().first()}" else "",
-                        ),
-                        checked = r.on,
-                        onToggle = { onToggleRewrite(r.id) },
-                        onDelete = { onDeleteRewrite(r.id) },
-                        showDivider = index < state.rewrites.lastIndex,
-                    )
-                }
+        item(key = "rewrites_header", contentType = "header") {
+            SectionHeader(title = "Rewrite 复写 · ${state.rewrites.size} 条")
+        }
+        if (state.rewrites.isEmpty()) {
+            item(key = "rewrites_empty", contentType = "form") {
+                GlassGroup { EmptyState("暂无 Rewrite") }
+            }
+        } else {
+            itemsIndexed(
+                items = state.rewrites,
+                key = { _, r -> "rewrite_${r.id}" },
+                contentType = { _, _ -> "rewrite" },
+            ) { index, r ->
+                RewriteItem(
+                    rule = r,
+                    index = index,
+                    count = state.rewrites.size,
+                    colors = c,
+                    onToggle = { onToggleRewrite(r.id) },
+                    onDelete = { onDeleteRewrite(r.id) },
+                )
             }
         }
 
         // -------------------------------------------------- 脚本
-        SectionHeader(title = "脚本管理 · ${state.scripts.size} 个")
-        GlassGroup {
-            if (state.scripts.isEmpty()) {
-                EmptyState("暂无脚本")
-            } else {
-                state.scripts.forEachIndexed { index, s ->
+        item(key = "scripts_header", contentType = "header") {
+            SectionHeader(title = "脚本管理 · ${state.scripts.size} 个")
+        }
+        if (state.scripts.isEmpty()) {
+            item(key = "scripts_empty", contentType = "form") {
+                GlassGroup { EmptyState("暂无脚本") }
+            }
+        } else {
+            itemsIndexed(
+                items = state.scripts,
+                key = { _, s -> "script_${s.id}" },
+                contentType = { _, _ -> "script" },
+            ) { index, s ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .glassGroupItem(index, state.scripts.size, c),
+                ) {
                     ExtensionRow(
                         title = s.name,
                         lines = listOf(
@@ -121,37 +140,63 @@ fun ExtensionsScreen(
                         checked = s.on,
                         onToggle = { onToggleScript(s.id) },
                         onDelete = { onDeleteScript(s.id) },
-                        showDivider = index < state.scripts.lastIndex,
+                        showDivider = false,
                     )
                 }
             }
         }
-        InfoNote("v0.1.0 仅做配置管理：QuickJS / 原生 JS 执行运行时与 MITM 引擎属于真机阶段（Phase 2），本版本不执行任何脚本。")
+        item(key = "scripts_note", contentType = "footer") {
+            InfoNote("v0.1.1 仅做配置管理：QuickJS / 原生 JS 执行运行时与 MITM 引擎属于真机阶段（Phase 2），本版本不执行任何脚本。")
+        }
 
         // -------------------------------------------------- 插件
-        SectionHeader(title = "插件管理（.lpx）· ${state.plugins.size} 个")
-        GlassGroup {
-            if (state.plugins.isEmpty()) {
-                EmptyState("暂无插件")
-            } else {
-                state.plugins.forEachIndexed { index, p ->
+        item(key = "plugins_header", contentType = "header") {
+            SectionHeader(title = "插件管理（.lpx）· ${state.plugins.size} 个")
+        }
+        if (state.plugins.isEmpty()) {
+            item(key = "plugins_empty", contentType = "form") {
+                GlassGroup { EmptyState("暂无插件") }
+            }
+        } else {
+            itemsIndexed(
+                items = state.plugins,
+                key = { _, p -> "plugin_${p.id}" },
+                contentType = { _, _ -> "plugin" },
+            ) { index, p ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .glassGroupItem(index, state.plugins.size, c),
+                ) {
                     ExtensionRow(
                         title = p.name,
                         lines = listOf(p.url, "${p.argCount} 个参数"),
                         checked = p.on,
                         onToggle = { onTogglePlugin(p.id) },
                         onDelete = { onDeletePlugin(p.id) },
-                        showDivider = index < state.plugins.lastIndex,
+                        showDivider = false,
                     )
                 }
             }
         }
-        InfoNote(".lpx 拉取、解析与规则合并属于真机阶段（Phase 2）；免 Root 模式只应用插件的规则部分（本地规则 > 插件规则 > 订阅规则）。")
+        item(key = "plugins_note", contentType = "footer") {
+            InfoNote(".lpx 拉取、解析与规则合并属于真机阶段（Phase 2）；免 Root 模式只应用插件的规则部分（本地规则 > 插件规则 > 订阅规则）。")
+        }
 
         // -------------------------------------------------- 深链
-        SectionHeader(title = "快捷指令与深链")
-        GlassGroup {
-            Defaults.deepLinks.forEachIndexed { index, (title, desc, uri) ->
+        item(key = "deeplinks_header", contentType = "header") {
+            SectionHeader(title = "快捷指令与深链")
+        }
+        itemsIndexed(
+            items = Defaults.deepLinks,
+            key = { index, _ -> "deeplink_$index" },
+            contentType = { _, _ -> "deeplink" },
+        ) { index, (title, desc, uri) ->
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .glassGroupItem(index, Defaults.deepLinks.size, c),
+            ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -182,11 +227,42 @@ fun ExtensionsScreen(
                         )
                     }
                 }
-                if (index < Defaults.deepLinks.lastIndex) HorizontalDivider(thickness = 0.5.dp, color = c.line)
             }
         }
-        Spacer(Modifier.height(6.dp))
-        InfoNote("深链已由 AndroidManifest 注册（scheme: qingyu），可用 adb shell am start -a android.intent.action.VIEW -d \"qingyu://on\" 测试。")
+        item(key = "deeplinks_note", contentType = "footer") {
+            Column {
+                Spacer(Modifier.height(6.dp))
+                InfoNote("深链已由 AndroidManifest 注册（scheme: qingyu），可用 adb shell am start -a android.intent.action.VIEW -d \"qingyu://on\" 测试。")
+            }
+        }
+    }
+}
+
+@Composable
+private fun RewriteItem(
+    rule: RewriteRule,
+    index: Int,
+    count: Int,
+    colors: QyColors,
+    onToggle: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .glassGroupItem(index, count, colors),
+    ) {
+        ExtensionRow(
+            title = rule.name,
+            lines = listOf(
+                "${Defaults.rewriteActions[rule.action] ?: rule.action} · /${rule.pattern}/" +
+                    if (rule.value.isNotBlank()) " → ${rule.value.lineSequence().first()}" else "",
+            ),
+            checked = rule.on,
+            onToggle = onToggle,
+            onDelete = onDelete,
+            showDivider = false,
+        )
     }
 }
 

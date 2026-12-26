@@ -3,7 +3,7 @@
 「轻羽」原生安卓工程：与 `projects/qingyu/LOON-SPEC.md` 和 v0.8.1 原型（`projects/qingyu/prototype/index.html`）一一对齐，
 用 Kotlin + Jetpack Compose 实现 iOS 27 Liquid Glass 界面、5 个底部 Tab 与全屏子页，并通过 **GitHub Actions** 自动打出可安装的 `.apk`。
 
-> **诚实边界（v0.1.0）**
+> **诚实边界（v0.1.1）**
 > - 工程可以干净编译、安装、打开，界面上的节点 / 策略 / 规则 / 订阅 / DNS / Host Map / Root 双模式 / 深链均可交互并持久化到 DataStore。
 > - **mihomo（Clash.Meta）Go 内核尚未接入**：`CoreEngine` 目前是 `MihomoEngineStub`，不会处理真实流量；`VpnService` 只建立无路由占位 TUN（不接管网络）。
 > - 演示数据全部是 `example.com` 占位，不含任何真实节点凭据。
@@ -23,7 +23,7 @@
 | Compose BOM | 2024.11.00（Material 3 + material-icons-extended） |
 | 仓库 | `projects/qingyu/android/` 整个目录作为 GitHub 仓库根目录 |
 
-`applicationId = "cc.tanin.qingyu"`，`versionName = "0.1.0"`，`versionCode = 1`。
+`applicationId = "cc.tanin.qingyu"`，`versionName = "0.1.1"`，`versionCode = 2`。
 
 ---
 
@@ -31,7 +31,8 @@
 
 ```text
 projects/qingyu/android/
-├── .github/workflows/build-apk.yml     # GitHub Actions：push main / 手动触发 → assembleDebug → 上传 qingyu-debug-apk
+├── .github/workflows/build-apk.yml     # GitHub Actions：push main / 手动触发 → sanity_check + assembleRelease(R8) + assembleDebug → 上传 app-release.apk / app-debug.apk
+├── keystore/qingyu-debug.p12           # 确定性签名 key（与 0.1.0 debug 包同签名，release 可直接覆盖安装）
 ├── settings.gradle.kts                 # rootProject "qingyu-android" + include(":app")
 ├── build.gradle.kts                    # 顶层插件声明（AGP / Kotlin / Compose / Serialization）
 ├── gradle.properties
@@ -106,11 +107,12 @@ git remote add origin https://github.com/<你的账号>/qingyu-android.git
 git push -u origin main
 ```
 
-3. 推送到 `main` 会自动触发 `.github/workflows/build-apk.yml`；也可以在仓库的 **Actions → Build Debug APK → Run workflow** 手动触发（`workflow_dispatch`）。
+3. 推送到 `main` 会自动触发 `.github/workflows/build-apk.yml`；也可以在仓库的 **Actions → Build APK (Release R8 + Debug) → Run workflow** 手动触发（`workflow_dispatch`）。
 4. 构建完成后：
-   - 进入该次运行的页面，在 **Artifacts** 下载 `qingyu-debug-apk.zip`，解压得到 `app-debug.apk`；
-   - 或 `gh run download -R <owner>/<repo> -n qingyu-debug-apk`。
-5. 手机上允许「安装未知来源应用」后安装即可。
+   - 进入该次运行的页面，在 **Artifacts** 下载 `qingyu-release-apk.zip`（R8 压缩 + 资源压缩的正式包 `app-release.apk`，**推荐安装**）；
+   - 或 `gh run download -R <owner>/<repo> -n qingyu-release-apk`；
+   - 需要调试包时下载 `qingyu-debug-apk`（`app-debug.apk`）。
+5. 手机上允许「安装未知来源应用」后直接覆盖安装 `app-release.apk` 即可（release 用 `keystore/qingyu-debug.p12` 签名，和 0.1.0 debug 包同一把 debug key，签名无冲突、数据保留）。
 
 Workflow 做了什么：
 
@@ -118,13 +120,17 @@ Workflow 做了什么：
 2. `actions/setup-java@v4`（temurin 17）
 3. `android-actions/setup-android@v3` + `sdkmanager` 安装 `platforms;android-35`、`build-tools;35.0.0`、`platform-tools`
 4. `gradle/actions/setup-gradle@v4`（`gradle-version: 8.10.2`，带 Gradle 缓存）
-5. `gradle assembleDebug --no-daemon --stacktrace`（不依赖提交 `gradle-wrapper.jar`）
-6. 校验 `app/build/outputs/apk/debug/app-debug.apk` 存在
-7. `actions/upload-artifact@v4` 上传 `qingyu-debug-apk`
+5. `python3 tools/sanity_check.py`（XML / YAML / Kotlin 括号 / import / 密钥扫描 / 版本号）
+6. `gradle assembleRelease --no-daemon --stacktrace`（`isMinifyEnabled = true` + `isShrinkResources = true`，R8 代码 + 资源压缩）
+7. `gradle assembleDebug --no-daemon --stacktrace`（不依赖提交 `gradle-wrapper.jar`）
+8. `apksigner verify --print-certs` 校验 `app/build/outputs/apk/release/app-release.apk` 已正确签名
+9. `actions/upload-artifact@v4` 上传 `qingyu-release-apk` 与 `qingyu-debug-apk`
 
 > 若要在本地构建：安装 JDK 17 与 Android SDK（API 35，build-tools 35.0.0），配好 `ANDROID_HOME`，然后运行 `gradle assembleDebug`（或先生成 wrapper：`gradle wrapper --gradle-version 8.10.2` 后用 `./gradlew assembleDebug`）。
 >
-> 本地验证记录（2026-12-26）：Temurin JDK 17 + Gradle 8.10.2 + Android SDK Platform 35 / Build-Tools 35.0.0 下 `gradle assembleDebug` → **BUILD SUCCESSFUL**，产出 `app/build/outputs/apk/debug/app-debug.apk`（18 MB，`cc.tanin.qingyu` v0.1.0，minSdk 26 / targetSdk 35）；`gradle testDebugUnitTest` → 4/4 通过。
+> 本地验证记录（2026-12-26，v0.1.0）：Temurin JDK 17 + Gradle 8.10.2 + Android SDK Platform 35 / Build-Tools 35.0.0 下 `gradle assembleDebug` → **BUILD SUCCESSFUL**，产出 `app/build/outputs/apk/debug/app-debug.apk`（18 MB，`cc.tanin.qingyu` v0.1.0，minSdk 26 / targetSdk 35）；`gradle testDebugUnitTest` → 4/4 通过。
+>
+> v0.1.1 的 Release R8 构建由上述 GitHub Actions 产出（本工作区无 JDK，未在本地重跑 gradle）；`python3 tools/sanity_check.py` 已在本地通过。
 
 ---
 
@@ -177,3 +183,18 @@ python3 tools/sanity_check.py   # 校验 XML / YAML / 括号配平 / 无硬编�
 ```
 
 （`tools/sanity_check.py` 是开发期辅助脚本，不参与 APK 构建。）
+
+
+---
+
+## 7. v0.1.1 更新（流畅度深度优化 + R8 Release + 羽毛图标）
+
+- **Launcher 图标**：换成与小程序一致的 `🪶` 羽毛（`drawable/ic_launcher_foreground.xml`，两条羽片 + 羽轴，全部落在 66dp/108dp 自适应安全区内），背景为蓝→靛蓝 Liquid Glass 渐变（`drawable/ic_launcher_background.xml`），并带 `monochrome` 主题图标；通知栏小图标 `ic_stat_qingyu.xml` 同步为羽毛。
+- **Compose 流畅度**：
+  - `GlassGroup` / `HeroCard` 去掉每张卡片的 `shadow()` 图层与额外 `drawBehind` 高光，改为「单次 clip + background + 0.5dp border」；胶囊 / 标签改用无图层的 `background(color, shape)` + `border(color, shape)`；
+  - 规则、节点（订阅 + 本地）、策略组、Host Map、SSID、扩展、深链、诊断日志、URI 解析预览全部改为 `LazyColumn` + 稳定 `key` + `contentType`，长列表逐行回收；分组卡片视觉由 `Modifier.glassGroupItem(index, count, colors)` 逐行绘制（首末行圆角、外沿细边、行间发丝线，零阴影）；
+  - 搜索 / 筛选 / 延迟排序 / 计数 / 配置文本 / YAML 预览全部用 `remember(...)` 以最小依赖键缓存，切换一个开关不再重算整页；
+  - 仪表盘速率图 `drawWithCache` 缓存折线 `Path` 与柱高数组，绘制阶段零分配；
+  - `QingyuNavHost` 不再在顶层收集 `state` / `DiagLog` / `rootStatus`，改由各目的地页面在自身作用域收集，状态或日志变化只重组当前一屏；NavHost 过渡由默认 700ms 慢淡入改为 150ms / 90ms 纯淡入淡出（无 alpha+scale 叠层），Tab 切换 `saveState + restoreState + launchSingleTop` 不重建页面；
+  - `QingyuViewModel` 标 `@Stable`，`mutate` 遇到相同状态直接跳过；DataStore 写入改为 `Channel(CONFLATED)` + IO 线程合并写盘；初始状态只读取首次落盘快照，避免回显覆盖；`YamlExporter.buildYaml()`、YAML 导出写文件、URI 解析全部移出主线程。
+- **构建**：`release` 开启 `isMinifyEnabled = true` + `isShrinkResources = true`（R8），`proguard-rules.pro` 保留 kotlinx.serialization 模型 / MainActivity / QingyuApp / QingyuVpnService / QingyuViewModel；`release` 使用仓库内 `keystore/qingyu-debug.p12` 确定性签名（缺失时回落 AGP debug 签名），CI 上传 `app-release.apk` 与 `app-debug.apk`。

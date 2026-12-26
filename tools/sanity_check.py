@@ -311,9 +311,41 @@ for needle in [
         errors.append(f"AndroidManifest 缺少：{needle}")
 
 app_gradle = (ROOT / "app/build.gradle.kts").read_text(encoding="utf-8")
-for needle in ['applicationId = "cc.tanin.qingyu"', 'versionName = "0.1.0"', "versionCode = 1", "compileSdk = 35", "minSdk = 26", "targetSdk = 35"]:
+for needle in [
+    'applicationId = "cc.tanin.qingyu"',
+    'versionName = "0.1.1"',
+    "versionCode = 2",
+    "compileSdk = 35",
+    "minSdk = 26",
+    "targetSdk = 35",
+    "isMinifyEnabled = true",
+    "isShrinkResources = true",
+    "signingConfig = if (hasReleaseKeystore)",
+]:
     if needle not in app_gradle:
         errors.append(f"app/build.gradle.kts 缺少：{needle}")
+
+# 确定性签名 keystore 与 R8 规则
+if not (ROOT / "keystore/qingyu-debug.p12").exists():
+    errors.append("缺少确定性签名 keystore/qingyu-debug.p12")
+proguard = (ROOT / "app/proguard-rules.pro").read_text(encoding="utf-8")
+for needle in ["cc.tanin.qingyu.core.model.**", "cc.tanin.qingyu.MainActivity", "QingyuVpnService", "kotlinx.serialization"]:
+    if needle not in proguard:
+        errors.append(f"proguard-rules.pro 缺少保留规则：{needle}")
+
+# 启动图标：羽毛前景 + 渐变背景 + 自适应图标引用 + 通知小图标
+launcher_icon = (ROOT / "app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml").read_text(encoding="utf-8")
+for needle in ["@drawable/ic_launcher_background", "@drawable/ic_launcher_foreground", "<monochrome"]:
+    if needle not in launcher_icon:
+        errors.append(f"ic_launcher.xml 缺少：{needle}")
+fg_icon = (ROOT / "app/src/main/res/drawable/ic_launcher_foreground.xml").read_text(encoding="utf-8")
+if fg_icon.count("android:pathData") < 3:
+    errors.append("ic_launcher_foreground.xml 羽毛路径不完整（期望 2 条羽片 + 羽轴）")
+if not (ROOT / "app/src/main/res/drawable/ic_launcher_background.xml").exists():
+    errors.append("缺少渐变背景 drawable/ic_launcher_background.xml")
+stat_icon = (ROOT / "app/src/main/res/drawable/ic_stat_qingyu.xml").read_text(encoding="utf-8")
+if "android:pathData" not in stat_icon:
+    errors.append("ic_stat_qingyu.xml 缺少路径")
 
 # ---------------------------------------------------------------- 汇总
 if warnings:

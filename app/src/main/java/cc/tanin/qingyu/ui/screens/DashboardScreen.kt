@@ -1,6 +1,5 @@
 package cc.tanin.qingyu.ui.screens
 
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,10 +24,12 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -59,6 +60,12 @@ import cc.tanin.qingyu.ui.currentExitNode
 import cc.tanin.qingyu.ui.selectedItemId
 import cc.tanin.qingyu.ui.theme.LocalQyColors
 
+private val dashModes = listOf("rule", "global", "direct")
+private val dashModeLabels = listOf("自动分流", "全局代理", "全局直连")
+private val HeroShape = RoundedCornerShape(24.dp)
+private val BentoShape = RoundedCornerShape(18.dp)
+private val SpeedShape = RoundedCornerShape(14.dp)
+
 @Composable
 fun DashboardScreen(
     state: AppState,
@@ -71,8 +78,16 @@ fun DashboardScreen(
     onTestAll: () -> Unit,
 ) {
     val c = LocalQyColors.current
-    val exitLabel = currentExitLabel(state)
-    val exitNode = currentExitNode(state)
+    // 只在真正影响结果的字段变化时重算，避免每次重组都遍历节点/策略组。
+    val exitLabel = remember(state.nodes, state.groups, state.groupSelections) { currentExitLabel(state) }
+    val exitNode = remember(state.nodes, state.groups, state.groupSelections) { currentExitNode(state) }
+    val enabledRules = remember(state.rules) { state.rules.count { it.on } }
+    val enabledSets = remember(state.ruleSets) { state.ruleSets.count { it.on } }
+    val dnsTag = remember(state.dns) {
+        (listOf("Fake-IP", "Redir-Host")[if (state.dns.mode == "redir-host") 1 else 0]) +
+            " · " + if ((state.dns.dohServer + state.dns.doh3Server + state.dns.doqServer).isNotEmpty()) "DoH" else "UDP"
+    }
+    val quickGroups = remember(state.groups) { state.groups.take(3) }
 
     Column(
         modifier = Modifier
@@ -103,20 +118,15 @@ fun DashboardScreen(
 
         Spacer(Modifier.height(12.dp))
 
-        val modes = listOf("rule", "global", "direct")
         SegmentedToggle(
-            options = listOf("自动分流", "全局代理", "全局直连"),
-            selectedIndex = modes.indexOf(state.mode).coerceAtLeast(0),
-            onSelect = { idx -> onSelectMode(modes[idx]) },
+            options = dashModeLabels,
+            selectedIndex = dashModes.indexOf(state.mode).coerceAtLeast(0),
+            onSelect = { idx -> onSelectMode(dashModes[idx]) },
         )
 
         Spacer(Modifier.height(12.dp))
 
         // Bento 四宫格
-        val enabledRules = state.rules.count { it.on }
-        val enabledSets = state.ruleSets.count { it.on }
-        val dnsTag = (listOf("Fake-IP", "Redir-Host")[if (state.dns.mode == "redir-host") 1 else 0]) +
-            " · " + if ((state.dns.dohServer + state.dns.doh3Server + state.dns.doqServer).isNotEmpty()) "DoH" else "UDP"
         val ms = exitNode?.ms ?: 0
         val msColor = when {
             ms == 0 -> c.text3
@@ -164,12 +174,13 @@ fun DashboardScreen(
         SectionHeader(title = "快捷策略", actionText = "全部 ›", onAction = onGoPolicies)
 
         GlassGroup {
-            if (state.groups.isEmpty()) {
+            if (quickGroups.isEmpty()) {
                 EmptyState("暂无策略组，点「全部 ›」新建")
             } else {
-                val quick = state.groups.take(3)
-                quick.forEachIndexed { idx, g ->
-                    QuickPolicyRow(state = state, group = g, showDivider = idx < quick.lastIndex, onClick = onGoPolicies)
+                quickGroups.forEachIndexed { idx, g ->
+                    key(g.id) {
+                        QuickPolicyRow(state = state, group = g, showDivider = idx < quickGroups.lastIndex, onClick = onGoPolicies)
+                    }
                 }
             }
         }
@@ -209,13 +220,12 @@ private fun HeroCard(
 ) {
     val c = LocalQyColors.current
     val connected = state.connected
-    val shape = RoundedCornerShape(24.dp)
+    val shape = HeroShape
     val isRoot = state.runMode == RunMode.ROOT
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .shadow(if (connected) 10.dp else 3.dp, shape, clip = false)
             .clip(shape)
             .background(c.surface)
             .border(0.5.dp, if (connected) c.accent.copy(alpha = 0.35f) else c.glassBorder, shape)
@@ -352,50 +362,70 @@ private fun LegendDot(color: Color) {
     Spacer(Modifier.width(4.dp))
 }
 
-/** 速率图：内核未接入时画一条贴着底部的零基线并标注「内核接入后显示实时速率」。 */
+/** 速率图：内核未接入时画一条贴着底部的零基线并标注「内核接入后显示实时速率」。
+ * Path / 柱高数组用 drawWithCache + remember 预计算，绘制阶段不分配对象、不触发重组。 */
 @Composable
 private fun SpeedChart(chartType: String, active: Boolean, modifier: Modifier = Modifier) {
     val c = LocalQyColors.current
+    val gridColor = c.line
+    val lineColor = c.accent
+    val barA = c.accent.copy(alpha = 0.75f)
+    val barB = c.accent2.copy(alpha = 0.75f)
+    // 24 根柱/折线的高度比例只与 active 有关
+    val fractions = remember(active) {
+        FloatArray(24) { i -> if (active) 0.08f + ((i * 37) % 40) / 200f else 0f }
+    }
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
+            .clip(SpeedShape)
             .background(c.surface2)
-            .border(0.5.dp, c.line, RoundedCornerShape(14.dp)),
+            .border(0.5.dp, c.line, SpeedShape)
+            .drawWithCache {
+                val pad = 6.dp.toPx()
+                val w = size.width
+                val h = size.height
+                val cw = (w - pad * 2f).coerceAtLeast(0f)
+                val ch = (h - pad * 2f).coerceAtLeast(0f)
+                val isBar = chartType == "bar"
+                val linePath = if (!isBar) {
+                    Path().apply {
+                        val steps = 24
+                        moveTo(pad, pad + ch - 2f)
+                        for (i in 0..steps) {
+                            val x = pad + cw * i / steps
+                            val f = fractions[i % fractions.size]
+                            val y = if (active) pad + ch - ch * f else pad + ch - 2f
+                            lineTo(x, y)
+                        }
+                    }
+                } else {
+                    null
+                }
+                onDrawBehind {
+                    // 三条水平网格线
+                    for (i in 1..3) {
+                        val y = pad + ch * i / 4f
+                        drawLine(color = gridColor, start = Offset(pad, y), end = Offset(pad + cw, y), strokeWidth = 1f)
+                    }
+                    if (isBar) {
+                        val gap = cw / fractions.size
+                        val barW = gap * 0.55f
+                        fractions.forEachIndexed { i, f ->
+                            val barH = if (active) ch * f else 2f
+                            val x = pad + i * gap + (gap - barW) / 2f
+                            drawRoundRect(
+                                color = if (i % 2 == 0) barA else barB,
+                                topLeft = Offset(x, pad + ch - barH),
+                                size = Size(barW, barH),
+                                cornerRadius = CornerRadius(2f, 2f),
+                            )
+                        }
+                    } else if (linePath != null) {
+                        drawPath(linePath, color = lineColor, style = Stroke(width = 2.5f))
+                    }
+                }
+            },
     ) {
-        Canvas(modifier = Modifier.fillMaxSize().padding(6.dp)) {
-            val w = size.width
-            val h = size.height
-            // 三条水平网格线
-            for (i in 1..3) {
-                val y = h * i / 4f
-                drawLine(color = c.line, start = Offset(0f, y), end = Offset(w, y), strokeWidth = 1f)
-            }
-            if (chartType == "bar") {
-                val count = 24
-                val gap = w / count
-                for (i in 0 until count) {
-                    val barW = gap * 0.55f
-                    val barH = if (active) h * (0.08f + ((i * 37) % 40) / 200f) else 2f
-                    val x = i * gap + (gap - barW) / 2f
-                    drawRoundRect(
-                        color = if (i % 2 == 0) c.accent.copy(alpha = 0.75f) else c.accent2.copy(alpha = 0.75f),
-                        topLeft = Offset(x, h - barH),
-                        size = Size(barW, barH),
-                        cornerRadius = CornerRadius(2f, 2f),
-                    )
-                }
-            } else {
-                val path = Path()
-                val steps = 24
-                path.moveTo(0f, h - 2f)
-                for (i in 0..steps) {
-                    val x = w * i / steps
-                    val y = if (active) h - h * (0.08f + ((i * 37) % 40) / 200f) else h - 2f
-                    path.lineTo(x, y)
-                }
-                drawPath(path, color = c.accent, style = Stroke(width = 2.5f))
-            }
-        }
         if (!active) {
             Text(
                 text = "内核接入后显示实时速率",
@@ -417,7 +447,7 @@ private fun BentoCard(
     onClick: () -> Unit,
 ) {
     val c = LocalQyColors.current
-    val shape = RoundedCornerShape(18.dp)
+    val shape = BentoShape
     Column(
         modifier = modifier
             .clip(shape)

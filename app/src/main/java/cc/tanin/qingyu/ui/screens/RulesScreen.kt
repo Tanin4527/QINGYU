@@ -7,6 +7,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -14,6 +15,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -34,11 +37,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cc.tanin.qingyu.core.loon.RouteTester
-import cc.tanin.qingyu.core.loon.YamlExporter
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.Defaults
 import cc.tanin.qingyu.core.model.RuleItem
 import cc.tanin.qingyu.core.model.RuleSetItem
+import cc.tanin.qingyu.ui.buildItemLabels
 import cc.tanin.qingyu.ui.components.ConfirmDialog
 import cc.tanin.qingyu.ui.components.EmptyState
 import cc.tanin.qingyu.ui.components.GlassGroup
@@ -50,7 +53,18 @@ import cc.tanin.qingyu.ui.components.QySwitch
 import cc.tanin.qingyu.ui.components.QyTopBar
 import cc.tanin.qingyu.ui.components.SegmentedToggle
 import cc.tanin.qingyu.ui.components.TopActionButton
+import cc.tanin.qingyu.ui.components.glassGroupItem
 import cc.tanin.qingyu.ui.theme.LocalQyColors
+
+private val RuleSubTabs = listOf("分流规则", "远程规则集")
+private val RuleFilterChips = listOf("all" to "全部", "proxy" to "代理", "direct" to "直连", "reject" to "拦截")
+private val RuleMatchTypes = listOf(
+    "DOMAIN-SUFFIX", "DOMAIN", "DOMAIN-KEYWORD", "DOMAIN-WILDCARD", "IP-CIDR", "IP-CIDR6",
+    "GEOIP", "IP-ASN", "SRC-PORT", "DEST-PORT", "PROTOCOL", "PROCESS-NAME", "USER-AGENT",
+    "URL-REGEX", "FINAL",
+)
+private val RuleActions = listOf("proxy" to "代理", "direct" to "直连", "reject" to "拦截")
+private val RouteProtoOptions = listOf("auto", "HTTP", "HTTPS", "TCP", "QUIC", "STUN", "UDP")
 
 @Composable
 fun RulesScreen(
@@ -72,94 +86,125 @@ fun RulesScreen(
     var pendingDeleteRule by remember { mutableStateOf<RuleItem?>(null) }
     var pendingDeleteSet by remember { mutableStateOf<RuleSetItem?>(null) }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp)
-            .padding(top = 8.dp, bottom = 24.dp),
-    ) {
-        QyTopBar(
-            title = "规则",
-            actions = {
-                if (subTab == 0) {
-                    TopActionButton(text = "+ 规则", onClick = { showAddRule = true }, primary = true)
-                } else {
-                    TopActionButton(text = "+ 规则集", onClick = { showAddSet = true }, primary = true)
-                }
-            },
-        )
+    // id → 名称查表，避免每行 RuleRow 重组时都遍历 nodes/groups
+    val labels = remember(state.nodes, state.groups) { buildItemLabels(state) }
+    val q = remember(search) { search.trim().lowercase() }
+    // 搜索 / 筛选只在规则列表或关键词变化时执行，切换开关、任何无关状态变化都不再重新过滤
+    val visibleRules = remember(state.rules, filter, q) {
+        state.rules.filter { r ->
+            val actionOk = when (filter) {
+                "proxy" -> r.action == "proxy"
+                "direct" -> r.action == "direct"
+                "reject" -> r.action == "reject"
+                else -> true
+            }
+            val searchOk = q.isEmpty() ||
+                r.name.lowercase().contains(q) ||
+                r.pattern.lowercase().contains(q) ||
+                r.matchType.lowercase().contains(q) ||
+                r.target.lowercase().contains(q)
+            actionOk && searchOk
+        }
+    }
 
-        SegmentedToggle(
-            options = listOf("分流规则", "远程规则集"),
-            selectedIndex = subTab,
-            onSelect = { subTab = it },
-        )
-        Spacer(Modifier.height(12.dp))
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
+    ) {
+        item(key = "topbar", contentType = "header") {
+            QyTopBar(
+                title = "规则",
+                actions = {
+                    if (subTab == 0) {
+                        TopActionButton(text = "+ 规则", onClick = { showAddRule = true }, primary = true)
+                    } else {
+                        TopActionButton(text = "+ 规则集", onClick = { showAddSet = true }, primary = true)
+                    }
+                },
+            )
+        }
+        item(key = "subtabs", contentType = "header") {
+            Column {
+                SegmentedToggle(
+                    options = RuleSubTabs,
+                    selectedIndex = subTab,
+                    onSelect = { subTab = it },
+                )
+                Spacer(Modifier.height(12.dp))
+            }
+        }
 
         if (subTab == 0) {
             // ------------------------------------------------ 路由命中测试
-            GlassGroup {
-                Column(modifier = Modifier.padding(14.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "路由命中测试",
-                            color = c.text,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Text(text = "按顺序自上而下匹配", color = c.text3, fontSize = 11.5.sp)
+            item(key = "route_tester", contentType = "header") {
+                Column {
+                    GlassGroup {
+                        Column(modifier = Modifier.padding(14.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = "路由命中测试",
+                                    color = c.text,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(text = "按顺序自上而下匹配", color = c.text3, fontSize = 11.5.sp)
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            RouteTesterBox(state = state)
+                        }
                     }
+                    Spacer(Modifier.height(12.dp))
+                }
+            }
+
+            item(key = "search", contentType = "header") {
+                Column {
+                    QyField(
+                        value = search,
+                        onValueChange = { search = it },
+                        label = "搜索规则名称 / 域名 / 类型",
+                        placeholder = "如 openai、DOMAIN-SUFFIX、REJECT",
+                    )
                     Spacer(Modifier.height(8.dp))
-                    RouteTesterBox(state = state)
                 }
             }
-            Spacer(Modifier.height(12.dp))
 
-            QyField(
-                value = search,
-                onValueChange = { search = it },
-                label = "搜索规则名称 / 域名 / 类型",
-                placeholder = "如 openai、DOMAIN-SUFFIX、REJECT",
-            )
-            Spacer(Modifier.height(8.dp))
-
-            Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                listOf("all" to "全部", "proxy" to "代理", "direct" to "直连", "reject" to "拦截").forEach { (key, label) ->
-                    PillChip(text = label, selected = filter == key, onClick = { filter = key })
+            item(key = "filter_chips", contentType = "header") {
+                Column {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        RuleFilterChips.forEach { (key, label) ->
+                            PillChip(text = label, selected = filter == key, onClick = { filter = key })
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
                 }
             }
-            Spacer(Modifier.height(10.dp))
 
-            val q = search.trim().lowercase()
-            val visibleRules = state.rules.filter { r ->
-                val actionOk = when (filter) {
-                    "proxy" -> r.action == "proxy"
-                    "direct" -> r.action == "direct"
-                    "reject" -> r.action == "reject"
-                    else -> true
+            if (visibleRules.isEmpty()) {
+                item(key = "rules_empty", contentType = "header") {
+                    GlassGroup {
+                        EmptyState(if (search.isNotBlank()) "没有匹配的规则" else "暂无规则，点右上角「+ 规则」添加")
+                    }
                 }
-                val searchOk = q.isEmpty() ||
-                    r.name.lowercase().contains(q) ||
-                    r.pattern.lowercase().contains(q) ||
-                    r.matchType.lowercase().contains(q) ||
-                    r.target.lowercase().contains(q)
-                actionOk && searchOk
-            }
-
-            GlassGroup {
-                if (visibleRules.isEmpty()) {
-                    EmptyState(if (search.isNotBlank()) "没有匹配的规则" else "暂无规则，点右上角「+ 规则」添加")
-                } else {
-                    visibleRules.forEachIndexed { index, rule ->
+            } else {
+                itemsIndexed(
+                    items = visibleRules,
+                    key = { _, rule -> "rule_${rule.id}" },
+                    contentType = { _, _ -> "rule" },
+                ) { index, rule ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .glassGroupItem(index, visibleRules.size, c),
+                    ) {
                         RuleRow(
-                            state = state,
+                            labels = labels,
                             rule = rule,
-                            showDivider = index < visibleRules.lastIndex,
+                            showDivider = false,
                             onToggle = { onToggleRule(rule.id) },
                             onDelete = { pendingDeleteRule = rule },
                             onMoveUp = { onMoveRule(rule.id, -1) },
@@ -168,36 +213,56 @@ fun RulesScreen(
                     }
                 }
             }
-            Spacer(Modifier.height(8.dp))
-            InfoNote("规则来源优先级：本地规则 > 插件规则 > 订阅规则；全部未命中时走 FINAL 兜底策略。")
+            item(key = "rules_note", contentType = "footer") {
+                Column {
+                    Spacer(Modifier.height(8.dp))
+                    InfoNote("规则来源优先级：本地规则 > 插件规则 > 订阅规则；全部未命中时走 FINAL 兜底策略。")
+                }
+            }
         } else {
             // ------------------------------------------------ 远程规则集
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(text = "${state.ruleSets.size} 个规则集", color = c.text2, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                TopActionButton(text = "全部更新", onClick = { /* 由订阅更新入口处理网络刷新 */ })
+            item(key = "sets_header", contentType = "header") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(text = "${state.ruleSets.size} 个规则集", color = c.text2, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    TopActionButton(text = "全部更新", onClick = { /* 由订阅更新入口处理网络刷新 */ })
+                }
             }
-            GlassGroup {
-                if (state.ruleSets.isEmpty()) {
-                    EmptyState("暂无规则集，点右上角「+ 规则集」添加")
-                } else {
-                    state.ruleSets.forEachIndexed { index, set ->
+            if (state.ruleSets.isEmpty()) {
+                item(key = "sets_empty", contentType = "header") {
+                    GlassGroup { EmptyState("暂无规则集，点右上角「+ 规则集」添加") }
+                }
+            } else {
+                itemsIndexed(
+                    items = state.ruleSets,
+                    key = { _, set -> "set_${set.id}" },
+                    contentType = { _, _ -> "ruleset" },
+                ) { index, set ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .glassGroupItem(index, state.ruleSets.size, c),
+                    ) {
                         RuleSetRow(
-                            state = state,
+                            labels = labels,
                             set = set,
-                            showDivider = index < state.ruleSets.lastIndex,
+                            showDivider = false,
                             onToggle = { onToggleRuleSet(set.id) },
                             onDelete = { pendingDeleteSet = set },
                         )
                     }
                 }
             }
-            Spacer(Modifier.height(8.dp))
-            InfoNote("远程规则集对应 mihomo 的 rule-providers（classical），每条启用规则集会生成一条 RULE-SET 规则。")
+            item(key = "sets_note", contentType = "footer") {
+                Column {
+                    Spacer(Modifier.height(8.dp))
+                    InfoNote("远程规则集对应 mihomo 的 rule-providers（classical），每条启用规则集会生成一条 RULE-SET 规则。")
+                }
+            }
         }
     }
 
@@ -251,7 +316,6 @@ private fun RouteTesterBox(state: AppState) {
     var ua by remember { mutableStateOf("") }
     var showAdv by remember { mutableStateOf(false) }
     var outcome by remember { mutableStateOf<RouteTester.Outcome?>(null) }
-    val protos = listOf("auto", "HTTP", "HTTPS", "TCP", "QUIC", "STUN", "UDP")
 
     Row(verticalAlignment = Alignment.CenterVertically) {
         QyField(
@@ -287,7 +351,7 @@ private fun RouteTesterBox(state: AppState) {
             modifier = Modifier.horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            protos.forEach { p -> PillChip(text = p, selected = proto == p, onClick = { proto = p }) }
+            RouteProtoOptions.forEach { p -> PillChip(text = p, selected = proto == p, onClick = { proto = p }) }
         }
         Spacer(Modifier.height(8.dp))
         QyField(value = app, onValueChange = { app = it }, label = "来源应用包名（可选）", placeholder = "如 com.tencent.mm")
@@ -319,7 +383,7 @@ private fun RouteTesterBox(state: AppState) {
 
 @Composable
 private fun RuleRow(
-    state: AppState,
+    labels: Map<String, String>,
     rule: RuleItem,
     showDivider: Boolean,
     onToggle: () -> Unit,
@@ -328,14 +392,18 @@ private fun RuleRow(
     onMoveDown: () -> Unit,
 ) {
     val c = LocalQyColors.current
-    val targetText = when {
-        rule.action == "reject" -> rule.target.ifBlank { "REJECT" }
-        rule.action == "direct" -> "DIRECT"
-        else -> YamlExporter.itemLabel(state, rule.target)
+    val targetText = remember(labels, rule.action, rule.target) {
+        when (rule.action) {
+            "reject" -> rule.target.ifBlank { "REJECT" }
+            "direct" -> "DIRECT"
+            else -> labels[rule.target] ?: rule.target.ifBlank { "-" }
+        }
     }
-    val patternText = if (rule.matchType in Defaults.logicTypes && rule.subRules.isNotEmpty()) {
-        rule.subRules.joinToString(" ") { "(${it.type},${it.pattern})" }
-    } else if (rule.pattern.isBlank()) "—" else rule.pattern
+    val patternText = remember(rule.matchType, rule.pattern, rule.subRules) {
+        if (rule.matchType in Defaults.logicTypes && rule.subRules.isNotEmpty()) {
+            rule.subRules.joinToString(" ") { "(${it.type},${it.pattern})" }
+        } else if (rule.pattern.isBlank()) "—" else rule.pattern
+    }
 
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
@@ -402,17 +470,19 @@ fun SmallArrow(text: String, onClick: () -> Unit) {
 
 @Composable
 private fun RuleSetRow(
-    state: AppState,
+    labels: Map<String, String>,
     set: RuleSetItem,
     showDivider: Boolean,
     onToggle: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val c = LocalQyColors.current
-    val targetText = when {
-        set.action == "reject" -> set.target.ifBlank { "REJECT" }
-        set.action == "direct" -> "DIRECT"
-        else -> YamlExporter.itemLabel(state, set.target)
+    val targetText = remember(labels, set.action, set.target) {
+        when (set.action) {
+            "reject" -> set.target.ifBlank { "REJECT" }
+            "direct" -> "DIRECT"
+            else -> labels[set.target] ?: set.target.ifBlank { "-" }
+        }
     }
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
@@ -474,11 +544,6 @@ private fun AddRuleDialog(
     var pattern by remember { mutableStateOf("") }
     var action by remember { mutableStateOf("proxy") }
     var target by remember { mutableStateOf(state.groups.firstOrNull()?.id ?: "direct") }
-    val types = listOf(
-        "DOMAIN-SUFFIX", "DOMAIN", "DOMAIN-KEYWORD", "DOMAIN-WILDCARD", "IP-CIDR", "IP-CIDR6",
-        "GEOIP", "IP-ASN", "SRC-PORT", "DEST-PORT", "PROTOCOL", "PROCESS-NAME", "USER-AGENT",
-        "URL-REGEX", "FINAL",
-    )
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -495,7 +560,7 @@ private fun AddRuleDialog(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    types.forEach { t -> PillChip(text = t, selected = matchType == t, onClick = { matchType = t }) }
+                    RuleMatchTypes.forEach { t -> PillChip(text = t, selected = matchType == t, onClick = { matchType = t }) }
                 }
                 Spacer(Modifier.height(10.dp))
                 if (matchType != "FINAL" && matchType !in Defaults.logicTypes) {
@@ -516,7 +581,7 @@ private fun AddRuleDialog(
                 Text(text = "动作", color = c.text2, fontSize = 12.5.sp)
                 Spacer(Modifier.height(6.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("proxy" to "代理", "direct" to "直连", "reject" to "拦截").forEach { (k, label) ->
+                    RuleActions.forEach { (k, label) ->
                         PillChip(text = label, selected = action == k, onClick = { action = k })
                     }
                 }
@@ -589,7 +654,7 @@ private fun AddRuleSetDialog(
                 Text(text = "命中动作", color = c.text2, fontSize = 12.5.sp)
                 Spacer(Modifier.height(6.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("proxy" to "代理", "direct" to "直连", "reject" to "拦截").forEach { (k, label) ->
+                    RuleActions.forEach { (k, label) ->
                         PillChip(text = label, selected = action == k, onClick = { action = k })
                     }
                 }

@@ -25,7 +25,7 @@ import java.util.Locale
  */
 object YamlExporter {
 
-    private const val VERSION_LABEL = "v0.1.0"
+    private const val VERSION_LABEL = "v0.1.1"
 
     fun buildYaml(state: AppState, now: String = defaultTime()): String {
         val out = ArrayList<String>()
@@ -452,8 +452,15 @@ object YamlExporter {
         return sb.toString()
     }
 
-    fun buildGroupConfigText(state: AppState, g: ProxyGroup): String {
-        val sb = StringBuilder("${g.name} = ${g.type},${g.items.joinToString(",") { itemLabel(state, it) }}")
+    fun buildGroupConfigText(state: AppState, g: ProxyGroup): String =
+        buildGroupConfigText(g) { itemLabel(state, it) }
+
+    /** 列表场景：用预计算的 id → 名称表生成配置文本，避免每行重组时线性查找。 */
+    fun buildGroupConfigText(g: ProxyGroup, labels: Map<String, String>): String =
+        buildGroupConfigText(g) { labels[it] ?: it.ifBlank { "-" } }
+
+    private fun buildGroupConfigText(g: ProxyGroup, labelOf: (String) -> String): String {
+        val sb = StringBuilder("${g.name} = ${g.type},${g.items.joinToString(",") { labelOf(it) }}")
         if (g.type == "url-test") {
             sb.append(",url=${g.url.ifBlank { "http://cp.cloudflare.com/generate_204" }},interval=${g.interval.takeIf { it != 0 } ?: 600},tolerance=${g.tolerance}")
         }
@@ -464,7 +471,7 @@ object YamlExporter {
             sb.append(",url=${g.url.ifBlank { "http://cp.cloudflare.com/generate_204" }},interval=${g.interval.takeIf { it != 0 } ?: 600},algorithm=${g.algorithm.lowercase()},max-timeout=${g.maxTimeout.takeIf { it != 0 } ?: 3000}")
         }
         if (g.type == "ssid") {
-            sb.append(",default=${itemLabel(state, g.ssid.default)},cellular=${itemLabel(state, g.ssid.cellular)}")
+            sb.append(",default=${labelOf(g.ssid.default)},cellular=${labelOf(g.ssid.cellular)}")
             g.ssid.wifi.split('\n').map { it.trim() }.filter { it.isNotEmpty() }.forEach { line ->
                 val ix = line.indexOf('=')
                 if (ix > 0) sb.append(",\"${line.substring(0, ix).trim()}\"=${line.substring(ix + 1).trim()}")

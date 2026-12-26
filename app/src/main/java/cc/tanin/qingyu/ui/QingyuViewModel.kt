@@ -1,6 +1,7 @@
 package cc.tanin.qingyu.ui
 
 import android.app.Application
+import androidx.compose.runtime.Stable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import cc.tanin.qingyu.QingyuApp
@@ -25,16 +26,25 @@ import cc.tanin.qingyu.core.model.SubItem
 import cc.tanin.qingyu.core.net.SubscriptionFetcher
 import cc.tanin.qingyu.core.root.RootManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.random.Random
+
+/** id → 显示名映射（节点与策略组）。列表逐项查表用，避免每次重组都线性扫描 nodes/groups。 */
+fun buildItemLabels(state: AppState): Map<String, String> {
+    val map = HashMap<String, String>(state.nodes.size + state.groups.size)
+    state.nodes.forEach { map[it.id] = it.name }
+    state.groups.forEach { map[it.id] = it.name }
+    return map
+}
 
 /** 当前策略组选中的成员 id（失效时回落到第一个成员）。 */
 fun selectedItemId(state: AppState, group: ProxyGroup): String {
@@ -66,6 +76,13 @@ fun currentExitNode(state: AppState): NodeItem? {
     return null
 }
 
+/**
+ * 轻羽 ViewModel。
+ *
+ * 标 @Stable：对外只暴露 StateFlow / SharedFlow 的只读引用（不会原地变更），
+ * 让 Compose 能跳过（skip）以 viewModel 为参数的 NavHost / 屏幕 lambda 的无效重组。
+ */
+@Stable
 class QingyuViewModel(application: Application) : AndroidViewModel(application) {
 
     private val store = (application as QingyuApp).configStore
@@ -82,11 +99,23 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     private val _routeRequests = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val routeRequests: SharedFlow<String> = _routeRequests.asSharedFlow()
 
+    /**
+     * 持久化写入通道（CONFLATED）：连续快速操作只保留最新快照，且在 IO 线程写入 DataStore，
+     * 不再每次 mutate 都在主线程发起一次 JSON 序列化 + 磁盘写。
+     */
+    private val saveRequests = Channel<AppState>(Channel.CONFLATED)
+
     init {
-        viewModelScope.launch {
-            store.state.collect { loaded ->
-                // 保留正在进行的本地状态（避免 UI 反应滞后），以持久化快照为准
-                _state.value = loaded
+        // 仅取首次落盘快照作为初始状态；之后的本地修改以 _state 为准，避免 DataStore 回显覆盖新状态。
+        // 在 IO 线程收集，JSON 解码不占用主线程。
+        viewModelScope.launch(Dispatchers.IO) {
+            val loaded = runCatching { store.state.first() }.getOrNull()
+            if (loaded != null && loaded != _state.value) _state.value = loaded
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            while (true) {
+                val snapshot = saveRequests.receive()
+                runCatching { store.save(snapshot) }
             }
         }
     }
@@ -101,9 +130,12 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     fun navigateTo(route: String) { _routeRequests.tryEmit(route) }
 
     private fun mutate(transform: (AppState) -> AppState) {
-        val next = transform(_state.value)
+        val current = _state.value
+        val next = transform(current)
+        // 避免「点了没变化」也生成新状态对象、触发整屏重组与写盘。
+        if (next == current) return
         _state.value = next
-        viewModelScope.launch { store.save(next) }
+        saveRequests.trySend(next)
     }
 
     // ------------------------------------------------------------ 连接 / 模式
@@ -132,6 +164,11 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     fun setChartType(type: String) {
         if (type !in setOf("line", "bar")) return
         mutate { it.copy(chartType = type) }
+    }
+
+    /** 折线 / 柱状切换（由 ViewModel 自己读当前值，UI 回调不再捕获 state）。 */
+    fun toggleChartType() {
+        mutate { it.copy(chartType = if (it.chartType == "bar") "line" else "bar") }
     }
 
     fun setRunMode(runMode: RunMode) {
@@ -612,12 +649,11 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
 
     fun resetAll() {
         viewModelScope.launch {
-            val keepTheme = _state.value.theme
-            val keepChart = _state.value.chartType
-            val fresh = AppState(theme = keepTheme, chartType = keepChart)
-            store.reset()
-            store.save(fresh)
+            val cur = _state.value
+            val fresh = AppState(theme = cur.theme, chartType = cur.chartType)
+            // 先落新状态并排队写盘（CONFLATED 通道会冲掉尚未写入的旧快照），再清日志。
             _state.value = fresh
+            saveRequests.trySend(fresh)
             DiagLog.clear()
             DiagLog.add("APP", "已重置示例配置（保留主题与图表偏好）")
             _toast.value = "已重置示例配置"

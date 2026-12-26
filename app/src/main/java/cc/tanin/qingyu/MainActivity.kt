@@ -12,15 +12,20 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import cc.tanin.qingyu.core.engine.DiagLog
 import cc.tanin.qingyu.core.vpn.QingyuVpnService
 import cc.tanin.qingyu.ui.QingyuNavHost
 import cc.tanin.qingyu.ui.QingyuViewModel
 import cc.tanin.qingyu.ui.theme.QingyuTheme
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 /**
  * 轻羽主 Activity：
@@ -47,37 +52,15 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            val state by viewModel.state.collectAsState()
             val toastMessage by viewModel.toast.collectAsState()
-
-            QingyuTheme(theme = state.theme) {
-                DisposableEffect(Unit) {
-                    val receiver = object : BroadcastReceiver() {
-                        override fun onReceive(context: Context?, intent: Intent?) {
-                            if (intent?.action == QingyuVpnService.BROADCAST_STATUS) {
-                                viewModel.onVpnStatus(
-                                    connected = intent.getBooleanExtra(QingyuVpnService.EXTRA_CONNECTED, false),
-                                    engine = intent.getBooleanExtra(QingyuVpnService.EXTRA_ENGINE, false),
-                                )
-                            }
-                        }
-                    }
-                    ContextCompat.registerReceiver(
-                        this@MainActivity,
-                        receiver,
-                        IntentFilter(QingyuVpnService.BROADCAST_STATUS),
-                        ContextCompat.RECEIVER_NOT_EXPORTED,
-                    )
-                    onDispose { runCatching { this@MainActivity.unregisterReceiver(receiver) } }
-                }
-
-                QingyuNavHost(
-                    viewModel = viewModel,
-                    toastMessage = toastMessage,
-                    onToastConsumed = { viewModel.clearToast() },
-                    onToggleConnect = { toggleConnect() },
-                )
-            }
+            val onToastConsumed: () -> Unit = remember { { viewModel.clearToast() } }
+            val onToggleConnect: () -> Unit = remember { { toggleConnect() } }
+            QingyuRoot(
+                viewModel = viewModel,
+                toastMessage = toastMessage,
+                onToastConsumed = onToastConsumed,
+                onToggleConnect = onToggleConnect,
+            )
         }
         handleDeepLink(intent)
     }
@@ -138,5 +121,51 @@ class MainActivity : ComponentActivity() {
             "update" -> viewModel.refreshSubscriptions()
             else -> DiagLog.add("DEEPLINK", "未识别的深链：$data")
         }
+    }
+}
+
+/**
+ * 根组合：只在主题（theme）真正变化时重组；主题不变时任何 AppState 变化都不会重组到 NavHost，
+ * 状态由各个目的地页面在自身作用域内通过 `viewModel.state.collectAsState()` 收集。
+ */
+@Composable
+private fun QingyuRoot(
+    viewModel: QingyuViewModel,
+    toastMessage: String?,
+    onToastConsumed: () -> Unit,
+    onToggleConnect: () -> Unit,
+) {
+    val theme by remember {
+        viewModel.state.map { it.theme }.distinctUntilChanged()
+    }.collectAsState(initial = viewModel.state.value.theme)
+    val context = LocalContext.current
+
+    DisposableEffect(viewModel, context) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                if (intent?.action == QingyuVpnService.BROADCAST_STATUS) {
+                    viewModel.onVpnStatus(
+                        connected = intent.getBooleanExtra(QingyuVpnService.EXTRA_CONNECTED, false),
+                        engine = intent.getBooleanExtra(QingyuVpnService.EXTRA_ENGINE, false),
+                    )
+                }
+            }
+        }
+        ContextCompat.registerReceiver(
+            context,
+            receiver,
+            IntentFilter(QingyuVpnService.BROADCAST_STATUS),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        onDispose { runCatching { context.unregisterReceiver(receiver) } }
+    }
+
+    QingyuTheme(theme = theme) {
+        QingyuNavHost(
+            viewModel = viewModel,
+            toastMessage = toastMessage,
+            onToastConsumed = onToastConsumed,
+            onToggleConnect = onToggleConnect,
+        )
     }
 }

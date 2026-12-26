@@ -1,6 +1,11 @@
 package cc.tanin.qingyu.ui
 
 import android.widget.Toast
+import androidx.compose.animation.core.FastOutLinearInEasing
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
@@ -20,6 +25,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -32,7 +38,6 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import cc.tanin.qingyu.core.engine.DiagLog
-import kotlinx.coroutines.flow.collect
 import cc.tanin.qingyu.ui.screens.DashboardScreen
 import cc.tanin.qingyu.ui.screens.DiagLogScreen
 import cc.tanin.qingyu.ui.screens.DnsScreen
@@ -46,6 +51,9 @@ import cc.tanin.qingyu.ui.screens.SettingsScreen
 import cc.tanin.qingyu.ui.screens.UriImportScreen
 import cc.tanin.qingyu.ui.screens.YamlPreviewScreen
 import cc.tanin.qingyu.ui.theme.LocalQyColors
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 private data class BottomTab(val route: String, val label: String, val icon: ImageVector)
 
@@ -59,6 +67,20 @@ private val bottomTabs = listOf(
     BottomTab("settings", "设置", Icons.Filled.Settings),
 )
 
+/** 页面切换动画：轻量淡入淡出（150ms / 90ms），取代 navigation-compose 默认的 700ms 慢淡入。 */
+private const val NAV_ENTER_MS = 150
+private const val NAV_EXIT_MS = 90
+
+/**
+ * 根导航。
+ *
+ * 性能要点：
+ * - 这里**不**直接收集 `viewModel.state` / `DiagLog.lines` / `rootStatus`，改由每个目的地页面在自身作用域内收集：
+ *   任何一次状态或日志变化只重组当前可见的那一屏，不会重建 NavHost / NavGraph，也不会连带重组其它 Tab；
+ * - 5 个底部 Tab 切换使用 `popUpTo + saveState + restoreState + launchSingleTop`，切回时直接恢复已保存的列表滚动位置，
+ *   不重建页面、不闪屏；
+ * - 过渡动画为短时长纯淡入淡出，不做 alpha + scale 叠层（避免大列表页面切换时整屏重绘两次）。
+ */
 @Composable
 fun QingyuNavHost(
     viewModel: QingyuViewModel,
@@ -66,9 +88,6 @@ fun QingyuNavHost(
     onToastConsumed: () -> Unit,
     onToggleConnect: () -> Unit,
 ) {
-    val state by viewModel.state.collectAsState()
-    val logs by DiagLog.lines.collectAsState()
-    val rootStatus by viewModel.rootStatus.collectAsState()
     val context = LocalContext.current
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
@@ -81,13 +100,14 @@ fun QingyuNavHost(
         }
     }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(viewModel) {
         viewModel.routeRequests.collect { route ->
             runCatching { navController.navigate(route) { launchSingleTop = true } }
         }
     }
 
     fun switchTab(route: String) {
+        if (route == currentRoute) return
         navController.navigate(route) {
             popUpTo(navController.graph.findStartDestination().id) { saveState = true }
             launchSingleTop = true
@@ -107,21 +127,47 @@ fun QingyuNavHost(
             navController = navController,
             startDestination = "home",
             modifier = Modifier.padding(innerPadding),
+            enterTransition = {
+                fadeIn(
+                    animationSpec = tween(durationMillis = NAV_ENTER_MS, easing = LinearOutSlowInEasing),
+                    initialAlpha = 0.72f,
+                )
+            },
+            exitTransition = {
+                fadeOut(
+                    animationSpec = tween(durationMillis = NAV_EXIT_MS, easing = FastOutLinearInEasing),
+                    targetAlpha = 0.5f,
+                )
+            },
+            popEnterTransition = {
+                fadeIn(
+                    animationSpec = tween(durationMillis = NAV_ENTER_MS, easing = LinearOutSlowInEasing),
+                    initialAlpha = 0.72f,
+                )
+            },
+            popExitTransition = {
+                fadeOut(
+                    animationSpec = tween(durationMillis = NAV_EXIT_MS, easing = FastOutLinearInEasing),
+                    targetAlpha = 0.5f,
+                )
+            },
         ) {
             // ------------------------------------------------ 5 个底部 Tab
             composable("home") {
+                val state by viewModel.state.collectAsState()
                 DashboardScreen(
                     state = state,
                     onToggleConnect = onToggleConnect,
                     onSelectMode = { viewModel.setMode(it) },
-                    onToggleChart = { viewModel.setChartType(if (state.chartType == "bar") "line" else "bar") },
+                    onToggleChart = { viewModel.toggleChartType() },
                     onGoPolicies = { switchTab("policy") },
                     onGoRules = { switchTab("rules") },
-                    onGoLog = { navController.navigate("diag_log") },
+                    onGoLog = { navController.navigate("diag_log") { launchSingleTop = true } },
                     onTestAll = { viewModel.testAllLatency() },
                 )
             }
             composable("policy") {
+                val state by viewModel.state.collectAsState()
                 PoliciesScreen(
                     state = state,
                     onSelectItem = { groupId, itemId -> viewModel.selectGroupItem(groupId, itemId) },
@@ -131,6 +177,7 @@ fun QingyuNavHost(
                 )
             }
             composable("rules") {
+                val state by viewModel.state.collectAsState()
                 RulesScreen(
                     state = state,
                     onAddRule = { name, matchType, pattern, action, target ->
@@ -147,6 +194,7 @@ fun QingyuNavHost(
                 )
             }
             composable("nodes") {
+                val state by viewModel.state.collectAsState()
                 NodesScreen(
                     state = state,
                     onRefreshSubs = { viewModel.refreshSubscriptions() },
@@ -166,14 +214,19 @@ fun QingyuNavHost(
                 )
             }
             composable("settings") {
+                val state by viewModel.state.collectAsState()
+                // 只在日志条数真正变化时重组设置页（而不是每来一条日志就重组整页）
+                val logCount by remember {
+                    DiagLog.lines.map { it.size }.distinctUntilChanged()
+                }.collectAsState(initial = DiagLog.lines.value.size)
                 SettingsScreen(
                     state = state,
-                    logCount = logs.size,
+                    logCount = logCount,
                     onSetTheme = { viewModel.setTheme(it) },
                     onSetRunMode = { viewModel.setRunMode(it) },
                     onToggleOption = { viewModel.toggleOption(it) },
                     onToggleAppBypass = { viewModel.toggleAppBypass(it) },
-                    onOpenRoute = { route -> navController.navigate(route) },
+                    onOpenRoute = { route -> navController.navigate(route) { launchSingleTop = true } },
                     onSetMcp = { viewModel.setMcp(it) },
                     onReset = { viewModel.resetAll() },
                 )
@@ -181,6 +234,8 @@ fun QingyuNavHost(
 
             // ------------------------------------------------ 全屏子页
             composable("root_mode") {
+                val state by viewModel.state.collectAsState()
+                val rootStatus by viewModel.rootStatus.collectAsState()
                 RootModeScreen(
                     state = state,
                     rootStatus = rootStatus,
@@ -198,6 +253,7 @@ fun QingyuNavHost(
                 )
             }
             composable("yaml_preview") {
+                val state by viewModel.state.collectAsState()
                 YamlPreviewScreen(
                     state = state,
                     onBack = { navController.popBackStack() },
@@ -205,6 +261,7 @@ fun QingyuNavHost(
                 )
             }
             composable("diag_log") {
+                val logs by DiagLog.lines.collectAsState()
                 DiagLogScreen(
                     lines = logs,
                     onBack = { navController.popBackStack() },
@@ -212,6 +269,7 @@ fun QingyuNavHost(
                 )
             }
             composable("dns") {
+                val state by viewModel.state.collectAsState()
                 DnsScreen(
                     state = state,
                     onBack = { navController.popBackStack() },
@@ -223,6 +281,7 @@ fun QingyuNavHost(
                 )
             }
             composable("general") {
+                val state by viewModel.state.collectAsState()
                 GeneralScreen(
                     state = state,
                     onBack = { navController.popBackStack() },
@@ -234,6 +293,7 @@ fun QingyuNavHost(
                 )
             }
             composable("extensions") {
+                val state by viewModel.state.collectAsState()
                 ExtensionsScreen(
                     state = state,
                     onBack = { navController.popBackStack() },

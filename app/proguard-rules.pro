@@ -1,7 +1,18 @@
-# 轻羽 Android · ProGuard 规则
-# 当前 release 未开启混淆（isMinifyEnabled = false），后续接入 mihomo jar/aar 时在此保留 JNI 桥接类。
+# 轻羽 Android · R8 / ProGuard 规则（release 已开启 isMinifyEnabled + isShrinkResources）
+#
+# 覆盖：
+# 1. kotlinx.serialization 生成的 serializer / Companion（AppState 整份 JSON 持久化依赖它们）；
+# 2. Manifest 注册的组件与 Application / ViewModel 入口；
+# 3. 数据模型字段（DataStore 里已有 app_state_v1 JSON，字段名不能变）。
 
-# kotlinx.serialization
+# ---------------------------------------------------------------- 通用属性
+-keepattributes *Annotation*, InnerClasses, Signature, Exceptions, EnclosingMethod
+-dontnote kotlinx.serialization.**
+-dontwarn org.conscrypt.**
+-dontwarn org.bouncycastle.**
+-dontwarn org.openjsse.**
+
+# ---------------------------------------------------------------- kotlinx.serialization 官方规则
 -keepattributes *Annotation*, InnerClasses
 -dontnote kotlinx.serialization.AnnotationsKt
 -keepclassmembers class kotlinx.serialization.json.** {
@@ -10,7 +21,40 @@
 -keepclasseswithmembers class kotlinx.serialization.json.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
+
+# 本工程全部可序列化模型：保留 $$serializer 与 Companion.serializer()
+-keep,includedescriptorclasses class cc.tanin.qingyu.core.model.**$$serializer { *; }
 -keepclassmembers class cc.tanin.qingyu.core.model.** {
     *** Companion;
     kotlinx.serialization.KSerializer serializer(...);
+}
+-keepclasseswithmembers class cc.tanin.qingyu.core.model.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+# 数据模型按原名/原字段序列化（旧 JSON 反序列化与持久化兼容）
+-keep class cc.tanin.qingyu.core.model.** { *; }
+
+# ---------------------------------------------------------------- 应用入口组件
+# MainActivity（launcher / qingyu:// 深链 / VPN 授权结果回调）
+-keep class cc.tanin.qingyu.MainActivity { *; }
+# QingyuApp（Manifest android:name=".QingyuApp"）
+-keep class cc.tanin.qingyu.QingyuApp { *; }
+# QingyuVpnService（BIND_VPN_SERVICE，系统绑定并启动前台通知）
+-keep class cc.tanin.qingyu.core.vpn.** { *; }
+
+# AndroidViewModel(Application) 构造器不能被 R8 裁掉
+-keepclassmembers class * extends androidx.lifecycle.ViewModel {
+    <init>(...);
+}
+-keep class cc.tanin.qingyu.ui.QingyuViewModel { *; }
+
+# ---------------------------------------------------------------- 第三方库
+-dontwarn okhttp3.**
+-dontwarn okio.**
+-dontwarn javax.annotation.**
+
+# 枚举 valueOf/values（RunMode 等被序列化读写）
+-keepclassmembers enum * {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
 }

@@ -36,6 +36,10 @@ import cc.tanin.qingyu.ui.components.QyTopBar
 import cc.tanin.qingyu.ui.components.SegmentedToggle
 import cc.tanin.qingyu.ui.theme.LocalQyColors
 
+private val SettingsThemes = listOf("auto", "light", "dark")
+private val SettingsThemeLabels = listOf("跟随系统", "浅色", "深色")
+private val PerAppRows = Defaults.sampleApps
+
 @Composable
 fun SettingsScreen(
     state: AppState,
@@ -53,9 +57,12 @@ fun SettingsScreen(
     var showMcp by remember { mutableStateOf(false) }
     var showReset by remember { mutableStateOf(false) }
 
-    val themes = listOf("auto", "light", "dark")
-    val excludedApps = state.appBypass.count { it.value }
-    val dohCount = state.dns.dohServer.size + state.dns.doqServer.size + state.dns.doh3Server.size
+    val excludedApps = remember(state.appBypass) { state.appBypass.count { it.value } }
+    val dohCount = remember(state.dns) { state.dns.dohServer.size + state.dns.doqServer.size + state.dns.doh3Server.size }
+    val enabledSsids = remember(state.ssids) { state.ssids.count { it.on } }
+    val rewriteCounts = remember(state.rewrites) { state.rewrites.size to state.rewrites.count { it.on } }
+    val scriptCounts = remember(state.scripts) { state.scripts.size to state.scripts.count { it.on } }
+    val pluginArgCount = remember(state.plugins) { state.plugins.sumOf { it.argCount } }
 
     Column(
         modifier = Modifier
@@ -68,9 +75,9 @@ fun SettingsScreen(
 
         SecTitle("外观主题")
         SegmentedToggle(
-            options = listOf("跟随系统", "浅色", "深色"),
-            selectedIndex = themes.indexOf(state.theme).coerceAtLeast(0),
-            onSelect = { onSetTheme(themes[it]) },
+            options = SettingsThemeLabels,
+            selectedIndex = SettingsThemes.indexOf(state.theme).coerceAtLeast(0),
+            onSelect = { onSetTheme(SettingsThemes[it]) },
         )
         Spacer(Modifier.height(12.dp))
 
@@ -101,7 +108,7 @@ fun SettingsScreen(
             )
             GlassRow(
                 title = "Wi-Fi SSID 自动化",
-                sub = "${state.ssids.count { it.on }} 条启用 / ${state.ssids.size} 条 Wi-Fi 规则",
+                sub = "$enabledSsids 条启用 / ${state.ssids.size} 条 Wi-Fi 规则",
                 showChevron = true,
                 onClick = { onOpenRoute("general") },
             )
@@ -151,19 +158,19 @@ fun SettingsScreen(
         GlassGroup {
             GlassRow(
                 title = "Rewrite 复写",
-                sub = "${state.rewrites.size} 条 · ${state.rewrites.count { it.on }} 条启用",
+                sub = "${rewriteCounts.first} 条 · ${rewriteCounts.second} 条启用",
                 showChevron = true,
                 onClick = { onOpenRoute("extensions") },
             )
             GlassRow(
                 title = "脚本管理",
-                sub = "${state.scripts.size} 个 · ${state.scripts.count { it.on }} 个启用",
+                sub = "${scriptCounts.first} 个 · ${scriptCounts.second} 个启用",
                 showChevron = true,
                 onClick = { onOpenRoute("extensions") },
             )
             GlassRow(
                 title = "插件管理（.lpx）",
-                sub = "${state.plugins.size} 个 · ${state.plugins.sumOf { it.argCount }} 个参数",
+                sub = "${state.plugins.size} 个 · $pluginArgCount 个参数",
                 showChevron = true,
                 onClick = { onOpenRoute("extensions") },
             )
@@ -258,7 +265,7 @@ private fun PerAppDialog(state: AppState, onToggle: (String) -> Unit, onDismiss:
         title = { Text(text = "分应用代理（绕过走直连）", fontSize = 17.sp, fontWeight = FontWeight.Bold) },
         text = {
             Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                Defaults.sampleApps.forEach { app ->
+                PerAppRows.forEach { app ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -314,7 +321,7 @@ private fun McpDialog(initial: McpConfig, onDismiss: () -> Unit, onSave: (McpCon
                 Spacer(Modifier.height(8.dp))
                 QyField(value = listen, onValueChange = { listen = it }, label = "监听地址", placeholder = "127.0.0.1:9090")
                 Spacer(Modifier.height(6.dp))
-                InfoNote("v0.1.0 仅保存配置，不启动任何监听端口；原生 MCP 工具与 Bearer 鉴权在真机阶段接入。")
+                InfoNote("v0.1.1 仅保存配置，不启动任何监听端口；原生 MCP 工具与 Bearer 鉴权在真机阶段接入。")
             }
         },
         confirmButton = {

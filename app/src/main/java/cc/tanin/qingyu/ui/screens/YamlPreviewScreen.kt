@@ -11,7 +11,8 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -28,6 +29,9 @@ import cc.tanin.qingyu.ui.components.QyButton
 import cc.tanin.qingyu.ui.components.QyTopBar
 import cc.tanin.qingyu.ui.components.TopActionButton
 import cc.tanin.qingyu.ui.theme.LocalQyColors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 @Composable
@@ -39,7 +43,12 @@ fun YamlPreviewScreen(
     val c = LocalQyColors.current
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
-    val yaml = remember(state) { YamlExporter.buildYaml(state) }
+    val scope = rememberCoroutineScope()
+    // YAML 生成放到 Default 线程：状态变化时异步重算，不再在主线程同步拼整份配置
+    val yamlState = produceState(initialValue = "", state) {
+        value = withContext(Dispatchers.Default) { YamlExporter.buildYaml(state) }
+    }
+    val yaml = yamlState.value
 
     Column(
         modifier = Modifier
@@ -80,7 +89,7 @@ fun YamlPreviewScreen(
         GlassGroup {
             SelectionContainer {
                 Text(
-                    text = yaml,
+                    text = yaml.ifEmpty { "正在生成配置…" },
                     color = c.text,
                     fontSize = 11.5.sp,
                     lineHeight = 16.sp,
@@ -94,14 +103,24 @@ fun YamlPreviewScreen(
         QyButton(
             text = "导出 .yaml 备份文件",
             onClick = {
-                runCatching {
-                    val dir = context.getExternalFilesDir(null) ?: context.filesDir
-                    val file = File(dir, "qingyu-config.yaml")
-                    file.writeText(yaml, Charsets.UTF_8)
-                    onToast("已保存：${file.absolutePath}")
-                }.onFailure { e ->
-                    clipboard.setText(AnnotatedString(yaml))
-                    onToast("保存失败（${e.message ?: "未知错误"}），已改为复制到剪贴板")
+                if (yaml.isEmpty()) {
+                    onToast("配置仍在生成，请稍候")
+                    return@QyButton
+                }
+                // 文件写入放 IO 线程，大配置导出不卡界面
+                scope.launch {
+                    val saved = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val dir = context.getExternalFilesDir(null) ?: context.filesDir
+                            val file = File(dir, "qingyu-config.yaml")
+                            file.writeText(yaml, Charsets.UTF_8)
+                            file.absolutePath
+                        }
+                    }
+                    saved.onSuccess { path -> onToast("已保存：$path") }.onFailure { e ->
+                        clipboard.setText(AnnotatedString(yaml))
+                        onToast("保存失败（${e.message ?: "未知错误"}），已改为复制到剪贴板")
+                    }
                 }
             },
             modifier = Modifier.fillMaxWidth(),
