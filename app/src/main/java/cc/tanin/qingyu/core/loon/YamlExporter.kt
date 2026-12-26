@@ -25,7 +25,126 @@ import java.util.Locale
  */
 object YamlExporter {
 
-    private const val VERSION_LABEL = "v0.2.3"
+    private const val VERSION_LABEL = "v0.3.0"
+
+    /** 全局 TLS 指纹（Loon TLS Fingerprint → mihomo global-client-fingerprint）：default 返回空串（不写入）。 */
+    fun globalFingerprintValue(key: String): String {
+        val k = key.trim().lowercase(Locale.US)
+        if (k.isEmpty() || k == "default") return ""
+        return when (k) {
+            "chrome", "firefox", "safari", "ios", "edge", "random", "android", "360", "qq" -> k
+            else -> ""
+        }
+    }
+
+    /** 节点级 client-fingerprint：优先节点 tls-profile，其 `global` 跟随全局设置；default 返回空串（跟随全局 / 内核默认）。 */
+    fun nodeFingerprintValue(tlsProfile: String, globalKey: String = "default"): String {
+        val p = tlsProfile.trim().lowercase(Locale.US)
+        return when {
+            p.isEmpty() || p == "default" -> ""
+            p == "global" -> globalFingerprintValue(globalKey).ifEmpty { "chrome" }
+            p.startsWith("safari") -> "safari"
+            p.startsWith("chrome") -> "chrome"
+            p.startsWith("firefox") -> "firefox"
+            p.startsWith("ios") -> "ios"
+            p.startsWith("edge") -> "edge"
+            p == "random" -> "random"
+            else -> ""
+        }
+    }
+
+    /**
+     * 导出单个节点为 mihomo `proxies:` 列表项（以 `  - name:` 开头的多行）。
+     * 供 [buildYaml] 与万能资源解析器（节点 URI 列表 / V2Ray Base64）复用。
+     */
+    fun proxyEntryLines(n: NodeItem, relayName: String? = null, globalFingerprint: String = "default"): List<String> {
+        val out = ArrayList<String>()
+        val (h, p) = nodeAddr(n)
+        val type = yamlProto(n.proto)
+        out.add("  - name: ${yamlStr(n.name)}")
+        out.add("    type: $type")
+        out.add("    server: ${yamlStr(h)}")
+        out.add("    port: ${p.toIntOrNull() ?: 443}")
+
+        // 协议凭据（来自 URI 导入或节点编辑）
+        if (type == "ss") {
+            out.add("    cipher: ${yamlStr(n.cipher.ifBlank { "aes-128-gcm" })}")
+            if (n.password.isNotEmpty()) out.add("    password: ${yamlStr(n.password)}")
+        }
+        if (type == "vmess") {
+            if (n.uuid.isNotEmpty()) out.add("    uuid: ${yamlStr(n.uuid)}")
+            out.add("    alterId: 0")
+            out.add("    cipher: ${yamlStr(n.cipher.ifBlank { "auto" })}")
+            if (n.tls) out.add("    tls: true")
+        }
+        if (type == "vless") {
+            if (n.uuid.isNotEmpty()) out.add("    uuid: ${yamlStr(n.uuid)}")
+            if (n.flow.isNotBlank()) out.add("    flow: ${yamlStr(n.flow)}")
+            if (n.tls) out.add("    tls: true")
+            if (n.realityPublicKey.isNotBlank()) {
+                out.add("    reality-opts:")
+                out.add("      public-key: ${yamlStr(n.realityPublicKey)}")
+                if (n.realityShortId.isNotBlank()) out.add("      short-id: ${yamlStr(n.realityShortId)}")
+            }
+        }
+        if (type == "trojan") {
+            if (n.password.isNotEmpty()) out.add("    password: ${yamlStr(n.password)}")
+        }
+        if (type == "hysteria2") {
+            if (n.password.isNotEmpty()) out.add("    password: ${yamlStr(n.password)}")
+            if (n.obfsPassword.isNotBlank()) {
+                out.add("    obfs: salamander")
+                out.add("    obfs-password: ${yamlStr(n.obfsPassword)}")
+            }
+        }
+        if (type == "anytls" && n.password.isNotEmpty()) {
+            out.add("    password: ${yamlStr(n.password)}")
+        }
+        if (type == "socks5" || type == "http") {
+            if (n.password.isNotEmpty()) out.add("    password: ${yamlStr(n.password)}")
+        }
+
+        if (n.sni.isNotBlank()) out.add("    sni: ${yamlStr(n.sni)}")
+        if (n.skipCert) out.add("    skip-cert-verify: true")
+        if (n.fastOpen) out.add("    tfo: true")
+        if (!n.udp) out.add("    udp: false")
+        if (n.alpn.isNotBlank()) {
+            val alpnList = n.alpn.split(Regex("[,，]")).map { it.trim() }.filter { it.isNotEmpty() }
+            out.add("    alpn: [${alpnList.joinToString(", ") { yamlStr(it) }}]")
+        }
+        if (type == "hysteria2" && n.mport.isNotBlank()) out.add("    ports: ${yamlStr(n.mport)}")
+        if (type == "hysteria2" && n.hopInterval.isNotBlank()) {
+            val hop = n.hopInterval.toIntOrNull()
+            out.add("    hop-interval: ${hop ?: n.hopInterval}")
+        }
+        if (n.pinSHA256.isNotBlank()) out.add("    fingerprint: ${yamlStr(n.pinSHA256)}")
+        if (n.transport != "tcp" && (type == "vmess" || type == "vless" || type == "trojan")) {
+            out.add("    network: ${n.transport}")
+            if (n.transport == "ws") {
+                out.add("    ws-opts:")
+                out.add("      path: ${yamlStr(n.wsPath.ifBlank { "/" })}")
+                if (n.wsHost.isNotBlank()) {
+                    out.add("      headers:")
+                    out.add("        Host: ${yamlStr(n.wsHost)}")
+                }
+            }
+            if (n.transport == "grpc") {
+                out.add("    grpc-opts:")
+                out.add("      grpc-service-name: ${yamlStr(n.wsPath)}")
+            }
+        }
+        if (relayName != null && relayName != n.name) out.add("    dialer-proxy: ${yamlStr(relayName)}")
+        // v0.3.0：节点级 TLS 指纹（节点 tls-profile → client-fingerprint）；
+        // Reality 节点即便未指定也保持原先写入 chrome 的行为。
+        if (type == "vmess" || type == "vless" || type == "trojan" || type == "hysteria2") {
+            var fp = nodeFingerprintValue(n.tlsProfile, globalFingerprint)
+            if (fp.isEmpty() && n.realityPublicKey.isNotBlank()) {
+                fp = globalFingerprintValue(globalFingerprint).ifEmpty { "chrome" }
+            }
+            if (fp.isNotEmpty()) out.add("    client-fingerprint: $fp")
+        }
+        return out
+    }
 
     fun buildYaml(state: AppState, now: String = defaultTime()): String {
         val out = ArrayList<String>()
@@ -52,6 +171,8 @@ object YamlExporter {
         push("allow-lan: ${state.general.allowWifiAccess}")
         push("mode: $mode")
         push("log-level: info")
+        val globalFp = globalFingerprintValue(state.general.globalFingerprint)
+        if (globalFp.isNotEmpty()) push("global-client-fingerprint: $globalFp")
         push("ipv6: $ipv6")
         push(
             "# 局域网共享：" + if (state.general.allowWifiAccess)
@@ -151,84 +272,9 @@ object YamlExporter {
         if (proxyNodes.isNotEmpty()) {
             push("proxies:")
             proxyNodes.forEach { n ->
-                val (h, p) = nodeAddr(n)
-                val type = yamlProto(n.proto)
-                push("  - name: ${yamlStr(n.name)}")
-                push("    type: $type")
-                push("    server: ${yamlStr(h)}")
-                push("    port: ${p.toIntOrNull() ?: 443}")
-
-                // 协议凭据（来自 URI 导入或节点编辑）
-                if (type == "ss") {
-                    push("    cipher: ${yamlStr(n.cipher.ifBlank { "aes-128-gcm" })}")
-                    if (n.password.isNotEmpty()) push("    password: ${yamlStr(n.password)}")
-                }
-                if (type == "vmess") {
-                    if (n.uuid.isNotEmpty()) push("    uuid: ${yamlStr(n.uuid)}")
-                    push("    alterId: 0")
-                    push("    cipher: ${yamlStr(n.cipher.ifBlank { "auto" })}")
-                    if (n.tls) push("    tls: true")
-                }
-                if (type == "vless") {
-                    if (n.uuid.isNotEmpty()) push("    uuid: ${yamlStr(n.uuid)}")
-                    if (n.flow.isNotBlank()) push("    flow: ${yamlStr(n.flow)}")
-                    if (n.tls) push("    tls: true")
-                    if (n.realityPublicKey.isNotBlank()) {
-                        push("    reality-opts:")
-                        push("      public-key: ${yamlStr(n.realityPublicKey)}")
-                        if (n.realityShortId.isNotBlank()) push("      short-id: ${yamlStr(n.realityShortId)}")
-                        push("    client-fingerprint: chrome")
-                    }
-                }
-                if (type == "trojan") {
-                    if (n.password.isNotEmpty()) push("    password: ${yamlStr(n.password)}")
-                }
-                if (type == "hysteria2") {
-                    if (n.password.isNotEmpty()) push("    password: ${yamlStr(n.password)}")
-                    if (n.obfsPassword.isNotBlank()) {
-                        push("    obfs: salamander")
-                        push("    obfs-password: ${yamlStr(n.obfsPassword)}")
-                    }
-                }
-                if (type == "anytls" && n.password.isNotEmpty()) {
-                    push("    password: ${yamlStr(n.password)}")
-                }
-                if (type == "socks5" || type == "http") {
-                    if (n.password.isNotEmpty()) push("    password: ${yamlStr(n.password)}")
-                }
-
-                if (n.sni.isNotBlank()) push("    sni: ${yamlStr(n.sni)}")
-                if (n.skipCert) push("    skip-cert-verify: true")
-                if (n.fastOpen) push("    tfo: true")
-                if (!n.udp) push("    udp: false")
-                if (n.alpn.isNotBlank()) {
-                    val alpnList = n.alpn.split(Regex("[,，]")).map { it.trim() }.filter { it.isNotEmpty() }
-                    push("    alpn: [${alpnList.joinToString(", ") { yamlStr(it) }}]")
-                }
-                if (type == "hysteria2" && n.mport.isNotBlank()) push("    ports: ${yamlStr(n.mport)}")
-                if (type == "hysteria2" && n.hopInterval.isNotBlank()) {
-                    val hop = n.hopInterval.toIntOrNull()
-                    push("    hop-interval: ${hop ?: n.hopInterval}")
-                }
-                if (n.pinSHA256.isNotBlank()) push("    fingerprint: ${yamlStr(n.pinSHA256)}")
-                if (n.transport != "tcp" && (type == "vmess" || type == "vless" || type == "trojan")) {
-                    push("    network: ${n.transport}")
-                    if (n.transport == "ws") {
-                        push("    ws-opts:")
-                        push("      path: ${yamlStr(n.wsPath.ifBlank { "/" })}")
-                        if (n.wsHost.isNotBlank()) {
-                            push("      headers:")
-                            push("        Host: ${yamlStr(n.wsHost)}")
-                        }
-                    }
-                    if (n.transport == "grpc") {
-                        push("    grpc-opts:")
-                        push("      grpc-service-name: ${yamlStr(n.wsPath)}")
-                    }
-                }
                 val relayId = chainByExit[n.id]
                 val relay = if (relayId != null && relayId != n.id) state.nodes.firstOrNull { it.id == relayId } else null
-                if (relay != null) push("    dialer-proxy: ${yamlStr(relay.name)}")
+                proxyEntryLines(n, relay?.name, state.general.globalFingerprint).forEach { push(it) }
             }
             push("")
         } else {

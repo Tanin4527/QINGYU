@@ -35,7 +35,11 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import cc.tanin.qingyu.core.engine.DiagLog
+import cc.tanin.qingyu.core.model.Defaults
 import cc.tanin.qingyu.ui.screens.AppearanceThemeScreen
+import cc.tanin.qingyu.ui.screens.CoreManageScreen
+import cc.tanin.qingyu.ui.screens.McpScreen
+import cc.tanin.qingyu.ui.screens.TailscaleScreen
 import cc.tanin.qingyu.ui.screens.AppIconScreen
 import cc.tanin.qingyu.ui.screens.ConnectionsScreen
 import cc.tanin.qingyu.ui.screens.DashboardScreen
@@ -103,6 +107,10 @@ fun QingyuNavHost(
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: "home"
+    // v0.3.0：底部 Tab 顺序可自定义（只收集 tabOrder，其他状态变化不会重组 NavHost）
+    val tabOrder by remember(viewModel) {
+        viewModel.state.map { it.tabOrder }.distinctUntilChanged()
+    }.collectAsState(initial = Defaults.TAB_ROUTES)
 
     LaunchedEffect(toastMessage) {
         if (toastMessage != null) {
@@ -130,7 +138,7 @@ fun QingyuNavHost(
         containerColor = LocalQyColors.current.bg,
         bottomBar = {
             if (currentRoute in topLevelRoutes) {
-                QyBottomBar(currentRoute = currentRoute, onSelect = { switchTab(it) })
+                QyBottomBar(currentRoute = currentRoute, order = tabOrder, onSelect = { switchTab(it) })
             }
         },
     ) { innerPadding ->
@@ -165,6 +173,12 @@ fun QingyuNavHost(
                     onGoRules = { switchTab("rules") },
                     onGoConnections = { navController.navigate("connections") { launchSingleTop = true } },
                     onTestAll = { viewModel.testAllLatency() },
+                    onGoNodes = { switchTab("nodes") },
+                    onGoAi = { navController.navigate("ai_mcp") { launchSingleTop = true } },
+                    onGoConfig = { navController.navigate("import_yaml") { launchSingleTop = true } },
+                    onGoDns = { navController.navigate("dns") { launchSingleTop = true } },
+                    onGoExtensions = { navController.navigate("extensions") { launchSingleTop = true } },
+                    onGoLan = { navController.navigate("network_switches") { launchSingleTop = true } },
                 )
             }
             composable("policy") {
@@ -173,6 +187,8 @@ fun QingyuNavHost(
                     state = state,
                     onSelectItem = { groupId, itemId -> viewModel.selectGroupItem(groupId, itemId) },
                     onAddGroup = { name, type -> viewModel.addGroup(name, type) },
+                    onUpdateGroup = { viewModel.updateGroup(it) },
+                    onMoveGroup = { id, delta -> viewModel.moveGroup(id, delta) },
                     onDeleteGroup = { viewModel.deleteGroup(it) },
                     onTestAll = { viewModel.testAllLatency() },
                 )
@@ -184,6 +200,7 @@ fun QingyuNavHost(
                     onAddRule = { name, matchType, pattern, action, target ->
                         viewModel.addRule(name, matchType, pattern, action, target)
                     },
+                    onUpdateRule = { viewModel.updateRule(it) },
                     onToggleRule = { viewModel.toggleRule(it) },
                     onDeleteRule = { viewModel.deleteRule(it) },
                     onMoveRule = { id, delta -> viewModel.moveRule(id, delta) },
@@ -199,6 +216,7 @@ fun QingyuNavHost(
                 NodesScreen(
                     state = state,
                     onRefreshSubs = { viewModel.refreshSubscriptions() },
+                    onUpdateSub = { viewModel.updateSubscription(it) },
                     onAddSub = { name, url, interval, used, total, expire ->
                         viewModel.addSub(name, url, interval, used, total, expire)
                     },
@@ -231,7 +249,6 @@ fun QingyuNavHost(
                     updateState = updateState,
                     remoteState = remoteState,
                     onOpenRoute = { route -> navController.navigate(route) { launchSingleTop = true } },
-                    onSetMcp = { viewModel.setMcp(it) },
                 )
             }
 
@@ -377,6 +394,8 @@ fun QingyuNavHost(
                     theme = state.theme,
                     onBack = { navController.popBackStack() },
                     onSetTheme = { viewModel.setTheme(it) },
+                    tabOrder = state.tabOrder,
+                    onMoveTab = { route, delta -> viewModel.moveTab(route, delta) },
                 )
             }
             composable("software_update") {
@@ -424,7 +443,39 @@ fun QingyuNavHost(
                     onDeleteProfile = { viewModel.deleteProfile(it) },
                     onLoadDefaultTemplate = { viewModel.loadDefaultTemplate() },
                     onSetUseCustomYaml = { viewModel.setUseCustomYaml(it) },
+                    onSaveProfileYaml = { id, raw -> viewModel.saveProfileYaml(id, raw) },
                     onToast = { viewModel.showToast(it) },
+                )
+            }
+            // ------------------------------------------------ v0.3.0：AI / MCP · Tailscale 组网 · 内核管理（热更新）
+            composable("ai_mcp") {
+                val state by viewModel.state.collectAsState()
+                McpScreen(
+                    state = state,
+                    onBack = { navController.popBackStack() },
+                    onSave = { viewModel.setMcp(it) },
+                    onRotateKey = { viewModel.rotateMcpKey() },
+                    onToast = { viewModel.showToast(it) },
+                )
+            }
+            composable("tailscale") {
+                val state by viewModel.state.collectAsState()
+                TailscaleScreen(
+                    state = state,
+                    onBack = { navController.popBackStack() },
+                    onSave = { viewModel.setTailscale(it) },
+                )
+            }
+            composable("core_manage") {
+                val coreMeta by viewModel.coreMeta.collectAsState()
+                val coreState by viewModel.coreState.collectAsState()
+                CoreManageScreen(
+                    coreMeta = coreMeta,
+                    coreState = coreState,
+                    onBack = { navController.popBackStack() },
+                    onCheck = { channel -> viewModel.checkCoreUpdate(channel) },
+                    onDownload = { release -> viewModel.downloadCoreUpdate(release) },
+                    onRestore = { viewModel.restoreBundledCore() },
                 )
             }
         }
@@ -432,14 +483,21 @@ fun QingyuNavHost(
 }
 
 @Composable
-private fun QyBottomBar(currentRoute: String, onSelect: (String) -> Unit) {
+private fun QyBottomBar(currentRoute: String, order: List<String>, onSelect: (String) -> Unit) {
     val c = LocalQyColors.current
+    // v0.3.0：按用户自定义顺序排布（规范化：只保留已知路由、补齐缺失、设置固定最后）
+    val ordered = remember(order) {
+        val known = Defaults.TAB_ROUTES.filter { it != "settings" }
+        val seen = order.filter { it in known }.distinct()
+        val routes = seen + known.filter { it !in seen } + "settings"
+        routes.mapNotNull { route -> bottomTabs.firstOrNull { it.route == route } }
+    }
     NavigationBar(
         containerColor = c.tabBg,
         tonalElevation = 0.dp,
         windowInsets = NavigationBarDefaults.windowInsets,
     ) {
-        bottomTabs.forEach { tab ->
+        ordered.forEach { tab ->
             val selected = currentRoute == tab.route
             NavigationBarItem(
                 selected = selected,

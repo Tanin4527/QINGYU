@@ -7,6 +7,7 @@ import cc.tanin.qingyu.core.engine.DiagLog
 import cc.tanin.qingyu.core.engine.MihomoRuntime
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.Defaults
+import cc.tanin.qingyu.core.net.UpdateNotifier
 import cc.tanin.qingyu.core.vpn.QingyuVpnService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -28,7 +29,7 @@ import kotlinx.serialization.json.put
  * 执行中继下发的**白名单**指令（由 [QingyuRemoteService] 在心跳返回 `commands` 后调用）：
  *
  * `status` / `logs` / `set_mode` / `select_proxy` / `test_delay` / `close_connection` /
- * `start_core` / `stop_core` / `restart_core`。
+ * `start_core` / `stop_core` / `restart_core` / `check_update`（v0.3.0：检查轻羽新版本并发系统通知）。
  *
  * 其他类型（含未知字段）一律拒绝并回执 error，绝不做任意命令执行。
  * 指令参数兼容三种写法：命令对象里的 `args` / `params` / `payload` 子对象，或直接平铺在命令对象顶层字段。
@@ -59,10 +60,11 @@ class RemoteCommandExecutor(private val context: Context) {
                 "start_core" -> cmdStartCore(id)
                 "stop_core" -> cmdStopCore(id)
                 "restart_core" -> cmdRestartCore(id)
+                "check_update" -> cmdCheckUpdate(id, cmd)
                 else -> err(
                     id,
                     "不支持的指令类型：${type.ifBlank { "（空）" }}（白名单：status / logs / set_mode / select_proxy / " +
-                        "test_delay / close_connection / start_core / stop_core / restart_core）"
+                        "test_delay / close_connection / start_core / stop_core / restart_core / check_update）"
                 )
             }
         } catch (e: CancellationException) {
@@ -233,6 +235,24 @@ class RemoteCommandExecutor(private val context: Context) {
             put("mihomoRunning", MihomoRuntime.running.value)
             put("mihomoVersion", MihomoRuntime.version.value)
         }) else err(id, "已停止旧内核，但重启失败：$startMsg")
+    }
+
+    /**
+     * v0.3.0：远程推送 `check_update` → 检查 GitHub Releases 最新版本；有新版本时发系统通知（点按打开轻羽）。
+     * 参数（可选）：`notify=false` 只返回结果不发通知。
+     */
+    private suspend fun cmdCheckUpdate(id: String, cmd: JsonObject): Ack {
+        val notify = cmd.arg("notify").trim().lowercase().let { it != "false" && it != "0" }
+        val res = UpdateNotifier.checkAndNotify(context, notify)
+        val result = buildJsonObject {
+            put("currentVersion", res.currentVersion)
+            put("latestVersion", res.latestVersion)
+            put("newer", res.newer)
+            put("notified", res.notified)
+            if (res.downloadUrl.isNotBlank()) put("downloadUrl", res.downloadUrl)
+            if (res.htmlUrl.isNotBlank()) put("htmlUrl", res.htmlUrl)
+        }
+        return if (res.ok) ok(id, res.message, result) else err(id, res.message)
     }
 
     // ------------------------------------------------------------ 内核启停

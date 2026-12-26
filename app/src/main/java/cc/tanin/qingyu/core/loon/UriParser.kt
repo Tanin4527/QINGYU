@@ -1,8 +1,12 @@
 package cc.tanin.qingyu.core.loon
 
-import android.util.Base64
+import java.util.Base64
 import cc.tanin.qingyu.core.model.NodeItem
-import org.json.JSONObject
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
 import java.net.URLDecoder
 import kotlin.math.abs
 
@@ -35,6 +39,11 @@ object UriParser {
         val realityShortId: String = "",
         val tls: Boolean = false,
         val obfsPassword: String = "",
+        // ---- v0.3.0：Clash YAML / Quantumult X 解析补充字段（URI 解析默认值不变） ----
+        val skipCert: Boolean = false,
+        val udp: Boolean = true,
+        /** 非空表示该节点类型 / 字段暂不支持导出为 mihomo 节点（解析器会放进 skippedProxies）。 */
+        val unsupportedReason: String = "",
     )
 
     data class ParseResult(
@@ -73,24 +82,34 @@ object UriParser {
         val body = raw.substring(schemeLen).substringBefore("#")
         val txt = decodeBase64(body)
             ?: return ParseResult(false, error = "vmess 内容不是有效的 Base64", raw = raw)
-        val j = JSONObject(txt)
-        val name = j.optString("ps").ifBlank { j.optString("remark") }.ifBlank { "VMess 节点" }
-        val host = j.optString("add").trim()
-        val port = j.optString("port").toIntOrNull() ?: 443
+        // v0.3.0：vmess 的 JSON 载荷改用 kotlinx.serialization 解析（不再依赖 android 的 org.json），
+        // 纯 JVM 单元测试可直接验证 Base64 订阅解析。
+        val j: JsonObject = runCatching { Json.parseToJsonElement(txt).jsonObject }.getOrNull()
+            ?: return ParseResult(false, error = "vmess 内容不是有效的 JSON", raw = raw)
+        fun optStr(key: String): String {
+            val el = j[key] ?: return ""
+            return when (el) {
+                is JsonPrimitive -> el.contentOrNull ?: ""
+                else -> el.toString()
+            }
+        }
+        val name = optStr("ps").ifBlank { optStr("remark") }.ifBlank { "VMess 节点" }
+        val host = optStr("add").trim()
+        val port = optStr("port").toIntOrNull() ?: 443
         if (host.isEmpty()) return ParseResult(false, error = "vmess 缺少服务器地址", raw = raw)
-        val tls = j.optString("tls").lowercase() == "tls" || j.optString("tls") == "true"
-        val net = j.optString("net").ifBlank { "tcp" }
+        val tls = optStr("tls").lowercase() == "tls" || optStr("tls") == "true"
+        val net = optStr("net").ifBlank { "tcp" }
         val node = ParsedUriNode(
             name = name,
             code = guessCode(name),
             proto = "VMess",
             host = "$host:$port",
-            sni = j.optString("sni").ifBlank { j.optString("host") },
-            uuid = j.optString("id"),
-            cipher = j.optString("scy").ifBlank { "auto" },
+            sni = optStr("sni").ifBlank { optStr("host") },
+            uuid = optStr("id"),
+            cipher = optStr("scy").ifBlank { "auto" },
             transport = net,
-            wsPath = j.optString("path"),
-            wsHost = j.optString("host"),
+            wsPath = optStr("path"),
+            wsHost = optStr("host"),
             tls = tls,
         )
         return ParseResult(true, node = node, raw = raw)
@@ -257,15 +276,19 @@ object UriParser {
         realityShortId = p.realityShortId,
         tls = p.tls,
         obfsPassword = p.obfsPassword,
+        skipCert = p.skipCert,
+        udp = p.udp,
     )
 
     fun decodeBase64(input: String): String? {
-        var s = input.trim().replace('-', '+').replace('_', '/').replace(Regex("\\s+"), "")
+        // v0.3.0：改用 JDK 的 java.util.Base64（minSdk 26 起可用），不依赖 android.util.Base64，
+        // 便于 JVM 单元测试直接验证 Base64 订阅解码；容错 URL-safe / 缺 = 补位 / 换行空白。
+        var s = input.trim().replace('-', '+').replace('_', '/').replace(Regex("\\s+"), "").trimEnd('=')
         if (s.isEmpty()) return null
         while (s.length % 4 != 0) s += "="
-        val bytes = runCatching { Base64.decode(s, Base64.NO_WRAP) }.getOrNull()
-            ?: runCatching { Base64.decode(s, Base64.URL_SAFE or Base64.NO_WRAP) }.getOrNull()
-            ?: return null
+        val bytes = runCatching { Base64.getDecoder().decode(s) }
+            .recoverCatching { Base64.getMimeDecoder().decode(s) }
+            .getOrNull() ?: return null
         return runCatching { String(bytes, Charsets.UTF_8) }.getOrNull()
     }
 

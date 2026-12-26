@@ -7,6 +7,9 @@ import androidx.compose.runtime.Stable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import cc.tanin.qingyu.QingyuApp
+import cc.tanin.qingyu.core.engine.CoreMeta
+import cc.tanin.qingyu.core.engine.CoreRelease
+import cc.tanin.qingyu.core.engine.CoreUpdater
 import cc.tanin.qingyu.core.engine.CustomYaml
 import cc.tanin.qingyu.core.engine.DiagLog
 import cc.tanin.qingyu.core.engine.MihomoConnections
@@ -33,6 +36,10 @@ import cc.tanin.qingyu.core.model.RunMode
 import cc.tanin.qingyu.core.model.SsidRule
 import cc.tanin.qingyu.core.model.SsidTrigger
 import cc.tanin.qingyu.core.model.SubItem
+import cc.tanin.qingyu.core.model.TailscaleConfig
+import cc.tanin.qingyu.core.parser.ParsedResource
+import cc.tanin.qingyu.core.parser.ResourceKind
+import cc.tanin.qingyu.core.parser.UniversalResourceParser
 import cc.tanin.qingyu.core.net.GithubRelease
 import cc.tanin.qingyu.core.net.SubscriptionFetcher
 import cc.tanin.qingyu.core.net.UpdateManager
@@ -105,6 +112,24 @@ fun buildItemLabels(state: AppState): Map<String, String> {
     state.nodes.forEach { map[it.id] = it.name }
     state.groups.forEach { map[it.id] = it.name }
     return map
+}
+
+/** v0.3.0 内核热更新 UI 状态。 */
+sealed interface CoreUiState {
+    data object Idle : CoreUiState
+    data object Checking : CoreUiState
+    data class UpToDate(val release: CoreRelease) : CoreUiState
+    data class Available(val release: CoreRelease) : CoreUiState
+    data class Downloading(
+        val release: CoreRelease,
+        val downloaded: Long = 0L,
+        val total: Long = 0L,
+    ) : CoreUiState {
+        val progress: Float
+            get() = if (total > 0L) (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+    }
+    data class Installed(val meta: CoreMeta) : CoreUiState
+    data class Error(val message: String) : CoreUiState
 }
 
 /** 当前策略组选中的成员 id（失效时回落到第一个成员）。 */
@@ -196,6 +221,13 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     private val _updateState = MutableStateFlow<UpdateUiState>(UpdateUiState.Idle)
     val updateState: StateFlow<UpdateUiState> = _updateState.asStateFlow()
 
+    /** v0.3.0：独立内核热更新状态与已安装热更内核元数据。 */
+    private val _coreState = MutableStateFlow<CoreUiState>(CoreUiState.Idle)
+    val coreState: StateFlow<CoreUiState> = _coreState.asStateFlow()
+
+    private val _coreMeta = MutableStateFlow<CoreMeta?>(null)
+    val coreMeta: StateFlow<CoreMeta?> = _coreMeta.asStateFlow()
+
     /** 启动自动检查在每个进程里只跑一次（手动检查不受限制）。 */
     private var autoCheckDone = false
     private var updateJob: Job? = null
@@ -249,6 +281,9 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             }
             // 以 Root 模式启动时主动请求 Root 授权（Magisk / KernelSU 弹窗）
             if (_state.value.runMode == RunMode.ROOT) requestRootInternal()
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _coreMeta.value = runCatching { CoreUpdater.readMeta(qingyuApp) }.getOrNull()
         }
         viewModelScope.launch(Dispatchers.IO) {
             while (true) {
@@ -338,6 +373,32 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     fun setTheme(theme: String) {
         if (theme !in setOf("auto", "light", "dark")) return
         mutate { it.copy(theme = theme) }
+    }
+
+    /** v0.3.0：底部导航 Tab 排序（settings 固定最后，始终可见；上移 / 下移一位）。 */
+    fun moveTab(route: String, delta: Int) {
+        if (route == "settings") { showToast("「设置」固定显示，不能移动"); return }
+        mutate { s ->
+            val current = normalizeTabOrder(s.tabOrder)
+            val reorderable = current.filter { it != "settings" }
+            val idx = reorderable.indexOf(route)
+            if (idx < 0) return@mutate s
+            val to = (idx + delta).coerceIn(0, reorderable.lastIndex)
+            if (to == idx) return@mutate s
+            val list = reorderable.toMutableList()
+            val item = list.removeAt(idx)
+            list.add(to, item)
+            s.copy(tabOrder = list + "settings")
+        }
+        addLog("APP", "底部导航顺序已调整：${normalizeTabOrder(_state.value.tabOrder).joinToString(" → ") { Defaults.TAB_LABELS[it] ?: it }}")
+    }
+
+    /** 规范 Tab 顺序：只保留已知路由、去重、补齐缺失项，settings 固定放最后。 */
+    fun normalizeTabOrder(raw: List<String>): List<String> {
+        val known = Defaults.TAB_ROUTES.filter { it != "settings" }
+        val seen = raw.filter { it in known }.distinct()
+        val ordered = seen + known.filter { it !in seen }
+        return ordered + "settings"
     }
 
     fun setChartType(type: String) {
@@ -473,7 +534,64 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         showToast("已删除策略组")
     }
 
+    /** v0.3.0：完整编辑策略组（名称 / 类型 / url / interval / tolerance / maxTimeout / algorithm / 成员）。 */
+    fun updateGroup(updated: ProxyGroup) {
+        val name = updated.name.trim()
+        if (name.isBlank()) { showToast("请输入策略组名称"); return }
+        mutate { s ->
+            val validItems = updated.items.filter { id ->
+                id == "direct" || s.nodes.any { it.id == id } || (id != updated.id && s.groups.any { it.id == id })
+            }.distinct().ifEmpty { listOf("direct") }
+            val next = updated.copy(
+                name = name,
+                items = validItems,
+                url = updated.url.trim().ifBlank { "http://cp.cloudflare.com/generate_204" },
+                interval = updated.interval.coerceIn(10, 86400),
+                tolerance = updated.tolerance.coerceIn(0, 10000),
+                maxTimeout = updated.maxTimeout.coerceIn(100, 60000),
+            )
+            val sel = s.groupSelections[next.id]
+            val selections = if (sel != null && sel !in validItems) s.groupSelections - next.id else s.groupSelections
+            s.copy(groups = s.groups.map { if (it.id == next.id) next else it }, groupSelections = selections)
+        }
+        addLog("POLICY", "编辑策略组：$name · ${updated.type} · ${updated.items.size} 个成员")
+        showToast("已保存策略组「$name」")
+    }
+
+    /** v0.3.0：策略页「排序模式」上移 / 下移。 */
+    fun moveGroup(id: String, delta: Int) {
+        mutate { s ->
+            val idx = s.groups.indexOfFirst { it.id == id }
+            if (idx < 0) return@mutate s
+            val to = (idx + delta).coerceIn(0, s.groups.lastIndex)
+            if (to == idx) return@mutate s
+            val list = s.groups.toMutableList()
+            val item = list.removeAt(idx)
+            list.add(to, item)
+            s.copy(groups = list)
+        }
+    }
+
     // ------------------------------------------------------------ 规则
+
+    /** v0.3.0：规则编辑（短按规则行打开编辑页后保存）。 */
+    fun updateRule(updated: RuleItem) {
+        val resolved = when {
+            updated.matchType == "FINAL" -> updated.copy(pattern = "", name = updated.name.ifBlank { "Final 兜底" })
+            updated.matchType in Defaults.logicTypes -> updated.copy(pattern = "")
+            updated.pattern.isBlank() -> { showToast("请输入匹配内容"); return }
+            else -> updated
+        }.let { r ->
+            when (r.action) {
+                "direct" -> r.copy(target = "direct")
+                "reject" -> r.copy(target = if (r.target in Defaults.rejectPolicies) r.target else "REJECT")
+                else -> r
+            }
+        }
+        mutate { s -> s.copy(rules = s.rules.map { if (it.id == resolved.id) resolved else it }) }
+        addLog("RULE", "编辑规则：${resolved.name} · ${resolved.matchType} ${resolved.pattern} → ${resolved.target}")
+        showToast("已保存规则")
+    }
 
     fun addRule(name: String, matchType: String, pattern: String, action: String, target: String) {
         if (matchType !in Defaults.logicTypes && pattern.isBlank() && matchType != "FINAL") {
@@ -757,34 +875,178 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         showToast("已删除订阅")
     }
 
-    fun refreshSubscriptions() {
+    /**
+     * 更新全部订阅（v0.3.0：真实解析并写入节点列表；别名 [updateAllSubscriptions]）。
+     * 每个订阅依次拉取 → UniversalResourceParser 识别格式（Clash YAML / Base64 / URI / SIP008 / Loon·Surge / QuantumultX）→
+     * 解析出真实 NodeItem（subId = sub.id）替换该订阅旧节点 → 诊断日志记录格式与真实节点数。
+     */
+    fun refreshSubscriptions() = updateAllSubscriptions()
+
+    fun updateAllSubscriptions() {
         val subs = _state.value.subs
         if (subs.isEmpty()) { showToast("还没有订阅"); return }
         viewModelScope.launch {
-            var ok = 0
+            var okCount = 0
+            var lastDetail = ""
             subs.forEach { sub ->
-                val result = SubscriptionFetcher.fetch(sub.url)
-                result.onSuccess { f ->
-                    ok++
-                    mutate { s ->
-                        s.copy(
-                            subs = s.subs.map { item ->
-                                if (item.id == sub.id) item.copy(
-                                    usedGb = f.usedGb ?: item.usedGb,
-                                    totalGb = f.totalGb ?: item.totalGb,
-                                    expire = f.expire ?: item.expire,
-                                ) else item
-                            },
-                            ruleSets = s.ruleSets.map { it.copy(updated = "刚刚") },
-                        )
-                    }
-                    addLog("SUB", "订阅「${sub.name}」更新成功：${f.lineCount} 行 · ${f.body.length} 字节")
-                }.onFailure { e ->
-                    addLog("SUB", "订阅「${sub.name}」更新失败：${e.message ?: "网络错误"}")
-                }
+                val (passed, detail) = fetchAndApplySubscription(sub)
+                if (passed) okCount++
+                lastDetail = detail
             }
-            showToast(if (ok > 0) "已更新 $ok 个订阅" else "订阅更新失败（示例链接不可达属正常）")
+            _profileRevision.value = _profileRevision.value + 1
+            showToast(
+                when {
+                    okCount > 0 && subs.size == 1 -> lastDetail
+                    okCount > 0 -> "已更新 $okCount/${subs.size} 个订阅：$lastDetail"
+                    lastDetail.isNotBlank() -> lastDetail
+                    else -> "订阅更新失败"
+                }
+            )
         }
+    }
+
+    /** 更新单个订阅（也用于新增订阅后立即拉取）。 */
+    fun updateSubscription(subId: String) {
+        val sub = _state.value.subs.firstOrNull { it.id == subId } ?: run { showToast("未找到订阅"); return }
+        viewModelScope.launch {
+            val (passed, detail) = fetchAndApplySubscription(sub)
+            _profileRevision.value = _profileRevision.value + 1
+            showToast(if (passed) detail else "订阅更新失败：$detail")
+        }
+    }
+
+    /**
+     * 拉取一个订阅并解析写入：成功时日志记录真实解析出的节点数（格式 + UA + 字节数）。
+     * 返回（是否成功更新, 日志/提示文案）。
+     */
+    private suspend fun fetchAndApplySubscription(sub: SubItem): Pair<Boolean, String> {
+        val res = SubscriptionFetcher.fetch(sub.url)
+        return res.fold(
+            onSuccess = { f ->
+                val parsed = f.parsed
+                val bytes = f.body.toByteArray(Charsets.UTF_8).size
+                val uaNote = "${f.userAgent}${if (f.retried) " · 已换 Loon UA 重试" else ""}"
+                if (parsed == null) {
+                    val msg = "订阅「${sub.name}」更新失败：返回内容无法识别为受支持的订阅格式（${bytes} 字节 · UA $uaNote）"
+                    addLog("SUB", msg)
+                    return@fold false to "未识别格式（$bytes 字节）"
+                }
+                // 1) 解析出真实 NodeItem（Base64 / 纯文本 URI / Clash proxies / SIP008 / Loon·Surge / QuantumultX）
+                val newNodes = buildSubNodes(sub, parsed)
+                // 2) Clash YAML 订阅：另存为配置档案（不自动激活，可在配置管理一键启用）
+                val clashProfile = if (f.formatKind == ResourceKind.CLASH_YAML) {
+                    withContext(Dispatchers.IO) { saveClashSubscriptionProfile(sub, f.body) }
+                } else null
+                // 3) 写入状态（替换该 subId 旧节点，保持策略组 / 筛选 / 链 / 规则的引用）
+                mutate { s -> applySubResult(s, sub, f, newNodes) }
+                val detail = buildString {
+                    append("订阅「${sub.name}」更新成功：解析出 ${newNodes.size} 个节点")
+                    append("（${f.format} · $uaNote · ${bytes} 字节）")
+                    if (parsed.skippedProxies.isNotEmpty()) append(" · 跳过 ${parsed.skippedProxies.size} 个不支持的节点")
+                    if (clashProfile != null) append(" · Clash YAML 已保存为配置档案「${sub.name}」（可在配置管理一键启用）")
+                }
+                addLog("SUB", detail)
+                true to detail
+            },
+            onFailure = { e ->
+                val msg = e.message ?: "网络错误"
+                addLog("SUB", "订阅「${sub.name}」更新失败：$msg")
+                false to msg
+            },
+        )
+    }
+
+    private fun buildSubNodes(sub: SubItem, parsed: ParsedResource): List<NodeItem> {
+        val used = HashSet<String>()
+        val out = ArrayList<NodeItem>()
+        parsed.proxies.forEach { p ->
+            var name = p.name.ifBlank { p.proto }
+            var suffix = 1
+            while (!used.add(name)) { suffix++; name = "${p.name} ($suffix)" }
+            val code = p.code.ifBlank { UriParser.guessCode(name) }
+            val id = uid("sub")
+            out.add(
+                UriParser.toNodeItem(p, id, UriParser.estimateLatency(code, name)).copy(
+                    code = code,
+                    name = name,
+                    source = "sub",
+                    subId = sub.id,
+                    builtin = false,
+                    policy = "",
+                )
+            )
+        }
+        return out
+    }
+
+    private fun saveClashSubscriptionProfile(sub: SubItem, body: String): String? {
+        return runCatching {
+            val existing = ProfileManager.list(qingyuApp).firstOrNull { it.sourceUrl == sub.url }
+            if (existing != null) {
+                ProfileManager.updateYaml(qingyuApp, existing.id, body, sourceUrl = sub.url).getOrThrow().id
+            } else {
+                ProfileManager.importText(qingyuApp, sub.name, body, sub.url).getOrThrow().meta.id
+            }
+        }.onFailure { e ->
+            addLog("SUB", "订阅「${sub.name}」另存 Clash 配置档案失败：${e.message ?: "未知错误"}")
+        }.getOrNull()
+    }
+
+    /**
+     * 把一次订阅的解析结果合入 [AppState]：
+     * - 新节点替换 `source == "sub" && subId == sub.id` 的旧节点（解析出 0 个节点时保留旧节点，只更新用量/到期）；
+     * - 策略组中旧节点 id 按位置替换为新节点 id，首个策略组追加新节点；筛选 / 链 / 规则 / 已选成员同步维护。
+     */
+    private fun applySubResult(
+        s: AppState,
+        sub: SubItem,
+        f: SubscriptionFetcher.FetchedSub,
+        newNodes: List<NodeItem>,
+    ): AppState {
+        val oldIds = s.nodes.filter { it.source == "sub" && it.subId == sub.id }.map { it.id }
+        val replaceOn = newNodes.isNotEmpty() && oldIds.isNotEmpty()
+        val newIds = newNodes.map { it.id }
+        fun mapOld(id: String): String? {
+            if (!replaceOn) return id
+            val idx = oldIds.indexOf(id)
+            if (idx < 0) return id
+            return newIds.getOrNull(idx) ?: newIds.firstOrNull()
+        }
+        val firstGroupId = s.groups.firstOrNull()?.id
+        val groups = s.groups.map { g ->
+            var items = g.items.mapNotNull { mapOld(it) }.distinct()
+            if (g.id == firstGroupId && newIds.isNotEmpty()) items = (items + newIds).distinct()
+            if (items.isEmpty()) items = listOf("direct")
+            g.copy(items = items)
+        }
+        val nodes = if (newNodes.isNotEmpty()) s.nodes.filter { !(it.source == "sub" && it.subId == sub.id) } + newNodes else s.nodes
+        val fallbackGroup = groups.firstOrNull()?.id ?: "direct"
+        val chains = s.chains.map { c -> c.copy(relay = mapOld(c.relay) ?: c.relay, exit = mapOld(c.exit) ?: c.exit) }
+        val filters = s.filters.map { flt -> flt.copy(items = flt.items.mapNotNull { mapOld(it) }.distinct()) }
+        val rules = s.rules.map { r ->
+            if (r.action == "proxy" && replaceOn && r.target in oldIds) r.copy(target = fallbackGroup) else r
+        }
+        val ruleSets = s.ruleSets.map { rs ->
+            if (rs.action == "proxy" && replaceOn && rs.target in oldIds) rs.copy(target = fallbackGroup) else rs
+        }
+        val selections = s.groupSelections.mapValues { (_, v) -> mapOld(v) ?: v }.filterValues { replaceOn.not() || it !in oldIds }
+        return s.copy(
+            nodes = nodes,
+            groups = groups,
+            chains = chains,
+            filters = filters,
+            rules = rules,
+            ruleSets = ruleSets.map { if (newNodes.isNotEmpty()) it.copy(updated = it.updated) else it },
+            groupSelections = selections,
+            subs = s.subs.map { item ->
+                if (item.id == sub.id) item.copy(
+                    usedGb = f.usedGb ?: item.usedGb,
+                    totalGb = f.totalGb ?: item.totalGb,
+                    expire = f.expire ?: item.expire,
+                    active = true,
+                ) else item
+            },
+        )
     }
 
     fun importSubscription(url: String) {
@@ -798,23 +1060,9 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         addLog("SUB", "深链导入订阅：$url")
         showToast("已添加订阅，正在更新…")
         viewModelScope.launch {
-            SubscriptionFetcher.fetch(url).onSuccess { f ->
-                mutate { s ->
-                    s.copy(
-                        subs = s.subs.map { item ->
-                            if (item.id == sub.id) item.copy(
-                                usedGb = f.usedGb ?: item.usedGb,
-                                totalGb = f.totalGb ?: item.totalGb,
-                                expire = f.expire ?: item.expire,
-                            ) else item
-                        },
-                    )
-                }
-                addLog("SUB", "订阅「${sub.name}」更新成功：${f.lineCount} 行")
-                showToast("订阅已更新")
-            }.onFailure { e ->
-                addLog("SUB", "订阅「${sub.name}」更新失败：${e.message ?: "网络错误"}")
-            }
+            val (_, detail) = fetchAndApplySubscription(sub)
+            _profileRevision.value = _profileRevision.value + 1
+            showToast(detail)
         }
     }
 
@@ -909,10 +1157,29 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setMcp(cfg: McpConfig) {
-        mutate { it.copy(mcp = cfg) }
-        addLog("MCP", "MCP 配置已保存：${if (cfg.enabled) "启用" else "关闭"}")
+        var next = cfg
+        if (next.enabled && next.authKey.isBlank()) {
+            next = next.copy(authKey = newMcpKey(), keyRotatedAt = System.currentTimeMillis())
+        }
+        mutate { it.copy(mcp = next) }
+        addLog("MCP", "MCP 配置已保存：${if (next.enabled) "启用" else "关闭"} · 功能权限 [读取配置=${onOffLabel(next.featureReadConfig)} 网络诊断=${onOffLabel(next.featureNetworkDiag)} 配置管理=${onOffLabel(next.featureConfigManage)}]")
         showToast("已保存 MCP 配置")
     }
+
+    /** v0.3.0：一键重置 MCP 授权 Key。 */
+    fun rotateMcpKey() {
+        val key = newMcpKey()
+        mutate { it.copy(mcp = it.mcp.copy(authKey = key, keyRotatedAt = System.currentTimeMillis())) }
+        addLog("MCP", "已重置 MCP 授权 Key（${key.take(10)}…，${key.length} 位）")
+        showToast("已生成新的授权 Key，旧 Key 立即失效")
+    }
+
+    private fun newMcpKey(): String {
+        val hex = "0123456789abcdef"
+        return "qy_mcp_" + (1..32).joinToString("") { hex[Random.nextInt(16)].toString() }
+    }
+
+    private fun onOffLabel(v: Boolean): String = if (v) "开" else "关"
 
     fun toggleRewrite(id: String) = mutate { s ->
         s.copy(rewrites = s.rewrites.map { if (it.id == id) it.copy(on = !it.on) else it })
@@ -1133,10 +1400,22 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             showToast("配置内容为空")
             return
         }
+        // v0.3.0：万能资源解析器 —— 粘贴 / 文件 / URL 下载得到的任意受支持资源（Loon 插件 .lpx / Surge .sgmodule /
+        // 规则集 .list / Base64 或纯文本节点 URI / SIP008 / Loon·Surge [Proxy] 行 / Quantumult X 行）自动转换为 mihomo YAML。
+        val detected = UniversalResourceParser.detect(raw, name)
+        var saveName = name
+        var saveRaw = raw
+        if (detected.kind != ResourceKind.UNKNOWN && !detected.isFullConfig) {
+            val converted = UniversalResourceParser.toMihomoYaml(detected)
+            addLog("CONFIG", "万能资源解析器：识别为 ${detected.kind.label}（${UniversalResourceParser.summaryLine(detected)}）→ 已转换为 mihomo YAML")
+            saveRaw = converted
+            if (saveName.isBlank() || saveName == "本地粘贴的配置") saveName = detected.kind.label
+            showToast("已识别 ${detected.kind.label}：${UniversalResourceParser.summaryLine(detected)}")
+        }
         viewModelScope.launch {
             val outcome = withContext(Dispatchers.IO) {
                 runCatching {
-                    val res = ProfileManager.importText(qingyuApp, name, raw, sourceUrl).getOrThrow()
+                    val res = ProfileManager.importText(qingyuApp, saveName, saveRaw, sourceUrl).getOrThrow()
                     ProfileManager.activate(qingyuApp, res.meta.id).getOrThrow()
                     res
                 }
@@ -1320,6 +1599,122 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             buf.toByteArray()
         }
         return name to String(bytes, Charsets.UTF_8)
+    }
+
+    // ------------------------------------------------------------ Tailscale 组网（v0.3.0）
+
+    /** 保存 Tailscale 组网配置；启用时先校验（hostname / controlUrl / authKey），校验失败不保存并提示。 */
+    fun setTailscale(cfg: TailscaleConfig) {
+        if (cfg.enabled) {
+            val err = cfg.validationError()
+            if (err != null) {
+                showToast("Tailscale 配置无效：$err")
+                return
+            }
+        }
+        val clean = cfg.copy(
+            hostname = cfg.hostname.trim(),
+            authKey = cfg.authKey.trim(),
+            controlUrl = cfg.controlUrl.trim(),
+            exitNode = cfg.exitNode.trim(),
+            dialerProxy = cfg.dialerProxy.trim(),
+        )
+        mutate { it.copy(tailscale = clean) }
+        addLog(
+            "TAILSCALE",
+            if (clean.enabled) "Tailscale 组网已启用：hostname=${clean.hostname.ifBlank { "tsnet 默认" }} · control=${clean.controlUrl.ifBlank { "默认" }} · 重连内核后注入出站 ${TailscaleConfig.PROXY_NAME}"
+            else "Tailscale 组网已关闭（重连内核后移除出站 ${TailscaleConfig.PROXY_NAME}）"
+        )
+        showToast(if (clean.enabled) "Tailscale 已启用，重连内核后生效" else "Tailscale 已关闭，重连内核后生效")
+    }
+
+    // ------------------------------------------------------------ 配置全文编辑器（v0.3.0）
+
+    /** 全文编辑保存：覆盖指定配置档案（若正在生效同步 custom_config.yaml），重算统计并刷新列表。 */
+    fun saveProfileYaml(profileId: String, raw: String) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { ProfileManager.updateYaml(qingyuApp, profileId, raw) }
+            res.onSuccess { meta ->
+                if (_state.value.customYamlProfileId == meta.id) {
+                    mutate { it.copy(useCustomYaml = true, customYamlName = meta.name, customYamlProfileId = meta.id) }
+                }
+                _profileRevision.value = _profileRevision.value + 1
+                addLog("CONFIG", "全文编辑已保存：${meta.name}（${meta.sizeLabel} · ${meta.lineCount} 行 · ${meta.summary}）")
+                showToast("已保存「${meta.name}」，重连内核后生效")
+            }.onFailure { e ->
+                val msg = e.message ?: "未知错误"
+                addLog("CONFIG", "全文编辑保存失败：$msg")
+                showToast("保存失败：$msg")
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ 独立内核管理 / 热更新（v0.3.0）
+
+    /** 检查 MetaCubeX/mihomo 最新内核（Stable 走 releases/latest 302；Alpha = Prerelease-Alpha）。 */
+    fun checkCoreUpdate(channel: String = CoreUpdater.CHANNEL_STABLE) {
+        val cur = _coreState.value
+        if (cur is CoreUiState.Checking || cur is CoreUiState.Downloading) return
+        _coreState.value = CoreUiState.Checking
+        val chLabel = if (channel == CoreUpdater.CHANNEL_ALPHA) "Alpha" else "Stable"
+        addLog("CORE", "检查内核更新（通道 $chLabel · MetaCubeX/mihomo releases/latest 302 跳转，不调用 api.github.com）")
+        viewModelScope.launch {
+            CoreUpdater.fetchLatest(channel).onSuccess { release ->
+                val installed = _coreMeta.value
+                if (installed != null && installed.tag == release.tag && CoreUpdater.hasValidHotCore(qingyuApp)) {
+                    _coreState.value = CoreUiState.UpToDate(release)
+                    addLog("CORE", "内核已是最新：${release.versionLabel}（${release.assetName}）")
+                    showToast("内核已是最新：${release.versionLabel}")
+                } else {
+                    _coreState.value = CoreUiState.Available(release)
+                    addLog("CORE", "发现内核 ${release.versionLabel}：${release.assetName} · ${release.downloadUrl}")
+                    showToast("发现内核更新：${release.versionLabel}")
+                }
+            }.onFailure { e ->
+                val msg = e.message ?: "检查内核更新失败"
+                _coreState.value = CoreUiState.Error(msg)
+                addLog("CORE", "检查内核更新失败：$msg")
+                showToast(msg)
+            }
+        }
+    }
+
+    /** 下载并安装热更内核（gzip 解压 → ELF 校验 → chmod 755 → 原子替换 → 写 meta）。 */
+    fun downloadCoreUpdate(release: CoreRelease) {
+        if (_coreState.value is CoreUiState.Downloading) return
+        _coreState.value = CoreUiState.Downloading(release)
+        addLog("CORE", "开始下载内核：${release.assetName}（${release.downloadUrl}）")
+        viewModelScope.launch {
+            CoreUpdater.downloadAndInstall(qingyuApp, release) { done, total ->
+                val cur = _coreState.value
+                if (cur is CoreUiState.Downloading) _coreState.value = cur.copy(downloaded = done, total = total)
+            }.onSuccess { outcome ->
+                _coreMeta.value = outcome.meta
+                _coreState.value = CoreUiState.Installed(outcome.meta)
+                addLog(
+                    "CORE",
+                    "热更内核已安装：${outcome.meta.versionLabel} · 通道 ${outcome.meta.channel} · SHA-256 ${outcome.meta.sha256.take(16)}… · " +
+                        "${CoreUpdater.sizeLabel(outcome.meta.sizeBytes)} · 重连内核后生效（失败会自动回落内置内核）"
+                )
+                showToast("热更内核已安装：${outcome.meta.versionLabel}，重连内核后生效")
+            }.onFailure { e ->
+                val msg = e.message ?: "下载内核失败"
+                _coreState.value = CoreUiState.Error(msg)
+                addLog("CORE", "下载内核失败：$msg")
+                showToast(msg)
+            }
+        }
+    }
+
+    /** 恢复内置内核：删除热更内核与元数据，重连后使用 APK 内置 libmihomo.so。 */
+    fun restoreBundledCore() {
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) { CoreUpdater.restoreBundled(qingyuApp) }
+            _coreMeta.value = null
+            _coreState.value = CoreUiState.Idle
+            addLog("CORE", if (ok) "已恢复内置内核（删除热更内核与元数据），重连后生效" else "恢复内置内核：部分文件删除失败")
+            showToast(if (ok) "已恢复内置内核，重连后生效" else "恢复内置内核：部分文件未能删除")
+        }
     }
 
     // ------------------------------------------------------------ 软件更新

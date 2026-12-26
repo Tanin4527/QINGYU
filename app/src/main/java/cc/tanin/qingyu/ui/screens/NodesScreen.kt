@@ -73,6 +73,7 @@ private val SubIntervals = listOf("6h", "12h", "24h", "手动")
 fun NodesScreen(
     state: AppState,
     onRefreshSubs: () -> Unit,
+    onUpdateSub: (String) -> Unit = {},
     onAddSub: (String, String, String, Double, Double, String) -> Unit,
     onDeleteSub: (String) -> Unit,
     onGoUriImport: () -> Unit,
@@ -228,6 +229,7 @@ fun NodesScreen(
                         searchActive = q.isNotEmpty(),
                         matchCount = subNodes.size,
                         hasNodes = subNodes.isNotEmpty(),
+                        onUpdate = { onUpdateSub(sub.id) },
                         onDelete = { pendingDeleteSub = sub },
                     )
                 }
@@ -427,6 +429,7 @@ private fun SubCardHeader(
     searchActive: Boolean,
     matchCount: Int,
     hasNodes: Boolean,
+    onUpdate: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val c = LocalQyColors.current
@@ -457,6 +460,8 @@ private fun SubCardHeader(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+            TopActionButton(text = "更新", onClick = onUpdate)
+            Spacer(Modifier.width(4.dp))
             Text(
                 text = "✕",
                 color = c.bad,

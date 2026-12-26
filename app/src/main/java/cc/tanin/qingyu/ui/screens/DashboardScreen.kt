@@ -20,6 +20,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.Extension
+import androidx.compose.material.icons.rounded.Hub
+import androidx.compose.material.icons.rounded.Lan
+import androidx.compose.material.icons.rounded.Layers
+import androidx.compose.material.icons.rounded.SmartToy
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -38,6 +46,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -85,6 +94,12 @@ fun DashboardScreen(
     onGoRules: () -> Unit,
     onGoConnections: () -> Unit,
     onTestAll: () -> Unit,
+    onGoNodes: () -> Unit = {},
+    onGoAi: () -> Unit = {},
+    onGoConfig: () -> Unit = {},
+    onGoDns: () -> Unit = {},
+    onGoExtensions: () -> Unit = {},
+    onGoLan: () -> Unit = {},
 ) {
     val c = LocalQyColors.current
     // 只在真正影响结果的字段变化时重算，避免每次重组都遍历节点/策略组。
@@ -196,6 +211,89 @@ fun DashboardScreen(
                     modifier = Modifier.weight(1f),
                     onClick = onGoRules,
                 )
+            }
+        }
+
+        // ------------------------------------------------------------ v0.3.0：Loon 3.5.5 风格 2 列「快捷方式」宫格
+        val lanIp = remember { localLanIp() }
+        val lanOn = state.general.allowWifiAccess
+        SectionHeader(title = "快捷方式")
+        val shortcuts = listOf(
+            ShortcutItem(
+                title = "AI",
+                value = if (state.mcp.enabled) "MCP 已启用" else "MCP 未启用",
+                dot = if (state.mcp.enabled) c.ok else c.text3,
+                icon = Icons.Rounded.SmartToy,
+                onClick = onGoAi,
+            ),
+            ShortcutItem(
+                title = "节点",
+                value = "${state.nodes.count { !it.builtin }} 个",
+                dot = c.accent,
+                icon = Icons.Rounded.Hub,
+                onClick = onGoNodes,
+            ),
+            ShortcutItem(
+                title = "规则",
+                value = "$enabledRules 条 · $enabledSets 集",
+                dot = c.accent,
+                icon = Icons.Rounded.Layers,
+                onClick = onGoRules,
+            ),
+            ShortcutItem(
+                title = "连接",
+                value = when {
+                    state.connected -> "$activeConnections 条活跃"
+                    connecting -> "启动中…"
+                    else -> "未连接"
+                },
+                dot = if (state.connected) c.ok else c.text3,
+                icon = Icons.Rounded.SwapVert,
+                onClick = onGoConnections,
+            ),
+            ShortcutItem(
+                title = "配置",
+                value = when {
+                    state.useCustomYaml -> state.customYamlName.ifBlank { "自定义配置" }
+                    else -> "内置配置"
+                },
+                dot = if (state.useCustomYaml) c.ok else c.text3,
+                icon = Icons.Rounded.Description,
+                onClick = onGoConfig,
+            ),
+            ShortcutItem(
+                title = "DNS",
+                value = dnsTag,
+                dot = c.accent,
+                icon = Icons.Rounded.Dns,
+                onClick = onGoDns,
+            ),
+            ShortcutItem(
+                title = "插件",
+                value = "${state.plugins.size} 个",
+                dot = c.accent,
+                icon = Icons.Rounded.Extension,
+                onClick = onGoExtensions,
+            ),
+            ShortcutItem(
+                title = "局域网共享",
+                value = if (lanOn) (lanIp ?: "已开启 :${MihomoRuntime.MIXED_PORT}") else "未开启",
+                dot = if (lanOn) c.ok else c.text3,
+                icon = Icons.Rounded.Lan,
+                onClick = onGoLan,
+            ),
+        )
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            shortcuts.chunked(2).forEach { pair ->
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    pair.forEach { item ->
+                        ShortcutCard(
+                            item = item,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    if (pair.size == 1) Spacer(Modifier.weight(1f))
+                }
             }
         }
 
@@ -567,6 +665,95 @@ private fun BentoCard(
         )
     }
 }
+
+private data class ShortcutItem(
+    val title: String,
+    val value: String,
+    val dot: Color?,
+    val icon: ImageVector,
+    val onClick: () -> Unit,
+)
+
+@Composable
+private fun ShortcutCard(item: ShortcutItem, modifier: Modifier = Modifier) {
+    val c = LocalQyColors.current
+    val shape = BentoShape
+    Column(
+        modifier = modifier
+            .clip(shape)
+            .background(c.surface)
+            .border(0.5.dp, c.line, shape)
+            .clickable { item.onClick() }
+            .padding(horizontal = 13.dp, vertical = 11.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = item.title,
+                color = c.text2,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+            )
+            if (item.dot != null) {
+                Box(
+                    Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(item.dot),
+                )
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = item.value,
+            color = c.text,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(Modifier.height(4.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "›",
+                color = c.text3,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+            )
+            Box(
+                modifier = Modifier
+                    .size(26.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(c.accentSoft),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = item.icon,
+                    contentDescription = item.title,
+                    tint = c.accent,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+    }
+}
+
+/** 本机局域网 IPv4（局域网共享卡片用；失败返回 null，不弹权限）。 */
+private fun localLanIp(): String? = runCatching {
+    val interfaces = java.net.NetworkInterface.getNetworkInterfaces() ?: return null
+    val list = ArrayList<java.net.Inet4Address>()
+    while (interfaces.hasMoreElements()) {
+        val nif = interfaces.nextElement()
+        if (!nif.isUp || nif.isLoopback) continue
+        val addrs = nif.inetAddresses
+        while (addrs.hasMoreElements()) {
+            val addr = addrs.nextElement()
+            if (addr is java.net.Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) list.add(addr)
+        }
+    }
+    list.firstOrNull()?.hostAddress
+}.getOrNull()
 
 private fun formatSpeed(bytesPerSec: Long): String = when {
     bytesPerSec >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB/s", bytesPerSec / (1024.0 * 1024.0))

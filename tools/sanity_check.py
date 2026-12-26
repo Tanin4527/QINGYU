@@ -374,8 +374,8 @@ else:
 app_gradle = (ROOT / "app/build.gradle.kts").read_text(encoding="utf-8")
 for needle in [
     'applicationId = "cc.tanin.qingyu"',
-    'versionName = "0.2.3"',
-    "versionCode = 7",
+    'versionName = "0.3.0"',
+    "versionCode = 8",
     "compileSdk = 35",
     "minSdk = 26",
     "targetSdk = 35",
@@ -400,9 +400,9 @@ for needle in ["cc.tanin.qingyu.core.model.**", "cc.tanin.qingyu.core.net.**", "
 
 # 版本号一致性（gradle / Defaults.APP_VERSION / YamlExporter / SubscriptionFetcher UA）
 ver_files = {
-    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.2.3"',
-    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.2.3"',
-    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.2.3 (Android)",
+    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.3.0"',
+    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.3.0"',
+    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.3.0 (Android)",
 }
 for rel_path, needle in ver_files.items():
     p = ROOT / rel_path
@@ -417,7 +417,7 @@ for name, needles in {
         "controller.secret",
         "dns-hijack",
         "tproxy-port",
-        "auto-route: true",
+        "auto-route: ${state.general.tunAutoRoute}",
         "auto-detect-interface: true",
         "stack: mixed",
         "libmihomo.so",
@@ -893,6 +893,205 @@ yaml_prev_src = (screens_dir / "YamlPreviewScreen.kt").read_text(encoding="utf-8
 for needle in ["导入 Clash YAML", "onGoImportYaml"]:
     if needle not in yaml_prev_src:
         errors.append(f"YamlPreviewScreen.kt 缺少（导入 Clash YAML 入口）：{needle}")
+
+# ---------------------------------------------------------------- v0.3.0 大更新（Loon 3.5.5 UI + 热更内核 + 万能解析器 + Tailscale + AI/MCP）
+parser_dir = ROOT / "app/src/main/java/cc/tanin/qingyu/core/parser"
+parser_file = parser_dir / "UniversalResourceParser.kt"
+if not parser_file.exists():
+    errors.append("缺少 core/parser/UniversalResourceParser.kt（v0.3.0 万能资源解析器）")
+else:
+    up_text = parser_file.read_text(encoding="utf-8")
+    for needle in [
+        "enum class ResourceKind", "CLASH_YAML", "LOON_CONF", "LOON_PLUGIN", "SURGE_MODULE", "RULE_LIST",
+        "V2RAY_BASE64", "URI_LIST", "SIP008", "LOON_SURGE_PROXY", "QUANTUMULT_X",
+        "enum class CompatStatus", "已生效", "需 Root MitM", "已跳过", "fun compatLines", "fun toMihomoYaml",
+        "fun tryDecodeBase64", "fun parseClashProxies", "fun parseRuleLine", "fun toNodeItems", "fun recognizes",
+        "parseSip008", "parseQuantumultX", "parseLoonProxyLines", "parsePluginOrModule", "parseRuleList",
+        "Base64.getDecoder", "LoonConfConverter.convert", "YamlExporter.proxyEntryLines",
+    ]:
+        if needle not in up_text:
+            errors.append(f"UniversalResourceParser.kt 缺少：{needle}")
+
+core_upd = engine_dir / "CoreUpdater.kt"
+if not core_upd.exists():
+    errors.append("缺少 core/engine/CoreUpdater.kt（v0.3.0 独立内核热更新）")
+else:
+    cu_text = core_upd.read_text(encoding="utf-8")
+    for needle in [
+        "RELEASES_LATEST_URL", "releases/latest", "followRedirects(false)", "extractTag", "ALPHA_TAG",
+        "Prerelease-Alpha", "EXPANDED_ASSETS_PREFIX", "expanded_assets", "ASSET_PREFIX", "mihomo-android-arm64-v8-",
+        "GZIPInputStream", "isElfHeader", "0x7F", "setExecutable(true, false)", "coreBinaryFile", "CORE_FILE",
+        "meta.json", "sha256", "downloadAndInstall", "fetchLatest", "restoreBundled", "MAX_CORE_BYTES",
+        "hasValidHotCore", "MihomoEngine.WORK_DIR",
+    ]:
+        if needle not in cu_text:
+            errors.append(f"CoreUpdater.kt 缺少：{needle}")
+
+for needle in [
+    "auto-route: ${state.general.tunAutoRoute}", "global-client-fingerprint", "injectTailscaleProxy",
+    "TailscaleConfig.PROXY_NAME", "type: tailscale", "candidateBinaries", "CoreUpdater.hasValidHotCore",
+    "hotCoreBin", "bundledBin", "activeBinaryLabel", "自动回落到下一个内核", "state.tailscale.injectable",
+    "ts://",
+]:
+    if needle not in engine_text:
+        errors.append(f"MihomoEngine.kt 缺少（v0.3.0 热更内核 / Tailscale / 指纹 / auto-route）：{needle}")
+
+for needle in [
+    "globalFingerprintValue", "nodeFingerprintValue", "proxyEntryLines", "global-client-fingerprint",
+    "client-fingerprint: $fp",
+]:
+    if needle not in (loon_dir / "YamlExporter.kt").read_text(encoding="utf-8"):
+        errors.append(f"YamlExporter.kt 缺少（v0.3.0 指纹 / 节点导出复用）：{needle}")
+
+sub_src = (ROOT / "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt").read_text(encoding="utf-8")
+for needle in [
+    "UA_CLASH", "clash-verge/v1.7.7", "UA_LOON", "Loon/3.5.5", "UniversalResourceParser.detect",
+    "formatKind", "parsed", "retried", "User-Agent",
+]:
+    if needle not in sub_src:
+        errors.append(f"SubscriptionFetcher.kt 缺少（v0.3.0 订阅格式识别 / 重试）：{needle}")
+
+for needle in [
+    "updateAllSubscriptions", "updateSubscription", "fetchAndApplySubscription", "buildSubNodes",
+    "applySubResult", "解析出 ${newNodes.size} 个节点", "saveClashSubscriptionProfile",
+    "UniversalResourceParser.detect", "UniversalResourceParser.toMihomoYaml", "万能资源解析器",
+    "checkCoreUpdate", "downloadCoreUpdate", "restoreBundledCore", "CoreUpdater.fetchLatest",
+    "CoreUpdater.downloadAndInstall", "setTailscale", "rotateMcpKey", "saveProfileYaml",
+    "fun updateGroup", "fun updateRule", "fun moveTab", "normalizeTabOrder", "TailscaleConfig",
+]:
+    if needle not in vm_text:
+        errors.append(f"QingyuViewModel.kt 缺少（v0.3.0）：{needle}")
+
+for needle in [
+    "data class TailscaleConfig", "validationError", "injectable", 'PROXY_NAME = "qingyu-tailscale"',
+    'globalFingerprint: String = "default"', "tunAutoRoute: Boolean = true",
+    "val tailscale: TailscaleConfig = TailscaleConfig()", "val tabOrder: List<String> = Defaults.TAB_ROUTES",
+    'authKey: String = ""', "keyExpiry", "lanAccess", "port: Int = 2729",
+    "featureReadConfig", "featureNetworkDiag", "featureConfigManage",
+    "sensitiveCapture", "sensitiveScript", "sensitiveMitm",
+]:
+    if needle not in models_text:
+        errors.append(f"Models.kt 缺少（v0.3.0）：{needle}")
+
+for needle in ["builtinPolicies", "tlsFingerprints", "TAB_ROUTES", "TAB_LABELS", "REJECT-NO-DROP"]:
+    if needle not in (ROOT / "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt").read_text(encoding="utf-8"):
+        errors.append(f"Defaults.kt 缺少（v0.3.0）：{needle}")
+
+policies_src = (screens_dir / "PoliciesScreen.kt").read_text(encoding="utf-8")
+for needle in [
+    "KeyboardArrowDown", "animateFloatAsState", "expandedId by remember { mutableStateOf<String?>(null) }",
+    "GroupEditScreen", "PolicyMemberPicker", "收起全部", "排序", "编辑策略组", "buildGroupConfigText",
+]:
+    if needle not in policies_src:
+        errors.append(f"PoliciesScreen.kt 缺少（v0.3.0 Loon 策略页）：{needle}")
+if "expandedId by remember { mutableStateOf<String?>(state.groups.firstOrNull()?.id) }" in policies_src:
+    errors.append("PoliciesScreen.kt 仍默认展开第一个策略组（应用 mutableStateOf<String?>(null)）")
+
+rules_src = (screens_dir / "RulesScreen.kt").read_text(encoding="utf-8")
+for needle in [
+    "combinedClickable", "PolicyCapsule", "已停用", "兜底后备策略", "排序模式", "RuleEditorDialog",
+    "AvailablePoliciesSheet", "上移", "下移", "编辑", "QySwitch(checked = draft.on",
+]:
+    if needle not in rules_src:
+        errors.append(f"RulesScreen.kt 缺少（v0.3.0 极简规则行）：{needle}")
+if "QySwitch(checked = rule.on" in rules_src:
+    errors.append("RulesScreen.kt 仍保留内联开关（v0.3.0 应改为短按编辑 / 长按菜单）")
+if "SmallArrow(\"↑\", onMoveUp)" in rules_src:
+    errors.append("RulesScreen.kt 仍始终显示 ↑↓ 控件（应只在排序模式显示）")
+
+dash_src = (screens_dir / "DashboardScreen.kt").read_text(encoding="utf-8")
+for needle in ["快捷方式", "ShortcutCard", "局域网共享", "onGoAi", "onGoConfig", "localLanIp"]:
+    if needle not in dash_src:
+        errors.append(f"DashboardScreen.kt 缺少（v0.3.0 快捷方式宫格）：{needle}")
+
+for needle in ["TLS Fingerprint", "globalFingerprint", "不作为默认路由", "tunAutoRoute", "global-client-fingerprint"]:
+    if needle not in general_src:
+        errors.append(f"GeneralScreen.kt 缺少（v0.3.0）：{needle}")
+
+imp_src = (screens_dir / "ImportYamlScreen.kt").read_text(encoding="utf-8")
+for needle in ["全文编辑", "ProfileFullEditor", "ResourcePreviewCard", "UniversalResourceParser", "onSaveProfileYaml", "下载并解析预览"]:
+    if needle not in imp_src:
+        errors.append(f"ImportYamlScreen.kt 缺少（v0.3.0）：{needle}")
+
+for needle in ["AI / MCP", "ai_mcp", "tailscale", "core_manage", "内核管理（热更新）", "Tailscale 组网", "CoreUpdater.readMeta"]:
+    if needle not in settings_src:
+        errors.append(f"SettingsScreen.kt 缺少（v0.3.0）：{needle}")
+
+for name, needles in {
+    "McpScreen.kt": [
+        "fun McpScreen", "AI / MCP", "MCP 接入", "功能权限", "敏感权限", "读取配置文件", "网络诊断", "配置管理",
+        "抓包管理", "脚本管理", "MITM 管理", "Phase 2", "授权 Key", "2 分钟后自动清空剪贴板", "有效期",
+        "重置", "云端中继地址", "[secret]", "客户端接入示例", "Claude Code", "Codex", "Antigravity", "Muse Code",
+        "clearPrimaryClip", "Bearer",
+    ],
+    "TailscaleScreen.kt": [
+        "fun TailscaleScreen", "Tailscale 组网", "hostname", "auth-key", "control-url", "accept-routes",
+        "exit-node", "exit-node-allow-lan-access", "dialer-proxy", "懒启动", "validationError",
+    ],
+    "CoreManageScreen.kt": [
+        "fun CoreManageScreen", "内核管理", "检查并更新内核", "恢复内置内核", "SHA-256", "Stable", "Alpha",
+        "热更内核", "BUNDLED_CORE_VERSION", "assetName",
+    ],
+}.items():
+    fp = screens_dir / name
+    if not fp.exists():
+        errors.append(f"缺少 ui/screens/{name}（v0.3.0）")
+    else:
+        txt = fp.read_text(encoding="utf-8")
+        for needle in needles:
+            if needle not in txt:
+                errors.append(f"{name} 缺少：{needle}")
+
+picker_fp = ROOT / "app/src/main/java/cc/tanin/qingyu/ui/components/PolicyPicker.kt"
+if not picker_fp.exists():
+    errors.append("缺少 ui/components/PolicyPicker.kt（v0.3.0 策略胶囊 / 可用策略选择器）")
+else:
+    pk_text = picker_fp.read_text(encoding="utf-8")
+    for needle in ["fun PolicyCapsule", "fun AvailablePoliciesSheet", "fun PolicyMemberPicker", "内置 (", "REJECT 类型的策略只有在 HTTP", "策略组 ("]:
+        if needle not in pk_text:
+            errors.append(f"PolicyPicker.kt 缺少：{needle}")
+
+for needle in ['composable("ai_mcp")', 'composable("tailscale")', 'composable("core_manage")', "McpScreen", "TailscaleScreen", "CoreManageScreen", "onUpdateGroup", "onUpdateRule", "onSaveProfileYaml", "onMoveTab", "tabOrder"]:
+    if needle not in (ROOT / "app/src/main/java/cc/tanin/qingyu/ui/QingyuNavHost.kt").read_text(encoding="utf-8"):
+        errors.append(f"QingyuNavHost.kt 缺少（v0.3.0 新页面 / 回调）：{needle}")
+
+pm_now = profile_mgr.read_text(encoding="utf-8")
+for needle in ["fun updateYaml", "fun validateYaml", "fun sanityNotes"]:
+    if needle not in pm_now:
+        errors.append(f"ProfileManager.kt 缺少（v0.3.0 全文编辑）：{needle}")
+
+rce_text = (ROOT / "app/src/main/java/cc/tanin/qingyu/core/remote/RemoteCommandExecutor.kt").read_text(encoding="utf-8")
+for needle in ['"check_update"', "cmdCheckUpdate", "UpdateNotifier.checkAndNotify"]:
+    if needle not in rce_text:
+        errors.append(f"RemoteCommandExecutor.kt 缺少（v0.3.0 check_update）：{needle}")
+notifier = ROOT / "app/src/main/java/cc/tanin/qingyu/core/net/UpdateNotifier.kt"
+if not notifier.exists():
+    errors.append("缺少 core/net/UpdateNotifier.kt（check_update 系统通知）")
+else:
+    nt = notifier.read_text(encoding="utf-8")
+    for needle in ["qingyu_updates", "postNewVersionNotification", "checkAndNotify", "POST_NOTIFICATIONS", "UpdateManager.fetchLatestRelease"]:
+        if needle not in nt:
+            errors.append(f"UpdateNotifier.kt 缺少：{needle}")
+
+uri_src = (loon_dir / "UriParser.kt").read_text(encoding="utf-8")
+if "import android.util.Base64" in uri_src or "import org.json" in uri_src:
+    errors.append("UriParser.kt 仍依赖 android.util.Base64 / org.json（v0.3.0 应改为 JVM 可测的 java.util.Base64 + kotlinx.serialization）")
+
+ur_test = ROOT / "app/src/test/java/cc/tanin/qingyu/UniversalResourceParserTest.kt"
+if not ur_test.exists():
+    errors.append("缺少 UniversalResourceParserTest.kt（v0.3.0 单元测试）")
+else:
+    ut_text = ur_test.read_text(encoding="utf-8")
+    for needle in [
+        "singleLineBase64SubscriptionParsesIntoRealNodes", "urlSafeBase64WithoutPaddingAndWithLineWrapsStillDecodes",
+        "plainTextUriListParsesAllSupportedSchemes", "clashYamlBlockAndFlowProxiesParseIntoNodes",
+        "sip008JsonParsesServers", "loonProxyLinesParseThroughConverter", "quantumultXServerLinesParse",
+        "plainRuleListParsesAndMapsMissingPolicy",
+        "loonPluginRulesHostsEffectiveAndRewriteScriptMitmNeedRootMitm", "surgeModuleMapLocalNeedsRootMitm",
+        "fullLoonConfIsRecognizedAsFullConfig", "tailscaleConfigValidation",
+    ]:
+        if needle not in ut_text:
+            errors.append(f"UniversalResourceParserTest.kt 缺少：{needle}")
 
 # 主题图标安全区：自适应前景（108dp 画布）羽毛宽度 ≈ 50%，且不超出 36dp 圆形可见区（144px@432）
 try:

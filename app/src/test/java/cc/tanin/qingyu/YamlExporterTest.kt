@@ -3,6 +3,7 @@ package cc.tanin.qingyu
 import cc.tanin.qingyu.core.loon.YamlExporter
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.RunMode
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -54,5 +55,53 @@ class YamlExporterTest {
 
         val simple = YamlExporter.buildYaml(AppState())
         assertFalse(simple.contains("ports: \"20000-20050\""))
+    }
+
+    // ---- v0.3.0：全局 TLS 指纹（global-client-fingerprint）与节点级 client-fingerprint ----
+
+    @Test
+    fun globalFingerprintDefaultIsOmittedAndCustomIsEmitted() {
+        val def = YamlExporter.buildYaml(AppState())
+        assertFalse(def.contains("global-client-fingerprint"))
+
+        val state = AppState()
+        val yaml = YamlExporter.buildYaml(state.copy(general = state.general.copy(globalFingerprint = "firefox")))
+        assertTrue(yaml.contains("global-client-fingerprint: firefox"))
+        // 未知 / 非法值不写入
+        assertEquals("", YamlExporter.globalFingerprintValue("not-a-fp"))
+        assertEquals("ios", YamlExporter.globalFingerprintValue("ios"))
+    }
+
+    @Test
+    fun nodeTlsProfileMapsToClientFingerprint() {
+        val state = AppState()
+        val node = state.nodes.first { it.id == "hk1" }.copy(tlsProfile = "safari-ios18")
+        val yaml = YamlExporter.buildYaml(
+            state.copy(nodes = state.nodes.map { if (it.id == "hk1") node else it })
+        )
+        // hk1 是 AnyTLS —— 不在 vmess/vless/trojan/hysteria2 的 client-fingerprint 导出范围
+        assertEquals("safari", YamlExporter.nodeFingerprintValue("safari-ios18"))
+        assertEquals("chrome", YamlExporter.nodeFingerprintValue("chrome147"))
+        assertEquals("", YamlExporter.nodeFingerprintValue("default"))
+        assertEquals("firefox", YamlExporter.nodeFingerprintValue("global", "firefox"))
+        assertEquals("chrome", YamlExporter.nodeFingerprintValue("global", "default"))
+
+        // Trojan 节点设置 tlsProfile=chrome147 → 导出 client-fingerprint: chrome
+        val jp2 = state.nodes.first { it.id == "jp2" }.copy(tlsProfile = "chrome147")
+        val yaml2 = YamlExporter.buildYaml(
+            state.copy(nodes = state.nodes.map { if (it.id == "jp2") jp2 else it })
+        )
+        assertTrue(yaml2.contains("client-fingerprint: chrome"))
+        assertFalse(yaml.contains("client-fingerprint: safari"))
+    }
+
+    @Test
+    fun proxyEntryLinesIsReusableForUniversalParser() {
+        val state = AppState()
+        val node = state.nodes.first { it.id == "jp2" }
+        val lines = YamlExporter.proxyEntryLines(node)
+        assertTrue(lines.first().startsWith("  - name:"))
+        assertTrue(lines.any { it.trim() == "type: trojan" })
+        assertTrue(lines.any { it.trim() == "server: \"jp2.example.com\"" })
     }
 }

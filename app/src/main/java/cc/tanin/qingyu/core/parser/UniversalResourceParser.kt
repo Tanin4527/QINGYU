@@ -1,0 +1,1122 @@
+package cc.tanin.qingyu.core.parser
+
+import cc.tanin.qingyu.core.loon.LoonConfConverter
+import cc.tanin.qingyu.core.loon.UriParser
+import cc.tanin.qingyu.core.loon.YamlExporter
+import cc.tanin.qingyu.core.model.NodeItem
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import java.util.Base64
+import java.util.Locale
+
+/**
+ * 万能资源解析器（v0.3.0）。
+ *
+ * **节点订阅 / 节点列表（全部解析为真实 [ParsedUriNode]，可写入 `state.nodes`）**：
+ * - Clash / Mihomo / Clash.Meta YAML 的 `proxies:` 列表（块风格与 `- {name: …}` 单行流风格都支持）；
+ * - Base64 编码的 URI 列表（标准 / URL-safe、缺 `=` 补位、含换行与空白都容错）；
+ * - 纯文本 URI 列表（`ss://` `ssr://` `vmess://` `vless://` `trojan://` `hysteria2://` `hy2://` `tuic://` `anytls://` …）；
+ * - SIP008 JSON（`{"servers":[…]}`）；
+ * - Loon / Surge `[Proxy]` 节点行（`name = Shadowsocks/Trojan/VMess/VLESS/Hysteria2,…`，复用 [LoonConfConverter] 转换后再解析）；
+ * - Quantumult X 节点行（`shadowsocks=host:port, method=…, password=…, tag=…` 等）。
+ *
+ * **扩展资源（规则 / 复写 / 脚本 / MITM）**：
+ * - Loon 插件 `.lpx` / `.plugin`（`[Rule]` `[Host]` `[Rewrite]` `[Script]` `[MITM]` 等）；
+ * - Surge 模块 `.sgmodule`（`[Rule]` `[Host]` `[Map Local]` `[Script]` `[MITM]`）；
+ * - 纯规则集 `.list`（`DOMAIN,` `DOMAIN-SUFFIX,` `IP-CIDR,` …）；
+ * - 完整 Loon `.conf` 与 Clash YAML 也能被识别（交给 ProfileManager 处理）。
+ *
+ * 输出：结构化 [ParsedResource] + 兼容性摘要 [compatLines]（已生效 / 需 Root MitM / 已跳过）+ [toMihomoYaml]（mihomo 兼容 YAML）。
+ * 本对象为纯 Kotlin（不依赖 android.*），可直接在 JVM 单元测试中验证。
+ */
+enum class ResourceKind(val label: String) {
+    CLASH_YAML("Clash / Mihomo YAML"),
+    LOON_CONF("Loon .conf 配置"),
+    LOON_PLUGIN("Loon 插件 (.lpx / .plugin)"),
+    SURGE_MODULE("Surge 模块 (.sgmodule)"),
+    RULE_LIST("规则集 (.list)"),
+    V2RAY_BASE64("Base64 订阅（V2Ray / 机场通用）"),
+    URI_LIST("节点 URI 列表"),
+    SIP008("SIP008 JSON 订阅"),
+    LOON_SURGE_PROXY("Loon / Surge [Proxy] 节点行"),
+    QUANTUMULT_X("Quantumult X 节点行"),
+    UNKNOWN("未识别的资源"),
+}
+
+enum class CompatStatus(val label: String) {
+    EFFECTIVE("已生效"),
+    NEED_ROOT_MITM("需 Root MitM"),
+    SKIPPED("已跳过"),
+}
+
+data class CompatLine(
+    val title: String,
+    val count: Int,
+    val status: CompatStatus,
+    val detail: String = "",
+)
+
+data class ParsedRule(
+    val type: String,
+    val value: String,
+    val policy: String = "",
+    val noResolve: Boolean = false,
+)
+
+data class ParsedResource(
+    val kind: ResourceKind,
+    val sourceName: String = "",
+    val rules: List<ParsedRule> = emptyList(),
+    val skippedRules: List<String> = emptyList(),
+    val hosts: List<Pair<String, String>> = emptyList(),
+    val mapLocal: List<String> = emptyList(),
+    val rewrites: List<String> = emptyList(),
+    val scripts: List<String> = emptyList(),
+    val mitmHosts: List<String> = emptyList(),
+    val proxies: List<UriParser.ParsedUriNode> = emptyList(),
+    val skippedProxies: List<String> = emptyList(),
+    val unknownLines: List<String> = emptyList(),
+    val notes: List<String> = emptyList(),
+) {
+    val isFullConfig: Boolean
+        get() = kind == ResourceKind.CLASH_YAML || kind == ResourceKind.LOON_CONF
+
+    val hasNodes: Boolean get() = proxies.isNotEmpty()
+}
+
+object UniversalResourceParser {
+
+    /** 解析器可识别的节点 URI scheme。 */
+    val URI_SCHEMES = listOf(
+        "ss", "ssr", "vmess", "vless", "trojan", "hysteria2", "hy2", "hysteria", "tuic", "anytls", "wireguard", "wg",
+    )
+
+    /** mihomo 能导出的节点类型（其余类型解析进 skippedProxies，不会写出半残 YAML）。 */
+    private val EXPORTABLE_TYPES = setOf("ss", "vmess", "vless", "trojan", "hysteria2", "hysteria", "anytls", "socks5", "http")
+
+    private val CLASH_TOP_KEY = Regex(
+        "(?m)^\\s*(proxies|proxy-groups|proxy-providers|rules|rule-providers|mixed-port|port|socks-port|dns|hosts|tun)\\s*:"
+    )
+
+    // ============================================================ 检测入口
+
+    fun normalize(raw: String): String =
+        raw.trimStart('\uFEFF').replace("\r\n", "\n").replace('\r', '\n')
+
+    fun looksLikeClashYaml(text: String): Boolean = CLASH_TOP_KEY.containsMatchIn(text)
+
+    /** 非空、且解析器能识别（任何受支持格式）即返回 true。 */
+    fun recognizes(text: String, nameHint: String = ""): Boolean =
+        detect(text, nameHint).kind != ResourceKind.UNKNOWN
+
+    /**
+     * 自动识别并解析任意资源文本。
+     * @param nameHint 文件名 / URL 末段之类的提示（用于区分 `.sgmodule` / `.lpx` 等扩展名）
+     */
+    fun detect(rawText: String, nameHint: String = ""): ParsedResource {
+        val text = normalize(rawText)
+        val hint = nameHint.trim()
+        val lowerHint = hint.lowercase(Locale.US)
+        if (text.isBlank()) return ParsedResource(ResourceKind.UNKNOWN, sourceName = hint, notes = listOf("内容为空"))
+
+        val sections = sectionNames(text)
+        val hasFullConfSection = sections.any {
+            it in setOf("proxy", "proxy group", "remote proxy", "remote rule", "remote filter", "proxy chain", "remote script")
+        }
+        val hasGeneralWithProxy = "general" in sections && ("proxy" in sections || "proxy group" in sections || "rule" in sections)
+        // Surge 模块判定：.sgmodule 扩展名，或含 Surge 特有的 Map Local / URL Rewrite / Header Rewrite / Body Rewrite 段
+        // （[Script] / [MITM] 在 Loon 插件里同样存在，不能作为 Surge 判据）
+        val isSurgeHint = lowerHint.endsWith(".sgmodule") || sections.any {
+            it in setOf("map local", "url rewrite", "header rewrite", "body rewrite")
+        }
+
+        // 1) Loon 插件 / Surge 模块（不含完整配置段）
+        val pluginish = sections.any {
+            it in setOf("rule", "host", "rewrite", "script", "mitm", "map local", "plugin", "url rewrite", "header rewrite", "body rewrite")
+        }
+        if (pluginish && !hasFullConfSection && !hasGeneralWithProxy) {
+            val kind = if (isSurgeHint || lowerHint.endsWith(".sgmodule")) ResourceKind.SURGE_MODULE else ResourceKind.LOON_PLUGIN
+            return parsePluginOrModule(text, kind, hint, sections)
+        }
+
+        // 2) 完整 Loon .conf
+        if (LoonConfConverter.isLoonConf(text) && !looksLikeClashYaml(text)) {
+            return ParsedResource(
+                kind = ResourceKind.LOON_CONF,
+                sourceName = hint,
+                notes = listOf("完整 Loon .conf 会由 LoonConfConverter 转换为 mihomo YAML 后保存为配置档案"),
+            )
+        }
+
+        // 3) Clash / Mihomo YAML
+        if (looksLikeClashYaml(text)) {
+            val nodes = parseClashProxies(text)
+            val skipped = ArrayList<String>()
+            return ParsedResource(
+                kind = ResourceKind.CLASH_YAML,
+                sourceName = hint,
+                proxies = nodes.filter { it.unsupportedReason.isBlank() },
+                skippedProxies = nodes.filter { it.unsupportedReason.isNotBlank() }
+                    .map { "${it.name}（${it.unsupportedReason}）" },
+                notes = listOf("完整 Clash YAML 可直接作为配置档案启用；解析出的 ${nodes.size} 个节点也可同步到节点列表"),
+            )
+        }
+
+        // 4) SIP008 JSON
+        if (looksLikeSip008(text)) {
+            return parseSip008(text, hint)
+        }
+
+        // 5) Base64 编码的 URI 列表（单行 / 换行折叠 / URL-safe / 缺补位都容错）
+        val decoded = tryDecodeBase64(text)
+        if (decoded != null && looksLikeUriList(decoded)) {
+            return parseUriList(decoded, hint, ResourceKind.V2RAY_BASE64)
+        }
+
+        // 6) 纯文本 URI 列表
+        if (looksLikeUriList(text)) {
+            return parseUriList(text, hint, ResourceKind.URI_LIST)
+        }
+
+        // 7) Quantumult X 节点行
+        if (looksLikeQuantumultX(text)) {
+            return parseQuantumultX(text, hint)
+        }
+
+        // 8) Loon / Surge [Proxy] 节点行（无段头的裸节点行）
+        if (looksLikeProxyLines(text)) {
+            return parseLoonProxyLines(text, hint)
+        }
+
+        // 9) 纯规则集 .list
+        val ruleLike = text.lineSequence().count { isRuleLineCandidate(it) }
+        val nonComment = text.lineSequence().count { it.isNotBlank() && !it.trimStart().startsWith("#") }
+        if (ruleLike > 0 && ruleLike * 2 >= nonComment.coerceAtLeast(1)) {
+            return parseRuleList(text, hint)
+        }
+
+        return ParsedResource(ResourceKind.UNKNOWN, sourceName = hint, unknownLines = text.lineSequence().take(5).toList())
+    }
+
+    // ============================================================ 节点解析
+
+    /** 把解析出的节点转换为 [NodeItem]（id 由调用方覆盖，如写入订阅时用真实 uid）。 */
+    fun toNodeItems(resource: ParsedResource, idPrefix: String = "imp"): List<NodeItem> =
+        resource.proxies.mapIndexed { idx, p ->
+            val id = "${idPrefix}_${idx + 1}"
+            UriParser.toNodeItem(p, id, UriParser.estimateLatency(p.code, p.name)).copy(
+                source = "local",
+                subId = "",
+                builtin = false,
+                policy = "",
+            )
+        }
+
+    /** 解码 Base64（标准 / URL-safe / 缺 `=` 补位 / 含空白）且结果像文本时返回解码结果，否则 null。 */
+    fun tryDecodeBase64(input: String): String? {
+        val cleaned = input.trim().replace(Regex("\\s+"), "")
+        if (cleaned.length < 16) return null
+        if (!Regex("^[A-Za-z0-9+/=_-]+$").matches(cleaned)) return null
+        var s = cleaned.replace('-', '+').replace('_', '/').trimEnd('=')
+        while (s.length % 4 != 0) s += "="
+        val bytes = runCatching { Base64.getDecoder().decode(s) }.getOrNull() ?: return null
+        val text = runCatching { String(bytes, Charsets.UTF_8) }.getOrNull() ?: return null
+        // 只接受看起来是 URI 列表 / JSON 的解码结果，避免把随机文本误判
+        val printable = text.all { it == '\n' || it == '\r' || it == '\t' || it.code in 32..126 || it.code > 127 }
+        if (!printable) return null
+        return if (text.contains("://") || text.contains("\"servers\"")) text else null
+    }
+
+    private fun hasUriScheme(line: String): Boolean {
+        val m = Regex("^([A-Za-z][A-Za-z0-9+.-]*)://").find(line.trim()) ?: return false
+        return m.groupValues[1].lowercase(Locale.US) in URI_SCHEMES
+    }
+
+    private fun looksLikeUriList(text: String): Boolean =
+        text.lineSequence().any { hasUriScheme(it) }
+
+    private fun parseUriList(text: String, hint: String, kind: ResourceKind): ParsedResource {
+        val nodes = ArrayList<UriParser.ParsedUriNode>()
+        val skipped = ArrayList<String>()
+        val unknown = ArrayList<String>()
+        text.lineSequence().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }.forEach { line ->
+            if (!hasUriScheme(line)) {
+                unknown.add(line.take(60))
+                return@forEach
+            }
+            val res = UriParser.parseLine(line)
+            val node = res.node
+            if (res.ok && node != null) {
+                nodes.add(node)
+            } else {
+                skipped.add("${res.error}：${line.take(40)}…")
+            }
+        }
+        val notes = ArrayList<String>()
+        if (kind == ResourceKind.V2RAY_BASE64) notes.add("已自动解码 Base64（支持 URL-safe / 缺 = / 换行折叠）")
+        return ParsedResource(
+            kind = kind,
+            sourceName = hint,
+            proxies = nodes,
+            skippedProxies = skipped,
+            unknownLines = unknown,
+            notes = notes,
+        )
+    }
+
+    // ------------------------------------------------------------ SIP008 JSON
+
+    private fun looksLikeSip008(text: String): Boolean {
+        val t = text.trim()
+        if (!t.startsWith("{")) return false
+        return t.contains("\"servers\"") && t.contains("\"server\"")
+    }
+
+    private fun parseSip008(text: String, hint: String): ParsedResource {
+        val nodes = ArrayList<UriParser.ParsedUriNode>()
+        val skipped = ArrayList<String>()
+        val notes = ArrayList<String>()
+        runCatching {
+            val root = Json.parseToJsonElement(text.trim()).jsonObject
+            val servers = root["servers"]?.jsonArray ?: JsonArray(emptyList())
+            servers.forEachIndexed { idx, el ->
+                val o = el.jsonObject
+                val server = o.str("server")
+                val port = o.str("server_port")
+                val method = o.str("method")
+                val password = o.str("password")
+                val remarks = o.str("remarks").ifBlank { "SIP008-${idx + 1}" }
+                val plugin = o.str("plugin")
+                val pluginOpts = o.str("plugin_opts")
+                if (server.isBlank() || port.isBlank()) {
+                    skipped.add("$remarks（缺少 server / server_port）")
+                    return@forEachIndexed
+                }
+                if (plugin.isNotBlank()) {
+                    notes.add("$remarks 带 SIP008 plugin=$plugin（${pluginOpts.take(30)}），mihomo 节点未导出插件参数")
+                }
+                nodes.add(
+                    UriParser.ParsedUriNode(
+                        name = remarks,
+                        code = UriParser.guessCode(remarks),
+                        proto = "Shadowsocks",
+                        host = "$server:$port",
+                        cipher = method,
+                        password = password,
+                    )
+                )
+            }
+        }.onFailure { e ->
+            notes.add("SIP008 JSON 解析失败：${e.message ?: e.javaClass.simpleName}")
+        }
+        return ParsedResource(
+            kind = ResourceKind.SIP008,
+            sourceName = hint,
+            proxies = nodes,
+            skippedProxies = skipped,
+            notes = notes,
+        )
+    }
+
+    private fun JsonObject.str(key: String): String {
+        val el = this[key] ?: return ""
+        return when (el) {
+            is JsonPrimitive -> el.contentOrNull ?: ""
+            else -> el.toString()
+        }
+    }
+
+    // ------------------------------------------------------------ Clash YAML proxies
+
+    /**
+     * 解析 Clash / Mihomo YAML 的 `proxies:` 列表（不需要完整 YAML 库）：
+     * 支持块风格（`- name: X` + 子键）与单行流风格（`- {name: X, type: ss, …}`）、
+     * 以及 `ws-opts` / `headers` / `grpc-opts` / `reality-opts` 一层嵌套。
+     */
+    fun parseClashProxies(yaml: String): List<UriParser.ParsedUriNode> {
+        val lines = normalize(yaml).split('\n')
+        val start = lines.indexOfFirst { Regex("^proxies\\s*:").containsMatchIn(it) }
+        if (start < 0) return emptyList()
+        val tailAfterColon = lines[start].substringAfter(':', "").trim()
+        if (tailAfterColon.startsWith("[") && tailAfterColon.endsWith("]")) {
+            // 流式顶层列表：proxies: [{name: …}, {name: …}] —— 极少数来源，拆开后按单行对象解析
+            return splitFlowItems(tailAfterColon).mapNotNull { parseFlowObject(it) }
+        }
+        // 收集 proxies 区块的原始行（直到下一个顶层键）
+        val block = ArrayList<String>()
+        for (i in start + 1 until lines.size) {
+            val line = lines[i]
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                block.add(line)
+                continue
+            }
+            val indent = line.indexOfFirst { it != ' ' && it != '\t' }
+            val isTopLevelKey = indent == 0 && !trimmed.startsWith("-")
+            if (isTopLevelKey) break
+            block.add(line)
+        }
+        // 切分成单个节点块
+        val itemBlocks = ArrayList<List<String>>()
+        var current: ArrayList<String>? = null
+        var itemIndent = -1
+        for (line in block) {
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+            val indent = line.indexOfFirst { it != ' ' && it != '\t' }
+            val isDash = trimmed == "-" || trimmed.startsWith("- ")
+            if (isDash && (itemIndent < 0 || indent <= itemIndent)) {
+                itemIndent = indent
+                current = ArrayList()
+                itemBlocks.add(current)
+                current!!.add(line)
+            } else if (current != null) {
+                current!!.add(line)
+            }
+        }
+        return itemBlocks.mapNotNull { parseClashItem(it) }
+    }
+
+    private fun splitFlowItems(raw: String): List<String> {
+        val inner = raw.trim().removePrefix("[").removeSuffix("]")
+        val out = ArrayList<String>()
+        val sb = StringBuilder()
+        var depth = 0
+        var quote: Char? = null
+        for (ch in inner) {
+            when {
+                quote != null -> {
+                    sb.append(ch)
+                    if (ch == quote) quote = null
+                }
+                ch == '"' || ch == '\'' -> {
+                    quote = ch
+                    sb.append(ch)
+                }
+                ch == '{' -> {
+                    depth++
+                    sb.append(ch)
+                }
+                ch == '}' -> {
+                    depth--
+                    sb.append(ch)
+                }
+                ch == ',' && depth == 0 -> {
+                    if (sb.isNotBlank()) out.add(sb.toString().trim())
+                    sb.setLength(0)
+                }
+                else -> sb.append(ch)
+            }
+        }
+        if (sb.isNotBlank()) out.add(sb.toString().trim())
+        return out
+    }
+
+    private fun parseClashItem(itemLines: List<String>): UriParser.ParsedUriNode? {
+        val first = itemLines.first().trim().removePrefix("-").trim()
+        val kv = LinkedHashMap<String, String>()
+        if (first.startsWith("{")) {
+            return parseFlowObject(first)
+        }
+        // 第一行的 name: xxx（或其它键）
+        Regex("^([A-Za-z0-9_.-]+)\\s*:\\s*(.*)$").find(first)?.let { m ->
+            kv[m.groupValues[1].lowercase(Locale.US)] = unquote(m.groupValues[2])
+        }
+        // 后续行的嵌套键
+        val stack = ArrayList<Pair<Int, String>>() // (indent, key)
+        for (idx in 1 until itemLines.size) {
+            val raw = itemLines[idx]
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+            val indent = raw.indexOfFirst { it != ' ' && it != '\t' }
+            val m = Regex("^([A-Za-z0-9_.-]+)\\s*:\\s*(.*)$").find(trimmed)
+            if (m == null) {
+                // 列表子项（如 alpn: 下的 - h2）—— 忽略
+                continue
+            }
+            val key = m.groupValues[1].lowercase(Locale.US)
+            var value = m.groupValues[2].trim()
+            while (stack.isNotEmpty() && stack.last().first >= indent) stack.removeAt(stack.size - 1)
+            val path = (stack.map { it.second } + key).joinToString(".")
+            if (value.isEmpty()) {
+                stack.add(indent to key)
+                continue
+            }
+            // 行内列表 / 注释
+            if (value.startsWith("\"") && value.endsWith("\"") && value.length >= 2) value = value.substring(1, value.length - 1)
+            else if (value.startsWith("'") && value.endsWith("'") && value.length >= 2) value = value.substring(1, value.length - 1)
+            kv[path] = value.replace("\\\"", "\"")
+        }
+        return mapClashKvToNode(kv)
+    }
+
+    private fun parseFlowObject(raw: String): UriParser.ParsedUriNode? {
+        val inner = raw.trim().removePrefix("{").removeSuffix("}")
+        val kv = LinkedHashMap<String, String>()
+        // 顶层逗号分割（尊重引号 / 嵌套括号）
+        val parts = ArrayList<String>()
+        val sb = StringBuilder()
+        var depth = 0
+        var quote: Char? = null
+        for (ch in inner) {
+            when {
+                quote != null -> {
+                    sb.append(ch)
+                    if (ch == quote) quote = null
+                }
+                ch == '"' || ch == '\'' -> {
+                    quote = ch
+                    sb.append(ch)
+                }
+                ch == '{' || ch == '[' -> {
+                    depth++
+                    sb.append(ch)
+                }
+                ch == '}' || ch == ']' -> {
+                    depth--
+                    sb.append(ch)
+                }
+                ch == ',' && depth == 0 -> {
+                    parts.add(sb.toString())
+                    sb.setLength(0)
+                }
+                else -> sb.append(ch)
+            }
+        }
+        if (sb.isNotBlank()) parts.add(sb.toString())
+        parts.forEach { part ->
+            val ix = part.indexOf(':')
+            if (ix <= 0) return@forEach
+            val k = part.substring(0, ix).trim().trim('"', '\'').lowercase(Locale.US)
+            var v = part.substring(ix + 1).trim()
+            if ((v.startsWith("\"") && v.endsWith("\"")) || (v.startsWith("'") && v.endsWith("'"))) {
+                if (v.length >= 2) v = v.substring(1, v.length - 1)
+            }
+            kv[k] = v
+        }
+        return mapClashKvToNode(kv)
+    }
+
+    private fun mapClashKvToNode(kv: Map<String, String>): UriParser.ParsedUriNode? {
+        val name = kv["name"].orEmpty().ifBlank { kv["servername"].orEmpty() }
+        val type = kv["type"].orEmpty().lowercase(Locale.US)
+        if (type.isBlank()) return null
+        val server = kv["server"].orEmpty()
+        val port = kv["port"].orEmpty()
+        val host = if (server.contains(':') && !server.contains(']') && server.count { it == ':' } > 1) "[$server]:$port" else "$server:$port"
+        val network = kv["network"].orEmpty().lowercase(Locale.US).ifBlank { "tcp" }
+        val wsPath = kv["ws-opts.path"].orEmpty().ifBlank { kv["ws-path"].orEmpty() }
+        val wsHost = kv["ws-opts.headers.host"].orEmpty().ifBlank { kv["ws-headers.host"].orEmpty() }
+        val grpcName = kv["grpc-opts.grpc-service-name"].orEmpty()
+        val tlsFlag = kv["tls"].orEmpty().lowercase(Locale.US) == "true"
+        val isTlsProto = type in setOf("trojan", "hysteria2", "hysteria", "anytls", "tuic")
+        val sni = kv["sni"].orEmpty().ifBlank { kv["servername"].orEmpty() }
+        val alpn = kv["alpn"].orEmpty().trim().removePrefix("[").removeSuffix("]").replace("\"", "").replace("'", "")
+            .split(',').map { it.trim() }.filter { it.isNotEmpty() }.joinToString(",")
+        val nodeName = name.ifBlank { "${type.uppercase(Locale.US)} ${server.ifBlank { "node" }}" }
+        val unsupported = if (type !in EXPORTABLE_TYPES) "类型 $type 暂不支持导出为 mihomo 节点" else ""
+        return UriParser.ParsedUriNode(
+            name = nodeName,
+            code = UriParser.guessCode(nodeName),
+            proto = clashProtoName(type),
+            host = host,
+            sni = sni,
+            alpn = alpn,
+            mport = kv["ports"].orEmpty(),
+            hopInterval = kv["hop-interval"].orEmpty(),
+            pinSHA256 = kv["fingerprint"].orEmpty(),
+            uuid = kv["uuid"].orEmpty(),
+            password = kv["password"].orEmpty(),
+            cipher = kv["cipher"].orEmpty(),
+            transport = if (network == "ws" || network == "grpc" || network == "http" || network == "h2") network else "tcp",
+            wsPath = if (network == "grpc") grpcName else wsPath,
+            wsHost = wsHost,
+            flow = kv["flow"].orEmpty(),
+            realityPublicKey = kv["reality-opts.public-key"].orEmpty(),
+            realityShortId = kv["reality-opts.short-id"].orEmpty(),
+            tls = tlsFlag || isTlsProto,
+            obfsPassword = kv["obfs-password"].orEmpty(),
+            skipCert = kv["skip-cert-verify"].orEmpty().lowercase(Locale.US) == "true",
+            udp = kv["udp"].orEmpty().lowercase(Locale.US) != "false",
+            unsupportedReason = unsupported,
+        )
+    }
+
+    private fun clashProtoName(type: String): String = when (type) {
+        "ss" -> "Shadowsocks"
+        "ssr" -> "ShadowsocksR"
+        "vmess" -> "VMess"
+        "vless" -> "VLESS"
+        "trojan" -> "Trojan"
+        "hysteria2" -> "Hysteria2"
+        "hysteria" -> "Hysteria"
+        "anytls" -> "AnyTLS"
+        "socks5" -> "SOCKS5"
+        "http" -> "HTTP"
+        "snell" -> "Snell"
+        "tuic" -> "Tuic"
+        "wireguard" -> "WireGuard"
+        "mieru" -> "Mieru"
+        else -> type
+    }
+
+    private fun unquote(v: String): String {
+        var s = v.trim()
+        if ((s.startsWith("\"") && s.endsWith("\"")) || (s.startsWith("'") && s.endsWith("'"))) {
+            if (s.length >= 2) s = s.substring(1, s.length - 1)
+        }
+        return s
+    }
+
+    // ------------------------------------------------------------ Loon / Surge [Proxy] 节点行
+
+    private val PROXY_LINE_RE = Regex(
+        "(?i)^[^#=\\[].+?=\\s*(ShadowsocksR?|VMess|VLESS|Trojan|Hysteria2|Hysteria|HTTP|HTTPS|SOCKS5|Snell|AnyTLS|WireGuard|Tuic)\\s*,"
+    )
+
+    private fun looksLikeProxyLines(text: String): Boolean =
+        text.lineSequence().count { PROXY_LINE_RE.containsMatchIn(it.trim()) } >= 1
+
+    private fun parseLoonProxyLines(text: String, hint: String): ParsedResource {
+        val body = text.lineSequence().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") && !it.startsWith(";") }
+            .filter { PROXY_LINE_RE.containsMatchIn(it) }.joinToString("\n")
+        val conf = "[General]\nproxy-test-url = http://www.gstatic.com/generate_204\n\n[Proxy]\n$body\n"
+        val res = runCatching { LoonConfConverter.convert(conf, hint) }.getOrNull()
+        if (res == null) {
+            return ParsedResource(ResourceKind.LOON_SURGE_PROXY, sourceName = hint, notes = listOf("Loon / Surge [Proxy] 节点行转换失败"))
+        }
+        val parsed = parseClashProxies(res.yaml)
+        return ParsedResource(
+            kind = ResourceKind.LOON_SURGE_PROXY,
+            sourceName = hint,
+            proxies = parsed.filter { it.unsupportedReason.isBlank() },
+            skippedProxies = parsed.filter { it.unsupportedReason.isNotBlank() }.map { "${it.name}（${it.unsupportedReason}）" },
+            notes = listOf("经 LoonConfConverter 转换为 Clash proxies 后解析（${parsed.size} 个节点）"),
+        )
+    }
+
+    // ------------------------------------------------------------ Quantumult X 节点行
+
+    private val QX_KEYS = setOf("shadowsocks", "vmess", "trojan", "vless", "hysteria2", "hy2", "socks5", "http")
+
+    private fun looksLikeQuantumultX(text: String): Boolean =
+        text.lineSequence().any { line ->
+            val t = line.trim()
+            val ix = t.indexOf('=')
+            ix > 0 && t.substring(0, ix).trim().lowercase(Locale.US) in QX_KEYS && t.substring(ix + 1).contains(",")
+        }
+
+    private fun parseQuantumultX(text: String, hint: String): ParsedResource {
+        val nodes = ArrayList<UriParser.ParsedUriNode>()
+        val skipped = ArrayList<String>()
+        text.lineSequence().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") && !it.startsWith(";") }.forEach { line ->
+            val ix = line.indexOf('=')
+            if (ix <= 0) return@forEach
+            val scheme = line.substring(0, ix).trim().lowercase(Locale.US)
+            if (scheme !in QX_KEYS) return@forEach
+            val parts = splitCsvRespectQuotes(line.substring(ix + 1)).map { it.trim() }.filter { it.isNotEmpty() }
+            if (parts.isEmpty()) return@forEach
+            val hp = parts[0]
+            val opts = LinkedHashMap<String, String>()
+            parts.drop(1).forEach { p ->
+                val kIx = p.indexOf('=')
+                if (kIx > 0) opts[p.substring(0, kIx).trim().lowercase(Locale.US)] = unquote(p.substring(kIx + 1).trim())
+            }
+            val (h, p) = UriParser.splitHostPort(hp)
+            if (h.isBlank()) {
+                skipped.add("缺少服务器地址：${line.take(40)}…")
+                return@forEach
+            }
+            val tag = opts["tag"].orEmpty().ifBlank {
+                val code = UriParser.guessCode(h)
+                "$scheme · $h"
+            }
+            val obfs = opts["obfs"].orEmpty().lowercase(Locale.US)
+            val overTls = opts["over-tls"].orEmpty().lowercase(Locale.US) == "true" || obfs == "wss" || obfs == "over-tls"
+            val transport = when {
+                obfs == "ws" || obfs == "wss" -> "ws"
+                obfs == "grpc" -> "grpc"
+                else -> "tcp"
+            }
+            val tlsHost = opts["tls-host"].orEmpty().ifBlank { opts["obfs-host"].orEmpty() }
+            when (scheme) {
+                "shadowsocks" -> nodes.add(
+                    UriParser.ParsedUriNode(
+                        name = tag, code = UriParser.guessCode(tag), proto = "Shadowsocks", host = "$h:$p",
+                        cipher = opts["method"].orEmpty(), password = opts["password"].orEmpty(),
+                        obfsPassword = opts["obfs-password"].orEmpty(),
+                    )
+                )
+                "vmess" -> nodes.add(
+                    UriParser.ParsedUriNode(
+                        name = tag, code = UriParser.guessCode(tag), proto = "VMess", host = "$h:$p",
+                        uuid = opts["password"].orEmpty(), cipher = opts["method"].orEmpty(),
+                        transport = transport, wsPath = opts["obfs-uri"].orEmpty().ifBlank { opts["obfs-path"].orEmpty() },
+                        wsHost = tlsHost, tls = overTls, sni = tlsHost,
+                        skipCert = opts["tls-verification"].orEmpty().lowercase(Locale.US) == "false",
+                        udp = opts["udp-relay"].orEmpty().lowercase(Locale.US) != "false",
+                    )
+                )
+                "trojan" -> nodes.add(
+                    UriParser.ParsedUriNode(
+                        name = tag, code = UriParser.guessCode(tag), proto = "Trojan", host = "$h:$p",
+                        password = opts["password"].orEmpty(), transport = transport,
+                        wsPath = opts["obfs-uri"].orEmpty(), wsHost = tlsHost, tls = true,
+                        sni = tlsHost.ifBlank { h },
+                        skipCert = opts["tls-verification"].orEmpty().lowercase(Locale.US) == "false",
+                    )
+                )
+                "vless" -> nodes.add(
+                    UriParser.ParsedUriNode(
+                        name = tag, code = UriParser.guessCode(tag), proto = "VLESS", host = "$h:$p",
+                        uuid = opts["password"].orEmpty(), flow = opts["flow"].orEmpty(),
+                        transport = transport, wsPath = opts["obfs-uri"].orEmpty(), wsHost = tlsHost,
+                        tls = overTls, sni = tlsHost,
+                        realityPublicKey = opts["public-key"].orEmpty(),
+                        realityShortId = opts["short-id"].orEmpty(),
+                    )
+                )
+                "hysteria2", "hy2" -> nodes.add(
+                    UriParser.ParsedUriNode(
+                        name = tag, code = UriParser.guessCode(tag), proto = "Hysteria2", host = "$h:$p",
+                        password = opts["password"].orEmpty(), tls = true, sni = tlsHost.ifBlank { h },
+                        obfsPassword = opts["obfs-password"].orEmpty(), alpn = opts["alpn"].orEmpty(),
+                        skipCert = opts["tls-verification"].orEmpty().lowercase(Locale.US) == "false",
+                    )
+                )
+                else -> skipped.add("Quantumult X $scheme 行暂不支持：${line.take(40)}…")
+            }
+        }
+        return ParsedResource(
+            kind = ResourceKind.QUANTUMULT_X,
+            sourceName = hint,
+            proxies = nodes,
+            skippedProxies = skipped,
+            notes = listOf("Quantumult X server 行（shadowsocks= / vmess= / trojan= / vless= / hysteria2=）"),
+        )
+    }
+
+    private fun splitCsvRespectQuotes(raw: String): List<String> {
+        val out = ArrayList<String>()
+        val sb = StringBuilder()
+        var quote: Char? = null
+        for (ch in raw) {
+            when {
+                quote != null -> {
+                    if (ch == quote) quote = null else sb.append(ch)
+                }
+                ch == '"' || ch == '\'' -> quote = ch
+                ch == ',' -> {
+                    out.add(sb.toString())
+                    sb.setLength(0)
+                }
+                else -> sb.append(ch)
+            }
+        }
+        if (sb.isNotBlank()) out.add(sb.toString())
+        return out
+    }
+
+    // ============================================================ 扩展资源：Loon 插件 / Surge 模块
+
+    private fun sectionNames(text: String): List<String> {
+        val out = ArrayList<String>()
+        text.lineSequence().forEach { line ->
+            val m = Regex("^\\s*\\[([^\\]]+)]\\s*$").find(line)
+            if (m != null) out.add(m.groupValues[1].trim().lowercase(Locale.US))
+        }
+        return out
+    }
+
+    private fun parsePluginOrModule(
+        text: String,
+        kind: ResourceKind,
+        hint: String,
+        sections: List<String>,
+    ): ParsedResource {
+        val buckets = LinkedHashMap<String, MutableList<String>>()
+        var current = ""
+        text.lineSequence().forEach { rawLine ->
+            val m = Regex("^\\s*\\[([^\\]]+)]\\s*$").find(rawLine)
+            if (m != null) {
+                current = m.groupValues[1].trim().lowercase(Locale.US)
+                buckets.getOrPut(current) { ArrayList() }
+                return@forEach
+            }
+            if (current.isNotEmpty()) buckets[current]!!.add(rawLine)
+        }
+
+        val rules = ArrayList<ParsedRule>()
+        val skippedRules = ArrayList<String>()
+        val hosts = ArrayList<Pair<String, String>>()
+        val rewrites = ArrayList<String>()
+        val scripts = ArrayList<String>()
+        val mitmHosts = ArrayList<String>()
+        val mapLocal = ArrayList<String>()
+        val unknown = ArrayList<String>()
+        val notes = ArrayList<String>()
+
+        // 元数据 [Plugin]
+        buckets["plugin"]?.map { it.trim() }?.filter { it.isNotEmpty() && !it.startsWith("#") }?.forEach { line ->
+            val ix = line.indexOf('=')
+            if (ix > 0) {
+                val k = line.substring(0, ix).trim().lowercase(Locale.US)
+                if (k == "name" || k == "desc" || k == "author" || k == "version" || k == "homepage") {
+                    notes.add("插件信息：$k = ${line.substring(ix + 1).trim()}")
+                }
+            }
+        }
+
+        // [Rule]
+        buckets["rule"]?.forEach { rawLine ->
+            val line = stripRuleComment(rawLine).trim()
+            if (line.isEmpty() || line.startsWith("#") || line.startsWith(";") || line.startsWith("//")) return@forEach
+            val parsed = parseRuleLine(line)
+            if (parsed.ok && parsed.rule != null) rules.add(parsed.rule)
+            else skippedRules.add("${parsed.error}：${line.take(60)}")
+        }
+
+        // [Host]
+        buckets["host"]?.forEach { rawLine ->
+            val line = stripRuleComment(rawLine).trim()
+            if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) return@forEach
+            val ix = line.indexOf('=')
+            if (ix <= 0) {
+                unknown.add("[Host] ${line.take(60)}")
+                return@forEach
+            }
+            val key = line.substring(0, ix).trim()
+            val value = line.substring(ix + 1).trim()
+            if (looksLikeIpOrHostList(value)) {
+                hosts.add(key to value)
+            } else {
+                // 如 server:https://… / server:system → mihomo hosts 不支持，转 notes（需 DNS 策略）
+                notes.add("[Host] $key = $value 不是纯 IP，未写入 hosts（可在 DNS 页配置分流）")
+            }
+        }
+
+        // 复写 / 重写类段
+        listOf("rewrite", "url rewrite", "header rewrite", "body rewrite").forEach { sec ->
+            buckets[sec]?.forEach { rawLine ->
+                val line = stripRuleComment(rawLine).trim()
+                if (line.isEmpty() || line.startsWith("#") || line.startsWith(";") || line.startsWith("//")) return@forEach
+                rewrites.add(line)
+            }
+        }
+
+        // [Map Local]（Surge，需 MITM）
+        buckets["map local"]?.forEach { rawLine ->
+            val line = rawLine.trim()
+            if (line.isEmpty() || line.startsWith("#")) return@forEach
+            mapLocal.add(line)
+        }
+
+        // [Script]
+        buckets["script"]?.forEach { rawLine ->
+            val line = rawLine.trim()
+            if (line.isEmpty() || line.startsWith("#") || line.startsWith(";") || line.startsWith("//")) return@forEach
+            scripts.add(line)
+        }
+
+        // [MITM]
+        buckets["mitm"]?.forEach { rawLine ->
+            val line = rawLine.trim()
+            if (line.isEmpty() || line.startsWith("#")) return@forEach
+            val ix = line.indexOf('=')
+            val key = (if (ix > 0) line.substring(0, ix) else line).trim().lowercase(Locale.US)
+            val value = if (ix > 0) line.substring(ix + 1).trim() else ""
+            when (key) {
+                "hostname" -> value.split(',', '，', ' ', '\t').map { it.trim() }.filter { it.isNotEmpty() && it != "%APPEND%" }
+                    .forEach { mitmHosts.add(it) }
+                "password" -> notes.add("[MITM] passphrase 字段仅记录，不导出到 mihomo")
+                "skip-server-cert-verify" -> notes.add("[MITM] skip-server-cert-verify=$value")
+                "h2" -> notes.add("[MITM] h2=$value")
+                else -> if (line.isNotBlank()) notes.add("[MITM] $line".take(80))
+            }
+        }
+
+        // 其它未识别段
+        buckets.forEach { (sec, lines) ->
+            if (sec !in setOf("rule", "host", "rewrite", "url rewrite", "header rewrite", "body rewrite", "map local", "script", "mitm", "plugin")) {
+                lines.map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }.take(3)
+                    .forEach { unknown.add("[$sec] ${it.take(60)}") }
+            }
+            if (sec == "general") {
+                lines.map { it.trim() }.filter { it.isNotEmpty() && it.contains('=') && !it.startsWith("#") }
+                    .forEach { unknown.add("[General] ${it.take(60)}") }
+            }
+        }
+
+        return ParsedResource(
+            kind = kind,
+            sourceName = hint,
+            rules = rules,
+            skippedRules = skippedRules,
+            hosts = hosts,
+            mapLocal = mapLocal,
+            rewrites = rewrites,
+            scripts = scripts,
+            mitmHosts = mitmHosts,
+            unknownLines = unknown,
+            notes = notes,
+        )
+    }
+
+    private fun looksLikeIpOrHostList(value: String): Boolean {
+        val first = value.split(',', ' ').firstOrNull()?.trim().orEmpty().trim('"', '\'')
+        if (first.isEmpty()) return false
+        if (first.contains('/')) return false
+        return Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(first) || Regex("^[0-9a-fA-F:]+$").matches(first) && first.contains(':')
+    }
+
+    // ============================================================ 规则集 .list
+
+    private val RULE_TYPE_MAP = mapOf(
+        "DOMAIN" to "DOMAIN",
+        "DOMAIN-SUFFIX" to "DOMAIN-SUFFIX",
+        "DOMAIN-KEYWORD" to "DOMAIN-KEYWORD",
+        "DOMAIN-WILDCARD" to "DOMAIN-WILDCARD",
+        "IP-CIDR" to "IP-CIDR",
+        "IP-CIDR6" to "IP-CIDR6",
+        "GEOIP" to "GEOIP",
+        "IP-ASN" to "IP-ASN",
+        "USER-AGENT" to "USER-AGENT",
+        "URL-REGEX" to "URL-REGEX",
+        "DEST-PORT" to "DST-PORT",
+        "DST-PORT" to "DST-PORT",
+        "SRC-PORT" to "SRC-PORT",
+        "PROCESS-NAME" to "PROCESS-NAME",
+        "NETWORK" to "NETWORK",
+        "FINAL" to "MATCH",
+        "MATCH" to "MATCH",
+    )
+
+    private val SKIPPED_RULE_TYPES = mapOf(
+        "RULE-SET" to "RULE-SET 需要远程规则集，请用「规则集」入口添加",
+        "PROTOCOL" to "mihomo 无 PROTOCOL 规则类型（QUIC 拦截请用规则集）",
+        "DOMAIN-SET" to "Loon DOMAIN-SET 为私有语法",
+        "PCRE" to "Loon PCRE 私有语法",
+        "AND" to "逻辑规则 AND/OR/NOT 需在规则页手工建立",
+        "OR" to "逻辑规则 AND/OR/NOT 需在规则页手工建立",
+        "NOT" to "逻辑规则 AND/OR/NOT 需在规则页手工建立",
+        "SRC-IP" to "Loon SRC-IP 私有语法",
+    )
+
+    data class RuleParse(val ok: Boolean, val rule: ParsedRule? = null, val error: String = "")
+
+    fun isRuleLineCandidate(rawLine: String): Boolean {
+        val line = stripRuleComment(rawLine).trim()
+        if (line.isEmpty() || line.startsWith("#") || line.startsWith(";") || line.startsWith("//")) return false
+        val type = line.substringBefore(',').trim().uppercase(Locale.US)
+        return type in RULE_TYPE_MAP || type in SKIPPED_RULE_TYPES
+    }
+
+    /** 解析单行规则（`.list` / `[Rule]`）：`TYPE,VALUE[,POLICY][,no-resolve]`。 */
+    fun parseRuleLine(line: String): RuleParse {
+        val typeRaw = line.substringBefore(',').trim().uppercase(Locale.US)
+        if (typeRaw in SKIPPED_RULE_TYPES) return RuleParse(false, error = SKIPPED_RULE_TYPES.getValue(typeRaw))
+        val target = RULE_TYPE_MAP[typeRaw] ?: return RuleParse(false, error = "不支持的规则类型 $typeRaw")
+        val parts = splitCsvRespectQuotes(line).map { it.trim() }
+        var value = parts.getOrNull(1).orEmpty()
+        if (target != "MATCH") {
+            if (value.isBlank()) return RuleParse(false, error = "缺少匹配内容")
+            if (target == "DOMAIN-WILDCARD") {
+                // mihomo 叫 DOMAIN-WILDCARD 也支持，但部分版本只支持 DOMAIN-REGEX；保持原名
+            }
+        } else {
+            value = ""
+        }
+        // 提取 no-resolve（IP 类规则常见）
+        var policy = ""
+        var noResolve = false
+        for (i in 2 until parts.size) {
+            val p = parts[i]
+            if (p.equals("no-resolve", ignoreCase = true)) {
+                noResolve = true
+            } else if (policy.isEmpty() && p.isNotEmpty()) {
+                policy = p
+            }
+        }
+        if (target == "MATCH") {
+            // FINAL,POLICY / MATCH,POLICY —— 策略在第二段
+            policy = parts.getOrNull(1).orEmpty().ifBlank { policy }
+            value = ""
+        }
+        return RuleParse(
+            true,
+            ParsedRule(type = target, value = value, policy = policy, noResolve = noResolve && target in setOf("IP-CIDR", "IP-CIDR6", "GEOIP", "IP-ASN")),
+        )
+    }
+
+    private fun stripRuleComment(raw: String): String {
+        val t = raw.trim()
+        if (t.startsWith("#") || t.startsWith(";") || t.startsWith("//")) return t
+        // 行内注释：` #` 之后（避免伤到 URL 里的 #）
+        val idx = t.indexOf(" #")
+        return if (idx > 0) t.substring(0, idx) else t
+    }
+
+    private fun parseRuleList(text: String, hint: String): ParsedResource {
+        val rules = ArrayList<ParsedRule>()
+        val skipped = ArrayList<String>()
+        val unknown = ArrayList<String>()
+        text.lineSequence().forEach { rawLine ->
+            val line = stripRuleComment(rawLine).trim()
+            if (line.isEmpty() || line.startsWith("#") || line.startsWith(";") || line.startsWith("//")) return@forEach
+            val parsed = parseRuleLine(line)
+            if (parsed.ok && parsed.rule != null) rules.add(parsed.rule)
+            else if (line.contains(',')) skipped.add("${parsed.error}：${line.take(60)}")
+            else unknown.add(line.take(60))
+        }
+        return ParsedResource(
+            kind = ResourceKind.RULE_LIST,
+            sourceName = hint,
+            rules = rules,
+            skippedRules = skipped,
+            unknownLines = unknown,
+        )
+    }
+
+    // ============================================================ 兼容性摘要
+
+    /** 统一兼容性摘要：每行 = 标题 + 数量 + 状态（已生效 / 需 Root MitM / 已跳过）。 */
+    fun compatLines(r: ParsedResource): List<CompatLine> {
+        val out = ArrayList<CompatLine>()
+        if (r.proxies.isNotEmpty()) {
+            out.add(CompatLine("节点", r.proxies.size, CompatStatus.EFFECTIVE, "解析为真实 mihomo 节点（可写入节点列表 / proxies）"))
+        }
+        if (r.skippedProxies.isNotEmpty()) {
+            out.add(CompatLine("不支持的节点", r.skippedProxies.size, CompatStatus.SKIPPED, r.skippedProxies.first().take(60)))
+        }
+        if (r.rules.isNotEmpty()) {
+            out.add(CompatLine("规则", r.rules.size, CompatStatus.EFFECTIVE, "转换为 mihomo rules"))
+        }
+        if (r.hosts.isNotEmpty()) {
+            out.add(CompatLine("Host 映射", r.hosts.size, CompatStatus.EFFECTIVE, "写入 hosts"))
+        }
+        if (r.skippedRules.isNotEmpty()) {
+            out.add(CompatLine("不支持的规则", r.skippedRules.size, CompatStatus.SKIPPED, r.skippedRules.first().take(60)))
+        }
+        if (r.rewrites.isNotEmpty()) {
+            out.add(CompatLine("Rewrite 复写", r.rewrites.size, CompatStatus.NEED_ROOT_MITM, "记录在转换报告中，Phase 2 Root MitM 执行"))
+        }
+        if (r.mapLocal.isNotEmpty()) {
+            out.add(CompatLine("Map Local", r.mapLocal.size, CompatStatus.NEED_ROOT_MITM, "记录在转换报告中，Phase 2 Root MitM 执行"))
+        }
+        if (r.scripts.isNotEmpty()) {
+            out.add(CompatLine("脚本", r.scripts.size, CompatStatus.NEED_ROOT_MITM, "记录在转换报告中，Phase 2 脚本引擎执行"))
+        }
+        if (r.mitmHosts.isNotEmpty()) {
+            out.add(CompatLine("MITM 主机名", r.mitmHosts.size, CompatStatus.NEED_ROOT_MITM, "记录在转换报告中，Phase 2 MitM 使用"))
+        }
+        if (r.unknownLines.isNotEmpty()) {
+            out.add(CompatLine("无法识别的行", r.unknownLines.size, CompatStatus.SKIPPED, r.unknownLines.first().take(60)))
+        }
+        return out
+    }
+
+    /** 一行摘要（日志 / 通知用）：`节点 32 · 规则 12 · 复写 3（需 Root MitM）`。 */
+    fun summaryLine(r: ParsedResource): String {
+        val parts = ArrayList<String>()
+        if (r.proxies.isNotEmpty()) parts.add("节点 ${r.proxies.size}")
+        if (r.skippedProxies.isNotEmpty()) parts.add("跳过节点 ${r.skippedProxies.size}")
+        if (r.rules.isNotEmpty()) parts.add("规则 ${r.rules.size}")
+        if (r.hosts.isNotEmpty()) parts.add("Host ${r.hosts.size}")
+        if (r.skippedRules.isNotEmpty()) parts.add("跳过规则 ${r.skippedRules.size}")
+        val mitm = r.rewrites.size + r.mapLocal.size + r.scripts.size + r.mitmHosts.size
+        if (mitm > 0) parts.add("需 Root MitM $mitm 项")
+        if (r.unknownLines.isNotEmpty()) parts.add("未识别 ${r.unknownLines.size}")
+        return if (parts.isEmpty()) "无可用条目" else parts.joinToString(" · ")
+    }
+
+    // ============================================================ 转换为 mihomo YAML
+
+    /**
+     * 把解析结果转换为可被 mihomo 加载的 YAML（proxies / rules / hosts）。
+     * 规则里的自定义策略（不在 DIRECT / REJECT* 之列）统一映射为 [defaultTarget] 并在注释中列出。
+     */
+    fun toMihomoYaml(resource: ParsedResource, defaultTarget: String = "DIRECT", groupName: String? = "PROXY"): String {
+        val out = ArrayList<String>()
+        out.add("# 轻羽 v0.3.0 · 万能资源解析器转换结果（${resource.kind.label}${if (resource.sourceName.isNotBlank()) " · ${resource.sourceName}" else ""}）")
+        compatLines(resource).forEach { line ->
+            out.add("# [${line.status.label}] ${line.title} ${line.count}${if (line.detail.isNotBlank()) " · ${line.detail}" else ""}")
+        }
+        val items = toNodeItems(resource)
+        if (items.isNotEmpty()) {
+            out.add("proxies:")
+            items.forEach { n -> YamlExporter.proxyEntryLines(n).forEach { out.add(it) } }
+        } else {
+            out.add("proxies: []")
+        }
+        val hasNodes = items.isNotEmpty()
+        if (hasNodes && groupName != null) {
+            // 节点列表资源：生成一个 select 策略组（全部节点 + DIRECT），MATCH 兜底指向它，导入即可直接使用
+            out.add("proxy-groups:")
+            out.add("  - name: ${yamlStr(groupName)}")
+            out.add("    type: select")
+            out.add("    proxies: [${(items.map { it.name } + "DIRECT").joinToString(", ") { yamlStr(it) }}]")
+        } else {
+            out.add("proxy-groups: []")
+        }
+
+        val unknownPolicies = LinkedHashSet<String>()
+        val nonMatch = ArrayList<String>()
+        var matchLine: String? = null
+        resource.rules.forEach { r ->
+            val pol = mapPolicyForYaml(r.policy, defaultTarget, unknownPolicies)
+            if (r.type == "MATCH") {
+                matchLine = "  - MATCH,$pol"
+            } else {
+                nonMatch.add("  - ${r.type},${r.value},$pol${if (r.noResolve) ",no-resolve" else ""}")
+            }
+        }
+        val rules = ArrayList<String>(nonMatch)
+        val fallbackTarget = if (hasNodes && groupName != null) groupName else defaultTarget
+        rules.add(matchLine ?: "  - MATCH,$fallbackTarget")
+        // 规则去重（保持顺序）
+        val dedup = LinkedHashSet<String>()
+        out.add("rules:")
+        rules.forEach { line ->
+            if (dedup.add(line)) out.add(line)
+        }
+        if (resource.hosts.isNotEmpty()) {
+            out.add("hosts:")
+            resource.hosts.forEach { (k, v) -> out.add("  '${k.replace("'", "''")}': ${yamlScalar(v)}") }
+        }
+        if (resource.notes.isNotEmpty() || unknownPolicies.isNotEmpty()) {
+            out.add("# 备注：")
+            resource.notes.forEach { out.add("#   $it") }
+            if (unknownPolicies.isNotEmpty()) {
+                out.add("#   自定义策略 ${unknownPolicies.joinToString("、")} 不在当前配置中，已映射为 $defaultTarget")
+            }
+        }
+        return out.joinToString("\n") + "\n"
+    }
+
+    private fun mapPolicyForYaml(policyRaw: String, defaultTarget: String, unknown: MutableSet<String>): String {
+        val p = policyRaw.trim()
+        if (p.isEmpty()) return defaultTarget
+        val u = p.uppercase(Locale.US)
+        return when {
+            u == "DIRECT" -> "DIRECT"
+            u == "REJECT" || u.startsWith("REJECT-") -> if (u == "REJECT-DROP") "REJECT-DROP" else "REJECT"
+            else -> {
+                unknown.add(p)
+                defaultTarget
+            }
+        }
+    }
+
+    private fun yamlStr(s: String): String = "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+    private fun yamlScalar(v: String): String {
+        val t = v.trim()
+        val isIp = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(t) || (t.contains(':') && Regex("^[0-9a-fA-F:]+$").matches(t))
+        return if (isIp && !t.contains(',')) t else "\"${t.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+    }
+}

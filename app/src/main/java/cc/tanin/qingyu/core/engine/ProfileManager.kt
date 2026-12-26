@@ -217,6 +217,84 @@ object ProfileManager {
         }
     }
 
+    // ------------------------------------------------------------ 全文编辑校验 / 保存（v0.3.0）
+
+    /**
+     * 全文编辑保存前校验：返回空列表表示可保存；否则返回阻塞性错误说明。
+     * 规则：非空、体积不超限、能被识别为 Clash / Mihomo YAML（顶层 proxies / proxy-groups / rules 等）或 Loon .conf。
+     */
+    fun validateYaml(raw: String): List<String> {
+        val text = LoonConfConverter.normalizeInput(raw).trim()
+        if (text.isBlank()) return listOf("内容为空")
+        val bytes = text.toByteArray(Charsets.UTF_8).size
+        if (bytes > MAX_BYTES) return listOf("配置过大（${bytes / 1024} KB），上限 ${MAX_BYTES / 1024 / 1024} MB")
+        if (LoonConfConverter.isLoonConf(text)) return emptyList()
+        if (looksLikeClashYaml(text)) return emptyList()
+        return listOf("未通过校验：缺少 proxies / proxy-groups / rules 等 mihomo 顶层字段，也不是 Loon [General]/[Proxy] 格式")
+    }
+
+    /** 非阻塞提醒（YAML 结构 sanity check，供全文编辑器展示）。 */
+    fun sanityNotes(raw: String): List<String> {
+        val text = LoonConfConverter.normalizeInput(raw).trim()
+        if (text.isBlank() || LoonConfConverter.isLoonConf(text)) return emptyList()
+        return runCatching { LoonConfConverter.sanityCheck(text) }.getOrDefault(emptyList()).take(30)
+    }
+
+    /**
+     * v0.3.0 全文编辑保存：覆盖档案 YAML；若是 Loon .conf 会先自动转换；重算 meta 统计；
+     * 若该档案正在生效（当前 custom_config.yaml 来源），同步重写 custom_config.yaml。
+     */
+    fun updateYaml(
+        context: Context,
+        id: String,
+        raw: String,
+        sourceUrl: String? = null,
+    ): Result<ProfileMeta> = runCatching {
+        val errs = validateYaml(raw)
+        if (errs.isNotEmpty()) error(errs.first())
+        val text = LoonConfConverter.normalizeInput(raw).trim()
+        val isLoon = LoonConfConverter.isLoonConf(text)
+        val yaml: String
+        var report: LoonConfConverter.ConversionReport? = null
+        if (isLoon) {
+            val res = LoonConfConverter.convert(text, id)
+            yaml = res.yaml
+            report = res.report
+        } else {
+            yaml = text
+        }
+        val stats = CustomYaml.analyze(yaml)
+        val summary = report?.summaryLine()
+            ?: "节点 ${stats.proxies} · 策略组 ${stats.groups} · 规则 ${stats.rules} · DNS ${if (stats.hasDns) "有" else "无"}"
+        val warnings = report?.warnings ?: emptyList()
+        synchronized(lock) {
+            val list = readMetaLocked(context).toMutableList()
+            val idx = list.indexOfFirst { it.id == id }
+            if (idx < 0) error("未找到配置档案（id=$id）")
+            val prev = list[idx]
+            val oldYaml = readYaml(context, id).trim()
+            writeAtomic(profileFile(context, id), yaml)
+            val updated = prev.copy(
+                sourceType = if (isLoon) SOURCE_LOON else SOURCE_CLASH,
+                sourceUrl = sourceUrl?.trim() ?: prev.sourceUrl,
+                updatedAt = System.currentTimeMillis(),
+                sizeBytes = yaml.toByteArray(Charsets.UTF_8).size,
+                lineCount = yaml.split('\n').count { it.isNotBlank() },
+                summary = summary,
+                warningCount = warnings.size,
+                warnings = warnings.take(MAX_WARNINGS),
+            )
+            list[idx] = updated
+            writeMetaLocked(context, list)
+            // 若该档案正在生效（旧档案内容 == 当前 custom_config.yaml）：同步重写 custom_config.yaml，重连后生效
+            val activeFile = CustomYaml.file(context)
+            if (activeFile.exists() && activeFile.length() > 0L && oldYaml.isNotEmpty() && CustomYaml.read(context).trim() == oldYaml) {
+                runCatching { CustomYaml.write(context, yaml) }
+            }
+            updated
+        }
+    }
+
     /** 清空所有配置档案（设置里的「重置示例配置」使用）。 */
     fun clearAll(context: Context) = synchronized(lock) {
         runCatching {

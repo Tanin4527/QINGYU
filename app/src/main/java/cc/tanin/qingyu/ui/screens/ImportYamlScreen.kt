@@ -6,23 +6,29 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.ToggleOn
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -30,18 +36,27 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cc.tanin.qingyu.core.engine.CustomYaml
 import cc.tanin.qingyu.core.engine.ProfileManager
 import cc.tanin.qingyu.core.engine.ProfileMeta
 import cc.tanin.qingyu.core.model.AppState
+import cc.tanin.qingyu.core.net.SubscriptionFetcher
+import cc.tanin.qingyu.core.parser.CompatStatus
+import cc.tanin.qingyu.core.parser.ParsedResource
+import cc.tanin.qingyu.core.parser.ResourceKind
+import cc.tanin.qingyu.core.parser.UniversalResourceParser
 import cc.tanin.qingyu.ui.components.ConfirmDialog
 import cc.tanin.qingyu.ui.components.EmptyState
 import cc.tanin.qingyu.ui.components.GlassGroup
@@ -53,8 +68,10 @@ import cc.tanin.qingyu.ui.components.QyTopBar
 import cc.tanin.qingyu.ui.components.SectionHeader
 import cc.tanin.qingyu.ui.components.SettingsGroupRow
 import cc.tanin.qingyu.ui.components.StatusPill
+import cc.tanin.qingyu.ui.components.TopActionButton
 import cc.tanin.qingyu.ui.theme.LocalQyColors
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private val YamlBadgeBlue = Color(0xFF5AC8FA) to Color(0xFF0A84FF)
@@ -87,16 +104,26 @@ fun ImportYamlScreen(
     onDeleteProfile: (String) -> Unit,
     onLoadDefaultTemplate: () -> Unit,
     onSetUseCustomYaml: (Boolean) -> Unit,
+    onSaveProfileYaml: (String, String) -> Unit = { _, _ -> },
     onToast: (String) -> Unit,
 ) {
     val c = LocalQyColors.current
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var url by remember { mutableStateOf("") }
     var urlName by remember { mutableStateOf("") }
     var text by remember { mutableStateOf("") }
     var showDeleteId by remember { mutableStateOf<String?>(null) }
     var showRenameId by remember { mutableStateOf<String?>(null) }
     var renameDraft by remember { mutableStateOf("") }
+    // v0.3.0：URL 下载后的解析预览（一次下载，先预览再导入）
+    var urlPreviewBody by remember { mutableStateOf<String?>(null) }
+    var urlFetching by remember { mutableStateOf(false) }
+    // v0.3.0：配置全文编辑器
+    var editorId by remember { mutableStateOf<String?>(null) }
+    var editorName by remember { mutableStateOf("") }
+    var editorText by remember { mutableStateOf("") }
+    var editorFeedback by remember { mutableStateOf<List<String>>(emptyList()) }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) onImportUri(uri)
@@ -126,6 +153,34 @@ fun ImportYamlScreen(
     val activeProfile = profiles.firstOrNull { it.id == state.customYamlProfileId }
         ?: if (active && profiles.size == 1 && state.customYamlProfileId.isBlank()) profiles.first() else null
     val savedName = activeProfile?.name ?: state.customYamlName.ifBlank { CustomYaml.FILE_NAME }
+
+    // ------------------------------------------------------------ v0.3.0：配置全文编辑器（提前返回独立画面）
+    val editingId = editorId
+    if (editingId != null) {
+        ProfileFullEditor(
+            profileName = editorName,
+            text = editorText,
+            feedback = editorFeedback,
+            onChange = { editorText = it; editorFeedback = emptyList() },
+            onBack = { editorId = null },
+            onValidate = {
+                val errs = ProfileManager.validateYaml(editorText)
+                val notes = if (errs.isEmpty()) ProfileManager.sanityNotes(editorText) else emptyList()
+                editorFeedback = if (errs.isNotEmpty()) errs.map { "✗ $it" } else listOf("✓ 校验通过") + notes.map { "· $it" }
+            },
+            onSave = {
+                val errs = ProfileManager.validateYaml(editorText)
+                if (errs.isNotEmpty()) {
+                    editorFeedback = errs.map { "✗ $it" }
+                    onToast("校验未通过：${errs.first()}")
+                } else {
+                    onSaveProfileYaml(editingId, editorText)
+                    editorId = null
+                }
+            },
+        )
+        return
+    }
 
     Column(
         modifier = Modifier
@@ -220,6 +275,15 @@ fun ImportYamlScreen(
                                         fontSize = 11.5.sp,
                                         maxLines = 1,
                                     )
+                                }
+                            }
+                            ActionText(text = "全文编辑", color = c.accent) {
+                                scope.launch {
+                                    val yaml = withContext(Dispatchers.IO) { ProfileManager.readYaml(context.applicationContext, meta.id) }
+                                    editorId = meta.id
+                                    editorName = meta.name
+                                    editorText = yaml
+                                    editorFeedback = emptyList()
                                 }
                             }
                             ActionText(text = "重命名", color = c.accent) {
@@ -327,15 +391,59 @@ fun ImportYamlScreen(
                     placeholder = "我的机场",
                 )
                 Spacer(Modifier.height(10.dp))
-                QyButton(
-                    text = if (importing) "正在下载…" else "下载并导入",
-                    onClick = { onDownload(url, urlName) },
-                    enabled = url.isNotBlank() && !importing,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    QyButton(
+                        text = if (urlFetching) "正在下载解析…" else "下载并解析预览",
+                        onClick = {
+                            if (url.isBlank()) return@QyButton
+                            urlFetching = true
+                            urlPreviewBody = null
+                            scope.launch {
+                                val res = SubscriptionFetcher.fetchClashYaml(url.trim())
+                                urlFetching = false
+                                res.onSuccess { body ->
+                                    urlPreviewBody = body
+                                    onToast("已下载 ${body.length} 字符，见下方解析预览")
+                                }.onFailure { e ->
+                                    onToast("下载失败：${e.message ?: "网络错误"}")
+                                }
+                            }
+                        },
+                        enabled = url.isNotBlank() && !urlFetching && !importing,
+                        modifier = Modifier.weight(1f),
+                    )
+                    QyButton(
+                        text = if (importing) "正在导入…" else "直接下载并导入",
+                        onClick = { onDownload(url.trim(), urlName) },
+                        enabled = url.isNotBlank() && !importing,
+                        primary = false,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                val previewBody = urlPreviewBody
+                if (previewBody != null) {
+                    Spacer(Modifier.height(12.dp))
+                    val parsedUrl = remember(previewBody, url) { UniversalResourceParser.detect(previewBody, fileNameHint(url)) }
+                    ResourcePreviewCard(
+                        parsed = parsedUrl,
+                        sourceLabel = urlName.ifBlank { url },
+                        importLabel = when {
+                            parsedUrl.isFullConfig && parsedUrl.kind == ResourceKind.CLASH_YAML -> "导入并启用（完整 Clash YAML）"
+                            parsedUrl.isFullConfig -> "导入并启用（Loon .conf → mihomo 转换）"
+                            else -> "转换并保存为配置档案"
+                        },
+                        onImport = {
+                            val name = urlName.trim().ifBlank {
+                                runCatching { java.net.URI(url.trim()).host }.getOrNull()?.ifBlank { null } ?: parsedUrl.kind.label
+                            }
+                            if (parsedUrl.isFullConfig) onDownload(url.trim(), urlName)
+                            else onImportText(name, UniversalResourceParser.toMihomoYaml(parsedUrl))
+                        },
+                    )
+                }
             }
         }
-        InfoNote("下载请求带 User-Agent: clash-verge/v1.7.7 与 Accept: */*，机场 / 订阅面板才会返回完整 Clash YAML（而不是 Base64 节点列表）。若返回的是 Loon .conf 也会自动识别并转换。")
+        InfoNote("下载请求带 User-Agent: clash-verge/v1.7.7 与 Accept: */*（多数面板据此返回完整 Clash YAML）。万能资源解析器支持：Clash YAML、Loon .conf、Loon 插件 .lpx/.plugin、Surge 模块 .sgmodule、规则集 .list、Base64 / 纯文本节点 URI（ss/ssr/vmess/vless/trojan/hysteria2/hy2/tuic/anytls）、SIP008 JSON、Loon/Surge [Proxy] 节点行、Quantumult X 节点行。")
 
         // ------------------------------------------------------------ 粘贴文本导入
         SectionHeader(title = "粘贴 Clash YAML / Loon .conf 文本")
@@ -367,9 +475,33 @@ fun ImportYamlScreen(
                     )
                     QyButton(
                         text = "解析并导入",
-                        onClick = { onImportText("本地粘贴的配置", text) },
+                        onClick = {
+                            val parsed = UniversalResourceParser.detect(text, "")
+                            val body = if (parsed.kind != ResourceKind.UNKNOWN && !parsed.isFullConfig) {
+                                UniversalResourceParser.toMihomoYaml(parsed)
+                            } else text
+                            onImportText(if (parsed.isFullConfig || parsed.kind == ResourceKind.UNKNOWN) "本地粘贴的配置" else parsed.kind.label, body)
+                        },
                         enabled = text.isNotBlank() && !importing,
                         modifier = Modifier.weight(1f),
+                    )
+                }
+                val pastedParsed = remember(text) { if (text.isBlank()) null else UniversalResourceParser.detect(text, "") }
+                if (pastedParsed != null) {
+                    Spacer(Modifier.height(12.dp))
+                    ResourcePreviewCard(
+                        parsed = pastedParsed,
+                        sourceLabel = "粘贴内容（${text.length} 字符）",
+                        importLabel = when {
+                            pastedParsed.kind == ResourceKind.CLASH_YAML -> "导入并启用（Clash YAML）"
+                            pastedParsed.kind == ResourceKind.LOON_CONF -> "导入并启用（Loon .conf → mihomo 转换）"
+                            pastedParsed.kind == ResourceKind.UNKNOWN -> "未识别的资源"
+                            else -> "转换并保存为配置档案"
+                        },
+                        onImport = {
+                            val body = if (pastedParsed.isFullConfig) text else UniversalResourceParser.toMihomoYaml(pastedParsed)
+                            onImportText(if (pastedParsed.isFullConfig) "本地粘贴的配置" else pastedParsed.kind.label, body)
+                        },
                     )
                 }
             }
@@ -449,4 +581,206 @@ private fun readYamlClipboard(context: Context): String {
         val clip = cm?.primaryClip ?: return@runCatching ""
         if (clip.itemCount <= 0) "" else clip.getItemAt(0).coerceToText(context)?.toString().orEmpty()
     }.getOrDefault("")
+}
+
+/** v0.3.0：万能资源解析器兼容性摘要卡片（已生效 / 需 Root MitM / 已跳过）。 */
+@Composable
+private fun ResourcePreviewCard(
+    parsed: ParsedResource,
+    sourceLabel: String,
+    importLabel: String,
+    onImport: () -> Unit,
+) {
+    val c = LocalQyColors.current
+    val lines = remember(parsed) { UniversalResourceParser.compatLines(parsed) }
+    GlassGroup {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                Text(
+                    text = "解析预览",
+                    color = c.text,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
+                )
+                StatusPill(text = parsed.kind.label, active = parsed.kind != ResourceKind.UNKNOWN)
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "来源：$sourceLabel",
+                color = c.text3,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(8.dp))
+            if (lines.isEmpty()) {
+                Text(
+                    text = if (parsed.kind == ResourceKind.UNKNOWN) "未识别的内容：不是 Clash YAML / Loon .conf / 插件 / 规则集 / 节点订阅中的任何一种" else "没有可导入的条目",
+                    color = c.text2,
+                    fontSize = 12.5.sp,
+                    lineHeight = 17.sp,
+                )
+            }
+            lines.forEach { line ->
+                val (fg, bg) = when (line.status) {
+                    CompatStatus.EFFECTIVE -> c.ok to c.okSoft
+                    CompatStatus.NEED_ROOT_MITM -> c.warn to c.warnSoft
+                    CompatStatus.SKIPPED -> c.text3 to c.surface3
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(bg)
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                    ) {
+                        Text(text = line.status.label, color = fg, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    }
+                    Spacer(Modifier.height(0.dp))
+                    Column(modifier = Modifier.weight(1f).padding(start = 8.dp)) {
+                        Text(
+                            text = "${line.title} × ${line.count}",
+                            color = c.text,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        if (line.detail.isNotBlank()) {
+                            Text(
+                                text = line.detail,
+                                color = c.text3,
+                                fontSize = 11.5.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+            parsed.notes.take(4).forEach { note ->
+                Text(
+                    text = "· $note",
+                    color = c.text3,
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp,
+                )
+            }
+            if (parsed.kind != ResourceKind.UNKNOWN) {
+                Spacer(Modifier.height(10.dp))
+                QyButton(
+                    text = importLabel,
+                    onClick = onImport,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            Text(
+                text = "说明：已生效 = 会写入 mihomo YAML 并实际生效；需 Root MitM = 仅记录在转换报告中（Phase 2 的 Root MitM / 脚本引擎执行）；已跳过 = mihomo 无对应能力或当前不支持。",
+                color = c.text3,
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+                modifier = Modifier.padding(top = 8.dp),
+            )
+        }
+    }
+}
+
+/** v0.3.0：配置全文编辑器（等宽字体 + 校验 + 保存前阻断）。 */
+@Composable
+private fun ProfileFullEditor(
+    profileName: String,
+    text: String,
+    feedback: List<String>,
+    onChange: (String) -> Unit,
+    onBack: () -> Unit,
+    onValidate: () -> Unit,
+    onSave: () -> Unit,
+) {
+    val c = LocalQyColors.current
+    val lines = remember(text) { text.count { it == '\n' } + 1 }
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(c.bg)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp)
+            .padding(top = 8.dp, bottom = 24.dp),
+    ) {
+        QyTopBar(
+            title = "全文编辑 · $profileName",
+            onBack = onBack,
+            actions = { TopActionButton(text = "保存", onClick = onSave, primary = true) },
+        )
+        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically, modifier = Modifier.padding(bottom = 8.dp)) {
+            Text(
+                text = "$lines 行 · ${text.length} 字符 · 等宽纯文本（覆盖前会先校验）",
+                color = c.text3,
+                fontSize = 12.sp,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        OutlinedTextField(
+            value = text,
+            onValueChange = onChange,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 380.dp),
+            textStyle = TextStyle(fontSize = 12.5.sp, fontFamily = FontFamily.Monospace, color = c.text, lineHeight = 17.sp),
+            shape = RoundedCornerShape(14.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = c.accent,
+                unfocusedBorderColor = c.lineStrong,
+                cursorColor = c.accent,
+                focusedContainerColor = c.surface2,
+                unfocusedContainerColor = c.surface2,
+            ),
+        )
+        if (feedback.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            GlassGroup {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    feedback.forEach { line ->
+                        val ok = line.startsWith("✓")
+                        val bad = line.startsWith("✗")
+                        Text(
+                            text = line,
+                            color = when {
+                                ok -> c.ok
+                                bad -> c.bad
+                                else -> c.text2
+                            },
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            fontWeight = if (ok || bad) FontWeight.SemiBold else FontWeight.Normal,
+                        )
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            QyButton(
+                text = "校验",
+                onClick = onValidate,
+                primary = false,
+                modifier = Modifier.weight(1f),
+            )
+            QyButton(
+                text = "保存并覆盖",
+                onClick = onSave,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        InfoNote("校验规则：非空、不超过 8 MB，且能被识别为 Clash / Mihomo YAML（顶层 proxies / proxy-groups / rules 等）或 Loon .conf（保存时自动转换）。校验不通过不会覆盖现有配置。若该档案正在生效，保存后会同步 custom_config.yaml，重连内核生效。")
+    }
+}
+
+private fun fileNameHint(url: String): String {
+    val noQuery = url.trim().substringBefore('?').substringBefore('#')
+    val last = noQuery.substringAfterLast('/')
+    return if (last.contains('.')) last else ""
 }

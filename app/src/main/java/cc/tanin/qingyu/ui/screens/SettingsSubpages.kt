@@ -132,7 +132,11 @@ fun AppearanceThemeScreen(
     theme: String,
     onBack: () -> Unit,
     onSetTheme: (String) -> Unit,
+    tabOrder: List<String> = Defaults.TAB_ROUTES,
+    onMoveTab: (String, Int) -> Unit = { _, _ -> },
 ) {
+    val known = Defaults.TAB_ROUTES.filter { it != "settings" }
+    val ordered = tabOrder.filter { it in known }.distinct().let { seen -> seen + known.filter { it !in seen } } + "settings"
     val c = LocalQyColors.current
     val icons = listOf(Icons.Rounded.BrightnessAuto, Icons.Rounded.LightMode, Icons.Rounded.DarkMode)
     val badges = listOf(SubBadgeIndigo, SubBadgeOrange, SubBadgeSlate)
@@ -165,6 +169,33 @@ fun AppearanceThemeScreen(
             }
         }
         InfoNote("主题即时生效：跟随系统会随系统深浅色自动切换；深色主题使用 OLED 纯黑底，浅色主题为 iOS 27 液态玻璃浅色卡片。")
+
+        // ---- v0.3.0：底部导航顺序（可自定义；设置固定最后，防止把自己锁在外面）
+        SectionHeader(title = "底部导航顺序")
+        GlassGroup {
+            ordered.forEachIndexed { idx, route ->
+                val isSettings = route == "settings"
+                val reorderable = ordered.filter { it != "settings" }
+                val pos = reorderable.indexOf(route)
+                SettingsGroupRow(
+                    title = Defaults.TAB_LABELS[route] ?: route,
+                    sub = if (isSettings) "固定显示在最后（不可移动）" else "第 ${pos + 1} 个 Tab",
+                    showDivider = idx < ordered.lastIndex,
+                    trailing = if (isSettings) {
+                        { Tag(text = "固定", kind = "muted") }
+                    } else {
+                        {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                SmallArrow("↑", { onMoveTab(route, -1) }, enabled = pos > 0)
+                                Spacer(Modifier.width(6.dp))
+                                SmallArrow("↓", { onMoveTab(route, 1) }, enabled = pos < reorderable.lastIndex)
+                            }
+                        }
+                    },
+                )
+            }
+        }
+        InfoNote("底部 5 个 Tab（仪表盘 / 策略 / 规则 / 节点 / 设置）可按 ↑↓ 调整顺序；「设置」始终保留在最后，避免隐藏后无法再进入设置。")
     }
 }
 

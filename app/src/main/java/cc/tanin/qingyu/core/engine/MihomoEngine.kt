@@ -4,6 +4,7 @@ import android.content.Context
 import cc.tanin.qingyu.core.loon.YamlExporter
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.RunMode
+import cc.tanin.qingyu.core.model.TailscaleConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -114,7 +115,15 @@ class MihomoEngine(private val context: Context) : CoreEngine {
     override val name: String = "mihomo"
 
     private val workDir: File get() = File(context.filesDir, WORK_DIR)
-    private val binFile: File get() = File(context.applicationInfo.nativeLibraryDir ?: "", MihomoRuntime.BIN_NAME)
+    /** APK 内置内核（jniLibs/arm64-v8a/libmihomo.so 经 legacy packaging 解压到 nativeLibraryDir，允许 execve）。 */
+    private val bundledBin: File get() = File(context.applicationInfo.nativeLibraryDir ?: "", MihomoRuntime.BIN_NAME)
+    /** v0.3.0 热更内核（CoreUpdater 下载、校验 ELF 后写入 filesDir/mihomo/core/mihomo）。 */
+    private val hotCoreBin: File get() = CoreUpdater.coreBinaryFile(context)
+
+    /** 最近一次启动实际使用的内核来源（`热更内核 v…` / `内置内核 v1.19.36`）。 */
+    @Volatile
+    var activeBinaryLabel: String = ""
+        private set
 
     private var appProcess: Process? = null
     private var rootProcess: Process? = null
@@ -128,37 +137,46 @@ class MihomoEngine(private val context: Context) : CoreEngine {
     var onUnexpectedExit: (() -> Unit)? = null
 
     override val available: Boolean
-        get() = runCatching { binFile.exists() }.getOrDefault(false)
+        get() = candidateBinaries().isNotEmpty()
 
     /** 内核二进制的可读摘要（诊断 / 界面用）。 */
     val binarySummary: String
         get() {
-            val f = binFile
-            if (!f.exists()) return "未找到 libmihomo.so（nativeLibraryDir=${f.parent}）"
-            val mb = f.length() / (1024.0 * 1024.0)
-            val mode = if (f.canExecute()) "可执行" else "无执行权限"
-            return String.format(Locale.US, "libmihomo.so · %.1f MB · %s", mb, mode)
+            val parts = ArrayList<String>()
+            if (CoreUpdater.hasValidHotCore(context)) {
+                val meta = CoreUpdater.readMeta(context)
+                val label = meta?.versionLabel?.ifBlank { null } ?: "未知版本"
+                parts.add("热更内核 $label（${hotCoreBin.length() / (1024 * 1024)} MB）")
+            }
+            if (bundledBin.exists()) {
+                parts.add(String.format(Locale.US, "内置 %s（%.1f MB）", MihomoRuntime.BUNDLED_CORE_VERSION, bundledBin.length() / (1024.0 * 1024.0)))
+            }
+            return if (parts.isEmpty()) "未找到 mihomo 内核（热更目录与 nativeLibraryDir 均为空）" else parts.joinToString(" + ")
         }
+
+    /**
+     * 内核候选列表（按优先级）：
+     * 1. 热更内核（需通过 ELF 魔数 + 体积校验）；
+     * 2. APK 内置 libmihomo.so。
+     */
+    private fun candidateBinaries(): List<Pair<String, File>> {
+        val out = ArrayList<Pair<String, File>>()
+        if (CoreUpdater.hasValidHotCore(context)) {
+            val meta = CoreUpdater.readMeta(context)
+            val ver = meta?.versionLabel?.takeIf { it.isNotBlank() }
+            out.add((if (ver != null) "热更内核 $ver" else "热更内核") to hotCoreBin)
+        }
+        if (bundledBin.exists()) out.add("内置内核 ${MihomoRuntime.BUNDLED_CORE_VERSION}" to bundledBin)
+        return out
+    }
 
     // ------------------------------------------------------------ 连接生命周期
 
     @Synchronized
     override fun start(state: AppState, tunFd: Int?): Boolean {
         if (active || appProcess != null || rootProcess != null) stopInternal()
-        val bin = binFile
         val root = state.runMode == RunMode.ROOT
         val modeLabel = if (root) "Root · 直开 /dev/tun" else "免 Root · 本机混合端口 ${MihomoRuntime.MIXED_PORT}"
-        DiagLog.add("ENGINE", "启动 mihomo（$modeLabel）：${bin.absolutePath}")
-
-        if (!bin.exists()) {
-            return fail("未找到内置内核 ${MihomoRuntime.BIN_NAME}（${bin.absolutePath}）；请确认安装的是含 arm64-v8a 内核的 0.2.3 安装包")
-        }
-        if (!bin.canExecute()) {
-            runCatching { bin.setExecutable(true, false) }
-        }
-        if (!bin.canExecute()) {
-            return fail("内核文件不可执行：${bin.absolutePath}（需要 extractNativeLibs=true + useLegacyPackaging=true）")
-        }
         val dir = workDir
         if (!dir.exists() && !dir.mkdirs()) {
             return fail("无法创建内核工作目录：${dir.absolutePath}")
@@ -195,14 +213,51 @@ class MihomoEngine(private val context: Context) : CoreEngine {
                 "Root TPROXY：已写入 tproxy-port ${MihomoRuntime.TPROXY_PORT}；本版本不执行 iptables TPROXY 规则（xt_TPROXY 不可用时回落直开 TUN），流量仍由 mihomo /dev/tun 接管"
             )
         }
-        runCatching { File(dir, PID_NAME).delete() }
-        runCatching { File(dir, LOG_NAME).writeText("") }
-        runCatching { File(dir, SU_LOG_NAME).writeText("") }
 
-        val launched = if (root) launchViaRoot(bin, dir, configFile) else launchAsApp(bin, dir, configFile)
-        if (!launched) return false
+        // v0.3.0：优先热更内核，缺失 / 校验失败 / 启动失败时自动回落到 APK 内置 libmihomo.so
+        val candidates = candidateBinaries()
+        if (candidates.isEmpty()) {
+            MihomoRuntime.setApi(null)
+            return fail(
+                "未找到 mihomo 内核：热更目录（${hotCoreBin.absolutePath}）与内置 ${MihomoRuntime.BIN_NAME}（${bundledBin.absolutePath}）均不存在；" +
+                    "请确认安装的是含 arm64-v8a 内核的 0.3.0 安装包"
+            )
+        }
+        var lastError = ""
+        for ((idx, candidate) in candidates.withIndex()) {
+            val (label, bin) = candidate
+            DiagLog.add("ENGINE", "启动 mihomo（$modeLabel）：[$label] ${bin.absolutePath}")
+            if (!bin.exists()) {
+                lastError = "内核文件不存在：${bin.absolutePath}"
+                continue
+            }
+            if (!bin.canExecute()) runCatching { bin.setExecutable(true, false) }
+            if (!bin.canExecute()) {
+                lastError = "内核文件不可执行：${bin.absolutePath}"
+                DiagLog.add("ENGINE", "[$label] $lastError")
+                continue
+            }
+            runCatching { File(dir, PID_NAME).delete() }
+            runCatching { File(dir, LOG_NAME).writeText("") }
+            runCatching { File(dir, SU_LOG_NAME).writeText("") }
 
-        return waitUntilReady(api, root, dir, modeLabel)
+            val launched = if (root) launchViaRoot(bin, dir, configFile) else launchAsApp(bin, dir, configFile)
+            if (!launched) {
+                lastError = MihomoRuntime.lastError.value.ifBlank { "内核进程启动失败（$label）" }
+                stopInternal(keepError = true)
+            } else if (waitUntilReady(api, root, dir, modeLabel, label)) {
+                activeBinaryLabel = label
+                return true
+            } else {
+                lastError = MihomoRuntime.lastError.value.ifBlank { "mihomo 内核未就绪（$label）" }
+                stopInternal(keepError = true)
+            }
+            if (idx < candidates.lastIndex) {
+                DiagLog.add("ENGINE", "[$label] 启动失败，自动回落到下一个内核：$lastError")
+            }
+        }
+        MihomoRuntime.setApi(null)
+        return fail(lastError.ifBlank { "mihomo 内核未就绪（热更内核与内置内核均启动失败）" })
     }
 
     @Synchronized
@@ -274,7 +329,7 @@ class MihomoEngine(private val context: Context) : CoreEngine {
 
     // ------------------------------------------------------------ 启动校验（/version）
 
-    private fun waitUntilReady(api: MihomoApiClient, root: Boolean, dir: File, modeLabel: String): Boolean {
+    private fun waitUntilReady(api: MihomoApiClient, root: Boolean, dir: File, modeLabel: String, sourceLabel: String): Boolean {
         val timeoutMs = if (root) 8000L else 5000L
         val deadline = System.currentTimeMillis() + timeoutMs
         var lastProbe = "connection refused"
@@ -311,7 +366,7 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         MihomoRuntime.setError("")
         DiagLog.add(
             "ENGINE",
-            "mihomo 内核已就绪：$version · $modeLabel · GET /version 校验通过（控制器 127.0.0.1:${MihomoRuntime.API_PORT}）"
+            "mihomo 内核已就绪：$version · $modeLabel · 来源 [$sourceLabel] · GET /version 校验通过（控制器 127.0.0.1:${MihomoRuntime.API_PORT}）"
         )
         startStreaming(api)
         startWatch(api)
@@ -484,6 +539,10 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         val geoIp = state.general.geoIpUrl.trim()
         val asn = state.general.asnUrl.trim()
         val geoOverride = geoIp.isNotEmpty() || asn.isNotEmpty()
+        val gfp = YamlExporter.globalFingerprintValue(state.general.globalFingerprint)
+        val managedExtra = HashSet<String>()
+        if (geoOverride) managedExtra.add("geox-url")
+        if (gfp.isNotEmpty()) managedExtra.add("global-client-fingerprint")
         val base: String = if (state.useCustomYaml) {
             val custom = CustomYaml.read(context)
             if (custom.isNotBlank()) {
@@ -499,14 +558,34 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         } else {
             YamlExporter.buildYaml(state)
         }
-        val body = stripManagedTopLevel(base, if (geoOverride) setOf("geox-url") else emptySet())
+        val body = stripManagedTopLevel(base, managedExtra)
         val sb = StringBuilder()
-        sb.append(body.trimEnd())
+        // v0.3.0：Tailscale 组网（仅启用且校验通过时注入 type: tailscale 出站）
+        val tailscaleInjectable = state.tailscale.injectable
+        if (tailscaleInjectable) {
+            val injected = injectTailscaleProxy(body, state.tailscale)
+            sb.append(injected.first.trimEnd())
+            if (sb.isNotEmpty()) sb.append("\n")
+            DiagLog.add(
+                "ENGINE",
+                if (injected.second) {
+                    "Tailscale 出站已注入：${TailscaleConfig.PROXY_NAME}（hostname=${state.tailscale.hostname.ifBlank { "tsnet 默认" }}；首次访问懒启动可能超时，请多次尝试）"
+                } else {
+                    "Tailscale 出站未重复注入：${injected.third}"
+                }
+            )
+        } else {
+            sb.append(body.trimEnd())
+            if (state.tailscale.enabled) {
+                DiagLog.add("ENGINE", "Tailscale 已启用但校验未通过（${state.tailscale.validationError() ?: "未知原因"}），未注入 type: tailscale 出站")
+            }
+        }
         if (sb.isNotEmpty()) sb.append("\n\n")
         sb.append("# ===== 轻羽运行时注入：控制器 / 本地端口 / TUN（mihomo 内核实际生效） =====\n")
         sb.append("external-controller: ${MihomoRuntime.API_HOST}:${MihomoRuntime.API_PORT}\n")
         sb.append("secret: ${YamlExporter.yamlStr(secret)}\n")
         sb.append("mixed-port: ${MihomoRuntime.MIXED_PORT}\n")
+        if (gfp.isNotEmpty()) sb.append("global-client-fingerprint: $gfp\n")
         sb.append("allow-lan: ${state.general.allowWifiAccess}\n")
         if (state.general.allowWifiAccess) sb.append("bind-address: \"*\"\n")
         if (state.runMode == RunMode.ROOT) {
@@ -521,7 +600,8 @@ class MihomoEngine(private val context: Context) : CoreEngine {
             sb.append("tun:\n")
             sb.append("  enable: true\n")
             sb.append("  stack: mixed\n")
-            sb.append("  auto-route: true\n")
+            sb.append("  auto-route: ${state.general.tunAutoRoute}\n")
+            if (!state.general.tunAutoRoute) sb.append("  # 不作为默认路由（Loon 同名选项）：不接管系统默认路由，部分流量不会进入 TUN\n")
             sb.append("  auto-detect-interface: true\n")
             sb.append("  dns-hijack:\n")
             hijack.forEach { sb.append("    - ${YamlExporter.yamlStr(it)}\n") }
@@ -551,7 +631,55 @@ class MihomoEngine(private val context: Context) : CoreEngine {
             if (geoIp.isNotEmpty()) sb.append("  mmdb: ${YamlExporter.yamlStr(geoIp)}\n")
             if (asn.isNotEmpty()) sb.append("  asn: ${YamlExporter.yamlStr(asn)}\n")
         }
+        if (tailscaleInjectable) {
+            sb.append("# Tailscale MagicDNS（可选）：如需解析 tailnet 内域名，可在 dns.nameserver 中追加 ts://${TailscaleConfig.PROXY_NAME}（mihomo ts:// 上游）\n")
+        }
         return sb.toString()
+    }
+
+    /**
+     * 向基础 YAML 注入 `type: tailscale` 出站（名称 [TailscaleConfig.PROXY_NAME]）。
+     * 返回（新 YAML, 是否注入, 备注）；基础 YAML 已存在同名出站时不重复注入。
+     */
+    private fun injectTailscaleProxy(yaml: String, ts: TailscaleConfig): Triple<String, Boolean, String> {
+        val name = TailscaleConfig.PROXY_NAME
+        val exists = Regex("(?m)^\\s*-\\s*name:\\s*[\"']?${Regex.escape(name)}[\"']?\\s*$").containsMatchIn(yaml)
+        if (exists) return Triple(yaml, false, "基础配置里已存在同名出站 $name")
+        val block = ArrayList<String>()
+        block.add("  - name: ${YamlExporter.yamlStr(name)}")
+        block.add("    type: tailscale")
+        if (ts.hostname.isNotBlank()) block.add("    hostname: ${YamlExporter.yamlStr(ts.hostname.trim())}")
+        if (ts.authKey.isNotBlank()) block.add("    auth-key: ${YamlExporter.yamlStr(ts.authKey.trim())}")
+        if (ts.controlUrl.isNotBlank()) block.add("    control-url: ${YamlExporter.yamlStr(ts.controlUrl.trim())}")
+        block.add("    state-dir: ./tailscale")
+        block.add("    ephemeral: false")
+        block.add("    udp: ${ts.udp}")
+        block.add("    accept-routes: ${ts.acceptRoutes}")
+        if (ts.exitNode.isNotBlank()) {
+            block.add("    exit-node: ${YamlExporter.yamlStr(ts.exitNode.trim())}")
+            block.add("    exit-node-allow-lan-access: ${ts.exitNodeAllowLanAccess}")
+        }
+        if (ts.dialerProxy.isNotBlank()) block.add("    dialer-proxy: ${YamlExporter.yamlStr(ts.dialerProxy.trim())}")
+        val lines = yaml.split('\n').toMutableList()
+        val keyIdx = lines.indexOfFirst { Regex("^proxies\\s*:").containsMatchIn(it) }
+        return when {
+            keyIdx < 0 -> {
+                val head = StringBuilder()
+                head.append("proxies:\n")
+                block.forEach { head.append(it).append('\n') }
+                head.append(yaml)
+                Triple(head.toString(), true, "")
+            }
+            lines[keyIdx].substringAfter(':', "").trim().startsWith("[") -> {
+                lines[keyIdx] = "proxies:"
+                lines.addAll(keyIdx + 1, block)
+                Triple(lines.joinToString("\n"), true, "")
+            }
+            else -> {
+                lines.addAll(keyIdx + 1, block)
+                Triple(lines.joinToString("\n"), true, "")
+            }
+        }
     }
 
     private fun stripManagedTopLevel(yaml: String, extraManaged: Set<String> = emptySet()): String {

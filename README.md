@@ -3,7 +3,7 @@
 「轻羽」原生安卓工程：与 `projects/qingyu/LOON-SPEC.md` 和 v0.8.1 原型（`projects/qingyu/prototype/index.html`）一一对齐，
 用 Kotlin + Jetpack Compose 实现 iOS 27 Liquid Glass 界面、5 个底部 Tab 与全屏子页，并通过 **GitHub Actions** 自动打出可安装的 `.apk`。
 
-> **诚实边界（v0.2.3）**
+> **诚实边界（v0.3.0）**
 > - 工程可以干净编译、安装、打开，界面上的节点 / 策略 / 规则 / 订阅 / DNS / Host Map / Root 双模式 / 深链均可交互并持久化到 DataStore。
 > - **已接入 MetaCubeX/mihomo（Clash.Meta）真内核**：CI 构建时下载官方 `v1.19.36` 的 android-arm64-v8 可执行文件，解压为 `jniLibs/arm64-v8a/libmihomo.so` 打进 APK；启动后以 `GET http://127.0.0.1:9090/version`（Bearer 随机 secret）验证内核真实在跑才显示「已连接」。
 > - **Root 模式**：`su -c` 以 root 运行 mihomo，`tun.enable: true`（`stack: mixed` · `auto-route` · `auto-detect-interface` · `dns-hijack any:53`）直开 `/dev/tun`，不占用系统 VPN 槽位；TPROXY 选项仅写入 `tproxy-port: 7893`，**不执行 iptables TPROXY 规则**（回落直开 TUN）。
@@ -15,6 +15,11 @@
 > - **v0.2.2 自定义 Clash YAML**：可把机场 Clash / Mihomo YAML（下载或粘贴）存到 `filesDir/mihomo/custom_config.yaml` 并作为内核基础配置；运行时仍会注入 `external-controller` / `secret` / `mixed-port` / `allow-lan` / Root `tun`，保证仪表盘、实时连接、策略切换与远程中继照常工作。
 > - **v0.2.3 Loon .conf → mihomo 转换 + 多配置档案 + 本地文件导入 + 默认模板**：自动识别 Loon `.conf` 并转换为 mihomo YAML（节点 / `[Remote Proxy]` → `proxy-providers` / `[Remote Filter]` → `use` + `filter` / 策略组 / 规则 / `[Remote Rule]` → `rule-providers` / `[Host]` → `hosts` + `dns.nameserver-policy`），零静默丢弃：每条不支持的 Rewrite / Script / Plugin / MITM / Proxy Chain / 协议 / 参数都会列在导入页的转换提醒里。转换仅静态解析配置文本，**不验证远程订阅内容格式与真实节点连通性**（Loon 私有的 `.lsr` 规则集 / Loon 节点列表订阅可能不被 mihomo 直接读取，导入页会给出提醒）。
 > - **v0.2.3 通用参数 → 高级路由与嗅探**：`策略切换时关闭连接`（切换后 `DELETE /connections`）、`SNI 辅助规则匹配 sniffer`（运行时注入 `sniffer:`）、`GeoIP / ASN 数据库 URL`（非空时注入 `geox-url:`）、`资源解析器 URL`（仅保存，不执行外部脚本）。自定义 YAML 运行期间，界面里的节点 / 规则页仍显示内置示例数据，实际转发完全按自定义 YAML。
+> - **v0.3.0 订阅真实解析（修复真实事故）**：`SubscriptionFetcher` 主请求改带 `clash-verge/v1.7.7` UA，无法识别时自动换 `Loon/3.5.5` 重试一次；`UniversalResourceParser` 统一识别 Clash YAML / Base64（URL-safe、缺 `=`、换行折叠）/ 纯文本 URI / SIP008 JSON / Loon·Surge `[Proxy]` 行 / Quantumult X 行，解析为真实 `NodeItem`（`subId = sub.id`）替换旧节点，并在诊断日志记录格式与真实节点数（例：`订阅「Kitty」更新成功：解析出 32 个节点（Base64 订阅 · clash-verge/v1.7.7 · 13740 字节）`）。Clash YAML 订阅会顺带另存为配置档案（不自动激活）。
+> - **v0.3.0 独立内核热更新**：Stable 走 `releases/latest` 302 取 tag、Alpha 走 `Prerelease-Alpha`，从 `expanded_assets` 解析 `mihomo-android-arm64-v8-*.gz`（不调用 api.github.com）；解压后校验 ELF 魔数 `\x7FELF` + 体积 → `chmod 755` → 原子替换为 `filesDir/mihomo/core/mihomo`。**生效边界**：Android 10+ 禁止从应用私有可写目录 execve —— Root 模式经 su 启动可用热更内核；免 Root 模式若启动失败会自动回落 APK 内置 `libmihomo.so`（诊断日志记录回落原因）。任何下载 / 校验失败都保留旧内核。
+> - **v0.3.0 Tailscale 组网 / TLS 指纹 / auto-route**：Tailscale 仅在启用且校验通过时向运行时 YAML 注入 `type: tailscale` 出站（`qingyu-tailscale`，字段与官方文档一致；首次访问懒启动超时属正常）；`TLS Fingerprint` 写入 `global-client-fingerprint`（节点 `tls-profile` 优先）；`不作为默认路由` 写入 `tun.auto-route: false`。
+> - **v0.3.0 AI / MCP**：Loon 3.5.5 风格设置页（启用 / 接入 / 功能权限 / 敏感权限）；授权 Key 复制后 2 分钟自动清空剪贴板、有效期选择为占位、一键重置；云端中继地址 `[secret]/mcp`（复用自建中继，无需 Tailscale）；客户端示例自动填入真实 URL + Key。**本机 MCP 端口 2729 的监听服务仍为 Phase 2**（当前只保存授权与权限开关），敏感权限（抓包 / 脚本 / MITM 管理）同样仅记录授权。
+> - **v0.3.0 远程 `check_update`**：远程指令白名单新增 `check_update`（检查最新 Release，有新版发系统通知）。**中继侧还需在 `relay/index.js` 的 `COMMAND_TYPES` 加入 `check_update`**，否则中继会以 `invalid_command_type` 拒绝。
 
 ---
 
@@ -30,7 +35,7 @@
 | Compose BOM | 2024.11.00（Material 3 + material-icons-extended） |
 | 仓库 | `projects/qingyu/android/` 整个目录作为 GitHub 仓库根目录 |
 
-`applicationId = "cc.tanin.qingyu"`，`versionName = "0.2.3"`，`versionCode = 7`（`minSdk 26 · targetSdk 35 · 仅 arm64-v8a`）。
+`applicationId = "cc.tanin.qingyu"`，`versionName = "0.3.0"`，`versionCode = 8`（`minSdk 26 · targetSdk 35 · 仅 arm64-v8a`）。
 
 ---
 
@@ -369,3 +374,33 @@ python3 tools/sanity_check.py   # 校验 XML / YAML / 括号配平 / 无硬编�
   - `:app:assembleDebug` 成功（`aapt2 dump badging`：`versionCode='7' versionName='0.2.3'`）；`assembleRelease` 的 R8 步骤因沙箱内存限制（4GB）未能完成，由 CI 完成 R8 + 资源压缩。
   - 另用 PyYAML 对转换输出与默认模板做了独立解析验证（顶层键、策略组 `use`/`filter`、规则、hosts、providers 均为合法 YAML 结构）。
 - **真机待验证项**：真实机场 Loon `.conf`（含 `[Remote Proxy]` 订阅返回格式、`.lsr` 远程规则集内容是否为 Clash 规则格式）经转换后 mihomo 内核实际加载与分流；`proxy-providers` 路径 `./providers/*.yaml` 在 Root / 免 Root 工作目录下的读写权限；`ACTION_VIEW` 在各家文件管理器 / 微信「用其他应用打开」的跳转差异；`sniffer` / `geox-url` 注入后对真实流量的影响；`策略切换时关闭连接` 后活跃连接是否立即重建。
+
+---
+
+## 14. v0.3.0 更新（Loon 3.5.5 UI + 热更内核 + 万能解析器 + Tailscale + AI/MCP + 订阅真实解析）
+
+> 100% 保留 0.2.3 全部能力（mihomo v1.19.36、Root 直开 `/dev/tun`、中继 + Root `service.d` 守护、Loon `.conf` 转换、多配置档案、4 套图标、403-proof 更新器、零叠影切 Tab、同一把 `keystore/qingyu-debug.p12`）。
+
+- **A. 真机截图 UI 精修**
+  - **策略页**：默认全部折叠（`expandedId = null`）；`Icons.Rounded.KeyboardArrowDown` + `animateFloatAsState` 180° 旋转箭头；展开卡片只保留成员切换 + 编辑 / 删除（配置文本预览移入编辑页）；顶栏 `⋯` 菜单：排序 / 添加 / 收起全部；排序模式显示 ↑↓；「编辑策略组」全屏编辑页（名称、类型、URL、interval、maxTimeout、tolerance、负载均衡算法、SSID、成员多选）。
+  - **规则页**：极简 Loon 行（标题 + 类型/域名摘要 + 彩色策略胶囊 DIRECT 绿 / REJECT* 红 / 代理蓝；停用行淡化 + 「已停用」）；短按 → 规则编辑页（类型 / 内容 / 可用策略 / 启用 / 删除）；长按 → 玻璃菜单（启用/禁用 · 上移 · 下移 · 编辑 · 删除）；顶栏 `⋯`：排序模式 / 添加规则 / 添加规则集；顶部固定 `Final` 兜底策略卡（点开「可用策略」选择器）；路由命中测试折叠到底部。
+  - **仪表盘**：新增 Loon 风格 2 列「快捷方式」宫格（AI / 节点 / 规则 / 连接 / 配置 / DNS / 插件 / 局域网共享），实时计数 / 状态圆点 / 局域网 IP，点按直达对应页面。
+  - **外观主题**：新增「底部导航顺序」↑↓ 排序（`AppState.tabOrder` 持久化；`settings` 固定最后，不会把自己锁在外面）。
+- **B. 内核与配置能力**
+  - **TLS Fingerprint**（`global-client-fingerprint`，7 档：默认 / Chrome / Firefox / Safari / iOS Safari / Edge / Random）+ 节点级 `client-fingerprint`（`tls-profile` 映射，全局 `global` 跟随全局设置）；**不作为默认路由**（`tun.auto-route: false`）。
+  - **统一「可用策略」选择器**（`ui/components/PolicyPicker.kt`）：内置 (12) 带说明 / 节点 / 策略组；同时用于规则目标、Final 兜底与策略组编辑；`PolicyCapsule` 策略胶囊。
+  - **配置全文编辑器**：配置档案「全文编辑」→ 等宽编辑器 + 校验（非空 / ≤8 MB / Clash YAML 或 Loon .conf）+ 保存覆盖（生效档案同步 `custom_config.yaml`）；`ProfileManager.updateYaml / validateYaml / sanityNotes`。
+  - **独立「内核管理」**（`core/engine/CoreUpdater.kt` + `CoreManageScreen`）：Stable（302）/ Alpha（Prerelease-Alpha）通道、当前内核、SHA-256 前缀、检查并更新内核、恢复内置内核；`MihomoEngine` 优先热更内核并自动回落内置 `libmihomo.so`。
+  - **万能资源解析器**（`core/parser/UniversalResourceParser.kt`）：Clash YAML、Loon `.conf`、Loon 插件 `.lpx/.plugin`、Surge `.sgmodule`、规则集 `.list`、Base64 / 纯文本节点 URI、SIP008 JSON、Loon/Surge `[Proxy]` 节点行、Quantumult X 节点行；结构化预览 + 兼容性摘要（已生效 / 需 Root MitM / 已跳过）+ mihomo YAML 转换（节点列表自动生成 `PROXY` select 组）。「配置管理与导入」页接入：URL「下载并解析预览」、粘贴实时预览、文件导入由 `saveCustomYaml` 自动识别转换。
+  - **Tailscale 组网**（`TailscaleConfig` + `TailscaleScreen`）：启用且校验通过时注入 `type: tailscale` 出站（name / hostname / auth-key / control-url / state-dir / udp / accept-routes / exit-node / exit-node-allow-lan-access / dialer-proxy）+ `ts://qingyu-tailscale` DNS 注释；首次访问懒启动说明。
+- **C. AI / MCP（Loon 3.5.5 风格）**
+  - `McpScreen`：AI/MCP 主页（MCP 启用、MCP 接入、功能权限 读取配置文件 / 网络诊断 / 配置管理、敏感权限 抓包 / 脚本 / MITM 管理并标 Phase 2）+「MCP 接入」子页（允许局域网访问、授权 Key 复制 + 2 分钟自动清空剪贴板 + 有效期占位 + 一键重置确认、端口 2729、局域网 IP、云端中继地址 `[secret]/mcp`、Claude Code / Codex / Antigravity / Muse Code 接入示例自动填入真实 URL + Key）。
+- **D. 订阅真实解析（真机事故修复）**
+  - `SubscriptionFetcher.fetch`：UA `clash-verge/v1.7.7` 优先，返回无法识别时换 `Loon/3.5.5` 重试一次；返回 `format / formatKind / parsed / userAgent / retried`。
+  - `QingyuViewModel`：`updateAllSubscriptions()` / `updateSubscription(subId)` / `fetchAndApplySubscription()` / `applySubResult()`；真实 `NodeItem`（`subId = sub.id`）替换旧节点并维护策略组 / 筛选 / 链 / 规则引用；节点页每个订阅新增「更新」按钮；Clash YAML 订阅另存为配置档案。
+  - `UriParser` 去 Android 依赖：`java.util.Base64` + kotlinx.serialization（vmess JSON），JVM 单元测试可直接验证 Base64 订阅解析。
+- **E. 远程推送 `check_update`**
+  - `RemoteCommandExecutor` 白名单新增 `check_update` → `UpdateNotifier.checkAndNotify`（`UpdateManager.fetchLatestRelease` + Android 通知渠道 `qingyu_updates`，Android 13+ 校验 POST_NOTIFICATIONS）。**中继 `relay/index.js` 的 `COMMAND_TYPES` 需由 main 追加 `check_update`**。
+- **版本与校验**：`versionCode = 8` / `versionName = "0.3.0"`；`sanity_check.py` 新增 v0.3.0 全套断言并通过；`UniversalResourceParserTest`（18 例，含单行 Base64 订阅回归）+ `YamlExporterTest` 指纹 / 节点导出复用用例全部通过。
+- **本地验证**：`:app:compileDebugKotlin`、`:app:compileReleaseKotlin` 通过；`:app:testDebugUnitTest` **34/34** 通过；沙箱 4 GB 内存下 D8/R8 打包仍 OOM（与 0.2.3 一致，由 CI 完成 APK 打包）。
+- **真机待验证**：真实机场各种订阅返回（Kitty Base64 → 节点数是否与面板一致、Clash YAML 另存档案加载）；热更内核在 Root 模式下 `su` 启动；免 Root 热更内核自动回落内置的日志；Tailscale 出站懒启动与登录 URL；Loon 插件 `.lpx` 中所需 MITM 的复写 / 脚本仍仅记录；MCP 本机 2729 服务与 `check_update` 中继放行待 Phase 2 / main 侧更新。

@@ -43,6 +43,8 @@ private val UdpFallbackOptions = listOf("直连", "拒绝")
 private val UdpFallbackKeys = listOf("DIRECT", "REJECT")
 private val DomainRejectOptions = listOf("DNS", "Request")
 private val DnsRejectOptions = listOf("LOOPBACKIP", "NOANSWER", "NXDOMAIN")
+private val TlsFingerprintKeys = Defaults.tlsFingerprints.map { it.first }
+private val TlsFingerprintOptions = Defaults.tlsFingerprints.map { it.second }
 
 /** 通用参数（[General]）：v0.2.2 起只保留 [General] 表单；Wi-Fi SSID 自动化已独立为「Wi-Fi 自动化」子页。 */
 @Composable
@@ -244,6 +246,39 @@ fun GeneralScreen(
                         onCheckedChange = { draft = draft.copy(sniSniffing = it) },
                     )
                 }
+                Spacer(Modifier.height(12.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(text = "不作为默认路由", color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = if (draft.tunAutoRoute) {
+                                "关闭中：内核 tun.auto-route: true（接管系统默认路由）。开启后不将 TUN 设为系统默认路由，常用于解决 HomeKit 无法实时视频流的问题；会造成一些流量内核无法获取。"
+                            } else {
+                                "已开启：内核写入 tun.auto-route: false，不接管系统默认路由（部分流量不会进入 TUN）。"
+                            },
+                            color = c.text2,
+                            fontSize = 12.sp,
+                        )
+                    }
+                    QySwitch(
+                        checked = !draft.tunAutoRoute,
+                        onCheckedChange = { draft = draft.copy(tunAutoRoute = !it) },
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                PickerRow(
+                    label = "TLS Fingerprint（全局 client fingerprint，写入 global-client-fingerprint）",
+                    options = TlsFingerprintOptions,
+                    keys = TlsFingerprintKeys,
+                    selected = draft.globalFingerprint,
+                    onSelect = { draft = draft.copy(globalFingerprint = it) },
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "对齐 Loon TLS Fingerprint：默认不写入（mihomo 默认 chrome）；节点自身的 tls-profile 优先于全局设置。",
+                    color = c.text3,
+                    fontSize = 12.sp,
+                )
                 Spacer(Modifier.height(12.dp))
                 QyField(
                     value = draft.geoIpUrl,

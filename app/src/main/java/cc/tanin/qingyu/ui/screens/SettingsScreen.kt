@@ -31,8 +31,11 @@ import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Router
+import androidx.compose.material.icons.rounded.SmartToy
+import androidx.compose.material.icons.rounded.SafetyCheck
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Wallpaper
@@ -42,14 +45,14 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -57,24 +60,25 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cc.tanin.qingyu.R
+import cc.tanin.qingyu.core.engine.CoreMeta
+import cc.tanin.qingyu.core.engine.CoreUpdater
 import cc.tanin.qingyu.core.engine.MihomoRuntime
 import cc.tanin.qingyu.core.icon.AppIconManager
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.Defaults
-import cc.tanin.qingyu.core.model.McpConfig
 import cc.tanin.qingyu.core.model.RunMode
 import cc.tanin.qingyu.core.remote.RemoteRuntime
 import cc.tanin.qingyu.ui.UpdateUiState
 import cc.tanin.qingyu.ui.components.GlassGroup
 import cc.tanin.qingyu.ui.components.InfoNote
 import cc.tanin.qingyu.ui.components.ModePill
-import cc.tanin.qingyu.ui.components.QyField
-import cc.tanin.qingyu.ui.components.QySwitch
 import cc.tanin.qingyu.ui.components.QyTopBar
 import cc.tanin.qingyu.ui.components.SectionHeader
 import cc.tanin.qingyu.ui.components.SettingsGroupRow
 import cc.tanin.qingyu.ui.components.Tag
 import cc.tanin.qingyu.ui.theme.LocalQyColors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 // ---- Loon / iOS 27 风格彩色图标徽章配色（竖向渐变 起→止） ----
 private val BadgeBlue = Color(0xFF5AC8FA) to Color(0xFF0A84FF)
@@ -113,10 +117,13 @@ fun SettingsScreen(
     updateState: UpdateUiState,
     remoteState: RemoteRuntime.State,
     onOpenRoute: (String) -> Unit,
-    onSetMcp: (McpConfig) -> Unit,
 ) {
     val c = LocalQyColors.current
-    var showMcp by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    // v0.3.0：热更内核元数据（内核管理入口副标题）
+    val coreMeta by produceState<CoreMeta?>(initialValue = null, context) {
+        value = withContext(Dispatchers.IO) { CoreUpdater.readMeta(context.applicationContext) }
+    }
 
     val excludedApps = remember(state.appBypass) { state.appBypass.count { it.value } }
     val dohCount = remember(state.dns) { state.dns.dohServer.size + state.dns.doqServer.size + state.dns.doh3Server.size }
@@ -194,6 +201,17 @@ fun SettingsScreen(
                 iconEnd = BadgeGreen.second,
                 showChevron = true,
                 onClick = { onOpenRoute("wifi_auto") },
+            )
+            SettingsGroupRow(
+                title = "Tailscale 组网",
+                sub = if (state.tailscale.enabled) {
+                    "已启用 · hostname ${state.tailscale.hostname.ifBlank { "tsnet 默认" }} · 出站 ${cc.tanin.qingyu.core.model.TailscaleConfig.PROXY_NAME}"
+                } else "未启用 · 向运行时 YAML 注入 type: tailscale 出站（可选）",
+                icon = Icons.Rounded.SafetyCheck,
+                iconStart = BadgeTeal.first,
+                iconEnd = BadgeTeal.second,
+                showChevron = true,
+                onClick = { onOpenRoute("tailscale") },
             )
             SettingsGroupRow(
                 title = "常用网络开关",
@@ -289,15 +307,15 @@ fun SettingsScreen(
                 onClick = { onOpenRoute("remote_control") },
             )
             SettingsGroupRow(
-                title = "MCP / AI 控制口",
+                title = "AI / MCP",
                 sub = if (state.mcp.enabled) {
-                    "已启用（${if (state.mcp.readonly) "只读" else "读写"}，${state.mcp.listen}）"
-                } else "已关闭（默认）",
-                icon = Icons.Rounded.Api,
+                    "MCP 已启用 · 端口 ${state.mcp.port} · 授权 Key ${if (state.mcp.authKey.isBlank()) "未生成" else "已生成"}"
+                } else "MCP 已关闭（默认）· 功能权限 / 敏感权限 / 授权 Key / 客户端接入示例",
+                icon = Icons.Rounded.SmartToy,
                 iconStart = BadgeCyan.first,
                 iconEnd = BadgeCyan.second,
                 showChevron = true,
-                onClick = { showMcp = true },
+                onClick = { onOpenRoute("ai_mcp") },
             )
             SettingsGroupRow(
                 title = "诊断日志",
@@ -334,6 +352,17 @@ fun SettingsScreen(
                 onClick = { onOpenRoute("software_update") },
             )
             SettingsGroupRow(
+                title = "内核管理（热更新）",
+                sub = if (coreMeta != null) {
+                    "当前：热更内核 ${coreMeta!!.versionLabel} · ${if (coreMeta!!.channel == CoreUpdater.CHANNEL_ALPHA) "Alpha" else "Stable"} · SHA-256 ${coreMeta!!.sha256.take(10)}…"
+                } else "当前：内置 mihomo ${MihomoRuntime.BUNDLED_CORE_VERSION} · 检查并更新 Stable / Alpha 内核",
+                icon = Icons.Rounded.Memory,
+                iconStart = BadgeIndigo.first,
+                iconEnd = BadgeIndigo.second,
+                showChevron = true,
+                onClick = { onOpenRoute("core_manage") },
+            )
+            SettingsGroupRow(
                 title = "数据与重置",
                 sub = "示例数据摘要 · 重置示例配置（危险操作）",
                 icon = Icons.Rounded.DeleteSweep,
@@ -348,16 +377,6 @@ fun SettingsScreen(
         InfoNote("轻羽 ${Defaults.APP_VERSION} · 内置 MetaCubeX/mihomo ${MihomoRuntime.BUNDLED_CORE_VERSION} 真内核 · 免 Root 本机混合端口 ${MihomoRuntime.MIXED_PORT} / Root 直开 /dev/tun")
     }
 
-    if (showMcp) {
-        McpDialog(
-            initial = state.mcp,
-            onDismiss = { showMcp = false },
-            onSave = { cfg ->
-                onSetMcp(cfg)
-                showMcp = false
-            },
-        )
-    }
 }
 
 @Composable
@@ -574,45 +593,4 @@ internal fun AppIconPicker(selected: String, onSelect: (String) -> Unit) {
     }
     Spacer(Modifier.height(10.dp))
     InfoNote("4 套桌面图标（冰蓝暗夜 / 纯白浅昼 / 液态玻璃 / 曜石香槟金）通过 activity-alias 切换，同一时刻只保留一个桌面入口；切换后桌面图标可能需要几秒刷新，部分桌面需返回桌面或重启桌面才会更新。")
-}
-
-@Composable
-private fun McpDialog(initial: McpConfig, onDismiss: () -> Unit, onSave: (McpConfig) -> Unit) {
-    val c = LocalQyColors.current
-    var enabled by remember { mutableStateOf(initial.enabled) }
-    var readonly by remember { mutableStateOf(initial.readonly) }
-    var listen by remember { mutableStateOf(initial.listen) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = c.surface,
-        titleContentColor = c.text,
-        title = { Text(text = "MCP / AI 控制口", fontSize = 17.sp, fontWeight = FontWeight.Bold) },
-        text = {
-            Column {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(text = "启用 MCP", color = c.text, fontSize = 14.sp, modifier = Modifier.weight(1f))
-                    QySwitch(checked = enabled, onCheckedChange = { enabled = it })
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(text = "只读模式", color = c.text, fontSize = 14.sp, modifier = Modifier.weight(1f))
-                    QySwitch(checked = readonly, onCheckedChange = { readonly = it })
-                }
-                Spacer(Modifier.height(8.dp))
-                QyField(value = listen, onValueChange = { listen = it }, label = "监听地址", placeholder = "127.0.0.1:9090")
-                Spacer(Modifier.height(6.dp))
-                InfoNote("v0.2.0 仅保存 MCP 配置，不启动 MCP 监听端口；本地 REST 控制器 127.0.0.1:${MihomoRuntime.API_PORT} 由 mihomo 内核提供并启用 Bearer 随机 secret 鉴权。")
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = { onSave(McpConfig(enabled = enabled, readonly = readonly, listen = listen)) }) {
-                Text(text = "保存", color = c.accent, fontWeight = FontWeight.SemiBold)
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(text = "取消", color = c.text2, fontWeight = FontWeight.SemiBold)
-            }
-        },
-    )
 }

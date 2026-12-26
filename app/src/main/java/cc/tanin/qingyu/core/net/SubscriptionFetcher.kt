@@ -1,5 +1,8 @@
 package cc.tanin.qingyu.core.net
 
+import cc.tanin.qingyu.core.parser.ParsedResource
+import cc.tanin.qingyu.core.parser.ResourceKind
+import cc.tanin.qingyu.core.parser.UniversalResourceParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -10,13 +13,23 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /**
- * 订阅拉取（OkHttp）。界面上的「全部更新」/ 深链 `qingyu://update` 会调用这里。
+ * 订阅拉取（OkHttp）+ 万能格式识别（v0.3.0）。
  *
+ * - **主请求 UA**：`clash-verge/v1.7.7`（绝大多数机场 / 订阅面板据此返回完整 Clash YAML；也有机场直接返回
+ *   Base64 URI 列表，由 [UniversalResourceParser] 统一识别：Clash YAML / Base64 URI / 纯文本 URI /
+ *   SIP008 JSON / Loon·Surge `[Proxy]` 节点行 / Quantumult X 节点行）；
+ * - **自动重试一次**：主请求返回的内容无法被识别时，换 `Loon/3.5.5` UA 再请求一次（部分面板按 UA 返回不同格式）；
+ *   仍无法识别时保留最后一次响应体，由调用方在诊断日志中如实报告「未识别格式」；
  * - 读取 `Subscription-Userinfo` 响应头（upload / download / total / expire）更新订阅卡片的流量与到期；
- * - 解析节点的完整工作（Loon [Proxy] 行 / URI 列表 → [cc.tanin.qingyu.core.model.NodeItem]）在
- *   v0.1.0 先只统计条目并写入诊断日志；内核接入后与 mihomo `proxy-providers` 对齐。
+ * - 真实节点解析与写入 `state.nodes` 在 `QingyuViewModel` 完成（`parsed.proxies` → NodeItem，`subId = sub.id`）。
  */
 object SubscriptionFetcher {
+
+    /** 订阅拉取 UA 链：Clash 兼容 UA 优先，失败回落 Loon UA。 */
+    const val UA_CLASH = "clash-verge/v1.7.7"
+    const val UA_LOON = "Loon/3.5.5"
+    /** 轻羽自身 UA（同步 Defaults.APP_VERSION = 0.3.0）。 */
+    const val UA_QINGYU = "QingYu/0.3.0 (Android)"
 
     data class FetchedSub(
         val body: String,
@@ -24,6 +37,15 @@ object SubscriptionFetcher {
         val usedGb: Double? = null,
         val totalGb: Double? = null,
         val expire: String? = null,
+        /** 识别出的格式（[ResourceKind.label]）；UNKNOWN 表示两次 UA 都没识别出来 */
+        val format: String = ResourceKind.UNKNOWN.label,
+        val formatKind: ResourceKind = ResourceKind.UNKNOWN,
+        /** 结构化解析结果（节点 / 规则等）；UNKNOWN 时为 null */
+        val parsed: ParsedResource? = null,
+        /** 最终成功的 UA */
+        val userAgent: String = UA_CLASH,
+        /** 是否发生过 UA 重试 */
+        val retried: Boolean = false,
     )
 
     private val client: OkHttpClient by lazy {
@@ -34,27 +56,79 @@ object SubscriptionFetcher {
             .build()
     }
 
+    private data class RawResponse(
+        val body: String,
+        val usedGb: Double? = null,
+        val totalGb: Double? = null,
+        val expire: String? = null,
+    )
+
+    /**
+     * 拉取订阅并自动识别格式（Clash YAML / Base64 URI 列表 / 纯文本 URI / SIP008 / Loon·Surge 节点行 / Quantumult X）。
+     * 主 UA 为 clash-verge/v1.7.7；内容无法识别时自动换 Loon/3.5.5 重试一次。
+     */
     suspend fun fetch(url: String): Result<FetchedSub> = withContext(Dispatchers.IO) {
         runCatching {
             require(url.startsWith("http://") || url.startsWith("https://")) { "订阅链接需以 http(s):// 开头" }
-            val request = Request.Builder()
-                .url(url)
-                .header("User-Agent", "QingYu/0.2.3 (Android)")
-                .build()
-            client.newCall(request).execute().use { resp ->
-                if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                val body = resp.body?.string().orEmpty()
-                val userinfo = resp.header("Subscription-Userinfo").orEmpty()
-                val parsed = parseUserinfo(userinfo)
-                FetchedSub(
-                    body = body,
-                    lineCount = body.split(Regex("\\r?\\n")).count { it.isNotBlank() && !it.trimStart().startsWith("#") },
-                    usedGb = parsed.usedGb,
-                    totalGb = parsed.totalGb,
-                    expire = parsed.expire,
-                )
+            val nameHint = fileNameHint(url)
+            val first = requestOnce(url, UA_CLASH)
+            val firstParsed = UniversalResourceParser.detect(first.body, nameHint)
+            var raw = first
+            var parsed = firstParsed
+            var uaUsed = UA_CLASH
+            var retried = false
+            if (firstParsed.kind == ResourceKind.UNKNOWN) {
+                // 主 UA 返回内容无法识别：换 Loon UA 重试一次（部分机场按 UA 返回 Clash YAML / Base64）
+                retried = true
+                val second = runCatching { requestOnce(url, UA_LOON) }.getOrNull()
+                if (second != null) {
+                    val secondParsed = UniversalResourceParser.detect(second.body, nameHint)
+                    if (secondParsed.kind != ResourceKind.UNKNOWN) {
+                        raw = second
+                        parsed = secondParsed
+                        uaUsed = UA_LOON
+                    }
+                }
             }
+            FetchedSub(
+                body = raw.body,
+                lineCount = raw.body.split(Regex("\\r?\\n")).count { it.isNotBlank() && !it.trimStart().startsWith("#") },
+                usedGb = raw.usedGb,
+                totalGb = raw.totalGb,
+                expire = raw.expire,
+                format = parsed.kind.label,
+                formatKind = parsed.kind,
+                parsed = if (parsed.kind == ResourceKind.UNKNOWN) null else parsed,
+                userAgent = uaUsed,
+                retried = retried,
+            )
         }
+    }
+
+    private fun requestOnce(url: String, userAgent: String): RawResponse {
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", userAgent)
+            .header("Accept", "*/*")
+            .build()
+        client.newCall(request).execute().use { resp ->
+            if (!resp.isSuccessful) error("HTTP ${resp.code}")
+            val body = resp.body?.string().orEmpty()
+            val userinfo = resp.header("Subscription-Userinfo").orEmpty()
+            val parsed = parseUserinfo(userinfo)
+            return RawResponse(
+                body = body,
+                usedGb = parsed.usedGb,
+                totalGb = parsed.totalGb,
+                expire = parsed.expire,
+            )
+        }
+    }
+
+    private fun fileNameHint(url: String): String {
+        val noQuery = url.substringBefore('?').substringBefore('#')
+        val last = noQuery.substringAfterLast('/')
+        return if (last.contains('.')) last else ""
     }
 
     /**
@@ -66,7 +140,7 @@ object SubscriptionFetcher {
             require(url.startsWith("http://") || url.startsWith("https://")) { "链接需以 http(s):// 开头" }
             val request = Request.Builder()
                 .url(url)
-                .header("User-Agent", "clash-verge/v1.7.7")
+                .header("User-Agent", UA_CLASH)
                 .header("Accept", "*/*")
                 .build()
             client.newCall(request).execute().use { resp ->

@@ -246,7 +246,88 @@ data class McpConfig(
     val readonly: Boolean = true,
     val listen: String = "127.0.0.1:9090",
     val note: String = "留空待接入",
+    // ---- v0.3.0 Loon 3.5.5 风格「AI / MCP」----
+    /** 授权 Key（Bearer Token）；为空时启用 MCP 会自动生成 */
+    val authKey: String = "",
+    /** 授权 Key 有效期（1h | 24h | 7d | forever）；本版本仅保存选择，待本地 MCP 服务接入后生效 */
+    val keyExpiry: String = "forever",
+    /** 允许局域网访问本机 MCP 端口 */
+    val lanAccess: Boolean = false,
+    /** 本机 MCP 监听端口（固定 2729，与 Loon 一致） */
+    val port: Int = 2729,
+    /** 功能权限：读取配置文件 */
+    val featureReadConfig: Boolean = true,
+    /** 功能权限：网络诊断 */
+    val featureNetworkDiag: Boolean = true,
+    /** 功能权限：配置管理 */
+    val featureConfigManage: Boolean = true,
+    /** 敏感权限：抓包管理（Phase 2） */
+    val sensitiveCapture: Boolean = false,
+    /** 敏感权限：脚本管理（Phase 2） */
+    val sensitiveScript: Boolean = false,
+    /** 敏感权限：MITM 管理（Phase 2） */
+    val sensitiveMitm: Boolean = false,
+    /** 最近一次生成 / 重置授权 Key 的时间戳（毫秒） */
+    val keyRotatedAt: Long = 0L,
 )
+
+/**
+ * Tailscale 组网（v0.3.0）：开启且校验通过时，[cc.tanin.qingyu.core.engine.MihomoEngine] 会向运行时 YAML
+ * 注入一个 `type: tailscale` 出站（名称固定 [PROXY_NAME]）。字段与 mihomo tailscale 出站一一对应：
+ * <https://wiki.metacubex.one/config/proxies/tailscale/>
+ */
+@Immutable
+@Serializable
+data class TailscaleConfig(
+    val enabled: Boolean = false,
+    /** Tailscale 设备名（mihomo `hostname`，留空由 tsnet 处理） */
+    val hostname: String = "qingyu",
+    /** 登录密钥 tskey-auth-… / tskey-client-…（留空则首次启动由内核日志输出交互式登录 URL） */
+    val authKey: String = "",
+    /** 自定义 control server / Headscale 地址（mihomo `control-url`） */
+    val controlUrl: String = "https://controlplane.tailscale.com",
+    /** 接受 Tailnet 中发布的 subnet routes（mihomo `accept-routes`） */
+    val acceptRoutes: Boolean = false,
+    /** 出口节点（mihomo `exit-node`：节点 IP 或 auto:any） */
+    val exitNode: String = "",
+    /** 使用 exit node 时允许访问本地 LAN（mihomo `exit-node-allow-lan-access`） */
+    val exitNodeAllowLanAccess: Boolean = true,
+    /** 用指定出站（节点 / 策略组名称）发出 Tailscale 控制面与 DERP/STUN 连接（mihomo `dialer-proxy`） */
+    val dialerProxy: String = "",
+    /** 是否启用 UDP（mihomo `udp`） */
+    val udp: Boolean = true,
+) {
+    /**
+     * 校验配置是否可以注入运行时 YAML：返回 null 表示通过，否则返回中文错误说明。
+     * 规则：hostname 仅允许字母 / 数字 / 连字符 / 下划线；controlUrl 必须 http(s)；authKey 不能含空白。
+     */
+    fun validationError(): String? {
+        if (!enabled) return null
+        val h = hostname.trim()
+        if (h.isNotEmpty() && !Regex("[A-Za-z0-9_-]{1,63}").matches(h)) {
+            return "设备名（hostname）只能包含字母、数字、连字符（1–63 位）"
+        }
+        val c = controlUrl.trim()
+        if (c.isNotEmpty() && !c.startsWith("http://") && !c.startsWith("https://")) {
+            return "control-url 需以 http(s):// 开头"
+        }
+        if (authKey.isNotBlank() && Regex("\\s").containsMatchIn(authKey.trim())) {
+            return "登录密钥（auth-key）不能包含空格或换行"
+        }
+        if (dialerProxy.trim() == PROXY_NAME) {
+            return "dialer-proxy 不能指向 Tailscale 出站自身"
+        }
+        return null
+    }
+
+    /** 启用且通过校验 → 注入 `type: tailscale` 出站。 */
+    val injectable: Boolean get() = enabled && validationError() == null
+
+    companion object {
+        /** 注入到 mihomo `proxies:` 的 Tailscale 出站名称（规则 / 策略组 / DNS ts:// 均引用此名） */
+        const val PROXY_NAME = "qingyu-tailscale"
+    }
+}
 
 @Immutable
 @Serializable
@@ -304,6 +385,11 @@ data class GeneralConfig(
     val asnUrl: String = "",
     /** 资源解析器 URL（Loon: resource-parser，Sub-Store 兼容脚本）；仅保存配置 */
     val resourceParserUrl: String = "",
+    // ---- v0.3.0 Loon 3.5.5 新增项 ----
+    /** 全局 TLS 指纹（Loon: TLS Fingerprint → mihomo `global-client-fingerprint`）：default | chrome | firefox | safari | ios | edge | random */
+    val globalFingerprint: String = "default",
+    /** 不作为默认路由（Loon: 不将 Loon Tunnel 设为系统默认路由，常用于 HomeKit 实时视频流）→ mihomo `tun.auto-route` */
+    val tunAutoRoute: Boolean = true,
 ) {
     companion object {
         const val DEFAULT_BYPASS_TUN =
@@ -346,6 +432,10 @@ data class AppState(
     val rootOpts: RootOptions = RootOptions(),
     /** 每个策略组当前选中的成员 id（对应原型 qy_sel_<gid>） */
     val groupSelections: Map<String, String> = Defaults.selections,
+    /** Tailscale 组网（v0.3.0，默认关闭；启用且校验通过后向运行时 YAML 注入 type: tailscale 出站） */
+    val tailscale: TailscaleConfig = TailscaleConfig(),
+    /** v0.3.0 底部导航 Tab 顺序（路由名：home / policy / rules / nodes / settings；settings 始终保留在最后，防止把自己锁在外面） */
+    val tabOrder: List<String> = Defaults.TAB_ROUTES,
     /** 网络开关：bypass_lan / ipv6 */
     val options: Map<String, Boolean> = Defaults.options,
     /** 分应用代理：appId -> 是否绕过（直连） */

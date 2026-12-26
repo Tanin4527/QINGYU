@@ -3,6 +3,8 @@ package cc.tanin.qingyu.ui.screens
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,7 +23,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -32,26 +35,32 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import cc.tanin.qingyu.core.loon.RouteTester
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.Defaults
 import cc.tanin.qingyu.core.model.RuleItem
 import cc.tanin.qingyu.core.model.RuleSetItem
 import cc.tanin.qingyu.ui.buildItemLabels
+import cc.tanin.qingyu.ui.components.AvailablePoliciesSheet
 import cc.tanin.qingyu.ui.components.ConfirmDialog
 import cc.tanin.qingyu.ui.components.EmptyState
 import cc.tanin.qingyu.ui.components.GlassGroup
 import cc.tanin.qingyu.ui.components.InfoNote
 import cc.tanin.qingyu.ui.components.PillChip
+import cc.tanin.qingyu.ui.components.PolicyCapsule
 import cc.tanin.qingyu.ui.components.QyButton
 import cc.tanin.qingyu.ui.components.QyField
 import cc.tanin.qingyu.ui.components.QySwitch
 import cc.tanin.qingyu.ui.components.QyTopBar
 import cc.tanin.qingyu.ui.components.SegmentedToggle
+import cc.tanin.qingyu.ui.components.Tag
 import cc.tanin.qingyu.ui.components.TopActionButton
 import cc.tanin.qingyu.ui.components.glassGroupItem
 import cc.tanin.qingyu.ui.theme.LocalQyColors
@@ -66,10 +75,19 @@ private val RuleMatchTypes = listOf(
 private val RuleActions = listOf("proxy" to "代理", "direct" to "直连", "reject" to "拦截")
 private val RouteProtoOptions = listOf("auto", "HTTP", "HTTPS", "TCP", "QUIC", "STUN", "UDP")
 
+/**
+ * 规则页（v0.3.0 · Loon 3.5.5 极简行风格）：
+ * - 每行只有 标题 + 类型/域名摘要 + 彩色策略胶囊（DIRECT 绿 / REJECT* 红 / 代理蓝）；停用行淡化并显示「已停用」；
+ * - 短按 → 规则编辑页（类型 / 内容 / 可用策略 / 启用 / 删除）；
+ * - 长按 → 玻璃菜单（启用/禁用 · 上移 · 下移 · 编辑 · 删除）；
+ * - 顶栏 ⋯ 菜单：排序模式（仅排序时显示 ↑↓ 把手）/ 添加规则 / 添加规则集；
+ * - 顶部固定 `Final` 兜底策略卡（点开选择可用策略）。
+ */
 @Composable
 fun RulesScreen(
     state: AppState,
     onAddRule: (String, String, String, String, String) -> Unit,
+    onUpdateRule: (RuleItem) -> Unit,
     onToggleRule: (String) -> Unit,
     onDeleteRule: (String) -> Unit,
     onMoveRule: (String, Int) -> Unit,
@@ -83,13 +101,18 @@ fun RulesScreen(
     var filter by remember { mutableStateOf("all") }
     var showAddRule by remember { mutableStateOf(false) }
     var showAddSet by remember { mutableStateOf(false) }
+    var sortMode by remember { mutableStateOf(false) }
+    var menuOpen by remember { mutableStateOf(false) }
+    var editingRule by remember { mutableStateOf<RuleItem?>(null) }
     var pendingDeleteRule by remember { mutableStateOf<RuleItem?>(null) }
     var pendingDeleteSet by remember { mutableStateOf<RuleSetItem?>(null) }
+    var pickerForFinal by remember { mutableStateOf(false) }
+    var showTester by remember { mutableStateOf(false) }
+    var setMenuFor by remember { mutableStateOf<RuleSetItem?>(null) }
 
     // id → 名称查表，避免每行 RuleRow 重组时都遍历 nodes/groups
     val labels = remember(state.nodes, state.groups) { buildItemLabels(state) }
     val q = remember(search) { search.trim().lowercase() }
-    // 搜索 / 筛选只在规则列表或关键词变化时执行，切换开关、任何无关状态变化都不再重新过滤
     val visibleRules = remember(state.rules, filter, q) {
         state.rules.filter { r ->
             val actionOk = when (filter) {
@@ -106,6 +129,7 @@ fun RulesScreen(
             actionOk && searchOk
         }
     }
+    val finalRule = remember(state.rules) { state.rules.firstOrNull { it.on && it.matchType == "FINAL" } }
 
     LazyColumn(
         modifier = Modifier
@@ -117,10 +141,43 @@ fun RulesScreen(
             QyTopBar(
                 title = "规则",
                 actions = {
-                    if (subTab == 0) {
-                        TopActionButton(text = "+ 规则", onClick = { showAddRule = true }, primary = true)
-                    } else {
-                        TopActionButton(text = "+ 规则集", onClick = { showAddSet = true }, primary = true)
+                    TopActionButton(
+                        text = if (subTab == 0) "+ 规则" else "+ 规则集",
+                        onClick = { if (subTab == 0) showAddRule = true else showAddSet = true },
+                        primary = true,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Box {
+                        TopActionButton(text = "⋯", onClick = { menuOpen = true })
+                        DropdownMenu(
+                            expanded = menuOpen,
+                            onDismissRequest = { menuOpen = false },
+                            containerColor = c.surface,
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text(text = if (sortMode) "排序模式 · 开（显示 ↑↓）" else "排序模式", color = c.text, fontSize = 14.sp) },
+                                onClick = {
+                                    sortMode = !sortMode
+                                    menuOpen = false
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(text = "添加规则", color = c.text, fontSize = 14.sp) },
+                                onClick = {
+                                    subTab = 0
+                                    menuOpen = false
+                                    showAddRule = true
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(text = "添加规则集", color = c.text, fontSize = 14.sp) },
+                                onClick = {
+                                    subTab = 1
+                                    menuOpen = false
+                                    showAddSet = true
+                                },
+                            )
+                        }
                     }
                 },
             )
@@ -137,26 +194,38 @@ fun RulesScreen(
         }
 
         if (subTab == 0) {
-            // ------------------------------------------------ 路由命中测试
-            item(key = "route_tester", contentType = "header") {
+            // ------------------------------------------------ 固定 Final 兜底策略卡（Loon 风格）
+            item(key = "final_card", contentType = "header") {
                 Column {
-                    GlassGroup {
-                        Column(modifier = Modifier.padding(14.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    text = "路由命中测试",
-                                    color = c.text,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                Text(text = "按顺序自上而下匹配", color = c.text3, fontSize = 11.5.sp)
+                    val finalLabel = if (finalRule != null) {
+                        when (finalRule.action) {
+                            "reject" -> finalRule.target.ifBlank { "REJECT" }
+                            "direct" -> "DIRECT"
+                            else -> labels[finalRule.target] ?: finalRule.target.ifBlank { "-" }
+                        }
+                    } else {
+                        (state.groups.firstOrNull()?.name ?: "DIRECT")
+                    }
+                    val finalAction = finalRule?.action ?: "proxy"
+                    GlassGroup(modifier = Modifier.padding(bottom = 6.dp)) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { pickerForFinal = true }
+                                .padding(horizontal = 15.dp, vertical = 13.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(text = "Final", color = c.text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                                Spacer(Modifier.height(2.dp))
+                                Text(text = "兜底后备策略", color = c.text2, fontSize = 12.5.sp)
                             }
-                            Spacer(Modifier.height(8.dp))
-                            RouteTesterBox(state = state)
+                            PolicyCapsule(text = finalLabel, action = finalAction)
+                            Spacer(Modifier.width(6.dp))
+                            Text(text = "›", color = c.text3, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
-                    Spacer(Modifier.height(12.dp))
+                    InfoNote("兜底规则会在所有其他规则未匹配时进行匹配。点上方 Final 卡可切换可用策略。")
                 }
             }
 
@@ -206,8 +275,12 @@ fun RulesScreen(
                         RuleRow(
                             labels = labels,
                             rule = rule,
-                            showDivider = false,
+                            sortMode = sortMode,
+                            canMoveUp = visibleRules.firstOrNull()?.id != rule.id,
+                            canMoveDown = visibleRules.lastOrNull()?.id != rule.id,
+                            onClick = { editingRule = rule },
                             onToggle = { onToggleRule(rule.id) },
+                            onEdit = { editingRule = rule },
                             onDelete = { pendingDeleteRule = rule },
                             onMoveUp = { onMoveRule(rule.id, -1) },
                             onMoveDown = { onMoveRule(rule.id, 1) },
@@ -215,10 +288,34 @@ fun RulesScreen(
                     }
                 }
             }
-            item(key = "rules_note", contentType = "footer") {
+
+            item(key = "route_tester", contentType = "footer") {
                 Column {
-                    Spacer(Modifier.height(8.dp))
-                    InfoNote("规则来源优先级：本地规则 > 插件规则 > 订阅规则；全部未命中时走 FINAL 兜底策略。")
+                    Spacer(Modifier.height(10.dp))
+                    GlassGroup {
+                        Column(modifier = Modifier.padding(14.dp)) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { showTester = !showTester },
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "路由命中测试",
+                                    color = c.text,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(text = if (showTester) "收起 ⌃" else "展开 ⌄", color = c.accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            if (showTester) {
+                                Spacer(Modifier.height(8.dp))
+                                RouteTesterBox(state = state)
+                            }
+                        }
+                    }
+                    InfoNote("规则来源优先级：本地规则 > 插件规则 > 订阅规则；全部未命中时走 FINAL 兜底策略。短按规则可编辑，长按弹出 启用/禁用 · 上移 · 下移 · 编辑 · 删除。")
                 }
             }
         } else {
@@ -252,9 +349,8 @@ fun RulesScreen(
                         RuleSetRow(
                             labels = labels,
                             set = set,
-                            showDivider = false,
-                            onToggle = { onToggleRuleSet(set.id) },
-                            onDelete = { pendingDeleteSet = set },
+                            onClick = { setMenuFor = set },
+                            onLongClick = { setMenuFor = set },
                         )
                     }
                 }
@@ -262,19 +358,66 @@ fun RulesScreen(
             item(key = "sets_note", contentType = "footer") {
                 Column {
                     Spacer(Modifier.height(8.dp))
-                    InfoNote("远程规则集对应 mihomo 的 rule-providers（classical），每条启用规则集会生成一条 RULE-SET 规则。")
+                    InfoNote("远程规则集对应 mihomo 的 rule-providers（classical），每条启用规则集会生成一条 RULE-SET 规则。点规则集可启用 / 禁用 / 删除。")
                 }
             }
         }
     }
 
     if (showAddRule) {
-        AddRuleDialog(
+        RuleEditorDialog(
             state = state,
+            labels = labels,
+            initial = RuleItem(
+                id = "",
+                matchType = "DOMAIN-SUFFIX",
+                name = "",
+                action = "proxy",
+                target = state.groups.firstOrNull()?.id ?: "direct",
+                on = true,
+            ),
+            isNew = true,
             onDismiss = { showAddRule = false },
-            onConfirm = { name, matchType, pattern, action, target ->
-                onAddRule(name, matchType, pattern, action, target)
+            onSave = { draft ->
+                onAddRule(draft.name, draft.matchType, draft.pattern, draft.action, draft.target)
                 showAddRule = false
+            },
+            onDelete = null,
+        )
+    }
+
+    editingRule?.let { rule ->
+        RuleEditorDialog(
+            state = state,
+            labels = labels,
+            initial = rule,
+            isNew = false,
+            onDismiss = { editingRule = null },
+            onSave = { draft ->
+                onUpdateRule(draft)
+                editingRule = null
+            },
+            onDelete = {
+                editingRule = null
+                pendingDeleteRule = rule
+            },
+        )
+    }
+
+    if (pickerForFinal) {
+        AvailablePoliciesSheet(
+            state = state,
+            title = "Final · 可用策略",
+            currentAction = finalRule?.action ?: "proxy",
+            currentTarget = finalRule?.target ?: (state.groups.firstOrNull()?.id ?: ""),
+            onDismiss = { pickerForFinal = false },
+            onPick = { action, target ->
+                if (finalRule != null) {
+                    onUpdateRule(finalRule.copy(action = action, target = target))
+                } else {
+                    onAddRule("Final 兜底", "FINAL", "", action, target)
+                }
+                pickerForFinal = false
             },
         )
     }
@@ -290,10 +433,37 @@ fun RulesScreen(
         )
     }
 
+    setMenuFor?.let { set ->
+        val c2 = LocalQyColors.current
+        AlertDialog(
+            onDismissRequest = { setMenuFor = null },
+            containerColor = c2.surface,
+            titleContentColor = c2.text,
+            title = { Text(text = set.name, fontSize = 17.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                Column {
+                    MenuActionRow(if (set.on) "禁用" else "启用") {
+                        onToggleRuleSet(set.id)
+                        setMenuFor = null
+                    }
+                    MenuActionRow("删除", danger = true) {
+                        setMenuFor = null
+                        pendingDeleteSet = set
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { setMenuFor = null }) {
+                    Text(text = "取消", color = c2.text2, fontWeight = FontWeight.SemiBold)
+                }
+            },
+        )
+    }
+
     pendingDeleteRule?.let { rule ->
         ConfirmDialog(
             title = "删除规则",
-            message = "确定删除「${rule.name}」？",
+            message = "确定删除「${rule.name.ifBlank { rule.matchType }}」？",
             onConfirm = { onDeleteRule(rule.id) },
             onDismiss = { pendingDeleteRule = null },
         )
@@ -307,6 +477,22 @@ fun RulesScreen(
             onDismiss = { pendingDeleteSet = null },
         )
     }
+}
+
+@Composable
+private fun MenuActionRow(text: String, danger: Boolean = false, onClick: () -> Unit) {
+    val c = LocalQyColors.current
+    Text(
+        text = text,
+        color = if (danger) c.bad else c.text,
+        fontSize = 15.sp,
+        fontWeight = FontWeight.SemiBold,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable { onClick() }
+            .padding(vertical = 11.dp, horizontal = 6.dp),
+    )
 }
 
 @Composable
@@ -383,17 +569,27 @@ private fun RouteTesterBox(state: AppState) {
     }
 }
 
+/**
+ * v0.3.0 极简规则行：标题 + 类型/域名摘要 + 彩色策略胶囊；
+ * 短按 → 编辑；长按 → 启用/禁用 · 上移 · 下移 · 编辑 · 删除；排序模式显示 ↑↓。
+ */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun RuleRow(
     labels: Map<String, String>,
     rule: RuleItem,
-    showDivider: Boolean,
+    sortMode: Boolean,
+    canMoveUp: Boolean,
+    canMoveDown: Boolean,
+    onClick: () -> Unit,
     onToggle: () -> Unit,
+    onEdit: () -> Unit,
     onDelete: () -> Unit,
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit,
 ) {
     val c = LocalQyColors.current
+    var menu by remember(rule.id) { mutableStateOf(false) }
     val targetText = remember(labels, rule.action, rule.target) {
         when (rule.action) {
             "reject" -> rule.target.ifBlank { "REJECT" }
@@ -404,79 +600,127 @@ private fun RuleRow(
     val patternText = remember(rule.matchType, rule.pattern, rule.subRules) {
         if (rule.matchType in Defaults.logicTypes && rule.subRules.isNotEmpty()) {
             rule.subRules.joinToString(" ") { "(${it.type},${it.pattern})" }
-        } else if (rule.pattern.isBlank()) "—" else rule.pattern
+        } else if (rule.pattern.isBlank()) "" else rule.pattern
+    }
+    val summary = if (rule.matchType == "FINAL" || patternText.isBlank()) {
+        rule.matchType
+    } else {
+        "${rule.matchType} · $patternText"
     }
 
-    Column(modifier = Modifier.fillMaxWidth()) {
+    Box(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .combinedClickable(onClick = onClick, onLongClick = { menu = true })
+                .padding(horizontal = 14.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(modifier = Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = rule.name.ifBlank { rule.matchType },
+                        color = if (rule.on) c.text else c.text3,
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (!rule.on) {
+                        Spacer(Modifier.width(6.dp))
+                        Tag(text = "已停用", kind = "muted")
+                    }
+                }
+                Spacer(Modifier.height(2.dp))
                 Text(
-                    text = rule.name.ifBlank { rule.matchType },
-                    color = if (rule.on) c.text else c.text3,
-                    fontSize = 14.5.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    text = summary + if (rule.noResolve) " · no-resolve" else "",
+                    color = if (rule.on) c.text2 else c.text3,
+                    fontSize = 12.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    text = "${rule.matchType} · $patternText → $targetText${if (rule.noResolve) " · no-resolve" else ""}",
-                    color = c.text2,
-                    fontSize = 12.sp,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
             }
-            // 优先级 ↑↓
-            Column(modifier = Modifier.padding(horizontal = 4.dp)) {
-                SmallArrow("↑", onMoveUp)
-                Spacer(Modifier.height(2.dp))
-                SmallArrow("↓", onMoveDown)
+            if (sortMode) {
+                Spacer(Modifier.width(6.dp))
+                SmallArrow("↑", onMoveUp, enabled = canMoveUp)
+                Spacer(Modifier.width(6.dp))
+                SmallArrow("↓", onMoveDown, enabled = canMoveDown)
             }
-            QySwitch(checked = rule.on, onCheckedChange = { onToggle() })
-            Text(
-                text = "✕",
-                color = c.bad,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable { onDelete() }
-                    .padding(horizontal = 8.dp, vertical = 8.dp),
+            Spacer(Modifier.width(8.dp))
+            PolicyCapsule(text = targetText, action = rule.action, enabled = rule.on)
+        }
+
+        DropdownMenu(
+            expanded = menu,
+            onDismissRequest = { menu = false },
+            containerColor = c.surface,
+        ) {
+            DropdownMenuItem(
+                text = { Text(text = if (rule.on) "禁用" else "启用", color = c.text, fontSize = 14.sp) },
+                onClick = {
+                    menu = false
+                    onToggle()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text(text = "上移", color = if (canMoveUp) c.text else c.text3, fontSize = 14.sp) },
+                enabled = canMoveUp,
+                onClick = {
+                    menu = false
+                    onMoveUp()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text(text = "下移", color = if (canMoveDown) c.text else c.text3, fontSize = 14.sp) },
+                enabled = canMoveDown,
+                onClick = {
+                    menu = false
+                    onMoveDown()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text(text = "编辑", color = c.text, fontSize = 14.sp) },
+                onClick = {
+                    menu = false
+                    onEdit()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text(text = "删除", color = c.bad, fontSize = 14.sp) },
+                onClick = {
+                    menu = false
+                    onDelete()
+                },
             )
         }
-        if (showDivider) HorizontalDivider(thickness = 0.5.dp, color = c.line)
     }
 }
 
 @Composable
-fun SmallArrow(text: String, onClick: () -> Unit) {
+fun SmallArrow(text: String, onClick: () -> Unit, enabled: Boolean = true) {
     val c = LocalQyColors.current
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(7.dp))
-            .background(c.surface2)
+            .background(if (enabled) c.surface2 else c.surface3.copy(alpha = 0.5f))
             .border(0.5.dp, c.line, RoundedCornerShape(7.dp))
-            .clickable { onClick() }
+            .clickable(enabled = enabled) { onClick() }
             .padding(horizontal = 8.dp, vertical = 3.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(text = text, color = c.text2, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+        Text(text = text, color = if (enabled) c.text2 else c.text3, fontSize = 11.sp, fontWeight = FontWeight.Bold)
     }
 }
 
+/** v0.3.0 极简规则集行：名称 + 条数/更新时间 + URL + 策略胶囊；点按 / 长按弹操作菜单。 */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun RuleSetRow(
     labels: Map<String, String>,
     set: RuleSetItem,
-    showDivider: Boolean,
-    onToggle: () -> Unit,
-    onDelete: () -> Unit,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
 ) {
     val c = LocalQyColors.current
     val targetText = remember(labels, set.action, set.target) {
@@ -486,14 +730,15 @@ private fun RuleSetRow(
             else -> labels[set.target] ?: set.target.ifBlank { "-" }
         }
     }
-    Column(modifier = Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 15.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .padding(horizontal = 14.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = set.name,
                     color = if (set.on) c.text else c.text3,
@@ -501,133 +746,229 @@ private fun RuleSetRow(
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    text = "${set.count} 条 · 更新 ${set.updated.ifBlank { "—" }} → $targetText",
-                    color = c.text2,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = set.url,
-                    color = c.text3,
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                if (!set.on) {
+                    Spacer(Modifier.width(6.dp))
+                    Tag(text = "已停用", kind = "muted")
+                }
             }
-            QySwitch(checked = set.on, onCheckedChange = { onToggle() })
+            Spacer(Modifier.height(2.dp))
             Text(
-                text = "✕",
-                color = c.bad,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable { onDelete() }
-                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                text = "${set.count} 条 · 更新 ${set.updated.ifBlank { "—" }}",
+                color = if (set.on) c.text2 else c.text3,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = set.url,
+                color = c.text3,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
-        if (showDivider) HorizontalDivider(thickness = 0.5.dp, color = c.line)
+        Spacer(Modifier.width(8.dp))
+        PolicyCapsule(text = targetText, action = set.action, enabled = set.on)
     }
 }
 
+/**
+ * v0.3.0 规则编辑页（全屏 Dialog，新建与编辑共用）：
+ * 名称 / 匹配类型 / 匹配内容 / 目标可用策略（打开统一「可用策略」选择器）/ 启用 / 保存 / 删除。
+ */
 @Composable
-private fun AddRuleDialog(
+private fun RuleEditorDialog(
     state: AppState,
+    labels: Map<String, String>,
+    initial: RuleItem,
+    isNew: Boolean,
     onDismiss: () -> Unit,
-    onConfirm: (String, String, String, String, String) -> Unit,
+    onSave: (RuleItem) -> Unit,
+    onDelete: (() -> Unit)?,
 ) {
     val c = LocalQyColors.current
-    var name by remember { mutableStateOf("") }
-    var matchType by remember { mutableStateOf("DOMAIN-SUFFIX") }
-    var pattern by remember { mutableStateOf("") }
-    var action by remember { mutableStateOf("proxy") }
-    var target by remember { mutableStateOf(state.groups.firstOrNull()?.id ?: "direct") }
+    var draft by remember(initial.id, isNew) { mutableStateOf(initial) }
+    var pickerOpen by remember { mutableStateOf(false) }
+    val isFinal = draft.matchType == "FINAL"
+    val isLogic = draft.matchType in Defaults.logicTypes
+    val needsNoResolve = draft.matchType in setOf("IP-CIDR", "IP-CIDR6", "GEOIP", "IP-ASN")
+    val targetText = when (draft.action) {
+        "reject" -> draft.target.ifBlank { "REJECT" }
+        "direct" -> "DIRECT"
+        else -> labels[draft.target] ?: draft.target.ifBlank { "未选择" }
+    }
 
-    AlertDialog(
+    Dialog(
         onDismissRequest = onDismiss,
-        containerColor = c.surface,
-        titleContentColor = c.text,
-        title = { Text(text = "新增规则", fontSize = 17.sp, fontWeight = FontWeight.Bold) },
-        text = {
-            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                QyField(value = name, onValueChange = { name = it }, label = "规则名称（可选）", placeholder = "如：AI 服务")
-                Spacer(Modifier.height(10.dp))
-                Text(text = "匹配类型", color = c.text2, fontSize = 12.5.sp)
-                Spacer(Modifier.height(6.dp))
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    RuleMatchTypes.forEach { t -> PillChip(text = t, selected = matchType == t, onClick = { matchType = t }) }
-                }
-                Spacer(Modifier.height(10.dp))
-                if (matchType != "FINAL" && matchType !in Defaults.logicTypes) {
-                    QyField(
-                        value = pattern,
-                        onValueChange = { pattern = it },
-                        label = "匹配内容（多个用逗号分隔）",
-                        placeholder = when (matchType) {
-                            "IP-CIDR" -> "192.0.2.0/24"
-                            "DOMAIN-WILDCARD" -> "*.example.com"
-                            "DEST-PORT" -> "443"
-                            "URL-REGEX" -> "^https?://api\\.example\\.com/"
-                            else -> "example.com, example.net"
-                        },
-                    )
-                    Spacer(Modifier.height(10.dp))
-                }
-                Text(text = "动作", color = c.text2, fontSize = 12.5.sp)
-                Spacer(Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    RuleActions.forEach { (k, label) ->
-                        PillChip(text = label, selected = action == k, onClick = { action = k })
-                    }
-                }
-                Spacer(Modifier.height(10.dp))
-                if (action == "proxy") {
-                    Text(text = "目标策略组", color = c.text2, fontSize = 12.5.sp)
-                    Spacer(Modifier.height(6.dp))
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        state.groups.forEach { g ->
-                            PillChip(
-                                text = g.name,
-                                selected = target == g.id && target != "direct" && target !in Defaults.rejectPolicies,
-                                onClick = { target = g.id },
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(c.bg)
+                .padding(horizontal = 16.dp)
+                .padding(top = 8.dp),
+        ) {
+            QyTopBar(
+                title = if (isNew) "添加规则" else "编辑规则",
+                onBack = onDismiss,
+                actions = { TopActionButton(text = "保存", onClick = { onSave(draft) }, primary = true) },
+            )
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = 24.dp),
+            ) {
+                GlassGroup {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        QyField(
+                            value = draft.name,
+                            onValueChange = { draft = draft.copy(name = it) },
+                            label = "规则名称（可选）",
+                            placeholder = "如：AI 服务",
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        Text(text = "匹配类型", color = c.text2, fontSize = 12.5.sp)
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            RuleMatchTypes.forEach { t ->
+                                PillChip(text = t, selected = draft.matchType == t, onClick = { draft = draft.copy(matchType = t) })
+                            }
+                        }
+                        if (!isFinal && !isLogic) {
+                            Spacer(Modifier.height(12.dp))
+                            QyField(
+                                value = draft.pattern,
+                                onValueChange = { draft = draft.copy(pattern = it) },
+                                label = "匹配内容（多个用逗号分隔）",
+                                placeholder = when (draft.matchType) {
+                                    "IP-CIDR" -> "192.0.2.0/24"
+                                    "DOMAIN-WILDCARD" -> "*.example.com"
+                                    "DEST-PORT" -> "443"
+                                    "URL-REGEX" -> "^https?://api\\.example\\.com/"
+                                    else -> "example.com, example.net"
+                                },
+                            )
+                        } else if (isLogic) {
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                text = "逻辑规则子条件：" + draft.subRules.joinToString(" ") { "(${it.type},${it.pattern})" }.ifBlank { "（空，请在规则页重新建立）" },
+                                color = c.text3,
+                                fontSize = 12.sp,
+                            )
+                        } else {
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                text = "Final 兜底规则：所有其他规则未匹配时生效，不需要匹配内容。",
+                                color = c.text3,
+                                fontSize = 12.sp,
                             )
                         }
-                    }
-                } else if (action == "reject") {
-                    Text(text = "拒绝策略（Loon 内置 REJECT 系列）", color = c.text2, fontSize = 12.5.sp)
-                    Spacer(Modifier.height(6.dp))
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Defaults.rejectPolicies.forEach { p ->
-                            PillChip(text = p, selected = target == p, onClick = { target = p })
+                        if (needsNoResolve) {
+                            Spacer(Modifier.height(8.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(text = "no-resolve", color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                    Text(text = "只匹配 IP，不触发 DNS 解析（mihomo 规则尾参）", color = c.text2, fontSize = 12.sp)
+                                }
+                                QySwitch(checked = draft.noResolve, onCheckedChange = { draft = draft.copy(noResolve = it) })
+                            }
                         }
                     }
                 }
+
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = "目标策略",
+                    color = c.text2,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(start = 4.dp, bottom = 6.dp),
+                )
+                GlassGroup {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { pickerOpen = true }
+                            .padding(horizontal = 15.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(text = targetText, color = c.text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = when (draft.action) {
+                                    "direct" -> "动作：直连"
+                                    "reject" -> "动作：拦截（Loon 内置 REJECT 系列）"
+                                    else -> "动作：代理"
+                                } + " · 点按选择可用策略",
+                                color = c.text2,
+                                fontSize = 12.sp,
+                            )
+                        }
+                        PolicyCapsule(text = targetText, action = draft.action)
+                        Spacer(Modifier.width(6.dp))
+                        Text(text = "›", color = c.text3, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+                GlassGroup {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 15.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(text = "启用规则", color = c.text, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
+                            Text(text = if (draft.on) "已启用" else "已停用（不写入运行时 rules）", color = c.text2, fontSize = 12.sp)
+                        }
+                        QySwitch(checked = draft.on, onCheckedChange = { draft = draft.copy(on = it) })
+                    }
+                }
+
+                Spacer(Modifier.height(14.dp))
+                QyButton(
+                    text = if (isNew) "添加规则" else "保存修改",
+                    onClick = { onSave(draft) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (onDelete != null) {
+                    Spacer(Modifier.height(10.dp))
+                    QyButton(
+                        text = "删除规则",
+                        onClick = onDelete,
+                        primary = false,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                if (isFinal) {
+                    InfoNote("mihomo 里 FINAL 导出为 rules 末尾的 MATCH,<策略>；同一时间只建议保留一条启用的 FINAL 规则。")
+                }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = { onConfirm(name, matchType, pattern, action, target) }) {
-                Text(text = "添加", color = c.accent, fontWeight = FontWeight.SemiBold)
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(text = "取消", color = c.text2, fontWeight = FontWeight.SemiBold)
-            }
-        },
-    )
+        }
+
+        if (pickerOpen) {
+            AvailablePoliciesSheet(
+                state = state,
+                title = "可用策略",
+                currentAction = draft.action,
+                currentTarget = draft.target,
+                onDismiss = { pickerOpen = false },
+                onPick = { action, target ->
+                    draft = draft.copy(action = action, target = target)
+                    pickerOpen = false
+                },
+            )
+        }
+    }
 }
 
 @Composable

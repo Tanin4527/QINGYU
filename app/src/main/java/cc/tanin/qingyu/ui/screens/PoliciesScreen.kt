@@ -1,5 +1,7 @@
 package cc.tanin.qingyu.ui.screens
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -20,8 +22,14 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -32,11 +40,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import cc.tanin.qingyu.core.loon.YamlExporter
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.Defaults
@@ -48,27 +59,46 @@ import cc.tanin.qingyu.ui.components.GlassGroup
 import cc.tanin.qingyu.ui.components.InfoNote
 import cc.tanin.qingyu.ui.components.ModePill
 import cc.tanin.qingyu.ui.components.PillChip
+import cc.tanin.qingyu.ui.components.PolicyMemberPicker
+import cc.tanin.qingyu.ui.components.QyButton
 import cc.tanin.qingyu.ui.components.QyField
 import cc.tanin.qingyu.ui.components.QyTopBar
 import cc.tanin.qingyu.ui.components.TopActionButton
+import cc.tanin.qingyu.ui.components.buildMemberOptions
 import cc.tanin.qingyu.ui.theme.LocalQyColors
 
 private val GroupTypes = listOf("select", "url-test", "fallback", "load-balance", "ssid")
+private val LoadBalanceAlgorithms = listOf("PCC", "Round-Robin", "Random")
 
+/**
+ * 策略页（v0.3.0 · Loon 3.5.5 风格）：
+ * - **默认全部折叠**（不自动展开第一个策略组）；
+ * - 圆角箭头 `KeyboardArrowDown` + 180° 平滑旋转动画；
+ * - 展开卡片只保留成员切换 + 「编辑策略组 / 删除策略组」；配置文本预览移到编辑页；
+ * - 顶栏 `⋯` 菜单：排序（显示 ↑↓ 移动把手）/ 添加 / 收起全部；
+ * - 完整策略组编辑页：名称、类型、url、interval、tolerance、maxTimeout、algorithm、SSID、成员多选。
+ */
 @Composable
 fun PoliciesScreen(
     state: AppState,
     onSelectItem: (String, String) -> Unit,
     onAddGroup: (String, String) -> Unit,
+    onUpdateGroup: (ProxyGroup) -> Unit,
+    onMoveGroup: (String, Int) -> Unit,
     onDeleteGroup: (String) -> Unit,
     onTestAll: () -> Unit,
 ) {
     val c = LocalQyColors.current
-    var expandedId by remember { mutableStateOf<String?>(state.groups.firstOrNull()?.id) }
+    // v0.3.0：默认全部折叠（旧版 firstOrNull() 会自动展开第一个组）
+    var expandedId by remember { mutableStateOf<String?>(null) }
     var showAdd by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<ProxyGroup?>(null) }
-    // id → 名称 与 每个策略组当前选中的成员：只在节点/策略组/选择变化时计算
+    var editingId by remember { mutableStateOf<String?>(null) }
+    var menuOpen by remember { mutableStateOf(false) }
+    var sortMode by remember { mutableStateOf(false) }
+    // id → 名称：只在节点 / 策略组变化时计算
     val labels = remember(state.nodes, state.groups) { buildItemLabels(state) }
+    val editing = editingId?.let { id -> state.groups.firstOrNull { it.id == id } }
 
     LazyColumn(
         modifier = Modifier
@@ -79,7 +109,39 @@ fun PoliciesScreen(
         item(key = "topbar", contentType = "header") {
             QyTopBar(
                 title = "策略",
-                actions = { TopActionButton(text = "+ 策略组", onClick = { showAdd = true }, primary = true) },
+                actions = {
+                    Box {
+                        TopActionButton(text = "⋯", onClick = { menuOpen = true })
+                        DropdownMenu(
+                            expanded = menuOpen,
+                            onDismissRequest = { menuOpen = false },
+                            containerColor = c.surface,
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text(text = if (sortMode) "排序模式 · 开" else "排序", color = c.text, fontSize = 14.sp) },
+                                onClick = {
+                                    sortMode = !sortMode
+                                    menuOpen = false
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(text = "添加", color = c.text, fontSize = 14.sp) },
+                                onClick = {
+                                    menuOpen = false
+                                    showAdd = true
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(text = "收起全部", color = c.text, fontSize = 14.sp) },
+                                onClick = {
+                                    expandedId = null
+                                    sortMode = false
+                                    menuOpen = false
+                                },
+                            )
+                        }
+                    }
+                },
             )
         }
         item(key = "summary", contentType = "header") {
@@ -90,12 +152,14 @@ fun PoliciesScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "${state.groups.size} 个策略组",
-                    color = c.text2,
+                    text = "${state.groups.size} 个策略组" + if (sortMode) " · 排序模式" else "",
+                    color = if (sortMode) c.accent else c.text2,
                     fontSize = 13.sp,
                     modifier = Modifier.weight(1f),
                 )
                 TopActionButton(text = "全部测速", onClick = onTestAll)
+                Spacer(Modifier.width(8.dp))
+                TopActionButton(text = "+ 策略组", onClick = { showAdd = true }, primary = true)
             }
         }
         if (state.groups.isEmpty()) {
@@ -113,15 +177,21 @@ fun PoliciesScreen(
                 group = group,
                 expanded = expandedId == group.id,
                 selected = selectedIdOf(state, group),
+                sortMode = sortMode,
+                canMoveUp = state.groups.firstOrNull()?.id != group.id,
+                canMoveDown = state.groups.lastOrNull()?.id != group.id,
                 onToggleExpand = { expandedId = if (expandedId == group.id) null else group.id },
                 onSelectItem = onSelectItem,
+                onEdit = { editingId = group.id },
                 onDelete = { pendingDelete = group },
+                onMoveUp = { onMoveGroup(group.id, -1) },
+                onMoveDown = { onMoveGroup(group.id, 1) },
             )
         }
         item(key = "note", contentType = "footer") {
             Column {
                 Spacer(Modifier.height(2.dp))
-                InfoNote("策略组支持嵌套其他策略组；fallback 按成员顺序故障转移，url-test 自动选延迟最低，load-balance 按算法分配。")
+                InfoNote("策略组支持嵌套其他策略组；fallback 按成员顺序故障转移，url-test 自动选延迟最低，load-balance 按算法分配。长按或展开后点「编辑策略组」可修改全部参数与成员。")
             }
         }
     }
@@ -132,6 +202,19 @@ fun PoliciesScreen(
             onConfirm = { name, type ->
                 onAddGroup(name, type)
                 showAdd = false
+            },
+        )
+    }
+
+    editing?.let { group ->
+        GroupEditScreen(
+            state = state,
+            group = group,
+            labels = labels,
+            onDismiss = { editingId = null },
+            onSave = { updated ->
+                onUpdateGroup(updated)
+                editingId = null
             },
         )
     }
@@ -161,18 +244,26 @@ private fun GroupCard(
     group: ProxyGroup,
     expanded: Boolean,
     selected: String,
+    sortMode: Boolean,
+    canMoveUp: Boolean,
+    canMoveDown: Boolean,
     onToggleExpand: () -> Unit,
     onSelectItem: (String, String) -> Unit,
+    onEdit: () -> Unit,
     onDelete: () -> Unit,
+    onMoveUp: () -> Unit,
+    onMoveDown: () -> Unit,
 ) {
     val c = LocalQyColors.current
     val typeLabel = Defaults.groupTypeLabels[group.type] ?: group.type
     val typeShort = typeLabel.substringBefore(" ·")
     val selectedLabel = remember(labels, selected) { labels[selected] ?: selected.ifBlank { "-" } }
-    // 配置文本只在展开且策略组内容变化时生成，折叠状态切换开关不会重复拼接
-    val configText = remember(group, labels, expanded) {
-        if (expanded) YamlExporter.buildGroupConfigText(group, labels) else ""
-    }
+    // v0.3.0：圆角箭头 180° 平滑旋转
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(durationMillis = 200),
+        label = "groupChevron",
+    )
 
     GlassGroup(modifier = Modifier.padding(bottom = 12.dp)) {
         Row(
@@ -197,7 +288,6 @@ private fun GroupCard(
                     ModePill(text = typeShort, isRoot = group.type == "fallback")
                 }
                 Spacer(Modifier.height(3.dp))
-                // 只展示当前生效的节点 / 子策略组：去掉冗长的类型说明，保证节点名不被截断
                 Text(
                     text = "当前：$selectedLabel",
                     color = c.text2,
@@ -207,12 +297,21 @@ private fun GroupCard(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Spacer(Modifier.width(8.dp))
-            Text(
-                text = if (expanded) "⌃" else "⌄",
-                color = c.text3,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.SemiBold,
+            if (sortMode && !expanded) {
+                Spacer(Modifier.width(6.dp))
+                SmallArrow("↑", onMoveUp, enabled = canMoveUp)
+                Spacer(Modifier.width(6.dp))
+                SmallArrow("↓", onMoveDown, enabled = canMoveDown)
+                Spacer(Modifier.width(6.dp))
+            }
+            Icon(
+                imageVector = Icons.Rounded.KeyboardArrowDown,
+                contentDescription = if (expanded) "收起" else "展开",
+                tint = c.text3,
+                modifier = Modifier
+                    .width(24.dp)
+                    .height(24.dp)
+                    .rotate(chevronRotation),
             )
         }
 
@@ -242,7 +341,8 @@ private fun GroupCard(
 
                 Spacer(Modifier.height(4.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(text = "配置文本（Loon 草案）", color = c.text3, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                    TopActionButton(text = "编辑策略组", onClick = onEdit)
+                    Spacer(Modifier.weight(1f))
                     Text(
                         text = "删除策略组",
                         color = c.bad,
@@ -252,16 +352,6 @@ private fun GroupCard(
                             .clip(RoundedCornerShape(8.dp))
                             .clickable { onDelete() }
                             .padding(horizontal = 6.dp, vertical = 4.dp),
-                    )
-                }
-                Spacer(Modifier.height(4.dp))
-                SelectionContainer {
-                    Text(
-                        text = configText,
-                        color = c.text2,
-                        fontSize = 11.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                        lineHeight = 16.sp,
                     )
                 }
             }
@@ -292,6 +382,211 @@ private fun MemberChip(label: String, selected: Boolean, modifier: Modifier = Mo
     }
 }
 
+/**
+ * v0.3.0：策略组完整编辑页（全屏 Dialog）：名称、类型、Test-URL、interval / tolerance / maxTimeout、
+ * 负载均衡算法、SSID 映射、成员多选（内置 / 节点 / 策略组分组）+ 配置文本预览（从展开卡片移到这里）。
+ */
+@Composable
+private fun GroupEditScreen(
+    state: AppState,
+    group: ProxyGroup,
+    labels: Map<String, String>,
+    onDismiss: () -> Unit,
+    onSave: (ProxyGroup) -> Unit,
+) {
+    val c = LocalQyColors.current
+    var draft by remember(group.id) { mutableStateOf(group) }
+    val memberOptions = remember(state.nodes, state.groups, group.id) { buildMemberOptions(state, group.id) }
+    val previewText = remember(draft, labels) { YamlExporter.buildGroupConfigText(draft, labels) }
+    val needsUrl = draft.type in setOf("url-test", "fallback", "load-balance")
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(c.bg)
+                .padding(horizontal = 16.dp)
+                .padding(top = 8.dp),
+        ) {
+            QyTopBar(
+                title = "编辑策略组",
+                onBack = onDismiss,
+                actions = { TopActionButton(text = "保存", onClick = { onSave(draft) }, primary = true) },
+            )
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = 24.dp),
+            ) {
+                GlassGroup {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        QyField(
+                            value = draft.name,
+                            onValueChange = { draft = draft.copy(name = it) },
+                            label = "别名（必填）",
+                            placeholder = "如：香港时延优选",
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        Text(text = "策略类型", color = c.text2, fontSize = 12.5.sp)
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            GroupTypes.forEach { t ->
+                                PillChip(text = t, selected = draft.type == t, onClick = { draft = draft.copy(type = t) })
+                            }
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = Defaults.groupTypeLabels[draft.type] ?: draft.type,
+                            color = c.text3,
+                            fontSize = 12.sp,
+                        )
+                        if (needsUrl) {
+                            Spacer(Modifier.height(12.dp))
+                            QyField(
+                                value = draft.url,
+                                onValueChange = { draft = draft.copy(url = it) },
+                                label = "Test-URL",
+                                placeholder = "http://www.gstatic.com/generate_204",
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                QyField(
+                                    value = draft.interval.toString(),
+                                    onValueChange = { t -> t.toIntOrNull()?.let { draft = draft.copy(interval = it) } },
+                                    label = "测试间隔（秒）",
+                                    modifier = Modifier.weight(1f),
+                                )
+                                QyField(
+                                    value = draft.maxTimeout.toString(),
+                                    onValueChange = { t -> t.toIntOrNull()?.let { draft = draft.copy(maxTimeout = it) } },
+                                    label = "最大超时（ms）",
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (draft.type == "url-test") {
+                                    QyField(
+                                        value = draft.tolerance.toString(),
+                                        onValueChange = { t -> t.toIntOrNull()?.let { draft = draft.copy(tolerance = it) } },
+                                        label = "容差（ms）",
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                        }
+                        if (draft.type == "load-balance") {
+                            Spacer(Modifier.height(12.dp))
+                            Text(text = "负载均衡算法", color = c.text2, fontSize = 12.5.sp)
+                            Spacer(Modifier.height(6.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                LoadBalanceAlgorithms.forEach { a ->
+                                    PillChip(text = a, selected = draft.algorithm == a, onClick = { draft = draft.copy(algorithm = a) })
+                                }
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "PCC 会让相同主机名的请求锁定同一节点；Round-Robin / Random 轮询 / 随机选择子策略。",
+                                color = c.text3,
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.sp,
+                            )
+                        }
+                        if (draft.type == "ssid") {
+                            Spacer(Modifier.height(12.dp))
+                            QyField(
+                                value = draft.ssid.default,
+                                onValueChange = { draft = draft.copy(ssid = draft.ssid.copy(default = it)) },
+                                label = "默认成员 id（default）",
+                                placeholder = "如 us2",
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            QyField(
+                                value = draft.ssid.cellular,
+                                onValueChange = { draft = draft.copy(ssid = draft.ssid.copy(cellular = it)) },
+                                label = "蜂窝网络成员 id（cellular）",
+                                placeholder = "如 hk1",
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            QyField(
+                                value = draft.ssid.wifi,
+                                onValueChange = { draft = draft.copy(ssid = draft.ssid.copy(wifi = it)) },
+                                label = "Wi-Fi 映射（每行 SSID=成员 id）",
+                                placeholder = "Home_5G=hk1\nOffice=jp1",
+                                singleLine = false,
+                                minLines = 2,
+                            )
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = "成员（点选加入 / 移除，顺序即策略组优先级）",
+                    color = c.text2,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(start = 4.dp, bottom = 6.dp),
+                )
+                GlassGroup {
+                    Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
+                        if (draft.items.isNotEmpty()) {
+                            Text(
+                                text = "已选 ${draft.items.size} 个：" + draft.items.joinToString("、") { labels[it] ?: it },
+                                color = c.text3,
+                                fontSize = 11.5.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                            )
+                        }
+                        PolicyMemberPicker(
+                            options = memberOptions,
+                            selected = draft.items,
+                            onToggle = { id ->
+                                val next = if (id in draft.items) draft.items - id else draft.items + id
+                                draft = draft.copy(items = next)
+                            },
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = "配置文本（Loon 草案 · 只读预览）",
+                    color = c.text2,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(start = 4.dp, bottom = 6.dp),
+                )
+                GlassGroup {
+                    SelectionContainer {
+                        Text(
+                            text = previewText,
+                            color = c.text2,
+                            fontSize = 11.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            lineHeight = 16.sp,
+                            modifier = Modifier.padding(12.dp),
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+                QyButton(
+                    text = "保存策略组",
+                    onClick = { onSave(draft) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun AddGroupDialog(onDismiss: () -> Unit, onConfirm: (String, String) -> Unit) {
     val c = LocalQyColors.current
@@ -317,6 +612,8 @@ private fun AddGroupDialog(onDismiss: () -> Unit, onConfirm: (String, String) ->
                         PillChip(text = t, selected = type == t, onClick = { type = t })
                     }
                 }
+                Spacer(Modifier.height(8.dp))
+                InfoNote("创建后展开该策略组点「编辑策略组」，可补全 Test-URL、间隔、超时、容差、算法与成员。")
             }
         },
         confirmButton = {

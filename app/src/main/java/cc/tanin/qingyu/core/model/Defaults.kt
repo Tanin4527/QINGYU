@@ -6,19 +6,53 @@ package cc.tanin.qingyu.core.model
  */
 object Defaults {
 
-    const val APP_VERSION = "0.2.3"
+    const val APP_VERSION = "0.3.0"
 
+    /** Loon 内置策略（12 项，含 NO-DROP 变体）；mihomo 只认 DIRECT / REJECT / REJECT-DROP，导出时折叠。 */
     val rejectPolicies = listOf(
-        "REJECT", "REJECT-IMG", "REJECT-VIDEO", "REJECT-DICT", "REJECT-ARRAY", "REJECT-DROP",
+        "REJECT", "REJECT-NO-DROP", "REJECT-IMG", "REJECT-IMG-NO-DROP", "REJECT-VIDEO", "REJECT-VIDEO-NO-DROP",
+        "REJECT-DICT", "REJECT-DICT-NO-DROP", "REJECT-ARRAY", "REJECT-ARRAY-NO-DROP", "REJECT-DROP",
     )
 
     val rejectDesc = mapOf(
-        "REJECT" to "404 · 空响应体",
-        "REJECT-IMG" to "200 · 1×1 GIF",
-        "REJECT-VIDEO" to "200 · 空白 MP4",
-        "REJECT-DICT" to "200 · 空 JSON {}",
-        "REJECT-ARRAY" to "200 · 空 JSON []",
-        "REJECT-DROP" to "静默丢弃",
+        "REJECT" to "HTTP 404，响应体为空",
+        "REJECT-NO-DROP" to "HTTP 404，响应体为空，不会升级到 REJECT-DROP",
+        "REJECT-IMG" to "HTTP 200，响应体为 1 像素 GIF",
+        "REJECT-IMG-NO-DROP" to "HTTP 200，1 像素 GIF，不会升级到 REJECT-DROP",
+        "REJECT-VIDEO" to "HTTP 200，响应体为空白视频",
+        "REJECT-VIDEO-NO-DROP" to "HTTP 200，空白视频，不会升级到 REJECT-DROP",
+        "REJECT-DICT" to "HTTP 200，响应体为空 JSON 字符串",
+        "REJECT-DICT-NO-DROP" to "HTTP 200，空 JSON，不会升级到 REJECT-DROP",
+        "REJECT-ARRAY" to "HTTP 200，响应体为空数组字符串",
+        "REJECT-ARRAY-NO-DROP" to "HTTP 200，空数组，不会升级到 REJECT-DROP",
+        "REJECT-DROP" to "丢弃请求，不做处理",
+    )
+
+    /** 「可用策略」选择器 → 内置 (12) 分组：策略名 + 说明（顺序与 Loon 3.5.5 真机一致）。 */
+    val builtinPolicies: List<Pair<String, String>> = listOf(
+        "DIRECT" to "直接连接",
+        "REJECT" to "HTTP 404，响应体为空",
+        "REJECT-DROP" to "丢弃请求，不做处理",
+        "REJECT-NO-DROP" to "HTTP 404，响应体为空，不会升级到 REJECT-DROP",
+        "REJECT-IMG" to "HTTP 200，响应体为 1 像素 GIF",
+        "REJECT-IMG-NO-DROP" to "HTTP 200，1 像素 GIF，不会升级到 REJECT-DROP",
+        "REJECT-VIDEO" to "HTTP 200，响应体为空白视频",
+        "REJECT-VIDEO-NO-DROP" to "HTTP 200，空白视频，不会升级到 REJECT-DROP",
+        "REJECT-DICT" to "HTTP 200，响应体为空 JSON 字符串",
+        "REJECT-DICT-NO-DROP" to "HTTP 200，空 JSON，不会升级到 REJECT-DROP",
+        "REJECT-ARRAY" to "HTTP 200，响应体为空数组字符串",
+        "REJECT-ARRAY-NO-DROP" to "HTTP 200，空数组，不会升级到 REJECT-DROP",
+    )
+
+    /** 全局 TLS 指纹（Loon TLS Fingerprint）选项：值 → 显示名。`default` 不写 global-client-fingerprint（mihomo 默认 chrome）。 */
+    val tlsFingerprints: List<Pair<String, String>> = listOf(
+        "default" to "默认",
+        "chrome" to "Chrome",
+        "firefox" to "Firefox",
+        "safari" to "Safari",
+        "ios" to "iOS Safari",
+        "edge" to "Edge",
+        "random" to "Random",
     )
 
     val protocols = listOf(
@@ -37,6 +71,10 @@ object Defaults {
     val logicTypes = listOf("AND", "OR", "NOT")
 
     val modeLabels = mapOf("rule" to "自动分流", "global" to "全局代理", "direct" to "全局直连")
+
+    /** 底部导航 5 个 Tab 的路由与显示名（v0.3.0 可自定义顺序；settings 固定最后）。 */
+    val TAB_ROUTES = listOf("home", "policy", "rules", "nodes", "settings")
+    val TAB_LABELS = mapOf("home" to "仪表盘", "policy" to "策略", "rules" to "规则", "nodes" to "节点", "settings" to "设置")
 
     val groupTypeLabels = mapOf(
         "select" to "select · 手动选择",
