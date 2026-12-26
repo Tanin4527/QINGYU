@@ -314,6 +314,23 @@ for needle in [
     # v0.2.0 mihomo 真内核：libmihomo.so 解压到 nativeLibraryDir 可执行 + 本机回环明文控制器
     'android:extractNativeLibs="true"',
     'android:networkSecurityConfig="@xml/network_security_config"',
+    # v0.2.1 远程诊断/控制（Layer 1 + BootReceiver）
+    "android.permission.RECEIVE_BOOT_COMPLETED",
+    "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+    ".core.remote.QingyuRemoteService",
+    ".core.remote.BootReceiver",
+    "android.intent.action.BOOT_COMPLETED",
+    'android:foregroundServiceType="specialUse"',
+    # v0.2.1 4 套可切换桌面图标（activity-alias）
+    '.MainActivityDark',
+    '.MainActivityLight',
+    '.MainActivityGlass',
+    '.MainActivityGold',
+    'android:targetActivity=".MainActivity"',
+    '@mipmap/ic_launcher_dark',
+    '@mipmap/ic_launcher_light',
+    '@mipmap/ic_launcher_glass',
+    '@mipmap/ic_launcher_gold',
 ]:
     if needle not in manifest:
         errors.append(f"AndroidManifest 缺少：{needle}")
@@ -357,8 +374,8 @@ else:
 app_gradle = (ROOT / "app/build.gradle.kts").read_text(encoding="utf-8")
 for needle in [
     'applicationId = "cc.tanin.qingyu"',
-    'versionName = "0.2.0"',
-    "versionCode = 4",
+    'versionName = "0.2.1"',
+    "versionCode = 5",
     "compileSdk = 35",
     "minSdk = 26",
     "targetSdk = 35",
@@ -377,15 +394,15 @@ for needle in [
 if not (ROOT / "keystore/qingyu-debug.p12").exists():
     errors.append("缺少确定性签名 keystore/qingyu-debug.p12")
 proguard = (ROOT / "app/proguard-rules.pro").read_text(encoding="utf-8")
-for needle in ["cc.tanin.qingyu.core.model.**", "cc.tanin.qingyu.core.net.**", "cc.tanin.qingyu.core.engine.**", "cc.tanin.qingyu.MainActivity", "QingyuVpnService", "kotlinx.serialization"]:
+for needle in ["cc.tanin.qingyu.core.model.**", "cc.tanin.qingyu.core.net.**", "cc.tanin.qingyu.core.engine.**", "cc.tanin.qingyu.core.remote.**", "cc.tanin.qingyu.MainActivity", "QingyuVpnService", "kotlinx.serialization"]:
     if needle not in proguard:
         errors.append(f"proguard-rules.pro 缺少保留规则：{needle}")
 
 # 版本号一致性（gradle / Defaults.APP_VERSION / YamlExporter / SubscriptionFetcher UA）
 ver_files = {
-    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.2.0"',
-    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.2.0"',
-    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.2.0 (Android)",
+    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.2.1"',
+    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.2.1"',
+    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.2.1 (Android)",
 }
 for rel_path, needle in ver_files.items():
     p = ROOT / rel_path
@@ -500,19 +517,187 @@ for p in sorted(screens_dir.glob("*Screen.kt")):
 if bg_missing:
     errors.append("以下页面根容器缺少不透明背景 .background(c.bg)：" + "、".join(bg_missing))
 
-# 启动图标：羽毛前景 + 渐变背景 + 自适应图标引用 + 通知小图标
-launcher_icon = (ROOT / "app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml").read_text(encoding="utf-8")
-for needle in ["@drawable/ic_launcher_background", "@drawable/ic_launcher_foreground", "<monochrome"]:
-    if needle not in launcher_icon:
-        errors.append(f"ic_launcher.xml 缺少：{needle}")
-fg_icon = (ROOT / "app/src/main/res/drawable/ic_launcher_foreground.xml").read_text(encoding="utf-8")
-if fg_icon.count("android:pathData") < 3:
-    errors.append("ic_launcher_foreground.xml 羽毛路径不完整（期望 2 条羽片 + 羽轴）")
-if not (ROOT / "app/src/main/res/drawable/ic_launcher_background.xml").exists():
-    errors.append("缺少渐变背景 drawable/ic_launcher_background.xml")
+# 启动图标（v0.2.1）：4 套可切换羽毛图标（dark / light / glass / gold）+ activity-alias + 通知小图标
+ICON_KEYS = ["dark", "light", "glass", "gold"]
+ALIAS_NAMES = {"dark": "MainActivityDark", "light": "MainActivityLight", "glass": "MainActivityGlass", "gold": "MainActivityGold"}
+BG_HEX = {"dark": "#10141C", "light": "#F5F7FB", "glass": "#0B101A", "gold": "#0A0C10"}
+colors_xml = (ROOT / "app/src/main/res/values/colors.xml").read_text(encoding="utf-8")
+for k in ICON_KEYS:
+    bg_name = f"ic_launcher_bg_{k}"
+    if bg_name not in colors_xml or BG_HEX[k].lower() not in colors_xml.lower():
+        errors.append(f"colors.xml 缺少图标底色 {bg_name} = {BG_HEX[k]}")
+    ad = ROOT / f"app/src/main/res/mipmap-anydpi-v26/ic_launcher_{k}.xml"
+    if not ad.exists():
+        errors.append(f"缺少自适应图标 mipmap-anydpi-v26/ic_launcher_{k}.xml")
+    else:
+        t = ad.read_text(encoding="utf-8")
+        for needle in [f"@color/ic_launcher_bg_{k}", f"@mipmap/ic_launcher_{k}_fg", "<monochrome"]:
+            if needle not in t:
+                errors.append(f"ic_launcher_{k}.xml 缺少：{needle}")
+    for d in ["mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi"]:
+        for fname in [f"ic_launcher_{k}.webp", f"ic_launcher_{k}_round.webp", f"ic_launcher_{k}_fg.webp"]:
+            p = ROOT / f"app/src/main/res/mipmap-{d}/{fname}"
+            if not p.exists() or p.stat().st_size < 200:
+                errors.append(f"缺少图标资源 mipmap-{d}/{fname}")
+    prev = ROOT / f"app/src/main/res/drawable-nodpi/ic_preview_{k}.webp"
+    if not prev.exists() or prev.stat().st_size < 200:
+        errors.append(f"缺少设置页图标预览 drawable-nodpi/ic_preview_{k}.webp")
+    if f'.{ALIAS_NAMES[k]}' not in manifest:
+        errors.append(f"AndroidManifest 缺少图标别名 .{ALIAS_NAMES[k]}")
+
+# 只允许 4 个 LAUNCHER 入口（全部是 activity-alias），MainActivity 本身不得带 MAIN/LAUNCHER
+launcher_count = manifest.count('android.intent.category.LAUNCHER')
+if launcher_count != 4:
+    errors.append(f"AndroidManifest 中 LAUNCHER 入口数量应为 4（4 个 activity-alias），实际 {launcher_count}")
+main_act = re.search(r'<activity\s+android:name="\.MainActivity"[^>]*>(.*?)</activity>', manifest, re.S)
+if main_act is None:
+    errors.append("AndroidManifest 中找不到 .MainActivity 定义")
+else:
+    if "LAUNCHER" in main_act.group(1):
+        errors.append(".MainActivity 不能自带 LAUNCHER intent-filter（应由 4 个 activity-alias 提供，避免重复图标）")
+if manifest.count("<activity-alias") != 4:
+    errors.append(f"AndroidManifest 中 activity-alias 数量应为 4，实际 {manifest.count('<activity-alias')}")
+if 'android:name=".MainActivityDark"' not in manifest or 'android:enabled="true"' not in manifest:
+    errors.append("MainActivityDark 别名应以 android:enabled=\"true\" 默认启用")
+for k in ["light", "glass", "gold"]:
+    m = re.search(r'<activity-alias\s+android:name="\.' + ALIAS_NAMES[k] + r'"[^>]*>', manifest, re.S)
+    if m is None or 'android:enabled="false"' not in m.group(0):
+        errors.append(f"{ALIAS_NAMES[k]} 别名应默认 android:enabled=\"false\"")
+
 stat_icon = (ROOT / "app/src/main/res/drawable/ic_stat_qingyu.xml").read_text(encoding="utf-8")
 if "android:pathData" not in stat_icon:
-    errors.append("ic_stat_qingyu.xml 缺少路径")
+    errors.append("ic_stat_qingyu.xml 缺少路径（通知栏单色羽毛小图标）")
+for old in ["app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml", "app/src/main/res/drawable/ic_launcher_foreground.xml", "app/src/main/res/drawable/ic_launcher_background.xml"]:
+    if (ROOT / old).exists():
+        errors.append(f"旧版单图标资源未清理：{old}")
+
+
+# ---------------------------------------------------------------- v0.2.1 远程诊断控制 + Root 常驻守护
+models_text = (ROOT / "app/src/main/java/cc/tanin/qingyu/core/model/Models.kt").read_text(encoding="utf-8")
+for needle in [
+    'remoteEnabled: Boolean = false',
+    'remoteRelayUrl: String = ""',
+    'remoteDeviceToken: String = ""',
+    'remoteDaemonInstalled: Boolean = false',
+    'appIcon: String = "dark"',
+]:
+    if needle not in models_text:
+        errors.append(f"Models.kt AppState 缺少字段：{needle}")
+
+remote_dir = ROOT / "app/src/main/java/cc/tanin/qingyu/core/remote"
+for name, needles in {
+    "QingyuRemoteService.kt": [
+        "START_STICKY",
+        "Proxy.NO_PROXY",
+        "ConnectivityManager.NetworkCallback",
+        "registerNetworkCallback",
+        "/v1/device/heartbeat",
+        "/v1/device/ack",
+        "Bearer ",
+        "Authorization",
+        "RemoteSnapshot.build",
+        "FOREGROUND_SERVICE_TYPE_SPECIAL_USE",
+        "HEARTBEAT_ONLINE_MS",
+        "BACKOFF_MS",
+        "3_000L",
+        "5_000L",
+        "15_000L",
+        "30_000L",
+    ],
+    "RootDaemonInstaller.kt": [
+        "/data/adb/service.d/99-qingyu-remote.sh",
+        "/data/adb/qingyu/remote.env",
+        "RELAY_URL",
+        "DEVICE_TOKEN",
+        "chmod 755",
+        "chmod 600",
+        "qingyu_remote_daemon",
+        "fun install",
+        "fun uninstall",
+        "fun status",
+    ],
+    "RemoteSnapshot.kt": ["diagLogs", "appVersion", "runMode", "mihomoRunning", "mihomoVersion", "mode", "traffic", "activeConnectionsCount", "connections", "groups", "daemonInstalled"],
+    "BootReceiver.kt": ["BOOT_COMPLETED", "QingyuRemoteService.start", "remoteEnabled"],
+    "RemoteSanitizer.kt": ["redactText", "sanitizeLogs", "已脱敏"],
+    "RemoteCommandExecutor.kt": [
+        '"status"', '"logs"', '"set_mode"', '"select_proxy"', '"test_delay"',
+        '"close_connection"', '"start_core"', '"stop_core"', '"restart_core"',
+    ],
+    "RemoteRuntime.kt": ["未配置", "已断开", "在线 · 刚刚心跳", "重连中", "isConfigured"],
+    "RemoteController.kt": ["QingyuRemoteService.start", "QingyuRemoteService.stop"],
+}.items():
+    p = remote_dir / name
+    if not p.exists():
+        errors.append(f"缺少 core/remote/{name}")
+        continue
+    text = p.read_text(encoding="utf-8")
+    for needle in needles:
+        if needle not in text:
+            errors.append(f"{name} 缺少：{needle}")
+
+# 仓库内不得硬编码中继地址 / 令牌（用户只能在设置页自行填写）
+daemon_sh = ROOT / "app/src/main/res/raw/qingyu_remote_daemon.sh"
+if not daemon_sh.exists():
+    errors.append("缺少 app/src/main/res/raw/qingyu_remote_daemon.sh（Root 常驻守护脚本）")
+else:
+    sh_text = daemon_sh.read_text(encoding="utf-8")
+    for needle in [
+        "/v1/device/heartbeat", "/v1/device/ack", "daemonAlive", "lastLogTail", "appServiceAlive",
+        "restart_core", "start_core", "stop_core", "logs", "am start-foreground-service",
+        "remote.env", "RELAY_URL", "DEVICE_TOKEN", "mihomoRunning",
+    ]:
+        if needle not in sh_text:
+            errors.append(f"qingyu_remote_daemon.sh 缺少：{needle}")
+    if "curl" not in sh_text or "wget" not in sh_text:
+        errors.append("qingyu_remote_daemon.sh 缺少 curl / wget 回退（直连心跳）")
+
+hardcode_targets = list(remote_dir.glob("*.kt")) + [daemon_sh]
+for p in hardcode_targets:
+    if not p.exists():
+        continue
+    txt = p.read_text(encoding="utf-8")
+    for m in re.finditer(r"https?://[A-Za-z0-9]", txt):
+        errors.append(f"疑似硬编码中继地址 {rel(p)}：…{txt[max(0, m.start()-12):m.start()+32]}…")
+    for m in re.finditer(r"(?i)(device_token|relay_url)\s*=\s*['\"][A-Za-z0-9_\-]{8,}['\"]", txt):
+        errors.append(f"疑似硬编码令牌 {rel(p)}：{m.group(0)[:40]}")
+
+raw_keep = ROOT / "app/src/main/res/raw/keep.xml"
+if not raw_keep.exists() or "@raw/qingyu_remote_daemon" not in raw_keep.read_text(encoding="utf-8"):
+    errors.append("缺少 res/raw/keep.xml 或未保留 @raw/qingyu_remote_daemon（资源压缩会被裁掉）")
+
+rc_screen = ROOT / "app/src/main/java/cc/tanin/qingyu/ui/screens/RemoteControlScreen.kt"
+if not rc_screen.exists():
+    errors.append("缺少 ui/screens/RemoteControlScreen.kt（AI / MCP 远程连接页）")
+else:
+    rc_text = rc_screen.read_text(encoding="utf-8")
+    for needle in [
+        "ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+        "安装开机常驻守护",
+        "卸载守护",
+        "默认只上传脱敏诊断日志",
+        "Device Token",
+        "Relay URL",
+        "StatusPill",
+    ]:
+        if needle not in rc_text:
+            errors.append(f"RemoteControlScreen.kt 缺少：{needle}")
+
+settings_src = (ROOT / "app/src/main/java/cc/tanin/qingyu/ui/screens/SettingsScreen.kt").read_text(encoding="utf-8")
+for needle in ["AI / MCP 远程连接", "remote_control", "AppIconPicker"]:
+    if needle not in settings_src:
+        errors.append(f"SettingsScreen.kt 缺少：{needle}")
+nh_text2 = (ROOT / "app/src/main/java/cc/tanin/qingyu/ui/QingyuNavHost.kt").read_text(encoding="utf-8")
+for needle in ['composable("remote_control")', "RemoteControlScreen", "onSetAppIcon"]:
+    if needle not in nh_text2:
+        errors.append(f"QingyuNavHost.kt 缺少：{needle}")
+icon_mgr = ROOT / "app/src/main/java/cc/tanin/qingyu/core/icon/AppIconManager.kt"
+if not icon_mgr.exists():
+    errors.append("缺少 core/icon/AppIconManager.kt（4 套图标切换）")
+else:
+    im_text = icon_mgr.read_text(encoding="utf-8")
+    for needle in ["setComponentEnabledSetting", "COMPONENT_ENABLED_STATE_ENABLED", "COMPONENT_ENABLED_STATE_DISABLED", "DONT_KILL_APP", "MainActivityDark", "MainActivityLight", "MainActivityGlass", "MainActivityGold"]:
+        if needle not in im_text:
+            errors.append(f"AppIconManager.kt 缺少：{needle}")
 
 # ---------------------------------------------------------------- 汇总
 if warnings:

@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="ic_launcher_background">#2F74FF</color>
+    <!-- 4 套可切换图标的配套底色（与羽毛 emoji 高清图一致，避免暗边） -->
+    <color name="ic_launcher_bg_dark">#10141C</color>
+    <color name="ic_launcher_bg_light">#F5F7FB</color>
+    <color name="ic_launcher_bg_glass">#0B101A</color>
+    <color name="ic_launcher_bg_gold">#0A0C10</color>
     <color name="qingyu_bg">#F2F3F7</color>
 </resources>

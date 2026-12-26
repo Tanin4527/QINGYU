@@ -5,4 +5,8 @@
     <string name="vpn_channel_desc">显示当前代理运行状态与快速断开</string>
     <string name="vpn_notification_title">轻羽</string>
     <string name="vpn_action_stop">断开</string>
+    <string name="remote_channel_name">轻羽远程诊断</string>
+    <string name="remote_channel_desc">远程诊断与控制心跳的低优先级常驻通知（独立于 VPN 通知）</string>
+    <string name="remote_notification_title">轻羽 · 远程诊断</string>
+    <string name="remote_action_stop">关闭远程</string>
 </resources>

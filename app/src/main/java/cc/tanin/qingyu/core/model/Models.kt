@@ -341,4 +341,16 @@ data class AppState(
     val appBypass: Map<String, Boolean> = Defaults.appBypass,
     /** 内核是否已接入并在运行（0.2.0：以 mihomo GET /version 校验通过为准，不再恒为 false） */
     val engineReady: Boolean = false,
+    // ---- v0.2.1 远程诊断与控制（全部由用户在「AI / MCP 远程连接」页自行填写，绝不硬编码） ----
+    /** 是否开启远程诊断 / 白名单控制（默认关） */
+    val remoteEnabled: Boolean = false,
+    /** 自建中继地址，如 https://relay.example.com（用户自行填写，默认空） */
+    val remoteRelayUrl: String = "",
+    /** 设备令牌（Bearer，用户自行填写，默认空） */
+    val remoteDeviceToken: String = "",
+    /** 是否已安装 Root 开机常驻守护（/data/adb/service.d/99-qingyu-remote.sh） */
+    val remoteDaemonInstalled: Boolean = false,
+    // ---- v0.2.1 可切换桌面图标（activity-alias）：dark / light / glass / gold，默认 dark ----
+    /** 当前桌面图标：dark（冰蓝暗夜）| light（纯白浅昼）| glass（液态玻璃）| gold（曜石香槟金） */
+    val appIcon: String = "dark",
 )

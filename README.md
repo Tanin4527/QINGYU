@@ -3,7 +3,7 @@
 「轻羽」原生安卓工程：与 `projects/qingyu/LOON-SPEC.md` 和 v0.8.1 原型（`projects/qingyu/prototype/index.html`）一一对齐，
 用 Kotlin + Jetpack Compose 实现 iOS 27 Liquid Glass 界面、5 个底部 Tab 与全屏子页，并通过 **GitHub Actions** 自动打出可安装的 `.apk`。
 
-> **诚实边界（v0.2.0）**
+> **诚实边界（v0.2.1）**
 > - 工程可以干净编译、安装、打开，界面上的节点 / 策略 / 规则 / 订阅 / DNS / Host Map / Root 双模式 / 深链均可交互并持久化到 DataStore。
 > - **已接入 MetaCubeX/mihomo（Clash.Meta）真内核**：CI 构建时下载官方 `v1.19.36` 的 android-arm64-v8 可执行文件，解压为 `jniLibs/arm64-v8a/libmihomo.so` 打进 APK；启动后以 `GET http://127.0.0.1:9090/version`（Bearer 随机 secret）验证内核真实在跑才显示「已连接」。
 > - **Root 模式**：`su -c` 以 root 运行 mihomo，`tun.enable: true`（`stack: mixed` · `auto-route` · `auto-detect-interface` · `dns-hijack any:53`）直开 `/dev/tun`，不占用系统 VPN 槽位；TPROXY 选项仅写入 `tproxy-port: 7893`，**不执行 iptables TPROXY 规则**（回落直开 TUN）。
@@ -27,7 +27,7 @@
 | Compose BOM | 2024.11.00（Material 3 + material-icons-extended） |
 | 仓库 | `projects/qingyu/android/` 整个目录作为 GitHub 仓库根目录 |
 
-`applicationId = "cc.tanin.qingyu"`，`versionName = "0.2.0"`，`versionCode = 4`（`minSdk 26 · targetSdk 35 · 仅 arm64-v8a`）。
+`applicationId = "cc.tanin.qingyu"`，`versionName = "0.2.1"`，`versionCode = 5`（`minSdk 26 · targetSdk 35 · 仅 arm64-v8a`）。
 
 ---
 
@@ -48,8 +48,11 @@ projects/qingyu/android/
         ├── AndroidManifest.xml         # 权限 / QingyuVpnService(BIND_VPN_SERVICE) / qingyu:// 深链
         ├── res/
         │   ├── values/{strings,colors,themes}.xml
-        │   ├── mipmap-anydpi-v26/ic_launcher*.xml   # 自适应图标
-        │   └── drawable/{ic_launcher_foreground,ic_stat_qingyu}.xml
+        │   ├── mipmap-anydpi-v26/ic_launcher_{dark,light,glass,gold}.xml   # 4 套可切换自适应图标（activity-alias）
+        │   ├── mipmap-{mdpi..xxxhdpi}/ic_launcher_*_{,round,fg}.webp    # 4 套图标位图（WebP，共 ~220 KB）
+        │   ├── drawable-nodpi/ic_preview_*.webp    # 设置页图标选择器缩略图
+        │   ├── raw/qingyu_remote_daemon.sh         # Layer 2 Root 常驻守护脚本（service.d）
+        │   └── drawable/ic_stat_qingyu.xml         # 通知栏单色羽毛小图标
         └── java/cc/tanin/qingyu/
             ├── QingyuApp.kt            # Application：全局 ConfigStore + 启动日志
             ├── MainActivity.kt         # edge-to-edge、深链、VPN 授权、状态广播接收
@@ -267,7 +270,7 @@ python3 tools/sanity_check.py   # 校验 XML / YAML / 括号配平 / 无硬编�
 
 ---
 
-## 10. 更新器修复（保持 v0.2.0 / versionCode 4，不升版本号）
+## 10. 更新器修复（0.2.0 内）
 
 针对真机截图 3015 暴露的两个更新器问题：
 
@@ -281,3 +284,28 @@ python3 tools/sanity_check.py   # 校验 XML / YAML / 括号配平 / 无硬编�
   - `QingyuViewModel.init` 在启动静默检查**之前**先尝试恢复，命中则直接 `updateState = ReadyToInstall(file, release)` 且跳过联网检查，回到设置页即显示「更新包已就绪」可继续安装；
   - Root 静默安装成功（`pm install` 返回成功）后立即清理；免 Root 调起系统安装器 / 跳授权页时保留，等真正装上后下次启动自动清理；更新对话框对 ReadyToInstall 新增「删除安装包」→ `discardUpdate()` 清文件与元数据。
 - **验证**：`python3 tools/sanity_check.py` 通过（新增 `followRedirects(false)`、`findPendingDownloadedUpdate`、`savePendingUpdate`、`clearPendingUpdate` 断言）；`versionName` 仍为 `"0.2.0"`、`versionCode` 仍为 `4`。
+
+---
+
+## 11. v0.2.1 更新（远程诊断 / 白名单控制 + 双层保活 + 4 套可切换图标）
+
+> 全部 0.2.0 能力保持不变（mihomo v1.19.36、Root 直开 `/dev/tun`、应用内自动更新 403 绕过 + 重启恢复、零叠影切 Tab、同签名 `keystore/qingyu-debug.p12`）。
+
+- **设置页「AI / MCP 远程连接」（`ui/screens/RemoteControlScreen.kt`，路由 `remote_control`）**：
+  - 总开关、Relay URL、Device Token（密码框，支持显示 / 隐藏与一键粘贴）、连接状态胶囊（已关闭 / 未配置 / 已断开 / 重连中 / 在线 · 刚刚心跳）、最近错误与最近指令、一键「忽略电池优化」（`ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` → 回落电池优化列表 / 应用详情）、Root 专属「安装开机常驻守护 / 卸载守护 / 刷新实时状态」。
+  - 明确隐私声明：*默认只上传脱敏诊断日志、状态、连接域名与速率；绝不上传订阅 URL、节点密码、私钥或 controller.secret。*
+  - `AppState` 新增 `remoteEnabled=false`、`remoteRelayUrl=""`、`remoteDeviceToken=""`、`remoteDaemonInstalled=false`（旧 DataStore JSON 自动回落默认）；**仓库内零硬编码中继地址 / 令牌**（sanity_check 额外扫描）。
+- **Layer 1 · `core/remote/QingyuRemoteService.kt`**：`START_STICKY` 前台服务（低优先级渠道 `qingyu_remote` · 通知 1002，独立于 VPN 1001）；`ConnectivityManager.NetworkCallback` 在网络切换时立即唤醒心跳；在线 ~10s/次，失败退避 3s → 5s → 15s → 30s（封顶 30s）；**直连 OkHttp `Proxy.NO_PROXY`（绝不经过 `127.0.0.1:7890`）**；`POST <relayUrl>/v1/device/heartbeat`（Bearer Token）上传脱敏快照（`appVersion / runMode / mihomoRunning / mihomoVersion / mode / traffic / activeConnectionsCount / connections（仅 host·network·rule·rulePayload·chains·速率）/ groups（name·type·now）/ daemonInstalled / diagLogs（最新 100 条脱敏）`）；执行返回的白名单指令并 `POST <relayUrl>/v1/device/ack` 回执。
+- **白名单指令（`RemoteCommandExecutor.kt`）**：`status` / `logs` / `set_mode` / `select_proxy` / `test_delay` / `close_connection` / `start_core` / `stop_core` / `restart_core`（参数兼容 `args` / `params` / `payload` 或顶层字段；其余类型一律回执 error）。`MihomoApiClient` 新增 `fetchProxiesNow()`（GET /proxies 读真实 now）、`closeConnection(id)`、`closeAllConnections()`；`QingyuVpnService` 在 App 进程刚拉起时先从 DataStore 同步加载真实配置再生成运行时 YAML。
+- **脱敏（`RemoteSanitizer.kt`）**：链接整段替换、Bearer 令牌 / UUID / ≥24 位十六进制（含 controller.secret）/ `password=` `token=` `secret=` `uuid=` / 长 Base64 全部脱敏。
+- **开机自启（`BootReceiver.kt`）**：`RECEIVE_BOOT_COMPLETED` → `BOOT_COMPLETED` 后若 `remoteEnabled` 且已配置则拉起 `QingyuRemoteService`。
+- **Layer 2 · Root 独立常驻守护（`RootDaemonInstaller.kt` + `res/raw/qingyu_remote_daemon.sh`）**：
+  - 写入 `/data/adb/service.d/99-qingyu-remote.sh`（`chmod 755`）与 `/data/adb/qingyu/remote.env`（`chmod 600`，`RELAY_URL` / `DEVICE_TOKEN` / `PKG`）；
+  - 开机即起，每 ~10s 直连心跳（`curl` → Magisk busybox `wget` → `wget` → `toybox wget`，9s 看门狗超时），上报 `daemonAlive / daemonPid / mihomoRunning / appServiceAlive / lastLogTail（脱敏 mihomo 日志尾部）`；
+  - App 远程前台服务不在时用 `am start-foreground-service -n cc.tanin.qingyu/.core.remote.QingyuRemoteService` 尝试复活；
+  - App 进程不在时由守护直接以 root 处理 `restart_core / start_core / stop_core / logs` 并回执（App 存活时交给 App，避免重复执行）；
+  - 卸载：停守护进程（PID 文件）并删除脚本 / `remote.env` / PID 文件；设置页状态为每次实时 `su` 探测。
+- **4 套可切换桌面图标（Loon 风格 `activity-alias`）**：`dark` 冰蓝暗夜（默认，`#10141C`）/ `light` 纯白浅昼（`#F5F7FB`）/ `glass` 液态玻璃（`#0B101A`）/ `gold` 曜石香槟金（`#0A0C10`）；`MainActivity` 不再自带 `LAUNCHER`，由 4 个 `activity-alias`（`MainActivityDark/Light/Glass/Gold`）提供入口，默认只启用 `dark`；设置页「应用图标」4 个圆角缩略图 + 勾选；`core/icon/AppIconManager.kt` 通过 `PackageManager.setComponentEnabledSetting(..., DONT_KILL_APP)` 先启用目标别名再禁用其他；`AppState.appIcon="dark"` 持久化，启动时自愈别名。图标位图全部 WebP（5 档密度 × 4 套 × 3 种）共 ~220 KB。
+- **构建 / 自检**：`versionCode = 5` / `versionName = "0.2.1"`，`Defaults.APP_VERSION` / `YamlExporter.VERSION_LABEL` / `SubscriptionFetcher` UA 同步；Manifest 新增 `RECEIVE_BOOT_COMPLETED`、`REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`、`QingyuRemoteService`（specialUse）、`BootReceiver`、4 个 `activity-alias`；`proguard-rules.pro` 保留 `cc.tanin.qingyu.core.remote.**`；`sanity_check.py` 新增远程 / 守护 / 图标 / 别名 / 零硬编码断言。
+- **本地验证**：Gradle 8.10.2 + JDK 17 + Android SDK 35 实跑 `:app:compileDebugKotlin`、`:app:testDebugUnitTest`（`YamlExporterTest` 4/4 + `RemoteSanitizerTest` 3/3 通过）、`:app:assembleRelease`（R8 + 资源压缩，`app-release.apk` 1.9 MB，`raw/qingyu_remote_daemon`、4 套图标与别名均保留）；`python3 tools/sanity_check.py` exit 0；守护脚本经 mock 中继仿真验证（心跳 / 脱敏 / logs / stop_core / ack / --stop）。
+- **真机待验证项**：`am start-foreground-service` 在 Android 14/15 上由 root 守护复活 App 与拉起 `QingyuVpnService` 的厂商放行差异；部分 ROM 需同时允许「自启动」；activity-alias 切换后桌面图标刷新时间；升级安装后旧桌面快捷方式（指向 `MainActivity`）需重新添加。

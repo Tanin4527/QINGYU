@@ -151,7 +151,7 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         DiagLog.add("ENGINE", "启动 mihomo（$modeLabel）：${bin.absolutePath}")
 
         if (!bin.exists()) {
-            return fail("未找到内置内核 ${MihomoRuntime.BIN_NAME}（${bin.absolutePath}）；请确认安装的是含 arm64-v8a 内核的 0.2.0 安装包")
+            return fail("未找到内置内核 ${MihomoRuntime.BIN_NAME}（${bin.absolutePath}）；请确认安装的是含 arm64-v8a 内核的 0.2.1 安装包")
         }
         if (!bin.canExecute()) {
             runCatching { bin.setExecutable(true, false) }

@@ -14,6 +14,9 @@
     <uses-permission
         android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
+    <!-- v0.2.1 远程诊断与控制：开机自启远程前台服务 + 用户点击时请求忽略电池优化 -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <!-- 免 Root 模式下由系统弹窗授权 VPN；Root 模式下的 su 检测不需要额外权限 -->
     <queries>
@@ -27,22 +30,20 @@
         android:allowBackup="false"
         android:extractNativeLibs="true"
         android:networkSecurityConfig="@xml/network_security_config"
-        android:icon="@mipmap/ic_launcher"
+        android:icon="@mipmap/ic_launcher_dark"
         android:label="@string/app_name"
-        android:roundIcon="@mipmap/ic_launcher_round"
+        android:roundIcon="@mipmap/ic_launcher_dark_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.Qingyu">
 
+        <!-- MainActivity 不再自带 LAUNCHER 入口：桌面图标由下面 4 个 activity-alias 提供（默认只启用 dark），
+             避免出现重复图标。深链 qingyu://on|off|mode|import|node|update 仍挂在 MainActivity 上。 -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
             android:launchMode="singleTask"
             android:theme="@style/Theme.Qingyu"
             android:windowSoftInputMode="adjustResize">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
             <!-- qingyu://on|off|mode|import|node|update 深链 -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
@@ -51,6 +52,60 @@
                 <data android:scheme="qingyu" />
             </intent-filter>
         </activity>
+
+        <!-- v0.2.1 可切换桌面图标（Loon 风格）：仅 dark 默认启用，设置页通过 PackageManager 切换 -->
+        <activity-alias
+            android:name=".MainActivityDark"
+            android:enabled="true"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_dark"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_dark_round"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias
+            android:name=".MainActivityLight"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_light"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_light_round"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias
+            android:name=".MainActivityGlass"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_glass"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_glass_round"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias
+            android:name=".MainActivityGold"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_gold"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_gold_round"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
 
         <!-- 应用内更新：把 cacheDir/updates 下的 APK 以 content:// 授权给系统安装器 -->
         <provider
@@ -75,6 +130,27 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="User-initiated proxy VPN session for Qingyu" />
         </service>
+
+        <!-- v0.2.1 Layer 1：远程诊断 / 白名单控制前台服务（独立低优先级通知 1002，START_STICKY） -->
+        <service
+            android:name=".core.remote.QingyuRemoteService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Remote diagnostics heartbeat and whitelisted control for Qingyu" />
+        </service>
+
+        <!-- v0.2.1 开机自启：设备重启后按 AppState.remoteEnabled 自动拉起 QingyuRemoteService -->
+        <receiver
+            android:name=".core.remote.BootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+            </intent-filter>
+        </receiver>
     </application>
 
 </manifest>

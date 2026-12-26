@@ -43,6 +43,7 @@ import cc.tanin.qingyu.ui.screens.ExtensionsScreen
 import cc.tanin.qingyu.ui.screens.GeneralScreen
 import cc.tanin.qingyu.ui.screens.NodesScreen
 import cc.tanin.qingyu.ui.screens.PoliciesScreen
+import cc.tanin.qingyu.ui.screens.RemoteControlScreen
 import cc.tanin.qingyu.ui.screens.RootModeScreen
 import cc.tanin.qingyu.ui.screens.RulesScreen
 import cc.tanin.qingyu.ui.screens.SettingsScreen
@@ -213,12 +214,15 @@ fun QingyuNavHost(
                     DiagLog.lines.map { it.size }.distinctUntilChanged()
                 }.collectAsState(initial = DiagLog.lines.value.size)
                 val engineVersion by viewModel.engineVersion.collectAsState()
+                val remoteState by viewModel.remoteState.collectAsState()
                 SettingsScreen(
                     state = state,
                     logCount = logCount,
                     engineVersion = engineVersion,
                     updateState = updateState,
+                    remoteState = remoteState,
                     onSetTheme = { viewModel.setTheme(it) },
+                    onSetAppIcon = { viewModel.setAppIcon(it) },
                     onSetRunMode = { viewModel.setRunMode(it) },
                     onToggleOption = { viewModel.toggleOption(it) },
                     onToggleAppBypass = { viewModel.toggleAppBypass(it) },
@@ -235,6 +239,23 @@ fun QingyuNavHost(
             }
 
             // ------------------------------------------------ 全屏子页
+            composable("remote_control") {
+                val state by viewModel.state.collectAsState()
+                val remoteState by viewModel.remoteState.collectAsState()
+                val daemonStatus by viewModel.rootDaemonStatus.collectAsState()
+                RemoteControlScreen(
+                    state = state,
+                    remoteState = remoteState,
+                    daemonStatus = daemonStatus,
+                    onBack = { navController.popBackStack() },
+                    onSaveConfig = { enabled, url, token -> viewModel.setRemoteConfig(enabled, url, token) },
+                    onSetEnabled = { viewModel.setRemoteEnabled(it) },
+                    onPing = { viewModel.pingRemote() },
+                    onInstallDaemon = { viewModel.installRemoteDaemon() },
+                    onUninstallDaemon = { viewModel.uninstallRemoteDaemon() },
+                    onRefreshDaemon = { viewModel.refreshRemoteDaemonStatus() },
+                )
+            }
             composable("root_mode") {
                 val state by viewModel.state.collectAsState()
                 val rootStatus by viewModel.rootStatus.collectAsState()

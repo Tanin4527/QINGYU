@@ -1,6 +1,11 @@
 package cc.tanin.qingyu.ui.screens
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -9,7 +14,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
@@ -21,16 +29,23 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import cc.tanin.qingyu.R
 import cc.tanin.qingyu.core.engine.MihomoRuntime
+import cc.tanin.qingyu.core.icon.AppIconManager
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.Defaults
 import cc.tanin.qingyu.core.model.McpConfig
 import cc.tanin.qingyu.core.model.RunMode
 import cc.tanin.qingyu.core.net.GithubRelease
 import cc.tanin.qingyu.core.net.UpdateManager
+import cc.tanin.qingyu.core.remote.RemoteRuntime
 import cc.tanin.qingyu.ui.UpdateUiState
 import cc.tanin.qingyu.ui.components.ConfirmDialog
 import cc.tanin.qingyu.ui.components.GlassGroup
@@ -54,7 +69,9 @@ fun SettingsScreen(
     logCount: Int,
     engineVersion: String,
     updateState: UpdateUiState,
+    remoteState: RemoteRuntime.State,
     onSetTheme: (String) -> Unit,
+    onSetAppIcon: (String) -> Unit,
     onSetRunMode: (RunMode) -> Unit,
     onToggleOption: (String) -> Unit,
     onToggleAppBypass: (String) -> Unit,
@@ -96,6 +113,10 @@ fun SettingsScreen(
             selectedIndex = SettingsThemes.indexOf(state.theme).coerceAtLeast(0),
             onSelect = { onSetTheme(SettingsThemes[it]) },
         )
+        Spacer(Modifier.height(12.dp))
+
+        SecTitle("应用图标")
+        AppIconPicker(selected = state.appIcon, onSelect = onSetAppIcon)
         Spacer(Modifier.height(12.dp))
 
         SecTitle("运行模式")
@@ -228,6 +249,12 @@ fun SettingsScreen(
                 },
             )
             GlassRow(
+                title = "AI / MCP 远程连接",
+                sub = remoteSubtitle(state, remoteState),
+                showChevron = true,
+                onClick = { onOpenRoute("remote_control") },
+            )
+            GlassRow(
                 title = "MCP / AI 控制口",
                 sub = if (state.mcp.enabled) {
                     "已启用（${if (state.mcp.readonly) "只读" else "读写"}，${state.mcp.listen}）"
@@ -301,6 +328,12 @@ fun SettingsScreen(
         )
         else -> Unit
     }
+}
+
+private fun remoteSubtitle(state: AppState, rs: RemoteRuntime.State): String = when {
+    !state.remoteEnabled -> "已关闭（默认）· 需自行填写中继与 Token"
+    !RemoteRuntime.isConfigured(state) -> "未配置 · 请填写 Relay URL 与 Device Token"
+    else -> RemoteRuntime.statusLabel(state, rs)
 }
 
 private fun updateSubtitle(state: UpdateUiState): String = when (state) {
@@ -461,6 +494,69 @@ private fun ReleaseNotesBody(release: GithubRelease) {
             fontSize = 12.sp,
         )
     }
+}
+
+@Composable
+private fun AppIconPicker(selected: String, onSelect: (String) -> Unit) {
+    val c = LocalQyColors.current
+    val previews = remember {
+        mapOf(
+            "dark" to R.drawable.ic_preview_dark,
+            "light" to R.drawable.ic_preview_light,
+            "glass" to R.drawable.ic_preview_glass,
+            "gold" to R.drawable.ic_preview_gold,
+        )
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        AppIconManager.OPTIONS.forEach { opt ->
+            val active = opt.key == selected
+            val shape = RoundedCornerShape(14.dp)
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(shape)
+                    .background(if (active) c.accentSoft else c.surface)
+                    .border(0.5.dp, if (active) c.accent else c.glassBorder, shape)
+                    .clickable { onSelect(opt.key) }
+                    .padding(vertical = 8.dp, horizontal = 4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Box {
+                    Image(
+                        painter = painterResource(id = previews[opt.key] ?: R.drawable.ic_preview_dark),
+                        contentDescription = opt.label,
+                        modifier = Modifier
+                            .size(52.dp)
+                            .clip(RoundedCornerShape(13.dp)),
+                    )
+                    if (active) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .size(18.dp)
+                                .background(c.accent, CircleShape),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(text = "✓", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+                Spacer(Modifier.height(5.dp))
+                Text(
+                    text = opt.label,
+                    color = if (active) c.accent else c.text2,
+                    fontSize = 11.sp,
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                    maxLines = 1,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        }
+    }
+    InfoNote("4 套桌面图标（冰蓝暗夜 / 纯白浅昼 / 液态玻璃 / 曜石香槟金）通过 activity-alias 切换，同一时刻只保留一个桌面入口；切换后桌面图标可能需要几秒刷新，部分桌面需返回桌面或重启桌面才会更新。")
 }
 
 @Composable

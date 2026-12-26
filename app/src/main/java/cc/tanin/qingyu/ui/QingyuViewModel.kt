@@ -9,6 +9,7 @@ import cc.tanin.qingyu.core.engine.DiagLog
 import cc.tanin.qingyu.core.engine.MihomoConnections
 import cc.tanin.qingyu.core.engine.MihomoRuntime
 import cc.tanin.qingyu.core.engine.TrafficSnapshot
+import cc.tanin.qingyu.core.icon.AppIconManager
 import cc.tanin.qingyu.core.loon.UriParser
 import cc.tanin.qingyu.core.loon.YamlExporter
 import cc.tanin.qingyu.core.model.AppState
@@ -29,6 +30,10 @@ import cc.tanin.qingyu.core.model.SubItem
 import cc.tanin.qingyu.core.net.GithubRelease
 import cc.tanin.qingyu.core.net.SubscriptionFetcher
 import cc.tanin.qingyu.core.net.UpdateManager
+import cc.tanin.qingyu.core.remote.QingyuRemoteService
+import cc.tanin.qingyu.core.remote.RemoteController
+import cc.tanin.qingyu.core.remote.RemoteRuntime
+import cc.tanin.qingyu.core.remote.RootDaemonInstaller
 import cc.tanin.qingyu.core.root.RootManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -163,6 +168,13 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     private val _rootStatus = MutableStateFlow<RootManager.RootStatus?>(null)
     val rootStatus: StateFlow<RootManager.RootStatus?> = _rootStatus.asStateFlow()
 
+    /** v0.2.1 远程诊断 / 白名单控制前台服务运行时状态（心跳 / 在线 / 最近错误）。 */
+    val remoteState: StateFlow<RemoteRuntime.State> = RemoteRuntime.state
+
+    /** Root 开机常驻守护的实时探测结果（su 探测，不缓存）。 */
+    private val _rootDaemonStatus = MutableStateFlow<RootDaemonInstaller.DaemonStatus?>(null)
+    val rootDaemonStatus: StateFlow<RootDaemonInstaller.DaemonStatus?> = _rootDaemonStatus.asStateFlow()
+
     private val _routeRequests = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val routeRequests: SharedFlow<String> = _routeRequests.asSharedFlow()
 
@@ -190,6 +202,12 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 _state.value = loaded.copy(connected = running, engineReady = running)
                 qingyuApp.updateState(_state.value)
             }
+            // v0.2.1：已开启远程连接且配置完整时，进入 App 自动拉起远程前台服务（幂等）
+            if (loaded != null && loaded.remoteEnabled && RemoteRuntime.isConfigured(loaded)) {
+                RemoteController.apply(qingyuApp, loaded)
+            }
+            // v0.2.1：自愈桌面图标别名（已一致则不做任何写入）
+            if (loaded != null) runCatching { AppIconManager.apply(qingyuApp, loaded.appIcon) }
             // 先恢复「已下载待安装」的更新包：授权「安装未知应用」时系统会杀进程重启，
             // 回来后无需联网重查 GitHub，直接回到 ReadyToInstall 继续安装。
             val pending = runCatching {
@@ -226,6 +244,14 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             MihomoRuntime.traffic.collect { sample ->
                 if (!MihomoRuntime.running.value) return@collect
                 _trafficHistory.value = (_trafficHistory.value + sample).takeLast(24)
+            }
+        }
+        // 远程指令（set_mode / select_proxy）已写入持久化状态：同步到内存 _state，界面立即生效
+        viewModelScope.launch {
+            RemoteRuntime.stateUpdates.collect { remote ->
+                val running = MihomoRuntime.running.value
+                _state.value = remote.copy(connected = running, engineReady = running)
+                qingyuApp.updateState(_state.value)
             }
         }
     }
@@ -760,6 +786,25 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
 
     // ------------------------------------------------------------ 设置 / 网络
 
+    /** v0.2.1 切换桌面图标（activity-alias）：先启用目标再禁用其他，同一时刻只保留一个入口。 */
+    fun setAppIcon(key: String) {
+        if (!AppIconManager.isValid(key)) return
+        if (_state.value.appIcon == key) return
+        mutate { it.copy(appIcon = key) }
+        viewModelScope.launch {
+            val res = runCatching {
+                withContext(Dispatchers.IO) { AppIconManager.apply(qingyuApp, key) }
+            }
+            res.onSuccess {
+                addLog("APP", "应用图标已切换：${AppIconManager.label(key)}（$key）")
+                showToast("应用图标：${AppIconManager.label(key)}（桌面图标稍后刷新）")
+            }.onFailure { e ->
+                addLog("APP", "应用图标切换失败：${e.message ?: "未知错误"}")
+                showToast("图标切换失败：${e.message ?: "未知错误"}")
+            }
+        }
+    }
+
     fun toggleOption(key: String) {
         mutate { s ->
             val next = !(s.options[key] ?: false)
@@ -860,6 +905,133 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     fun deletePlugin(id: String) {
         mutate { s -> s.copy(plugins = s.plugins.filter { it.id != id }) }
         showToast("已删除插件")
+    }
+
+    // ------------------------------------------------------------ 远程诊断 / 控制（v0.2.1）
+
+    /** 保存 Relay URL / Device Token 与总开关，并按开关启停远程前台服务（含同步 Root 守护配置）。 */
+    fun setRemoteConfig(enabled: Boolean, relayUrl: String, deviceToken: String) {
+        val url = relayUrl.trim().trimEnd('/')
+        val token = deviceToken.trim()
+        if (url.isNotBlank() && !url.startsWith("http://") && !url.startsWith("https://")) {
+            showToast("Relay URL 需以 http(s):// 开头")
+            return
+        }
+        if (enabled && (url.isBlank() || token.isBlank())) {
+            showToast("开启前请先填写 Relay URL 与 Device Token")
+            return
+        }
+        val prev = _state.value
+        mutate { it.copy(remoteEnabled = enabled, remoteRelayUrl = url, remoteDeviceToken = token) }
+        val next = _state.value
+        addLog(
+            "REMOTE",
+            "远程连接配置已保存：${if (enabled) "开启" else "关闭"} · ${if (url.isNotBlank()) "中继已配置" else "未配置中继"} · Token ${if (token.isNotBlank()) "已填写（${token.length} 位）" else "为空"}"
+        )
+        RemoteController.apply(qingyuApp, next)
+        showToast(
+            when {
+                enabled && RemoteRuntime.isConfigured(next) -> "远程连接已开启，正在心跳…"
+                !enabled -> "远程连接已关闭"
+                else -> "远程配置已保存"
+            }
+        )
+        // 已安装 Root 守护：同步更新 /data/adb/qingyu/remote.env 并重启守护（失败仅记日志，不影响保存）
+        if (next.remoteDaemonInstalled && RemoteRuntime.isConfigured(next) &&
+            (prev.remoteRelayUrl != url || prev.remoteDeviceToken != token)
+        ) {
+            viewModelScope.launch {
+                val res = withContext(Dispatchers.IO) { RootDaemonInstaller.install(qingyuApp, url, token) }
+                res.onSuccess { addLog("REMOTE", "已同步 Root 守护配置并重启守护") }
+                    .onFailure { addLog("REMOTE", "同步 Root 守护配置失败：${it.message ?: "未知错误"}") }
+                refreshRemoteDaemonStatus()
+            }
+        }
+    }
+
+    /** 只切换远程连接开关（保留已保存的 URL / Token）。 */
+    fun setRemoteEnabled(enabled: Boolean) {
+        val cur = _state.value
+        if (enabled && !RemoteRuntime.isConfigured(cur)) {
+            showToast("请先填写并保存 Relay URL 与 Device Token")
+            return
+        }
+        mutate { it.copy(remoteEnabled = enabled) }
+        addLog("REMOTE", "远程连接 → ${if (enabled) "开启" else "关闭"}")
+        RemoteController.apply(qingyuApp, _state.value)
+        showToast(if (enabled) "远程连接已开启，正在心跳…" else "远程连接已关闭")
+    }
+
+    /** 立即唤醒远程服务做一次心跳（不等退避计时）。 */
+    fun pingRemote() {
+        val s = _state.value
+        if (!s.remoteEnabled || !RemoteRuntime.isConfigured(s)) {
+            showToast("远程连接未开启或未配置")
+            return
+        }
+        QingyuRemoteService.ping(qingyuApp)
+        showToast("已触发立即心跳")
+    }
+
+    /** 实时探测 Root 常驻守护状态（每次真正执行 su 检查）。 */
+    fun refreshRemoteDaemonStatus() {
+        viewModelScope.launch {
+            val status = withContext(Dispatchers.IO) { RootDaemonInstaller.status() }
+            _rootDaemonStatus.value = status
+        }
+    }
+
+    /** 安装（或更新并重启）Root 开机常驻守护：需要 Root 模式、Root 授权以及已保存的中继配置。 */
+    fun installRemoteDaemon() {
+        val s = _state.value
+        if (!RemoteRuntime.isConfigured(s)) {
+            showToast("请先填写并保存 Relay URL 与 Device Token")
+            return
+        }
+        if (s.runMode != RunMode.ROOT) {
+            showToast("请先切换到 Root 模式并授予 Root 授权")
+            return
+        }
+        showToast("正在安装开机常驻守护（请留意 Root 授权弹窗）…")
+        viewModelScope.launch {
+            val granted = withContext(Dispatchers.IO) { RootManager.requestRoot() }
+            _rootStatus.value = granted
+            if (!granted.available) {
+                showToast(granted.detail)
+                return@launch
+            }
+            val res = withContext(Dispatchers.IO) {
+                RootDaemonInstaller.install(qingyuApp, s.remoteRelayUrl, s.remoteDeviceToken)
+            }
+            res.onSuccess { out ->
+                mutate { it.copy(remoteDaemonInstalled = true) }
+                addLog("REMOTE", "Root 开机常驻守护安装成功：$out")
+                showToast("开机常驻守护已安装并启动")
+            }.onFailure { e ->
+                val msg = e.message ?: "未知错误"
+                addLog("REMOTE", "Root 开机常驻守护安装失败：$msg")
+                showToast("安装失败：$msg")
+            }
+            refreshRemoteDaemonStatus()
+        }
+    }
+
+    /** 卸载 Root 开机常驻守护（停进程 + 删除脚本 / remote.env / PID）。 */
+    fun uninstallRemoteDaemon() {
+        showToast("正在卸载开机常驻守护…")
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { RootDaemonInstaller.uninstall() }
+            res.onSuccess {
+                mutate { it.copy(remoteDaemonInstalled = false) }
+                addLog("REMOTE", "Root 开机常驻守护已卸载（脚本、remote.env、PID 已移除）")
+                showToast("开机常驻守护已卸载")
+            }.onFailure { e ->
+                val msg = e.message ?: "未知错误"
+                addLog("REMOTE", "卸载守护失败：$msg")
+                showToast("卸载失败：$msg")
+            }
+            refreshRemoteDaemonStatus()
+        }
     }
 
     // ------------------------------------------------------------ 软件更新
@@ -1017,12 +1189,23 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             val cur = _state.value
             val fresh = AppState(theme = cur.theme, chartType = cur.chartType, autoCheckUpdate = cur.autoCheckUpdate)
+            // 桌面图标回到默认 dark 别名
+            if (cur.appIcon != AppIconManager.DEFAULT_KEY) {
+                withContext(Dispatchers.IO) { runCatching { AppIconManager.apply(qingyuApp, AppIconManager.DEFAULT_KEY) } }
+            }
             // 先落新状态并排队写盘（CONFLATED 通道会冲掉尚未写入的旧快照），再清日志。
             _state.value = fresh
             qingyuApp.updateState(fresh)
             saveRequests.trySend(fresh)
+            // v0.2.1：远程连接随重置一并关闭；若装过 Root 守护则一并卸载（避免残留心跳与 token）
+            RemoteController.apply(qingyuApp, fresh)
+            if (cur.remoteDaemonInstalled) {
+                withContext(Dispatchers.IO) { RootDaemonInstaller.uninstall() }
+            }
+            _rootDaemonStatus.value = null
             DiagLog.clear()
             DiagLog.add("APP", "已重置示例配置（保留主题与图表偏好）")
+            if (cur.remoteDaemonInstalled) DiagLog.add("REMOTE", "重置：已卸载 Root 开机常驻守护")
             _toast.value = "已重置示例配置"
         }
     }

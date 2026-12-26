@@ -25,6 +25,9 @@ import cc.tanin.qingyu.core.engine.MihomoRuntime
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.RunMode
 import cc.tanin.qingyu.core.root.RootManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -171,7 +174,21 @@ class QingyuVpnService : VpnService() {
 
     private fun startInternal(runMode: RunMode) {
         val app = application as? QingyuApp
-        val state: AppState = app?.latestState ?: AppState()
+        // v0.2.1：服务可能在 App 进程刚被拉起（UI 未打开 / 由远程指令或 Root 守护 am 启动）时运行，
+        // 此时 latestState 还只是默认示例数据——先同步从 DataStore 读出真实配置，再生成运行时 YAML。
+        val state: AppState = if (app != null && app.stateLoaded) {
+            app.latestState
+        } else {
+            val loaded = runCatching {
+                runBlocking(Dispatchers.IO) { app?.configStore?.state?.first() }
+            }.getOrNull()
+            if (loaded != null) {
+                app?.updateState(loaded)
+                loaded
+            } else {
+                app?.latestState ?: AppState()
+            }
+        }
         DiagLog.add(
             "VPN",
             "开始连接：${if (runMode == RunMode.ROOT) "Root 模式（mihomo 直开 /dev/tun）" else "免 Root 模式（mihomo 本机混合端口 ${MihomoRuntime.MIXED_PORT}）"}"

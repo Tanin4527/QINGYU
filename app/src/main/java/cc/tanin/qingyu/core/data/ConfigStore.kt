@@ -70,6 +70,7 @@ class ConfigStore(context: Context) {
         if (s.mode !in setOf("rule", "global", "direct")) s = s.copy(mode = "rule")
         if (s.theme !in setOf("auto", "light", "dark")) s = s.copy(theme = "auto")
         if (s.chartType !in setOf("line", "bar")) s = s.copy(chartType = "line")
+        if (s.appIcon !in setOf("dark", "light", "glass", "gold")) s = s.copy(appIcon = "dark")
         if (s.runMode != RunMode.VPN && s.runMode != RunMode.ROOT) s = s.copy(runMode = RunMode.VPN)
         if (s.dns.mode !in setOf("fake-ip", "redir-host")) s = s.copy(dns = s.dns.copy(mode = "fake-ip"))
         if (s.general.ipMode !in Defaults.ipModes) s = s.copy(general = s.general.copy(ipMode = "dual"))

@@ -20,8 +20,14 @@ class QingyuApp : Application() {
     var latestState: AppState = AppState()
         private set
 
+    /** 是否已从 DataStore 或 ViewModel 写入过真实状态（false 时 latestState 只是默认示例数据）。 */
+    @Volatile
+    var stateLoaded: Boolean = false
+        private set
+
     fun updateState(state: AppState) {
         latestState = state
+        stateLoaded = true
     }
 
     override fun onCreate() {

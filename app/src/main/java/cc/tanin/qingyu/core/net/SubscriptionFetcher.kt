@@ -39,7 +39,7 @@ object SubscriptionFetcher {
             require(url.startsWith("http://") || url.startsWith("https://")) { "订阅链接需以 http(s):// 开头" }
             val request = Request.Builder()
                 .url(url)
-                .header("User-Agent", "QingYu/0.2.0 (Android)")
+                .header("User-Agent", "QingYu/0.2.1 (Android)")
                 .build()
             client.newCall(request).execute().use { resp ->
                 if (!resp.isSuccessful) error("HTTP ${resp.code}")

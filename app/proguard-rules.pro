@@ -45,6 +45,10 @@
 -keep class cc.tanin.qingyu.core.engine.** { *; }
 -dontwarn okhttp3.internal.platform.**
 
+# ---------------------------------------------------------------- 远程诊断与控制（0.2.1）
+# QingyuRemoteService / BootReceiver / RemoteCommandExecutor / RootDaemonInstaller / RemoteRuntime
+-keep class cc.tanin.qingyu.core.remote.** { *; }
+
 # ---------------------------------------------------------------- 应用入口组件
 # MainActivity（launcher / qingyu:// 深链 / VPN 授权结果回调）
 -keep class cc.tanin.qingyu.MainActivity { *; }

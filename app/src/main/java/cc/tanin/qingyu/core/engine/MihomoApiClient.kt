@@ -234,6 +234,49 @@ class MihomoApiClient(
         )
     }
 
+    // ------------------------------------------------------------ /proxies 当前选择
+
+    /** 读取所有策略组 / 节点的当前选中项（GET /proxies → 每个对象里的 `now` 字段，如 {"节点选择":"自动优选"}）。 */
+    fun fetchProxiesNow(): Result<Map<String, String>> = runCatching {
+        val request = authed("${base()}/proxies").get().build()
+        fastHttp.newCall(request).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) error("HTTP ${resp.code}")
+            val root = json.parseToJsonElement(body).jsonObject
+            val proxies = runCatching { root["proxies"]?.jsonObject }.getOrNull() ?: return@runCatching emptyMap()
+            val out = HashMap<String, String>()
+            for ((name, el) in proxies) {
+                val now = runCatching { el.jsonObject["now"]?.jsonPrimitive?.contentOrNull }.getOrNull()
+                if (!now.isNullOrBlank()) out[name] = now
+            }
+            out
+        }
+    }
+
+    // ------------------------------------------------------------ /connections 关闭
+
+    /** 关闭单条活跃连接（DELETE /connections/{id}）。 */
+    fun closeConnection(id: String): Result<Unit> = runCatching {
+        val url = (base().toHttpUrlOrNull() ?: error("控制器地址无效"))
+            .newBuilder()
+            .addPathSegment("connections")
+            .addPathSegment(id)
+            .build()
+            .toString()
+        val request = authed(url).delete().build()
+        fastHttp.newCall(request).execute().use { resp ->
+            if (resp.isSuccessful || resp.code == 404) Unit else error("HTTP ${resp.code}")
+        }
+    }
+
+    /** 关闭全部活跃连接（DELETE /connections）。 */
+    fun closeAllConnections(): Result<Unit> = runCatching {
+        val request = authed("${base()}/connections").delete().build()
+        fastHttp.newCall(request).execute().use { resp ->
+            if (resp.isSuccessful) Unit else error("HTTP ${resp.code}")
+        }
+    }
+
     // ------------------------------------------------------------ /proxies/{group}
 
     /** 在运行中的内核里切换策略组成员（group 为策略组名，node 为成员名 / DIRECT / REJECT）。 */

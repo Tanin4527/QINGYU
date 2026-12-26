@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- R8 资源压缩时保留 Root 常驻守护脚本（运行时由 RootDaemonInstaller 通过 R.raw 读取） -->
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:keep="@raw/qingyu_remote_daemon" />
