@@ -1,0 +1,318 @@
+package cc.tanin.qingyu.core.model
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+
+/**
+ * 轻羽 · 核心数据模型
+ *
+ * 与 projects/qingyu/LOON-SPEC.md 和 v0.8.1 原型（projects/qingyu/prototype/index.html）
+ * 一一对应的 Kotlin 数据类。所有字段都有默认值，DataStore 里的旧 JSON 缺少新字段时
+ * 会回落到默认值（kotlinx.serialization 的默认值语义）。
+ */
+
+@Serializable
+enum class RunMode(val storageKey: String) {
+    @SerialName("vpn")
+    VPN("vpn"),
+
+    @SerialName("root")
+    ROOT("root");
+
+    companion object {
+        fun fromKey(key: String?): RunMode = if (key == "root") ROOT else VPN
+    }
+}
+
+@Serializable
+data class RootOptions(
+    val mitm: Boolean = false,
+    val sysCa: Boolean = false,
+    val tproxy: Boolean = false,
+    val pinBypass: Boolean = true,
+)
+
+@Serializable
+data class GroupSsidConfig(
+    val default: String = "",
+    val cellular: String = "",
+    val wifi: String = "",
+)
+
+@Serializable
+data class NodeItem(
+    val id: String,
+    val code: String = "UR",
+    val name: String = "",
+    val proto: String = "VLESS",
+    val host: String = "node.example.com:443",
+    val ms: Int = 0,
+    /** local | sub | builtin */
+    val source: String = "local",
+    val subId: String = "",
+    val builtin: Boolean = false,
+    /** 内置策略节点的策略名：DIRECT / REJECT / REJECT-IMG ... */
+    val policy: String = "",
+    // ---- Loon 通用参数 ----
+    val sni: String = "",
+    val alpn: String = "",
+    /** Hysteria2 端口跳跃（mport） */
+    val mport: String = "",
+    val hopInterval: String = "",
+    val pinSHA256: String = "",
+    val tlsProfile: String = "default",
+    val serverDns: String = "",
+    val udp: Boolean = true,
+    val skipCert: Boolean = false,
+    val fastOpen: Boolean = false,
+    // ---- 协议凭据（URI 导入 / 节点编辑填写后写入 mihomo YAML） ----
+    val uuid: String = "",
+    val password: String = "",
+    val cipher: String = "",
+    val transport: String = "tcp",
+    val wsPath: String = "",
+    val wsHost: String = "",
+    val flow: String = "",
+    val realityPublicKey: String = "",
+    val realityShortId: String = "",
+    val obfsPassword: String = "",
+    val bandwidthUp: String = "",
+    val bandwidthDown: String = "",
+    /** VMess / VLESS / Trojan 等是否启用 TLS（mihomo `tls: true`） */
+    val tls: Boolean = false,
+)
+
+@Serializable
+data class ProxyGroup(
+    val id: String,
+    val name: String = "",
+    /** select | url-test | fallback | load-balance | ssid */
+    val type: String = "select",
+    val filter: String = "",
+    val items: List<String> = emptyList(),
+    val url: String = "http://cp.cloudflare.com/generate_204",
+    val interval: Int = 600,
+    val tolerance: Int = 50,
+    val maxTimeout: Int = 3000,
+    val algorithm: String = "PCC",
+    val ssid: GroupSsidConfig = GroupSsidConfig(),
+)
+
+@Serializable
+data class SubRule(
+    val type: String = "DOMAIN-SUFFIX",
+    val pattern: String = "",
+)
+
+@Serializable
+data class RuleItem(
+    val id: String,
+    val matchType: String = "DOMAIN-SUFFIX",
+    val pattern: String = "",
+    val name: String = "",
+    /** proxy | direct | reject */
+    val action: String = "proxy",
+    val target: String = "",
+    val on: Boolean = true,
+    val noResolve: Boolean = false,
+    val subRules: List<SubRule> = emptyList(),
+)
+
+@Serializable
+data class RuleSetItem(
+    val id: String,
+    val name: String = "",
+    val url: String = "",
+    val action: String = "proxy",
+    val target: String = "",
+    val count: Int = 0,
+    val updated: String = "",
+    val on: Boolean = true,
+)
+
+@Serializable
+data class SubItem(
+    val id: String,
+    val name: String = "",
+    val url: String = "",
+    val interval: String = "24h",
+    val usedGb: Double = 0.0,
+    val totalGb: Double = 100.0,
+    val expire: String = "",
+    val active: Boolean = true,
+)
+
+@Serializable
+data class HostMapEntry(
+    val id: String,
+    /** ip | alias | dns | ipmode | ip2ip */
+    val type: String = "ip",
+    val key: String = "",
+    val value: String = "",
+    val useInProxy: Boolean = false,
+)
+
+@Serializable
+data class RewriteRule(
+    val id: String,
+    val name: String = "",
+    val action: String = "redirect",
+    val pattern: String = "",
+    val value: String = "",
+    val on: Boolean = true,
+)
+
+@Serializable
+data class ScriptItem(
+    val id: String,
+    val name: String = "",
+    val type: String = "http-request",
+    val pattern: String = "",
+    val script: String = "",
+    val on: Boolean = true,
+)
+
+@Serializable
+data class PluginItem(
+    val id: String,
+    val name: String = "",
+    val url: String = "",
+    val args: String = "",
+    val on: Boolean = true,
+) {
+    val argCount: Int
+        get() = args.split('\n').count { it.isNotBlank() && it.contains('=') }
+}
+
+@Serializable
+data class ChainItem(
+    val id: String,
+    val name: String = "",
+    val relay: String = "",
+    val exit: String = "",
+    val on: Boolean = true,
+)
+
+@Serializable
+data class FilterItem(
+    val id: String,
+    val name: String = "",
+    /** NodeSelect | NameKeyword | NameRegex */
+    val type: String = "NameRegex",
+    val source: String = "",
+    val key: String = "",
+    val items: List<String> = emptyList(),
+    val on: Boolean = true,
+)
+
+@Serializable
+data class SsidRule(
+    val id: String,
+    val ssid: String = "",
+    val mode: String = "direct",
+    val on: Boolean = true,
+)
+
+@Serializable
+data class SsidTrigger(
+    val default: String = "rule",
+    val cellular: String = "rule",
+)
+
+@Serializable
+data class McpConfig(
+    val enabled: Boolean = false,
+    val readonly: Boolean = true,
+    val listen: String = "127.0.0.1:9090",
+    val note: String = "留空待接入",
+)
+
+@Serializable
+data class DnsConfig(
+    /** fake-ip | redir-host */
+    val mode: String = "fake-ip",
+    val dnsServer: List<String> = listOf("223.5.5.5", "119.29.29.29"),
+    val dohServer: List<String> = listOf(
+        "https://dns.alidns.com/dns-query",
+        "https://cloudflare-dns.com/dns-query",
+    ),
+    val doqServer: List<String> = listOf("quic://dns.adguard-dns.com:853"),
+    val doh3Server: List<String> = listOf("h3://dns.google/dns-query"),
+    val realIp: String = "*.apple.com, *.icloud.com",
+    val fallback: Boolean = true,
+    val policy: String = "openai.com → https://cloudflare-dns.com/dns-query",
+)
+
+@Serializable
+data class GeneralConfig(
+    val bypassTun: String = DEFAULT_BYPASS_TUN,
+    val skipProxy: String = "192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,localhost,*.local",
+    val includeTun: String = "",
+    val proxyTestUrl: String = "http://cp.cloudflare.com/generate_204",
+    val internetTestUrl: String = "http://wifi.vivo.com.cn/generate_204",
+    val testTimeout: Int = 5,
+    val switchNodeAfterFailure: Int = 3,
+    val allowWifiAccess: Boolean = false,
+    val wifiHttpPort: Int = 7222,
+    val wifiSocks5Port: Int = 7221,
+    val disableUdpPorts: String = "443,80",
+    val disableStun: Boolean = false,
+    /** auto | cellular | performance | balance */
+    val interfaceMode: String = "auto",
+    /** v4-only | dual | prefer-v4 | prefer-v6 | v6-only */
+    val ipMode: String = "dual",
+    /** off | auto | always */
+    val ipv6Vif: String = "auto",
+    /** DIRECT | REJECT */
+    val udpFallbackMode: String = "DIRECT",
+    val hijackDns: String = "*:53",
+    /** DNS | Request */
+    val domainRejectMode: String = "DNS",
+    /** LOOPBACKIP | NOANSWER | NXDOMAIN */
+    val dnsRejectMode: String = "NOANSWER",
+) {
+    companion object {
+        const val DEFAULT_BYPASS_TUN =
+            "10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12," +
+                "192.0.0.0/24,192.0.2.0/24,192.168.0.0/16,198.51.100.0/24," +
+                "203.0.113.0/24,224.0.0.0/4,255.255.255.255/32"
+    }
+}
+
+/** 全局应用状态：DataStore 中整体以 JSON 持久化。 */
+@Serializable
+data class AppState(
+    val nodes: List<NodeItem> = Defaults.nodes,
+    val groups: List<ProxyGroup> = Defaults.groups,
+    val chains: List<ChainItem> = Defaults.chains,
+    val filters: List<FilterItem> = Defaults.filters,
+    val rules: List<RuleItem> = Defaults.rules,
+    val ruleSets: List<RuleSetItem> = Defaults.ruleSets,
+    val subs: List<SubItem> = Defaults.subs,
+    val dns: DnsConfig = DnsConfig(),
+    val hostmap: List<HostMapEntry> = Defaults.hostmap,
+    val general: GeneralConfig = GeneralConfig(),
+    val ssidTrigger: SsidTrigger = SsidTrigger(),
+    val ssids: List<SsidRule> = Defaults.ssids,
+    val mcp: McpConfig = McpConfig(),
+    val rewrites: List<RewriteRule> = Defaults.rewrites,
+    val scripts: List<ScriptItem> = Defaults.scripts,
+    val plugins: List<PluginItem> = Defaults.plugins,
+    val connected: Boolean = false,
+    /** rule | global | direct */
+    val mode: String = "rule",
+    /** auto | light | dark */
+    val theme: String = "auto",
+    /** line | bar */
+    val chartType: String = "line",
+    val runMode: RunMode = RunMode.VPN,
+    val rootOpts: RootOptions = RootOptions(),
+    /** 每个策略组当前选中的成员 id（对应原型 qy_sel_<gid>） */
+    val groupSelections: Map<String, String> = Defaults.selections,
+    /** 网络开关：bypass_lan / ipv6 */
+    val options: Map<String, Boolean> = Defaults.options,
+    /** 分应用代理：appId -> 是否绕过（直连） */
+    val appBypass: Map<String, Boolean> = Defaults.appBypass,
+    /** 内核是否已接入（v0.1.0 恒为 false，等 libclash.aar 绑定） */
+    val engineReady: Boolean = false,
+)

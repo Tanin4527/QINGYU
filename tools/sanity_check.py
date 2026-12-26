@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""轻羽 Android 工程静态自检（无 Android SDK 环境下的 sanity check）。
+
+检查项：
+1. 所有 .xml 能被 xml.etree.ElementTree 解析；
+2. 所有 .yml / .yaml 能被 PyYAML 解析；
+3. 所有 .kt / .kts 的括号 () [] {} 配平（正确处理注释、字符串、字符、三引号与 ${} 模板）；
+4. 工程内 `import cc.tanin.qingyu...` 指向的文件/包真实存在；
+5. 无硬编码密钥模式（ghp_/AKIA/私钥头/sk- 长串等）；
+6. 清单必备项（applicationId、VpnService、qingyu:// 深链、权限）存在。
+"""
+
+from __future__ import annotations
+
+import pathlib
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+errors: list[str] = []
+warnings: list[str] = []
+
+
+def rel(p: pathlib.Path) -> str:
+    return str(p.relative_to(ROOT))
+
+
+# ---------------------------------------------------------------- 1. XML
+for p in sorted(ROOT.rglob("*.xml")):
+    if "/build/" in str(p) or "/.gradle/" in str(p):
+        continue
+    try:
+        ET.parse(p)
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"XML 解析失败 {rel(p)}: {e}")
+
+# ---------------------------------------------------------------- 2. YAML
+try:
+    import yaml  # type: ignore
+except ImportError:
+    yaml = None
+    warnings.append("PyYAML 未安装，跳过 YAML 校验")
+
+if yaml is not None:
+    for p in sorted(list(ROOT.rglob("*.yml")) + list(ROOT.rglob("*.yaml"))):
+        if "/build/" in str(p):
+            continue
+        try:
+            yaml.safe_load(p.read_text(encoding="utf-8"))
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"YAML 解析失败 {rel(p)}: {e}")
+
+
+# ---------------------------------------------------------------- 3. Kotlin 括号配平
+NORMAL, LINE_COMMENT, BLOCK_COMMENT, STRING, TRIPLE, CHAR = range(6)
+PAIRS = {")": "(", "]": "[", "}": "{"}
+
+
+def check_kotlin(text: str) -> list[str]:
+    """返回括号错误列表；支持 Kotlin 字符串模板 ${...} 嵌套。"""
+    errs: list[str] = []
+    # ctx 栈元素：(mode, brace_depth_for_template or 0)
+    stack: list[list] = [[NORMAL, 0]]
+    brackets: list[tuple[str, int]] = []  # (char, offset)
+    i = 0
+    n = len(text)
+    line = 1
+
+    def cur() -> list:
+        return stack[-1]
+
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        mode = cur()[0]
+
+        if ch == "\n":
+            line += 1
+            if mode == LINE_COMMENT:
+                cur()[0] = NORMAL
+            i += 1
+            continue
+
+        if mode == LINE_COMMENT:
+            i += 1
+            continue
+
+        if mode == BLOCK_COMMENT:
+            if ch == "/" and nxt == "*":
+                cur()[1] += 1
+                i += 2
+                continue
+            if ch == "*" and nxt == "/":
+                cur()[1] -= 1
+                i += 2
+                if cur()[1] == 0:
+                    stack.pop()
+                continue
+            i += 1
+            continue
+
+        if mode == STRING:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                stack.pop()
+                i += 1
+                continue
+            if ch == "$" and nxt == "{":
+                stack.append([NORMAL, 1])
+                # 模板表达式里的 '{' 由模板深度管理，不进入 brackets 栈
+                i += 2
+                continue
+            i += 1
+            continue
+
+        if mode == TRIPLE:
+            if text.startswith('"""', i):
+                stack.pop()
+                i += 3
+                continue
+            if ch == "$" and nxt == "{":
+                stack.append([NORMAL, 1])
+                i += 2
+                continue
+            i += 1
+            continue
+
+        if mode == CHAR:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == "'":
+                stack.pop()
+            i += 1
+            continue
+
+        # NORMAL
+        if ch == "/" and nxt == "/":
+            stack.append([LINE_COMMENT, 0])
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            stack.append([BLOCK_COMMENT, 1])
+            i += 2
+            continue
+        if text.startswith('"""', i):
+            stack.append([TRIPLE, 0])
+            i += 3
+            continue
+        if ch == '"':
+            stack.append([STRING, 0])
+            i += 1
+            continue
+        if ch == "'":
+            stack.append([CHAR, 0])
+            i += 1
+            continue
+        if ch in "([{":
+            # 如果当前是在模板表达式里，'{' 增加模板深度
+            if len(stack) > 1 and stack[-1][0] == NORMAL and stack[-1][1] > 0 and ch == "{":
+                stack[-1][1] += 1
+            else:
+                brackets.append((ch, line))
+            i += 1
+            continue
+        if ch in ")]}":
+            if len(stack) > 1 and stack[-1][0] == NORMAL and stack[-1][1] > 0 and ch == "}":
+                stack[-1][1] -= 1
+                if stack[-1][1] == 0:
+                    stack.pop()  # 退出模板，回到字符串
+                i += 1
+                continue
+            if not brackets:
+                errs.append(f"第 {line} 行多余的 '{ch}'")
+            else:
+                top_ch, top_line = brackets.pop()
+                if PAIRS[ch] != top_ch:
+                    errs.append(f"第 {line} 行 '{ch}' 与第 {top_line} 行 '{top_ch}' 不匹配")
+            i += 1
+            continue
+        i += 1
+
+    for ch, ln in brackets:
+        errs.append(f"第 {ln} 行 '{ch}' 未闭合")
+    for ctx in stack:
+        if ctx[0] in (STRING, TRIPLE, CHAR, BLOCK_COMMENT):
+            errs.append(f"未闭合的字符串/注释（mode={ctx[0]}）")
+    return errs
+
+
+for p in sorted(list(ROOT.rglob("*.kt")) + list(ROOT.rglob("*.kts"))):
+    if "/build/" in str(p):
+        continue
+    errs = check_kotlin(p.read_text(encoding="utf-8"))
+    for e in errs:
+        errors.append(f"Kotlin 括号问题 {rel(p)}: {e}")
+
+# ---------------------------------------------------------------- 4. 工程内 import 存在性
+# 通过扫描每个 .kt 的 package + 顶层声明建索引（一个文件里可以有多个顶层类/函数）。
+src_root = ROOT / "app/src/main/java"
+main_src = ROOT / "app/src/main"
+
+pkg_re = re.compile(r"^package\s+([A-Za-z0-9_.]+)", re.M)
+decl_patterns = [
+    re.compile(
+        r"^(?:(?:public|private|internal|protected|abstract|open|data|sealed|enum|value|annotation|inline|expect|actual|companion|const|lateinit|override|suspend|operator|infix|tailrec|external)\s+)*"
+        r"(?:class|object|interface|typealias)\s+([A-Za-z_][A-Za-z0-9_]*)",
+        re.M,
+    ),
+    re.compile(
+        r"^(?:(?:public|private|internal|inline|suspend|operator|infix|tailrec|expect|actual|external)\s+)*"
+        r"fun\s+(?:<[^>\n]+>\s+)?(?:[A-Za-z_][A-Za-z0-9_.<>?, ]*\.)?([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+        re.M,
+    ),
+    re.compile(
+        r"^(?:(?:public|private|internal|const|lateinit)\s+)*(?:val|var)\s+(?:<[^>\n]+>\s+)?(?:[A-Za-z_][A-Za-z0-9_.<>?, ]*\.)?([A-Za-z_][A-Za-z0-9_]*)",
+        re.M,
+    ),
+]
+
+symbols: set[tuple[str, str]] = set()  # (package, top-level symbol name)
+packages: set[str] = set()
+
+for p in list(main_src.rglob("*.kt")):
+    text = p.read_text(encoding="utf-8")
+    pm = pkg_re.search(text)
+    if not pm:
+        continue
+    pkg = pm.group(1)
+    packages.add(pkg)
+    for pat in decl_patterns:
+        for m in pat.finditer(text):
+            symbols.add((pkg, m.group(1)))
+
+
+def fqn_exists(parts: list[str]) -> bool:
+    # 生成类（AGP）
+    if parts in (["R"], ["BuildConfig"]):
+        return True
+    # 从长到短尝试 package 前缀 + 顶层符号
+    for k in range(len(parts), 0, -1):
+        pkg = ".".join(["cc", "tanin", "qingyu"] + parts[: k - 1])
+        name = parts[k - 1]
+        if (pkg, name) in symbols:
+            return True
+    # 包引用
+    pkg = ".".join(["cc", "tanin", "qingyu"] + parts)
+    return pkg in packages
+
+
+for p in sorted(list((ROOT / "app").rglob("*.kt"))):
+    if "/build/" in str(p):
+        continue
+    text = p.read_text(encoding="utf-8")
+    # 防止两行 import 被误合并到同一行
+    for idx, line in enumerate(text.splitlines(), 1):
+        if line.startswith("import ") and (" import " in line or line.count("import ") > 1):
+            errors.append(f"疑似合并的 import 行 {rel(p)}:{idx}: {line[:80]}")
+        if line.startswith("import ") and not re.fullmatch(r"import\s+(?:\w+\.)*\w+(?:\s+as\s+\w+)?", line.strip()):
+            errors.append(f"非法 import 行 {rel(p)}:{idx}: {line[:80]}")
+    for m in re.finditer(r"^import\s+(cc\.tanin\.qingyu(?:\.[A-Za-z_][A-Za-z0-9_]*)+)", text, re.M):
+        fqn = m.group(1)
+        parts = fqn.split(".")[3:]
+        if not fqn_exists(parts):
+            errors.append(f"无法解析的工程内 import {fqn}（{rel(p)}）")
+
+# ---------------------------------------------------------------- 5. 硬编码密钥扫描
+secret_patterns = [
+    r"ghp_[A-Za-z0-9]{20,}",
+    r"github_pat_[A-Za-z0-9_]{20,}",
+    r"AKIA[0-9A-Z]{16}",
+    r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----",
+    r"sk-[A-Za-z0-9]{20,}",
+    r"(?i)(password|passwd|secret|token|api[_-]?key)\s*[:=]\s*\"[A-Za-z0-9/+=_-]{16,}\"",
+]
+skip_dirs = {"/build/", "/.gradle/", "/.git/"}
+for p in sorted(ROOT.rglob("*")):
+    if not p.is_file() or p.suffix.lower() in {".png", ".jpg", ".jar", ".apk", ".pyc"}:
+        continue
+    if any(sd in str(p) for sd in skip_dirs) or p.name == "sanity_check.py":
+        continue
+    try:
+        text = p.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        continue
+    for pat in secret_patterns:
+        for m in re.finditer(pat, text):
+            # 占位文本（example / demo / qingyu-demo）不算密钥
+            snippet = m.group(0)
+            if "example" in snippet.lower() or "demo" in snippet.lower() or "qingyu" in snippet.lower():
+                continue
+            errors.append(f"疑似硬编码密钥 {rel(p)}: {snippet[:40]}…")
+
+# ---------------------------------------------------------------- 6. 清单必备项
+manifest = (ROOT / "app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
+for needle in [
+    "cc.tanin.qingyu".split(".")[-1],  # 占位，避免误判
+    "QingyuVpnService",
+    'android:permission="android.permission.BIND_VPN_SERVICE"',
+    'android:scheme="qingyu"',
+    "android.permission.INTERNET",
+    "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
+    "android.permission.POST_NOTIFICATIONS",
+    "android.permission.ACCESS_NETWORK_STATE",
+    "android.permission.ACCESS_WIFI_STATE",
+]:
+    if needle not in manifest:
+        errors.append(f"AndroidManifest 缺少：{needle}")
+
+app_gradle = (ROOT / "app/build.gradle.kts").read_text(encoding="utf-8")
+for needle in ['applicationId = "cc.tanin.qingyu"', 'versionName = "0.1.0"', "versionCode = 1", "compileSdk = 35", "minSdk = 26", "targetSdk = 35"]:
+    if needle not in app_gradle:
+        errors.append(f"app/build.gradle.kts 缺少：{needle}")
+
+# ---------------------------------------------------------------- 汇总
+if warnings:
+    print("警告：")
+    for w in warnings:
+        print("  -", w)
+
+if errors:
+    print(f"失败：发现 {len(errors)} 个问题")
+    for e in errors:
+        print("  ✗", e)
+    sys.exit(1)
+
+print(f"OK：XML / YAML / Kotlin 括号 / 工程内 import / 密钥扫描 / Manifest 全部通过（扫描 {sum(1 for _ in ROOT.rglob('*.kt'))} 个 .kt/.kts 文件）")

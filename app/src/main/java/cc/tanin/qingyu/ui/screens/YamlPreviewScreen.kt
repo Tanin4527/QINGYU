@@ -1,0 +1,112 @@
+package cc.tanin.qingyu.ui.screens
+
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import cc.tanin.qingyu.core.loon.YamlExporter
+import cc.tanin.qingyu.core.model.AppState
+import cc.tanin.qingyu.ui.components.GlassGroup
+import cc.tanin.qingyu.ui.components.InfoNote
+import cc.tanin.qingyu.ui.components.QyButton
+import cc.tanin.qingyu.ui.components.QyTopBar
+import cc.tanin.qingyu.ui.components.TopActionButton
+import cc.tanin.qingyu.ui.theme.LocalQyColors
+import java.io.File
+
+@Composable
+fun YamlPreviewScreen(
+    state: AppState,
+    onBack: () -> Unit,
+    onToast: (String) -> Unit,
+) {
+    val c = LocalQyColors.current
+    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
+    val yaml = remember(state) { YamlExporter.buildYaml(state) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp)
+            .padding(top = 8.dp, bottom = 24.dp),
+    ) {
+        QyTopBar(
+            title = "mihomo YAML 配置",
+            onBack = onBack,
+            actions = {
+                TopActionButton(
+                    text = "复制",
+                    primary = true,
+                    onClick = {
+                        clipboard.setText(AnnotatedString(yaml))
+                        onToast("已复制 YAML 配置")
+                    },
+                )
+            },
+        )
+
+        GlassGroup {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Text(text = "mihomo (Clash.Meta) 配置", color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "按当前界面实时生成；含 proxies / proxy-groups / rule-providers / rules / hosts / dns / tun。Loon 专有项（Rewrite / 脚本 / 插件等）以注释附在末尾。",
+                    color = c.text2,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                )
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+
+        GlassGroup {
+            SelectionContainer {
+                Text(
+                    text = yaml,
+                    color = c.text,
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier.padding(14.dp),
+                )
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+
+        QyButton(
+            text = "导出 .yaml 备份文件",
+            onClick = {
+                runCatching {
+                    val dir = context.getExternalFilesDir(null) ?: context.filesDir
+                    val file = File(dir, "qingyu-config.yaml")
+                    file.writeText(yaml, Charsets.UTF_8)
+                    onToast("已保存：${file.absolutePath}")
+                }.onFailure { e ->
+                    clipboard.setText(AnnotatedString(yaml))
+                    onToast("保存失败（${e.message ?: "未知错误"}），已改为复制到剪贴板")
+                }
+            },
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(4.dp))
+        InfoNote("导出内容以当前应用状态为准；文件保存在应用专属目录，可用系统文件管理器/分享发送。")
+    }
+}

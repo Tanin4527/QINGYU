@@ -1,0 +1,501 @@
+package cc.tanin.qingyu.core.loon
+
+import cc.tanin.qingyu.core.model.AppState
+import cc.tanin.qingyu.core.model.ChainItem
+import cc.tanin.qingyu.core.model.Defaults
+import cc.tanin.qingyu.core.model.FilterItem
+import cc.tanin.qingyu.core.model.HostMapEntry
+import cc.tanin.qingyu.core.model.NodeItem
+import cc.tanin.qingyu.core.model.ProxyGroup
+import cc.tanin.qingyu.core.model.RewriteRule
+import cc.tanin.qingyu.core.model.RuleItem
+import cc.tanin.qingyu.core.model.RuleSetItem
+import cc.tanin.qingyu.core.model.RunMode
+import cc.tanin.qingyu.core.model.ScriptItem
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * mihomo (Clash.Meta) YAML 导出 —— v0.8.1 原型 `buildYaml()` 的 Kotlin 移植。
+ *
+ * 与原型保持同样的输出结构：proxies / proxy-groups / rule-providers / rules /
+ * hosts / dns / tun / allow-lan / ipv6 / mode，末尾以注释保留 Loon 专有项
+ * （Rewrite / 脚本 / 插件 / 链路 / 筛选 / SSID / [General] / MCP）。
+ */
+object YamlExporter {
+
+    private const val VERSION_LABEL = "v0.1.0"
+
+    fun buildYaml(state: AppState, now: String = defaultTime()): String {
+        val out = ArrayList<String>()
+        fun push(vararg xs: String) { xs.forEach { out.add(it) } }
+
+        val activeChains = state.chains.filter { it.on }
+        val chainByExit = HashMap<String, String>()
+        activeChains.forEach { c -> if (c.relay != c.exit) chainByExit[c.exit] = c.relay }
+        val proxyNodes = state.nodes.filter { !it.builtin }
+        val ipv6 = state.options["ipv6"] ?: false
+        val mode = when (state.mode) {
+            "global" -> "global"
+            "direct" -> "direct"
+            else -> "rule"
+        }
+
+        push("# 轻羽 $VERSION_LABEL · 按当前界面生成的 mihomo (Clash.Meta) 配置")
+        push(
+            if (state.runMode == RunMode.ROOT) "# 运行模式: Root (TPROXY / MITM 预留)"
+            else "# 运行模式: 免 Root (VpnService)"
+        )
+        push("# 生成时间：$now")
+        push("mixed-port: ${state.general.wifiHttpPort.takeIf { it != 0 } ?: 7890}")
+        push("allow-lan: ${state.general.allowWifiAccess}")
+        push("mode: $mode")
+        push("log-level: info")
+        push("ipv6: $ipv6")
+        push(
+            "# 局域网共享：" + if (state.general.allowWifiAccess)
+                "已开启（HTTP ${state.general.wifiHttpPort} / SOCKS5 ${state.general.wifiSocks5Port}）"
+            else "未开启"
+        )
+        push("")
+
+        // ------------------------------------------------------------ hosts
+        val hostEntries = state.hostmap.filter { it.type == "ip" || it.type == "ip2ip" }
+        val loonHost = state.hostmap.filter { it.type != "ip" && it.type != "ip2ip" }
+        if (hostEntries.isNotEmpty()) {
+            push("hosts:")
+            hostEntries.forEach { e ->
+                val raw = e.value
+                val valText = if (Regex("[,\\s]").containsMatchIn(raw)) {
+                    yamlStr(raw.replace(Regex("\\s+"), ""))
+                } else {
+                    raw.trim('"')
+                }
+                push("  ${yamlSingle(e.key)}: $valText")
+            }
+            push("")
+        }
+        if (loonHost.isNotEmpty()) {
+            push("# Loon-only Host Map（mihomo 需手工折算）：")
+            loonHost.forEach { e ->
+                push("#   ${Defaults.hostmapTypes[e.type] ?: e.type}: ${buildHostConfigText(e)}")
+            }
+            push("")
+        }
+
+        // -------------------------------------------------------------- dns
+        val dns = state.dns
+        val dnsList = ArrayList<String>()
+        dns.dnsServer.filter { it != "system" }.forEach { dnsList.add(it) }
+        dns.dohServer.forEach { dnsList.add(it) }
+        dns.doqServer.forEach { dnsList.add(it) }
+        dns.doh3Server.forEach { dnsList.add(it) }
+        push("dns:")
+        push("  enable: true")
+        push("  enhanced-mode: ${if (dns.mode == "redir-host") "redir-host" else "fake-ip"}")
+        push("  ipv6: $ipv6")
+        push("  nameserver:")
+        (dnsList.ifEmpty { listOf("223.5.5.5") }).forEach { u -> push("    - ${yamlStr(u)}") }
+
+        val policyPairs = ArrayList<Pair<String, String>>()
+        val policySkipped = ArrayList<String>()
+        val policyRegex = Regex(
+            "^(.+?)\\s*(?:→|=>|=)\\s*(https?://\\S+|quic://\\S+|h3://\\S+|system)\\s*$",
+            RegexOption.IGNORE_CASE,
+        )
+        dns.policy.split(Regex("\\r?\\n")).map { it.trim() }.filter { it.isNotEmpty() }.forEach { line ->
+            val m = policyRegex.find(line)
+            if (m != null) {
+                val key = m.groupValues[1].trim('"', '\'').trim()
+                policyPairs.add(key to m.groupValues[2])
+            } else {
+                policySkipped.add(line)
+            }
+        }
+        if (policyPairs.isNotEmpty()) {
+            push("  nameserver-policy:")
+            policyPairs.forEach { (k, v) -> push("    ${yamlSingle(k)}: ${yamlStr(v)}") }
+        }
+        if (policySkipped.isNotEmpty()) {
+            push("# 未识别的「按域名分流 DNS」行（需手工整理）：")
+            policySkipped.forEach { l -> push("#   $l") }
+        }
+        val fakeFilter = dns.realIp.split(Regex("[\\n,]+")).map { it.trim() }.filter { it.isNotEmpty() }
+        if (fakeFilter.isNotEmpty()) {
+            push("  fake-ip-filter:")
+            fakeFilter.forEach { x -> push("    - ${yamlSingle(x)}") }
+        }
+        push("# 加密 DNS 失败回落普通 DNS：${if (!dns.fallback) "否" else "是"}")
+        push("")
+
+        // -------------------------------------------------------------- tun
+        val bypassItems = state.general.bypassTun.split(Regex("[\\n,]+")).map { it.trim() }.filter { it.isNotEmpty() }
+        if (bypassItems.isNotEmpty() || state.general.hijackDns.isNotBlank()) {
+            push("tun:")
+            push("  enable: true")
+            if (bypassItems.isNotEmpty()) {
+                push("  route-exclude-address:")
+                bypassItems.forEach { b -> push("    - ${yamlStr(b)}") }
+            }
+            if (state.general.hijackDns.isNotBlank()) {
+                val hij = state.general.hijackDns.split(Regex("[\\n,]+"))
+                    .map { it.trim() }.filter { it.isNotEmpty() }
+                    .map { if (it == "*:53") "any:53" else it }
+                push("  dns-hijack: [${hij.joinToString(", ") { yamlStr(it) }}]")
+            }
+            push("")
+        }
+
+        // ---------------------------------------------------------- proxies
+        if (proxyNodes.isNotEmpty()) {
+            push("proxies:")
+            proxyNodes.forEach { n ->
+                val (h, p) = nodeAddr(n)
+                val type = yamlProto(n.proto)
+                push("  - name: ${yamlStr(n.name)}")
+                push("    type: $type")
+                push("    server: ${yamlStr(h)}")
+                push("    port: ${p.toIntOrNull() ?: 443}")
+
+                // 协议凭据（来自 URI 导入或节点编辑）
+                if (type == "ss") {
+                    push("    cipher: ${yamlStr(n.cipher.ifBlank { "aes-128-gcm" })}")
+                    if (n.password.isNotEmpty()) push("    password: ${yamlStr(n.password)}")
+                }
+                if (type == "vmess") {
+                    if (n.uuid.isNotEmpty()) push("    uuid: ${yamlStr(n.uuid)}")
+                    push("    alterId: 0")
+                    push("    cipher: ${yamlStr(n.cipher.ifBlank { "auto" })}")
+                    if (n.tls) push("    tls: true")
+                }
+                if (type == "vless") {
+                    if (n.uuid.isNotEmpty()) push("    uuid: ${yamlStr(n.uuid)}")
+                    if (n.flow.isNotBlank()) push("    flow: ${yamlStr(n.flow)}")
+                    if (n.tls) push("    tls: true")
+                    if (n.realityPublicKey.isNotBlank()) {
+                        push("    reality-opts:")
+                        push("      public-key: ${yamlStr(n.realityPublicKey)}")
+                        if (n.realityShortId.isNotBlank()) push("      short-id: ${yamlStr(n.realityShortId)}")
+                        push("    client-fingerprint: chrome")
+                    }
+                }
+                if (type == "trojan") {
+                    if (n.password.isNotEmpty()) push("    password: ${yamlStr(n.password)}")
+                }
+                if (type == "hysteria2") {
+                    if (n.password.isNotEmpty()) push("    password: ${yamlStr(n.password)}")
+                    if (n.obfsPassword.isNotBlank()) {
+                        push("    obfs: salamander")
+                        push("    obfs-password: ${yamlStr(n.obfsPassword)}")
+                    }
+                }
+                if (type == "anytls" && n.password.isNotEmpty()) {
+                    push("    password: ${yamlStr(n.password)}")
+                }
+                if (type == "socks5" || type == "http") {
+                    if (n.password.isNotEmpty()) push("    password: ${yamlStr(n.password)}")
+                }
+
+                if (n.sni.isNotBlank()) push("    sni: ${yamlStr(n.sni)}")
+                if (n.skipCert) push("    skip-cert-verify: true")
+                if (n.fastOpen) push("    tfo: true")
+                if (!n.udp) push("    udp: false")
+                if (n.alpn.isNotBlank()) {
+                    val alpnList = n.alpn.split(Regex("[,，]")).map { it.trim() }.filter { it.isNotEmpty() }
+                    push("    alpn: [${alpnList.joinToString(", ") { yamlStr(it) }}]")
+                }
+                if (type == "hysteria2" && n.mport.isNotBlank()) push("    ports: ${yamlStr(n.mport)}")
+                if (type == "hysteria2" && n.hopInterval.isNotBlank()) {
+                    val hop = n.hopInterval.toIntOrNull()
+                    push("    hop-interval: ${hop ?: n.hopInterval}")
+                }
+                if (n.pinSHA256.isNotBlank()) push("    fingerprint: ${yamlStr(n.pinSHA256)}")
+                if (n.transport != "tcp" && (type == "vmess" || type == "vless" || type == "trojan")) {
+                    push("    network: ${n.transport}")
+                    if (n.transport == "ws") {
+                        push("    ws-opts:")
+                        push("      path: ${yamlStr(n.wsPath.ifBlank { "/" })}")
+                        if (n.wsHost.isNotBlank()) {
+                            push("      headers:")
+                            push("        Host: ${yamlStr(n.wsHost)}")
+                        }
+                    }
+                    if (n.transport == "grpc") {
+                        push("    grpc-opts:")
+                        push("      grpc-service-name: ${yamlStr(n.wsPath)}")
+                    }
+                }
+                val relayId = chainByExit[n.id]
+                val relay = if (relayId != null && relayId != n.id) state.nodes.firstOrNull { it.id == relayId } else null
+                if (relay != null) push("    dialer-proxy: ${yamlStr(relay.name)}")
+            }
+            push("")
+        } else {
+            push("proxies: []")
+            push("")
+        }
+
+        // ----------------------------------------------------- proxy-groups
+        val typeMap = mapOf(
+            "select" to "select",
+            "url-test" to "url-test",
+            "fallback" to "fallback",
+            "load-balance" to "load-balance",
+            "ssid" to "select",
+        )
+        push("proxy-groups:")
+        if (state.groups.isEmpty()) push("  []")
+        state.groups.forEach { g ->
+            push("  - name: ${yamlStr(g.name)}")
+            push("    type: ${typeMap[g.type] ?: "select"}")
+            push("    proxies: [${g.items.joinToString(", ") { yamlStr(itemLabel(state, it)) }}]")
+            if (g.type == "url-test") {
+                push("    url: ${yamlStr(g.url.ifBlank { "http://cp.cloudflare.com/generate_204" })}")
+                push("    interval: ${g.interval.takeIf { it != 0 } ?: 600}")
+                push("    tolerance: ${g.tolerance}")
+            }
+            if (g.type == "fallback") {
+                push("    url: ${yamlStr(g.url.ifBlank { "http://cp.cloudflare.com/generate_204" })}")
+                push("    interval: ${g.interval.takeIf { it != 0 } ?: 600}")
+            }
+            if (g.type == "load-balance") {
+                val strat = if (g.algorithm == "Round-Robin" || g.algorithm == "Random") "round-robin" else "consistent-hashing"
+                push("    url: ${yamlStr(g.url.ifBlank { "http://cp.cloudflare.com/generate_204" })}")
+                push("    interval: ${g.interval.takeIf { it != 0 } ?: 600}")
+                push("    strategy: $strat")
+            }
+            if (g.type == "ssid") push("    # Loon ssid 组已折算为 select（按 Wi-Fi 切换由 App 侧完成）")
+        }
+        push("")
+
+        // ------------------------------------------------------ rule-providers
+        val enabledSets = state.ruleSets.filter { it.on }
+        if (enabledSets.isNotEmpty()) {
+            push("rule-providers:")
+            enabledSets.forEach { s ->
+                val pathSafe = (s.name.ifBlank { "ruleset" }).replace(Regex("[^A-Za-z0-9_.-]"), "_")
+                push("  ${yamlStr(s.name)}:")
+                push("    type: http")
+                push("    behavior: classical")
+                push("    url: ${yamlStr(s.url)}")
+                push("    path: ./ruleset/$pathSafe.yaml")
+                push("    interval: 86400")
+            }
+            push("")
+        }
+
+        // ------------------------------------------------------------- rules
+        val ruleLines = ArrayList<String>()
+        state.rules.filter { it.on && it.matchType != "FINAL" }.forEach { r ->
+            val tgt = yamlRuleTarget(state, r)
+            if (r.matchType in Defaults.logicTypes) {
+                val subs = r.subRules.joinToString(",") { "(${it.type},${it.pattern})" }
+                ruleLines.add("  - ${r.matchType},($subs),$tgt")
+                return@forEach
+            }
+            val raw = r.pattern.trim()
+            if (r.matchType == "URL-REGEX" || r.matchType == "USER-AGENT") {
+                ruleLines.add("  - ${r.matchType},$raw,$tgt")
+                return@forEach
+            }
+            val pats = raw.split(Regex("[,，]+")).map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty { listOf("") }
+            pats.forEach { pat ->
+                val unsupported = r.matchType == "PROTOCOL" ||
+                    ((r.matchType == "SRC-PORT" || r.matchType == "DEST-PORT") && Regex("[<>=]").containsMatchIn(pat))
+                val noRes = if (r.noResolve && r.matchType in setOf("IP-CIDR", "IP-CIDR6", "GEOIP", "IP-ASN")) ",no-resolve" else ""
+                val line = "  - ${r.matchType},$pat,$tgt$noRes"
+                ruleLines.add(if (unsupported) "  # [Loon-only] ${line.trim().removePrefix("- ")}" else line)
+            }
+        }
+        enabledSets.forEach { s ->
+            val tgt = ruleSetTarget(state, s)
+            ruleLines.add("  - RULE-SET,${s.name},$tgt")
+        }
+        if (state.general.disableStun) ruleLines.add("  - DST-PORT,3478,REJECT")
+        state.general.disableUdpPorts.split(Regex("[\\n,]+")).map { it.trim() }.filter { it.isNotEmpty() }.forEach { p ->
+            ruleLines.add("  - AND,((NETWORK,UDP),(DST-PORT,$p)),REJECT")
+        }
+        val finalRule = state.rules.firstOrNull { it.on && it.matchType == "FINAL" }
+        val finalTarget = if (finalRule != null) yamlRuleTarget(state, finalRule)
+        else state.groups.firstOrNull()?.name ?: "DIRECT"
+        ruleLines.add("  - MATCH,$finalTarget")
+        push("rules:")
+        ruleLines.forEach { push(it) }
+        push("")
+
+        // ---------------------------------------------------- Loon-only 注释
+        push("# ===== Loon 专有能力（轻羽界面已配置，mihomo YAML 无直接对应） =====")
+        push("# Rewrite 复写：${state.rewrites.size} 条（启用 ${state.rewrites.count { it.on }} 条）")
+        state.rewrites.forEach { r ->
+            val extra = rewriteValueSuffix(r)
+            push("#   ${r.name} · ${r.action} · /${r.pattern}/$extra${if (r.on) "" else " （停用）"}")
+        }
+        push("# 脚本：${state.scripts.size} 个（启用 ${state.scripts.count { it.on }} 个）")
+        state.scripts.forEach { s ->
+            push("#   ${s.name} · ${s.type} · ${s.pattern.ifBlank { "-" }} · ${s.script.ifBlank { "-" }}${if (s.on) "" else " （停用）"}")
+        }
+        push("# 插件：${state.plugins.size} 个（启用 ${state.plugins.count { it.on }} 个，参数 ${state.plugins.sumOf { it.argCount }} 个）")
+        state.plugins.forEach { p ->
+            push("#   ${p.name} · ${p.url}${if (p.on) "" else " （停用）"}")
+        }
+        if (state.chains.isNotEmpty()) {
+            push("# 链式代理：${state.chains.size} 条（启用 ${activeChains.size} 条，已通过 dialer-proxy 写入 proxies）")
+            state.chains.forEach { c ->
+                push("#   ${c.name} = ${itemLabel(state, c.relay)},${itemLabel(state, c.exit)}${if (!c.on) " （停用）" else ""}")
+            }
+        }
+        if (state.filters.isNotEmpty()) {
+            push("# 节点筛选（Remote Filter）：${state.filters.size} 个")
+            state.filters.forEach { f ->
+                push("#   ${buildFilterConfigText(state, f)}${if (!f.on) " （停用）" else ""}")
+            }
+        }
+        push("# Wi-Fi SSID 自动化：${buildSsidTriggerText(state)}")
+        push("# Loon [General] 专用参数（未直接映射）：")
+        push("#   interface-mode = ${state.general.interfaceMode} · test-timeout = ${state.general.testTimeout}s · proxy-test-url = ${state.general.proxyTestUrl}")
+        push("#   internet-test-url = ${state.general.internetTestUrl} · skip-proxy = ${state.general.skipProxy.ifBlank { "-" }} · include-tun = ${state.general.includeTun.ifBlank { "-" }}")
+        push("#   domain-reject-mode = ${state.general.domainRejectMode} · dns-reject-mode = ${state.general.dnsRejectMode} · udp-fallback-mode = ${state.general.udpFallbackMode}")
+        if (state.general.switchNodeAfterFailure != 0) {
+            push("#   switch-node-after-failure-times = ${state.general.switchNodeAfterFailure}（Loon 3.2.3+ 已弃用）")
+        }
+        push(
+            "# MCP / AI 控制口：" + if (state.mcp.enabled)
+                "已启用（${if (state.mcp.readonly) "只读" else "读写"}，${state.mcp.listen}）"
+            else "已关闭"
+        )
+        return out.joinToString("\n") + "\n"
+    }
+
+    // -------------------------------------------------------------- 辅助函数
+
+    fun yamlProto(p: String): String = when (p) {
+        "Shadowsocks" -> "ss"
+        "ShadowsocksR" -> "ssr"
+        "HTTP" -> "http"
+        "HTTPS" -> "http"
+        "SOCKS5" -> "socks5"
+        "VMess" -> "vmess"
+        "VLESS" -> "vless"
+        "Trojan" -> "trojan"
+        "Hysteria2" -> "hysteria2"
+        "AnyTLS" -> "anytls"
+        "Snell" -> "snell"
+        "Mieru" -> "mieru"
+        "WireGuard" -> "wireguard"
+        "Tailscale" -> "tailscale"
+        "Custom" -> "custom"
+        else -> p.lowercase()
+    }
+
+    fun yamlReject(p: String): String = when (p) {
+        "REJECT-DROP" -> "REJECT-DROP"
+        "REJECT-IMG" -> "REJECT-TINYGIF"
+        else -> "REJECT"
+    }
+
+    fun yamlStr(s: String): String = "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+    fun yamlSingle(s: String): String = "'" + s.replace("'", "''") + "'"
+
+    fun nodeAddr(n: NodeItem): Pair<String, String> {
+        val host = n.host.ifBlank { "node.example.com:443" }
+        val idx = host.lastIndexOf(':')
+        if (idx > 0 && host.substring(idx + 1).all { it.isDigit() } && host.substring(idx + 1).isNotEmpty()) {
+            return host.substring(0, idx) to host.substring(idx + 1)
+        }
+        if (n.proto == "HTTP" || n.proto == "http") return host to "80"
+        return host to "443"
+    }
+
+    fun itemLabel(state: AppState, id: String): String {
+        if (id.isBlank()) return "-"
+        state.nodes.firstOrNull { it.id == id }?.let { return it.name }
+        state.groups.firstOrNull { it.id == id }?.let { return it.name }
+        return id
+    }
+
+    fun yamlRuleTarget(state: AppState, r: RuleItem): String {
+        if (r.action == "reject") return yamlReject(r.target)
+        if (r.action == "direct") return "DIRECT"
+        state.groups.firstOrNull { it.id == r.target }?.let { return it.name }
+        state.nodes.firstOrNull { it.id == r.target }?.let { return it.name }
+        return "DIRECT"
+    }
+
+    private fun ruleSetTarget(state: AppState, s: RuleSetItem): String {
+        if (s.action == "reject") return yamlReject(s.target)
+        if (s.action == "direct") return "DIRECT"
+        state.groups.firstOrNull { it.id == s.target }?.let { return it.name }
+        state.nodes.firstOrNull { it.id == s.target }?.let { return it.name }
+        return "DIRECT"
+    }
+
+    private fun rewriteValueSuffix(r: RewriteRule): String {
+        val needsValue = r.action != "reject" && r.action != "reject-dict" && r.action != "reject-array"
+        return if (needsValue && r.value.isNotBlank()) " → " + r.value.lineSequence().first() else ""
+    }
+
+    fun buildNodeConfigText(n: NodeItem): String {
+        val (h, p) = nodeAddr(n)
+        val sb = StringBuilder("${n.name} = ${n.proto},$h,$p")
+        if (n.sni.isNotBlank()) sb.append(",sni=${n.sni}")
+        if (n.alpn.isNotBlank()) sb.append(",alpn=${n.alpn}")
+        if (n.mport.isNotBlank()) sb.append(",server-ports=${n.mport}")
+        if (n.hopInterval.isNotBlank()) sb.append(",hop-interval=${n.hopInterval}")
+        if (n.pinSHA256.isNotBlank()) sb.append(",tls-cert-sha256=${n.pinSHA256}")
+        if (n.tlsProfile.isNotBlank() && n.tlsProfile != "default") sb.append(",tls-profile=${n.tlsProfile}")
+        if (n.serverDns.isNotBlank()) sb.append(",server-dns=\"${n.serverDns}\"")
+        sb.append(",udp=${n.udp}")
+        sb.append(",skip-cert-verify=${n.skipCert}")
+        if (n.fastOpen) sb.append(",fast-open=true")
+        return sb.toString()
+    }
+
+    fun buildGroupConfigText(state: AppState, g: ProxyGroup): String {
+        val sb = StringBuilder("${g.name} = ${g.type},${g.items.joinToString(",") { itemLabel(state, it) }}")
+        if (g.type == "url-test") {
+            sb.append(",url=${g.url.ifBlank { "http://cp.cloudflare.com/generate_204" }},interval=${g.interval.takeIf { it != 0 } ?: 600},tolerance=${g.tolerance}")
+        }
+        if (g.type == "fallback") {
+            sb.append(",url=${g.url.ifBlank { "http://cp.cloudflare.com/generate_204" }},interval=${g.interval.takeIf { it != 0 } ?: 600},max-timeout=${g.maxTimeout.takeIf { it != 0 } ?: 3000}")
+        }
+        if (g.type == "load-balance") {
+            sb.append(",url=${g.url.ifBlank { "http://cp.cloudflare.com/generate_204" }},interval=${g.interval.takeIf { it != 0 } ?: 600},algorithm=${g.algorithm.lowercase()},max-timeout=${g.maxTimeout.takeIf { it != 0 } ?: 3000}")
+        }
+        if (g.type == "ssid") {
+            sb.append(",default=${itemLabel(state, g.ssid.default)},cellular=${itemLabel(state, g.ssid.cellular)}")
+            g.ssid.wifi.split('\n').map { it.trim() }.filter { it.isNotEmpty() }.forEach { line ->
+                val ix = line.indexOf('=')
+                if (ix > 0) sb.append(",\"${line.substring(0, ix).trim()}\"=${line.substring(ix + 1).trim()}")
+            }
+        }
+        return sb.toString()
+    }
+
+    fun buildChainConfigText(state: AppState, c: ChainItem): String =
+        "${c.name} = ${itemLabel(state, c.relay)},${itemLabel(state, c.exit)},udp=true"
+
+    fun buildFilterConfigText(state: AppState, f: FilterItem): String {
+        val subName = state.subs.firstOrNull { it.id == f.source }?.name ?: "订阅"
+        if (f.type == "NodeSelect") return "${f.name} = NodeSelect,$subName"
+        return "${f.name} = ${f.type},$subName,FilterKey=\"${f.key}\""
+    }
+
+    fun buildHostConfigText(e: HostMapEntry): String = when (e.type) {
+        "dns" -> "${e.key} = server:${e.value}"
+        "ipmode" -> "${e.key} = ip-mode:${e.value}"
+        else -> "${e.key} = ${e.value}${if (e.useInProxy) ",use-in-proxy=true" else ""}"
+    }
+
+    fun buildSsidTriggerText(state: AppState): String {
+        val lines = ArrayList<String>()
+        lines.add("\"default\":${state.ssidTrigger.default}")
+        lines.add("\"cellular\":${state.ssidTrigger.cellular}")
+        state.ssids.filter { it.on }.forEach { s -> lines.add("\"${s.ssid}\":${s.mode}") }
+        return "ssid-trigger = " + lines.joinToString(", ")
+    }
+
+    private fun defaultTime(): String =
+        SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date())
+}

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">轻羽</string>
+    <string name="vpn_channel_name">轻羽连接状态</string>
+    <string name="vpn_channel_desc">显示当前代理运行状态与快速断开</string>
+    <string name="vpn_notification_title">轻羽</string>
+    <string name="vpn_action_stop">断开</string>
+</resources>

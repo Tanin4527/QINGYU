@@ -1,0 +1,626 @@
+package cc.tanin.qingyu.ui
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import cc.tanin.qingyu.QingyuApp
+import cc.tanin.qingyu.core.engine.DiagLog
+import cc.tanin.qingyu.core.loon.UriParser
+import cc.tanin.qingyu.core.loon.YamlExporter
+import cc.tanin.qingyu.core.model.AppState
+import cc.tanin.qingyu.core.model.Defaults
+import cc.tanin.qingyu.core.model.DnsConfig
+import cc.tanin.qingyu.core.model.GeneralConfig
+import cc.tanin.qingyu.core.model.HostMapEntry
+import cc.tanin.qingyu.core.model.McpConfig
+import cc.tanin.qingyu.core.model.NodeItem
+import cc.tanin.qingyu.core.model.ProxyGroup
+import cc.tanin.qingyu.core.model.RootOptions
+import cc.tanin.qingyu.core.model.RuleItem
+import cc.tanin.qingyu.core.model.RuleSetItem
+import cc.tanin.qingyu.core.model.RunMode
+import cc.tanin.qingyu.core.model.SsidRule
+import cc.tanin.qingyu.core.model.SsidTrigger
+import cc.tanin.qingyu.core.model.SubItem
+import cc.tanin.qingyu.core.net.SubscriptionFetcher
+import cc.tanin.qingyu.core.root.RootManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.random.Random
+
+/** 当前策略组选中的成员 id（失效时回落到第一个成员）。 */
+fun selectedItemId(state: AppState, group: ProxyGroup): String {
+    val sel = state.groupSelections[group.id]
+    if (sel != null && (group.items.contains(sel) || state.groups.any { it.id == sel } || state.nodes.any { it.id == sel })) {
+        return sel
+    }
+    return group.items.firstOrNull() ?: "direct"
+}
+
+/** 第一个策略组的当前出口名称（仪表盘「当前出口」）。 */
+fun currentExitLabel(state: AppState): String {
+    val g = state.groups.firstOrNull() ?: return "-"
+    return YamlExporter.itemLabel(state, selectedItemId(state, g))
+}
+
+/** 当前出口所属节点（用于延迟 bento 卡片）；出口是策略组时取组内选中的节点。 */
+fun currentExitNode(state: AppState): NodeItem? {
+    val g = state.groups.firstOrNull() ?: return null
+    var sel = selectedItemId(state, g)
+    var guard = 0
+    while (guard < 8) {
+        guard++
+        val asNode = state.nodes.firstOrNull { it.id == sel }
+        if (asNode != null) return asNode
+        val asGroup = state.groups.firstOrNull { it.id == sel } ?: return null
+        sel = selectedItemId(state, asGroup)
+    }
+    return null
+}
+
+class QingyuViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val store = (application as QingyuApp).configStore
+
+    private val _state = MutableStateFlow(AppState())
+    val state: StateFlow<AppState> = _state.asStateFlow()
+
+    private val _toast = MutableStateFlow<String?>(null)
+    val toast: StateFlow<String?> = _toast.asStateFlow()
+
+    private val _rootStatus = MutableStateFlow<RootManager.RootStatus?>(null)
+    val rootStatus: StateFlow<RootManager.RootStatus?> = _rootStatus.asStateFlow()
+
+    private val _routeRequests = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val routeRequests: SharedFlow<String> = _routeRequests.asSharedFlow()
+
+    init {
+        viewModelScope.launch {
+            store.state.collect { loaded ->
+                // 保留正在进行的本地状态（避免 UI 反应滞后），以持久化快照为准
+                _state.value = loaded
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ 基础工具
+
+    private fun uid(prefix: String): String = prefix + "_" + (100000 + Random.nextInt(900000))
+
+    fun showToast(message: String) { _toast.value = message }
+    fun clearToast() { _toast.value = null }
+    fun addLog(tag: String, message: String) = DiagLog.add(tag, message)
+    fun navigateTo(route: String) { _routeRequests.tryEmit(route) }
+
+    private fun mutate(transform: (AppState) -> AppState) {
+        val next = transform(_state.value)
+        _state.value = next
+        viewModelScope.launch { store.save(next) }
+    }
+
+    // ------------------------------------------------------------ 连接 / 模式
+
+    fun setConnected(connected: Boolean) = mutate { it.copy(connected = connected) }
+
+    fun onVpnStatus(connected: Boolean, engine: Boolean) {
+        val prev = _state.value.connected
+        if (prev != connected || _state.value.engineReady != engine) {
+            mutate { it.copy(connected = connected, engineReady = engine) }
+        }
+    }
+
+    fun setMode(mode: String) {
+        if (mode !in setOf("rule", "global", "direct")) return
+        mutate { it.copy(mode = mode) }
+        addLog("MODE", "分流模式 → ${Defaults.modeLabels[mode] ?: mode}")
+        showToast("已切换：${Defaults.modeLabels[mode] ?: mode}")
+    }
+
+    fun setTheme(theme: String) {
+        if (theme !in setOf("auto", "light", "dark")) return
+        mutate { it.copy(theme = theme) }
+    }
+
+    fun setChartType(type: String) {
+        if (type !in setOf("line", "bar")) return
+        mutate { it.copy(chartType = type) }
+    }
+
+    fun setRunMode(runMode: RunMode) {
+        mutate { it.copy(runMode = runMode) }
+        addLog("MODE", "运行模式 → ${if (runMode == RunMode.ROOT) "Root" else "免 Root"}")
+        showToast("运行模式：${if (runMode == RunMode.ROOT) "Root" else "免 Root"}")
+    }
+
+    fun setRootOpt(key: String, value: Boolean) {
+        if (_state.value.runMode != RunMode.ROOT) {
+            showToast("当前为免 Root 模式，切换到 Root 后可配置")
+            return
+        }
+        mutate { s ->
+            val o: RootOptions = s.rootOpts
+            val next = when (key) {
+                "mitm" -> o.copy(mitm = value)
+                "sysCa" -> o.copy(sysCa = value)
+                "tproxy" -> o.copy(tproxy = value)
+                "pinBypass" -> o.copy(pinBypass = value)
+                else -> o
+            }
+            s.copy(rootOpts = next)
+        }
+        addLog("ROOT", "Root 选项 $key → ${if (value) "开" else "关"}")
+    }
+
+    fun checkRoot() {
+        showToast("正在检测 su…")
+        viewModelScope.launch {
+            val status = withContext(Dispatchers.IO) { RootManager.checkRoot() }
+            _rootStatus.value = status
+            showToast(status.detail)
+        }
+    }
+
+    // ------------------------------------------------------------ 策略组
+
+    fun selectGroupItem(groupId: String, itemId: String) {
+        val group = _state.value.groups.firstOrNull { it.id == groupId } ?: return
+        mutate { it.copy(groupSelections = it.groupSelections + (groupId to itemId)) }
+        addLog("POLICY", "${group.name} → ${YamlExporter.itemLabel(_state.value, itemId)}")
+        showToast("${group.name} 已切至 ${YamlExporter.itemLabel(_state.value, itemId)}")
+    }
+
+    fun selectNode(id: String) {
+        val state = _state.value
+        val target = state.nodes.firstOrNull { it.id == id } ?: state.groups.firstOrNull { it.id == id }
+        if (target == null) {
+            showToast("未找到节点或策略组：$id")
+            return
+        }
+        val firstGroup = state.groups.firstOrNull() ?: return
+        selectGroupItem(firstGroup.id, id)
+    }
+
+    fun addGroup(name: String, type: String) {
+        if (name.isBlank()) { showToast("请输入策略组名称"); return }
+        val firstMember = _state.value.groups.firstOrNull()?.items?.firstOrNull()
+            ?: _state.value.nodes.firstOrNull { !it.builtin }?.id
+            ?: "direct"
+        val g = ProxyGroup(id = uid("g"), name = name.trim(), type = type, items = listOf(firstMember))
+        mutate { it.copy(groups = it.groups + g, groupSelections = it.groupSelections + (g.id to firstMember)) }
+        addLog("POLICY", "新建策略组：${g.name} · $type")
+        showToast("已新建策略组")
+    }
+
+    fun deleteGroup(groupId: String) {
+        val state = _state.value
+        if (state.groups.size <= 1) { showToast("至少保留一个策略组"); return }
+        val target = state.groups.firstOrNull { it.id == groupId } ?: return
+        val remaining = state.groups.filter { it.id != groupId }
+        val fallback = remaining.first().id
+        mutate { s ->
+            s.copy(
+                groups = remaining,
+                groupSelections = s.groupSelections - groupId,
+                rules = s.rules.map { if (it.action == "proxy" && it.target == groupId) it.copy(target = fallback) else it },
+                ruleSets = s.ruleSets.map { if (it.action == "proxy" && it.target == groupId) it.copy(target = fallback) else it },
+            )
+        }
+        addLog("POLICY", "删除策略组：${target.name}")
+        showToast("已删除策略组")
+    }
+
+    // ------------------------------------------------------------ 规则
+
+    fun addRule(name: String, matchType: String, pattern: String, action: String, target: String) {
+        if (matchType !in Defaults.logicTypes && pattern.isBlank() && matchType != "FINAL") {
+            showToast("请输入匹配内容")
+            return
+        }
+        val state = _state.value
+        val resolvedTarget = when (action) {
+            "direct" -> "direct"
+            "reject" -> if (target in Defaults.rejectPolicies) target else "REJECT"
+            else -> target.ifBlank { state.groups.firstOrNull()?.id ?: "direct" }
+        }
+        val rule = RuleItem(
+            id = uid("r"),
+            matchType = matchType,
+            pattern = pattern.trim(),
+            name = name.ifBlank { "$matchType ${pattern.take(24)}" },
+            action = action,
+            target = resolvedTarget,
+            on = true,
+        )
+        mutate { it.copy(rules = it.rules + rule) }
+        addLog("RULE", "新增规则：${rule.name} · $matchType → ${rule.target}")
+        showToast("已添加规则")
+    }
+
+    fun toggleRule(id: String) = mutate { s ->
+        s.copy(rules = s.rules.map { if (it.id == id) it.copy(on = !it.on) else it })
+    }
+
+    fun deleteRule(id: String) {
+        val rule = _state.value.rules.firstOrNull { it.id == id } ?: return
+        mutate { s -> s.copy(rules = s.rules.filter { it.id != id }) }
+        addLog("RULE", "删除规则：${rule.name}")
+        showToast("已删除规则")
+    }
+
+    fun moveRule(id: String, delta: Int) {
+        mutate { s ->
+            val idx = s.rules.indexOfFirst { it.id == id }
+            if (idx < 0) return@mutate s
+            val to = (idx + delta).coerceIn(0, s.rules.lastIndex)
+            if (to == idx) return@mutate s
+            val list = s.rules.toMutableList()
+            val item = list.removeAt(idx)
+            list.add(to, item)
+            s.copy(rules = list)
+        }
+    }
+
+    fun toggleFilter(id: String) = mutate { s ->
+        s.copy(filters = s.filters.map { if (it.id == id) it.copy(on = !it.on) else it })
+    }
+
+    fun toggleChain(id: String) = mutate { s ->
+        s.copy(chains = s.chains.map { if (it.id == id) it.copy(on = !it.on) else it })
+    }
+
+    fun addRuleSet(name: String, url: String, action: String, target: String) {
+        if (name.isBlank() || url.isBlank()) { showToast("请填写规则集名称和链接"); return }
+        if (!url.startsWith("http://") && !url.startsWith("https://")) { showToast("规则集链接需以 http(s):// 开头"); return }
+        val resolvedTarget = when (action) {
+            "direct" -> "direct"
+            "reject" -> if (target in Defaults.rejectPolicies) target else "REJECT"
+            else -> target.ifBlank { _state.value.groups.firstOrNull()?.id ?: "direct" }
+        }
+        val set = RuleSetItem(id = uid("rs"), name = name.trim(), url = url.trim(), action = action, target = resolvedTarget, count = 0, updated = "未更新")
+        mutate { it.copy(ruleSets = it.ruleSets + set) }
+        addLog("RULESET", "新增规则集：${set.name}")
+        showToast("已添加规则集")
+    }
+
+    fun toggleRuleSet(id: String) = mutate { s ->
+        s.copy(ruleSets = s.ruleSets.map { if (it.id == id) it.copy(on = !it.on) else it })
+    }
+
+    fun deleteRuleSet(id: String) {
+        val set = _state.value.ruleSets.firstOrNull { it.id == id } ?: return
+        mutate { s -> s.copy(ruleSets = s.ruleSets.filter { it.id != id }) }
+        addLog("RULESET", "删除规则集：${set.name}")
+        showToast("已删除规则集")
+    }
+
+    // ------------------------------------------------------------ 节点 / 订阅
+
+    fun importParsedUris(parsed: List<UriParser.ParsedUriNode>) {
+        if (parsed.isEmpty()) return
+        val usedNames = _state.value.nodes.map { it.name }.toMutableSet()
+        val newNodes = ArrayList<NodeItem>()
+        parsed.forEach { p ->
+            var name = p.name
+            var suffix = 1
+            while (!usedNames.add(name)) { suffix++; name = "${p.name} ($suffix)" }
+            val id = uid("nd")
+            val ms = UriParser.estimateLatency(p.code, name)
+            newNodes.add(UriParser.toNodeItem(p, id, ms).copy(name = name))
+        }
+        mutate { s ->
+            val firstGroup = s.groups.firstOrNull()
+            val newItems = newNodes.map { it.id }
+            val groups = if (firstGroup != null) {
+                s.groups.map { g -> if (g.id == firstGroup.id) g.copy(items = (g.items + newItems).distinct()) else g }
+            } else s.groups
+            s.copy(nodes = s.nodes + newNodes, groups = groups)
+        }
+        addLog("NODE", "URI 导入 ${newNodes.size} 个节点：${newNodes.joinToString("、") { it.name }}")
+        showToast("已导入 ${newNodes.size} 个节点到本地")
+    }
+
+    fun addNode(template: NodeItem) {
+        if (template.name.isBlank() || template.host.isBlank()) { showToast("请填写节点名称和服务器"); return }
+        val code = UriParser.guessCode(template.name)
+        val node = template.copy(
+            id = uid("nd"),
+            code = code,
+            name = template.name.trim(),
+            host = template.host.trim(),
+            ms = UriParser.estimateLatency(code, template.name),
+            source = "local",
+            subId = "",
+            builtin = false,
+            policy = "",
+        )
+        mutate { s ->
+            val firstGroup = s.groups.firstOrNull()
+            val groups = if (firstGroup != null) {
+                s.groups.map { g -> if (g.id == firstGroup.id) g.copy(items = (g.items + node.id).distinct()) else g }
+            } else s.groups
+            s.copy(nodes = s.nodes + node, groups = groups)
+        }
+        addLog("NODE", "新增节点：${node.name} · ${node.proto} · ${node.host}")
+        showToast("已添加节点")
+    }
+
+    fun updateNode(updated: NodeItem) {
+        mutate { s -> s.copy(nodes = s.nodes.map { if (it.id == updated.id) updated else it }) }
+        addLog("NODE", "编辑节点：${updated.name}")
+        showToast("已保存节点")
+    }
+
+    fun deleteNode(id: String) {
+        val state = _state.value
+        val node = state.nodes.firstOrNull { it.id == id } ?: return
+        if (node.builtin) { showToast("内置策略节点不可删除"); return }
+        val fallback = state.groups.firstOrNull()?.id ?: "direct"
+        mutate { s ->
+            s.copy(
+                nodes = s.nodes.filter { it.id != id },
+                groups = s.groups.map { g ->
+                    val items = g.items.filter { it != id }
+                    if (items.isEmpty()) g.copy(items = listOf("direct")) else g.copy(items = items)
+                },
+                chains = s.chains.filter { it.relay != id && it.exit != id },
+                filters = s.filters.map { f -> f.copy(items = f.items.filter { it != id }) },
+                rules = s.rules.map { r -> if (r.action == "proxy" && r.target == id) r.copy(target = fallback) else r },
+                ruleSets = s.ruleSets.map { rs -> if (rs.action == "proxy" && rs.target == id) rs.copy(target = fallback) else rs },
+                groupSelections = s.groupSelections.filterValues { it != id },
+            )
+        }
+        addLog("NODE", "删除节点：${node.name}")
+        showToast("已删除节点")
+    }
+
+    fun testLatency(nodeId: String) {
+        val node = _state.value.nodes.firstOrNull { it.id == nodeId } ?: return
+        if (node.builtin) { showToast("${node.name} 为内置策略，无需测速"); return }
+        val ms = UriParser.estimateLatency(node.code, node.name + System.currentTimeMillis())
+        mutate { s -> s.copy(nodes = s.nodes.map { if (it.id == nodeId) it.copy(ms = ms) else it }) }
+        addLog("TEST", "本地估算 ${node.name} → ${ms}ms（内核未接入，非真实测速）")
+        showToast("${node.name} ${ms} ms（本地估算）")
+    }
+
+    fun testAllLatency() {
+        val now = System.currentTimeMillis()
+        mutate { s ->
+            s.copy(nodes = s.nodes.map { n ->
+                if (n.builtin) n else n.copy(ms = UriParser.estimateLatency(n.code, n.name + now))
+            })
+        }
+        addLog("TEST", "全部节点完成本地估算测速（内核未接入，非真实测速）")
+        showToast("已完成本地估算测速（内核接入后才是真实延迟）")
+    }
+
+    fun addSub(name: String, url: String, interval: String, usedGb: Double, totalGb: Double, expire: String) {
+        if (name.isBlank() || url.isBlank()) { showToast("请填写订阅名称和链接"); return }
+        if (!url.startsWith("http://") && !url.startsWith("https://")) { showToast("订阅链接需以 http(s):// 开头"); return }
+        val sub = SubItem(
+            id = uid("sub"), name = name.trim(), url = url.trim(), interval = interval,
+            usedGb = usedGb.coerceAtLeast(0.0), totalGb = totalGb.coerceAtLeast(1.0), expire = expire, active = true,
+        )
+        mutate { s -> s.copy(subs = listOf(sub) + s.subs.map { it.copy(active = false) }) }
+        addLog("SUB", "保存订阅：${sub.name}")
+        showToast("已保存订阅")
+    }
+
+    fun deleteSub(subId: String) {
+        val state = _state.value
+        val sub = state.subs.firstOrNull { it.id == subId } ?: return
+        val orphans = state.nodes.filter { it.source == "sub" && it.subId == subId }.map { it.id }.toSet()
+        val remainingSubs = state.subs.filter { it.id != subId }.let { list ->
+            if (list.isNotEmpty() && list.none { it.active }) listOf(list[0].copy(active = true)) + list.drop(1) else list
+        }
+        val fallback = state.groups.firstOrNull()?.id ?: "direct"
+        mutate { s ->
+            s.copy(
+                subs = remainingSubs,
+                nodes = s.nodes.filter { it.id !in orphans },
+                groups = s.groups.map { g ->
+                    val items = g.items.filter { it !in orphans }
+                    if (items.isEmpty()) g.copy(items = listOf("direct")) else g.copy(items = items)
+                },
+                chains = s.chains.filter { it.relay !in orphans && it.exit !in orphans },
+                filters = s.filters.map { f ->
+                    f.copy(
+                        source = if (f.source == subId) remainingSubs.firstOrNull()?.id ?: "" else f.source,
+                        items = f.items.filter { it !in orphans },
+                    )
+                },
+                rules = s.rules.map { r -> if (r.action == "proxy" && r.target in orphans) r.copy(target = fallback) else r },
+                ruleSets = s.ruleSets.map { rs -> if (rs.action == "proxy" && rs.target in orphans) rs.copy(target = fallback) else rs },
+                groupSelections = s.groupSelections.filterValues { it !in orphans },
+            )
+        }
+        addLog("SUB", "删除订阅及其节点：${sub.name}")
+        showToast("已删除订阅")
+    }
+
+    fun refreshSubscriptions() {
+        val subs = _state.value.subs
+        if (subs.isEmpty()) { showToast("还没有订阅"); return }
+        viewModelScope.launch {
+            var ok = 0
+            subs.forEach { sub ->
+                val result = SubscriptionFetcher.fetch(sub.url)
+                result.onSuccess { f ->
+                    ok++
+                    mutate { s ->
+                        s.copy(
+                            subs = s.subs.map { item ->
+                                if (item.id == sub.id) item.copy(
+                                    usedGb = f.usedGb ?: item.usedGb,
+                                    totalGb = f.totalGb ?: item.totalGb,
+                                    expire = f.expire ?: item.expire,
+                                ) else item
+                            },
+                            ruleSets = s.ruleSets.map { it.copy(updated = "刚刚") },
+                        )
+                    }
+                    addLog("SUB", "订阅「${sub.name}」更新成功：${f.lineCount} 行 · ${f.body.length} 字节")
+                }.onFailure { e ->
+                    addLog("SUB", "订阅「${sub.name}」更新失败：${e.message ?: "网络错误"}")
+                }
+            }
+            showToast(if (ok > 0) "已更新 $ok 个订阅" else "订阅更新失败（示例链接不可达属正常）")
+        }
+    }
+
+    fun importSubscription(url: String) {
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            showToast("订阅链接需以 http(s):// 开头")
+            return
+        }
+        val host = runCatching { java.net.URI(url).host }.getOrNull()?.ifBlank { "订阅" } ?: "订阅"
+        val sub = SubItem(id = uid("sub"), name = host, url = url, active = true)
+        mutate { s -> s.copy(subs = listOf(sub) + s.subs.map { it.copy(active = false) }) }
+        addLog("SUB", "深链导入订阅：$url")
+        showToast("已添加订阅，正在更新…")
+        viewModelScope.launch {
+            SubscriptionFetcher.fetch(url).onSuccess { f ->
+                mutate { s ->
+                    s.copy(
+                        subs = s.subs.map { item ->
+                            if (item.id == sub.id) item.copy(
+                                usedGb = f.usedGb ?: item.usedGb,
+                                totalGb = f.totalGb ?: item.totalGb,
+                                expire = f.expire ?: item.expire,
+                            ) else item
+                        },
+                    )
+                }
+                addLog("SUB", "订阅「${sub.name}」更新成功：${f.lineCount} 行")
+                showToast("订阅已更新")
+            }.onFailure { e ->
+                addLog("SUB", "订阅「${sub.name}」更新失败：${e.message ?: "网络错误"}")
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ 设置 / 网络
+
+    fun toggleOption(key: String) {
+        mutate { s ->
+            val next = !(s.options[key] ?: false)
+            val newOptions = s.options + (key to next)
+            when (key) {
+                "lan" -> s.copy(options = newOptions, general = s.general.copy(allowWifiAccess = next))
+                "bypass_lan" -> s.copy(
+                    options = newOptions,
+                    general = s.general.copy(bypassTun = if (next) GeneralConfig.DEFAULT_BYPASS_TUN else ""),
+                )
+                else -> s.copy(options = newOptions)
+            }
+        }
+        addLog("OPT", "网络开关 $key 已切换")
+    }
+
+    fun toggleAppBypass(appId: String) {
+        mutate { s ->
+            val cur = s.appBypass[appId] ?: false
+            s.copy(appBypass = s.appBypass + (appId to !cur))
+        }
+    }
+
+    fun setDns(cfg: DnsConfig) {
+        mutate { it.copy(dns = cfg) }
+        addLog("DNS", "已保存 DNS 设置")
+        showToast("已保存 DNS 设置")
+    }
+
+    fun setGeneral(cfg: GeneralConfig) {
+        mutate { it.copy(general = cfg) }
+        addLog("GENERAL", "已保存通用参数")
+        showToast("已保存通用参数")
+    }
+
+    fun setSsidTrigger(trigger: SsidTrigger) {
+        mutate { it.copy(ssidTrigger = trigger) }
+    }
+
+    fun addSsidRule(ssid: String, mode: String) {
+        if (ssid.isBlank()) { showToast("请输入 Wi-Fi 名称"); return }
+        val rule = SsidRule(id = uid("ss"), ssid = ssid.trim(), mode = mode, on = true)
+        mutate { it.copy(ssids = it.ssids + rule) }
+        addLog("SSID", "新增 Wi-Fi 规则：${rule.ssid} → ${rule.mode}")
+        showToast("已添加 Wi-Fi 规则")
+    }
+
+    fun toggleSsidRule(id: String) = mutate { s ->
+        s.copy(ssids = s.ssids.map { if (it.id == id) it.copy(on = !it.on) else it })
+    }
+
+    fun deleteSsidRule(id: String) {
+        mutate { s -> s.copy(ssids = s.ssids.filter { it.id != id }) }
+        showToast("已删除 Wi-Fi 规则")
+    }
+
+    fun addHostmap(type: String, key: String, value: String, useInProxy: Boolean) {
+        if (key.isBlank() || value.isBlank()) { showToast("请填写映射的键和值"); return }
+        val entry = HostMapEntry(id = uid("hm"), type = type, key = key.trim(), value = value.trim(), useInProxy = useInProxy)
+        mutate { it.copy(hostmap = it.hostmap + entry) }
+        addLog("HOSTMAP", "新增映射：${entry.key} → ${entry.value}")
+        showToast("已添加映射")
+    }
+
+    fun deleteHostmap(id: String) {
+        mutate { s -> s.copy(hostmap = s.hostmap.filter { it.id != id }) }
+        showToast("已删除映射")
+    }
+
+    fun setMcp(cfg: McpConfig) {
+        mutate { it.copy(mcp = cfg) }
+        addLog("MCP", "MCP 配置已保存：${if (cfg.enabled) "启用" else "关闭"}")
+        showToast("已保存 MCP 配置")
+    }
+
+    fun toggleRewrite(id: String) = mutate { s ->
+        s.copy(rewrites = s.rewrites.map { if (it.id == id) it.copy(on = !it.on) else it })
+    }
+
+    fun deleteRewrite(id: String) {
+        mutate { s -> s.copy(rewrites = s.rewrites.filter { it.id != id }) }
+        showToast("已删除 Rewrite")
+    }
+
+    fun toggleScript(id: String) = mutate { s ->
+        s.copy(scripts = s.scripts.map { if (it.id == id) it.copy(on = !it.on) else it })
+    }
+
+    fun deleteScript(id: String) {
+        mutate { s -> s.copy(scripts = s.scripts.filter { it.id != id }) }
+        showToast("已删除脚本")
+    }
+
+    fun togglePlugin(id: String) = mutate { s ->
+        s.copy(plugins = s.plugins.map { if (it.id == id) it.copy(on = !it.on) else it })
+    }
+
+    fun deletePlugin(id: String) {
+        mutate { s -> s.copy(plugins = s.plugins.filter { it.id != id }) }
+        showToast("已删除插件")
+    }
+
+    fun resetAll() {
+        viewModelScope.launch {
+            val keepTheme = _state.value.theme
+            val keepChart = _state.value.chartType
+            val fresh = AppState(theme = keepTheme, chartType = keepChart)
+            store.reset()
+            store.save(fresh)
+            _state.value = fresh
+            DiagLog.clear()
+            DiagLog.add("APP", "已重置示例配置（保留主题与图表偏好）")
+            _toast.value = "已重置示例配置"
+        }
+    }
+}

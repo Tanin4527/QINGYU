@@ -1,0 +1,136 @@
+package cc.tanin.qingyu.core.root
+
+import cc.tanin.qingyu.core.engine.DiagLog
+import java.util.concurrent.TimeUnit
+
+/**
+ * Root 模式能力（Magisk / KernelSU）的检测与「计划文本」生成。
+ *
+ * v0.1.0 只做只读的 `su` 检测与命令计划生成，**不执行**任何 CA 挂载、
+ * iptables / TPROXY 规则或 MITM 解密——这些都要等真机阶段（Phase 2）接入：
+ *
+ * 1. 系统级 CA 自动挂载（Magisk / KernelSU 模块）：
+ *    - 证书需要同时覆盖 `/system/etc/security/cacerts/<hash>.0` 与
+ *      APEX Conscrypt `/apex/com.android.conscrypt/cacerts/<hash>.0`（Android 14+ 实际信任的是 APEX 目录）；
+ *    - 常见做法是先把原目录复制到 tmpfs，再把自己签发的 CA 加进去，用 `mount --bind` 叠加回原位，
+ *      退出时卸载并恢复，不修改系统分区。
+ * 2. TPROXY 透明代理（不占用 VPN 图标）：
+ *    - 本机流量走 `iptables -t mangle -A OUTPUT ... -j TPROXY`；
+ *    - 来自其他设备的流量用 PREROUTING；mihomo 侧监听 `tproxy-port`；
+ *    - 结束时要完整清理对应链（只清理自己创建的链，避免误伤系统或其他模块规则）。
+ * 3. 银行 / 支付 App SSL Pinning 默认绕过：
+ *    - 默认把常见银行与支付包名排除在 MITM 之外（见 [defaultPinBypassPackages]）；
+ *    - Pinning 严格的 App 仍需另行处理（frida / 定制模块），轻羽不承诺绕过一切 Pinning。
+ */
+object RootManager {
+
+    data class RootStatus(
+        val available: Boolean,
+        val manager: String,
+        val suPath: String,
+        val detail: String,
+    )
+
+    private val suPaths = listOf(
+        "/system/bin/su",
+        "/system/xbin/su",
+        "/sbin/su",
+        "/su/bin/su",
+        "/data/adb/magisk/su",
+        "/data/adb/ksu/bin/su",
+        "/data/adb/ap/bin/su",
+    )
+
+    /** 系统 CA 需要写入的两个目录（Android 14+ 以 APEX Conscrypt 为准）。 */
+    val systemCaDirs = listOf(
+        "/system/etc/security/cacerts",
+        "/apex/com.android.conscrypt/cacerts",
+    )
+
+    /** 银行 / 支付类 App 的默认 MITM 绕过名单（仅包名，本机比对）。 */
+    val defaultPinBypassPackages = listOf(
+        "com.eg.android.AlipayGphone",   // 支付宝
+        "com.tencent.mm",                // 微信
+        "com.unionpay",                  // 云闪付
+        "com.icbc",                      // 工商银行
+        "com.chinamworld.main",          // 建设银行
+        "com.android.bankabc",           // 农业银行
+        "com.bankcomm.Bankcomm",         // 交通银行
+        "com.cmbchina.ccd.pluto.cmbActivity", // 招商银行
+        "com.cgbchina.xpt",              // 广发银行
+        "com.spdb.mobilebank.per",       // 浦发银行
+    )
+
+    /**
+     * 只读检测 Magisk / KernelSU 的 `su` 是否可用。
+     * 会真正尝试 `su -v` 与 `su -c id`（带 2 秒超时），不会修改任何系统文件。
+     */
+    fun checkRoot(): RootStatus {
+        val found = suPaths.firstOrNull { path -> runCatching { java.io.File(path).exists() }.getOrDefault(false) }
+        val versionOut = runSu(listOf("su", "-v"))
+        val idOut = runSu(listOf("su", "-c", "id"))
+        val hasId = idOut.contains("uid=0")
+        val available = hasId || versionOut.isNotBlank()
+
+        val manager = when {
+            versionOut.contains("KernelSU", ignoreCase = true) || idOut.contains("KSU") -> "KernelSU"
+            versionOut.contains("Magisk", ignoreCase = true) || found?.contains("magisk") == true -> "Magisk"
+            versionOut.contains("APatch", ignoreCase = true) || found?.contains("/ap") == true -> "APatch"
+            available -> "superuser"
+            else -> "none"
+        }
+        val detail = when {
+            available -> "已获得 root（$manager${if (versionOut.isNotBlank()) " · ${versionOut.lineSequence().first()}" else ""}）"
+            else -> "未检测到可用的 su（Magisk / KernelSU 均未响应）"
+        }
+        DiagLog.add("ROOT", "su 检测：$detail")
+        return RootStatus(available, manager, found ?: "su", detail)
+    }
+
+    private fun runSu(cmd: List<String>): String {
+        return runCatching {
+            val process = ProcessBuilder(cmd).redirectErrorStream(true).start()
+            val finished = process.waitFor(2, TimeUnit.SECONDS)
+            if (!finished) {
+                process.destroy()
+                return ""
+            }
+            process.inputStream.bufferedReader().use { it.readText() }.trim()
+        }.getOrDefault("")
+    }
+
+    // ---------------------------------------------------------------- 计划文本
+    // 以下函数只生成「如果真机阶段要执行，将会执行什么」的文本，供日志/界面展示，绝不自动执行。
+
+    /** 生成系统 CA 挂载计划（需要 Root 模式 + MITM 开启）。 */
+    fun buildCaMountPlan(certHash: String): List<String> {
+        val out = ArrayList<String>()
+        out.add("mkdir -p /data/adb/qingyu/cacerts-tmp")
+        listOf(systemCaDirs.first(), systemCaDirs.last()).forEach { dir ->
+            out.add("cp -f $dir/* /data/adb/qingyu/cacerts-tmp/ 2>/dev/null || true")
+            out.add("cp -f /data/adb/qingyu/ca/$certHash.0 /data/adb/qingyu/cacerts-tmp/$certHash.0")
+            out.add("mount --bind /data/adb/qingyu/cacerts-tmp $dir")
+        }
+        out.add("# 退出时：umount " + systemCaDirs.last() + " && umount " + systemCaDirs.first())
+        return out
+    }
+
+    /** 生成 TPROXY 透明代理计划（需要 Root 模式 + TPROXY 开启，mihomo 监听 tproxy-port）。 */
+    fun buildTproxyPlan(tproxyPort: Int = 7893, mark: Int = 0x2024): List<String> {
+        return listOf(
+            "ip rule add fwmark $mark/0xffffffff lookup 2024",
+            "ip route add local default dev lo table 2024",
+            "iptables -t mangle -N QINGYU_TPROXY",
+            "iptables -t mangle -A QINGYU_TPROXY -d 0.0.0.0/8 -j RETURN",
+            "iptables -t mangle -A QINGYU_TPROXY -d 10.0.0.0/8 -j RETURN",
+            "iptables -t mangle -A QINGYU_TPROXY -d 127.0.0.0/8 -j RETURN",
+            "iptables -t mangle -A QINGYU_TPROXY -d 172.16.0.0/12 -j RETURN",
+            "iptables -t mangle -A QINGYU_TPROXY -d 192.168.0.0/16 -j RETURN",
+            "iptables -t mangle -A QINGYU_TPROXY -p tcp -j TPROXY --on-port $tproxyPort --tproxy-mark $mark/0xffffffff",
+            "iptables -t mangle -A QINGYU_TPROXY -p udp -j TPROXY --on-port $tproxyPort --tproxy-mark $mark/0xffffffff",
+            "iptables -t mangle -A OUTPUT -p tcp -j QINGYU_TPROXY",
+            "iptables -t mangle -A OUTPUT -p udp -j QINGYU_TPROXY",
+            "# 退出时：iptables -t mangle -D OUTPUT -j QINGYU_TPROXY; iptables -t mangle -F QINGYU_TPROXY; iptables -t mangle -X QINGYU_TPROXY",
+        )
+    }
+}
