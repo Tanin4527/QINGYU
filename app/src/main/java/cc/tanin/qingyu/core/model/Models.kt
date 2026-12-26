@@ -293,6 +293,17 @@ data class GeneralConfig(
     val domainRejectMode: String = "DNS",
     /** LOOPBACKIP | NOANSWER | NXDOMAIN */
     val dnsRejectMode: String = "NOANSWER",
+    // ---- v0.2.3 Loon「高级配置」真机新增项（全部带安全默认值，旧 DataStore JSON 缺失时回落默认） ----
+    /** 策略切换时关闭连接（Loon: disconnect-on-policy-change）：切换节点/策略组后立即 DELETE /connections 让新节点立刻生效 */
+    val closeConnOnSwitch: Boolean = true,
+    /** SNI 辅助规则匹配（Loon: sni-sniffing）：运行时向 YAML 注入 sniffer: { enable: true, parse-pure-ip: true, ... } */
+    val sniSniffing: Boolean = true,
+    /** GeoIP 数据库 URL（Loon: geoip-url，MMDB）；留空使用 mihomo 内置 MetaCubeX geox-url */
+    val geoIpUrl: String = "",
+    /** ASN 数据库 URL（Loon: ipasn-url）；留空使用 mihomo 内置 MetaCubeX geox-url */
+    val asnUrl: String = "",
+    /** 资源解析器 URL（Loon: resource-parser，Sub-Store 兼容脚本）；仅保存配置 */
+    val resourceParserUrl: String = "",
 ) {
     companion object {
         const val DEFAULT_BYPASS_TUN =
@@ -358,4 +369,6 @@ data class AppState(
     val useCustomYaml: Boolean = false,
     /** 自定义 YAML 的显示名（如订阅域名 / 本地粘贴） */
     val customYamlName: String = "",
+    // ---- v0.2.3 多配置档案（ProfileManager）：当前激活的配置档案 id（空 = 旧版单文件 / 内置） ----
+    val customYamlProfileId: String = "",
 )

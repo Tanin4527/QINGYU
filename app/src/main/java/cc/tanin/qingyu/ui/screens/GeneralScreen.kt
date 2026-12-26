@@ -211,6 +211,69 @@ fun GeneralScreen(
             }
         }
 
+        // v0.2.3：Loon「高级配置」真机新增项（对照 IMG_6233 / IMG_6234）
+        SectionHeader(title = "高级路由与嗅探")
+        GlassGroup {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(text = "策略切换时关闭连接", color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = "开启后，切换策略会断开使用当前策略的连接，让新节点立即生效；否则旧连接将继续使用先前的策略直到自行断开。",
+                            color = c.text2,
+                            fontSize = 12.sp,
+                        )
+                    }
+                    QySwitch(
+                        checked = draft.closeConnOnSwitch,
+                        onCheckedChange = { draft = draft.copy(closeConnOnSwitch = it) },
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(text = "SNI 辅助规则匹配（sniffer）", color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = "开启后，当请求 Host 是 IP 时，会使用 TLS 证书中的 SNI 进行规则匹配，匹配不到规则时继续用 Host 匹配（运行时注入 sniffer）。",
+                            color = c.text2,
+                            fontSize = 12.sp,
+                        )
+                    }
+                    QySwitch(
+                        checked = draft.sniSniffing,
+                        onCheckedChange = { draft = draft.copy(sniSniffing = it) },
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                QyField(
+                    value = draft.geoIpUrl,
+                    onValueChange = { draft = draft.copy(geoIpUrl = it.trim()) },
+                    label = "GeoIP 数据库 URL（留空用 mihomo 内置 MetaCubeX）",
+                    placeholder = "https://…/GeoLite2-Country.mmdb",
+                )
+                Spacer(Modifier.height(10.dp))
+                QyField(
+                    value = draft.asnUrl,
+                    onValueChange = { draft = draft.copy(asnUrl = it.trim()) },
+                    label = "ASN 数据库 URL（留空用 mihomo 内置 MetaCubeX）",
+                    placeholder = "https://…/GeoLite2-ASN.mmdb",
+                )
+                Spacer(Modifier.height(10.dp))
+                QyField(
+                    value = draft.resourceParserUrl,
+                    onValueChange = { draft = draft.copy(resourceParserUrl = it.trim()) },
+                    label = "资源解析器 URL（Sub-Store 兼容）",
+                    placeholder = "https://…/resource-parser.js",
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "GeoIP / ASN 数据库非空时，连接内核会自动注入 geox-url（mmdb / asn）；资源解析器仅保存 URL（当前版本不执行外部脚本）。",
+                    color = c.text3,
+                    fontSize = 12.sp,
+                )
+            }
+        }
+
         Spacer(Modifier.height(12.dp))
         QyButton(
             text = "保存通用参数",

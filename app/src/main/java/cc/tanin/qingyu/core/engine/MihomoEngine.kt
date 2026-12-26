@@ -151,7 +151,7 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         DiagLog.add("ENGINE", "启动 mihomo（$modeLabel）：${bin.absolutePath}")
 
         if (!bin.exists()) {
-            return fail("未找到内置内核 ${MihomoRuntime.BIN_NAME}（${bin.absolutePath}）；请确认安装的是含 arm64-v8a 内核的 0.2.2 安装包")
+            return fail("未找到内置内核 ${MihomoRuntime.BIN_NAME}（${bin.absolutePath}）；请确认安装的是含 arm64-v8a 内核的 0.2.3 安装包")
         }
         if (!bin.canExecute()) {
             runCatching { bin.setExecutable(true, false) }
@@ -474,12 +474,16 @@ class MihomoEngine(private val context: Context) : CoreEngine {
 
     /**
      * 生成运行时配置：
-     * - v0.2.2：若 `state.useCustomYaml == true` 且 `filesDir/mihomo/custom_config.yaml` 存在非空，
-     *   则以导入的 Clash / Mihomo YAML 为基础配置（否则回落 [YamlExporter.buildYaml]）；
-     * - 无论来源为何，都去掉我们自己管理的顶层段（tun / 端口 / 控制器 / allow-lan），
-     *   再按当前运行模式注入实际生效的运行时配置（控制器 + 随机 secret + 混合端口 + Root tun）。
+     * - 若 `state.useCustomYaml == true` 且 `filesDir/mihomo/custom_config.yaml` 存在非空，
+     *   则以导入的 Clash / Mihomo / Loon 转换后的 YAML 为基础配置（否则回落 [YamlExporter.buildYaml]）；
+     * - 无论来源为何，都去掉我们自己管理的顶层段（tun / 端口 / 控制器 / allow-lan / sniffer），
+     *   再按当前运行模式与「通用参数 → 高级路由与嗅探」注入实际生效的运行时配置：
+     *   控制器 + 随机 secret + 混合端口 + Root tun + sniffer（SNI 辅助规则匹配）+ 可选 geox-url。
      */
     private fun buildRuntimeYaml(state: AppState, secret: String): String {
+        val geoIp = state.general.geoIpUrl.trim()
+        val asn = state.general.asnUrl.trim()
+        val geoOverride = geoIp.isNotEmpty() || asn.isNotEmpty()
         val base: String = if (state.useCustomYaml) {
             val custom = CustomYaml.read(context)
             if (custom.isNotBlank()) {
@@ -495,7 +499,7 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         } else {
             YamlExporter.buildYaml(state)
         }
-        val body = stripManagedTopLevel(base)
+        val body = stripManagedTopLevel(base, if (geoOverride) setOf("geox-url") else emptySet())
         val sb = StringBuilder()
         sb.append(body.trimEnd())
         if (sb.isNotEmpty()) sb.append("\n\n")
@@ -530,14 +534,32 @@ class MihomoEngine(private val context: Context) : CoreEngine {
             sb.append("# 免 Root：不启用 tun（官方 Android 二进制在非 Root 下无法读取 /data/system/packages.xml 构建 TUN 规则）；\n")
             sb.append("# 本机 HTTP/SOCKS5 混合代理监听 127.0.0.1:${MihomoRuntime.MIXED_PORT}（开启局域网共享时对外网卡可访问）。\n")
         }
+        if (state.general.sniSniffing) {
+            sb.append("# ===== 轻羽运行时注入：SNI 辅助规则匹配（sniffer） =====\n")
+            sb.append("sniffer:\n")
+            sb.append("  enable: true\n")
+            sb.append("  parse-pure-ip: true\n")
+            sb.append("  sniff:\n")
+            sb.append("    TLS:\n")
+            sb.append("      ports: [443, 8443]\n")
+            sb.append("    HTTP:\n")
+            sb.append("      ports: [80, 8080-8880]\n")
+        }
+        if (geoOverride) {
+            sb.append("# ===== 轻羽运行时注入：GeoIP / ASN 数据库（geox-url） =====\n")
+            sb.append("geox-url:\n")
+            if (geoIp.isNotEmpty()) sb.append("  mmdb: ${YamlExporter.yamlStr(geoIp)}\n")
+            if (asn.isNotEmpty()) sb.append("  asn: ${YamlExporter.yamlStr(asn)}\n")
+        }
         return sb.toString()
     }
 
-    private fun stripManagedTopLevel(yaml: String): String {
+    private fun stripManagedTopLevel(yaml: String, extraManaged: Set<String> = emptySet()): String {
         val managed = setOf(
             "tun", "external-controller", "secret", "mixed-port", "allow-lan", "bind-address", "tproxy-port",
             "port", "socks-port", "redir-port", "external-controller-tls", "external-controller-unix", "external-controller-pipe",
-        )
+            "sniffer",
+        ) + extraManaged
         val out = ArrayList<String>()
         var skipping = false
         val topKey = Regex("^([A-Za-z0-9_-]+):")

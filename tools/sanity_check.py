@@ -374,8 +374,8 @@ else:
 app_gradle = (ROOT / "app/build.gradle.kts").read_text(encoding="utf-8")
 for needle in [
     'applicationId = "cc.tanin.qingyu"',
-    'versionName = "0.2.2"',
-    "versionCode = 6",
+    'versionName = "0.2.3"',
+    "versionCode = 7",
     "compileSdk = 35",
     "minSdk = 26",
     "targetSdk = 35",
@@ -400,9 +400,9 @@ for needle in ["cc.tanin.qingyu.core.model.**", "cc.tanin.qingyu.core.net.**", "
 
 # 版本号一致性（gradle / Defaults.APP_VERSION / YamlExporter / SubscriptionFetcher UA）
 ver_files = {
-    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.2.2"',
-    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.2.2"',
-    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.2.2 (Android)",
+    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.2.3"',
+    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.2.3"',
+    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.2.3 (Android)",
 }
 for rel_path, needle in ver_files.items():
     p = ROOT / rel_path
@@ -751,8 +751,9 @@ if not import_ui.exists():
 else:
     iy_text = import_ui.read_text(encoding="utf-8")
     for needle in [
-        "fun ImportYamlScreen", "从 URL 下载", "粘贴 Clash YAML 文本", "从剪贴板粘贴",
-        "启用自定义 YAML 作为基础配置", "删除已保存的自定义 YAML", "结构检测", "CustomYaml",
+        "fun ImportYamlScreen", "配置管理与导入", "从 URL 导入", "粘贴 Clash YAML", "从剪贴板粘贴",
+        "启用自定义配置作为基础配置", "结构检测", "CustomYaml", "ActivityResultContracts.OpenDocument",
+        "ProfileManager", "加载默认模板", "切回内置示例配置", "重命名", "删除", "转换 / 解析提醒",
     ]:
         if needle not in iy_text:
             errors.append(f"ImportYamlScreen.kt 缺少：{needle}")
@@ -771,7 +772,7 @@ for needle in ['useCustomYaml: Boolean = false', 'customYamlName: String = ""']:
         errors.append(f"Models.kt AppState 缺少（v0.2.2 自定义 YAML）：{needle}")
 
 engine_text = (engine_dir / "MihomoEngine.kt").read_text(encoding="utf-8") if (engine_dir / "MihomoEngine.kt").exists() else ""
-for needle in ["useCustomYaml", "CustomYaml.read", "stripManagedTopLevel(base)", "使用自定义 Clash YAML 作为基础配置"]:
+for needle in ["useCustomYaml", "CustomYaml.read", "stripManagedTopLevel(base,", "使用自定义 Clash YAML 作为基础配置"]:
     if needle not in engine_text:
         errors.append(f"MihomoEngine.kt 缺少（自定义 YAML 基底）：{needle}")
 
@@ -781,9 +782,108 @@ for needle in ["fetchClashYaml", "clash-verge/v1.7.7"]:
         errors.append(f"SubscriptionFetcher.kt 缺少（Clash YAML 下载）：{needle}")
 
 vm_text = (ROOT / "app/src/main/java/cc/tanin/qingyu/ui/QingyuViewModel.kt").read_text(encoding="utf-8")
-for needle in ["yamlImporting", "importCustomYamlFromUrl", "importCustomYamlText", "setUseCustomYaml", "deleteCustomYaml", "已导入并启用自定义 YAML，点仪表盘开启即可运行！", "CustomYaml.delete"]:
+for needle in [
+    "yamlImporting", "profileRevision", "importCustomYamlFromUrl", "importCustomYamlText",
+    "importConfigFromUri", "importConfigFromUrl", "activateProfile", "renameProfile", "deleteProfile",
+    "loadDefaultTemplate", "setUseCustomYaml", "deleteCustomYaml", "CustomYaml.delete",
+    "ProfileManager.importText", "ProfileManager.migrateLegacy", "点仪表盘开启即可运行", "closeAllConnections",
+]:
     if needle not in vm_text:
-        errors.append(f"QingyuViewModel.kt 缺少（自定义 YAML）：{needle}")
+        errors.append(f"QingyuViewModel.kt 缺少（配置管理 / v0.2.3）：{needle}")
+
+# ---------------------------------------------------------------- v0.2.3 Loon .conf 转换 + 多配置档案 + 默认模板 + 高级路由与嗅探
+loon_dir = ROOT / "app/src/main/java/cc/tanin/qingyu/core/loon"
+loon_conv = loon_dir / "LoonConfConverter.kt"
+if not loon_conv.exists():
+    errors.append("缺少 core/loon/LoonConfConverter.kt（Loon .conf → mihomo 转换器）")
+else:
+    lc_text = loon_conv.read_text(encoding="utf-8")
+    for needle in [
+        "fun isLoonConf", "fun convert", "fun sanityCheck", "ConversionReport", "convertedProxies",
+        "convertedProviders", "convertedFilters", "convertedGroups", "convertedRules", "convertedRuleProviders",
+        "convertedHosts", "warnings: List<String>", "proxy-providers", "proxy-groups", "rule-providers",
+        "obfs-name", "over-tls", "wifi-access-socket5-port", "FilterKey", "NameKeyword", "NameRegex",
+        "nodeselect", "ws-opts", "grpc-opts", "reality-opts", "skip-cert-verify", "no-resolve",
+        "MATCH,DIRECT", "sanityCheck(yaml)", "\\uFEFF", "filter: ${ysq(regex)}", 'proxies: [\\"DIRECT\\"]',
+    ]:
+        if needle not in lc_text:
+            errors.append(f"LoonConfConverter.kt 缺少：{needle}")
+
+loon_tpl = loon_dir / "DefaultTemplate.kt"
+if not loon_tpl.exists():
+    errors.append("缺少 core/loon/DefaultTemplate.kt（轻羽默认模板）")
+else:
+    dt_text = loon_tpl.read_text(encoding="utf-8")
+    for needle in [
+        "object DefaultTemplate", "PROFILE_NAME", "轻羽默认模板", "全球代理", "自动选择", "故障转移",
+        "流媒体", "AI 服务", "苹果服务", "广告拦截", "漏网之鱼", "GEOIP,CN,DIRECT", "MATCH,漏网之鱼",
+        "119.29.29.29", "223.5.5.5", "enhanced-mode: fake-ip", "fallback-filter:", "proxies: []",
+    ]:
+        if needle not in dt_text:
+            errors.append(f"DefaultTemplate.kt 缺少：{needle}")
+
+profile_mgr = engine_dir / "ProfileManager.kt"
+if not profile_mgr.exists():
+    errors.append("缺少 core/engine/ProfileManager.kt（v0.2.3 多配置档案）")
+else:
+    pm_text = profile_mgr.read_text(encoding="utf-8")
+    for needle in [
+        "data class ProfileMeta", "profiles.json", "DIR_NAME = \"profiles\"", "fun importText", "fun activate",
+        "fun rename", "fun delete", "fun migrateLegacy", "SOURCE_LOON", "SOURCE_CLASH", "looksLikeClashYaml",
+        "LoonConfConverter.isLoonConf", "LoonConfConverter.convert", "CustomYaml.write", "CustomYaml.read",
+        "warningCount",
+    ]:
+        if needle not in pm_text:
+            errors.append(f"ProfileManager.kt 缺少：{needle}")
+
+for needle in [
+    "closeConnOnSwitch: Boolean = true", "sniSniffing: Boolean = true", 'geoIpUrl: String = ""',
+    'asnUrl: String = ""', 'resourceParserUrl: String = ""', 'customYamlProfileId: String = ""',
+]:
+    if needle not in models_text:
+        errors.append(f"Models.kt 缺少（v0.2.3 通用参数 / 多配置）：{needle}")
+
+for needle in [
+    "sniffer:", "parse-pure-ip: true", "TLS:", "HTTP:", "state.general.sniSniffing", "geox-url:",
+    "state.general.geoIpUrl", "state.general.asnUrl", "mmdb:", "asn:", '"sniffer",',
+]:
+    if needle not in engine_text:
+        errors.append(f"MihomoEngine.kt 缺少（v0.2.3 sniffer / geox-url 注入）：{needle}")
+
+for needle in [
+    "高级路由与嗅探", "策略切换时关闭连接", "SNI 辅助规则匹配（sniffer）", "GeoIP 数据库 URL",
+    "ASN 数据库 URL", "资源解析器 URL", "closeConnOnSwitch", "sniSniffing", "geoIpUrl", "asnUrl",
+    "resourceParserUrl",
+]:
+    if needle not in general_src:
+        errors.append(f"GeneralScreen.kt 缺少（v0.2.3 高级路由与嗅探）：{needle}")
+
+for needle in ["closeConnOnSwitch", "api.closeAllConnections()", "策略切换时关闭连接"]:
+    if needle not in vm_text:
+        errors.append(f"QingyuViewModel.kt 缺少（策略切换时关闭连接）：{needle}")
+
+main_activity_text = (ROOT / "app/src/main/java/cc/tanin/qingyu/MainActivity.kt").read_text(encoding="utf-8")
+for needle in ["ACTION_VIEW", "handleViewFile", "importConfigFromUrl", "importConfigFromUri", 'viewModel.navigateTo("import_yaml")']:
+    if needle not in main_activity_text:
+        errors.append(f"MainActivity.kt 缺少（v0.2.3 深链 / 文件打开）：{needle}")
+
+for needle in ['android:pathPattern=".*\\\\.yaml"', 'android:pathPattern=".*\\\\.yml"', 'android:pathPattern=".*\\\\.conf"', 'android:mimeType="application/x-yaml"']:
+    if needle not in manifest:
+        errors.append(f"AndroidManifest 缺少（v0.2.3 .yaml/.yml/.conf 文件关联）：{needle}")
+
+nh_text3 = (ROOT / "app/src/main/java/cc/tanin/qingyu/ui/QingyuNavHost.kt").read_text(encoding="utf-8")
+for needle in ["profileRevision", "onImportUri", "onActivateProfile", "onRenameProfile", "onDeleteProfile", "onLoadDefaultTemplate"]:
+    if needle not in nh_text3:
+        errors.append(f"QingyuNavHost.kt 缺少（v0.2.3 配置管理）：{needle}")
+
+loon_test = ROOT / "app/src/test/java/cc/tanin/qingyu/LoonConfConverterTest.kt"
+if not loon_test.exists():
+    errors.append("缺少 LoonConfConverterTest.kt（v0.2.3 单元测试）")
+else:
+    lt_text = loon_test.read_text(encoding="utf-8")
+    for needle in ["realisticLoonConfConvertsEndToEnd", "missingFinalFallsBackToMatchDirectWithWarning", "emptyGroupNeverEmitsEmptyProxiesList", "defaultTemplateIsValidAndReadyToRun", "sanityCheck"]:
+        if needle not in lt_text:
+            errors.append(f"LoonConfConverterTest.kt 缺少：{needle}")
 
 nodes_src = (screens_dir / "NodesScreen.kt").read_text(encoding="utf-8")
 for needle in ["导入 Clash YAML", "onGoImportYaml"]:

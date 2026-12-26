@@ -1,6 +1,8 @@
 package cc.tanin.qingyu.ui
 
 import android.app.Application
+import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.compose.runtime.Stable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -9,8 +11,11 @@ import cc.tanin.qingyu.core.engine.CustomYaml
 import cc.tanin.qingyu.core.engine.DiagLog
 import cc.tanin.qingyu.core.engine.MihomoConnections
 import cc.tanin.qingyu.core.engine.MihomoRuntime
+import cc.tanin.qingyu.core.engine.ProfileManager
+import cc.tanin.qingyu.core.engine.ProfileMeta
 import cc.tanin.qingyu.core.engine.TrafficSnapshot
 import cc.tanin.qingyu.core.icon.AppIconManager
+import cc.tanin.qingyu.core.loon.DefaultTemplate
 import cc.tanin.qingyu.core.loon.UriParser
 import cc.tanin.qingyu.core.loon.YamlExporter
 import cc.tanin.qingyu.core.model.AppState
@@ -52,6 +57,7 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.File
 import kotlin.random.Random
 
@@ -176,11 +182,15 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     private val _rootDaemonStatus = MutableStateFlow<RootDaemonInstaller.DaemonStatus?>(null)
     val rootDaemonStatus: StateFlow<RootDaemonInstaller.DaemonStatus?> = _rootDaemonStatus.asStateFlow()
 
-    /** v0.2.2：是否正在从链接下载 Clash YAML（导入页按钮状态）。 */
+    /** v0.2.2：是否正在从链接下载 / 读取配置（导入页按钮状态）。 */
     private val _yamlImporting = MutableStateFlow(false)
     val yamlImporting: StateFlow<Boolean> = _yamlImporting.asStateFlow()
 
-    private val _routeRequests = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    /** v0.2.3：配置档案列表版本号（增 / 删 / 改 / 激活后自增，供「配置管理与导入」页刷新）。 */
+    private val _profileRevision = MutableStateFlow(0)
+    val profileRevision: StateFlow<Int> = _profileRevision.asStateFlow()
+
+    private val _routeRequests = MutableSharedFlow<String>(replay = 1, extraBufferCapacity = 4)
     val routeRequests: SharedFlow<String> = _routeRequests.asSharedFlow()
 
     private val _updateState = MutableStateFlow<UpdateUiState>(UpdateUiState.Idle)
@@ -201,10 +211,21 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         // 在 IO 线程收集，JSON 解码不占用主线程。
         viewModelScope.launch(Dispatchers.IO) {
             val loaded = runCatching { store.state.first() }.getOrNull()
+            // v0.2.3：把旧版 filesDir/mihomo/custom_config.yaml 自动迁移为第一个配置档案（幂等）
+            val legacy = runCatching {
+                ProfileManager.migrateLegacy(qingyuApp, loaded?.customYamlName?.ifBlank { null } ?: "旧版自定义 YAML")
+            }.getOrNull()
+            if (legacy != null) {
+                DiagLog.add("CONFIG", "已将旧版 custom_config.yaml 迁移为配置档案「${legacy.name}」（${legacy.sourceLabel} · ${legacy.sizeLabel}）")
+                _profileRevision.value = _profileRevision.value + 1
+            }
             if (loaded != null && loaded != _state.value) {
                 val running = MihomoRuntime.running.value
                 // 连接状态以真实内核为准：上次退出时残留的 connected=true 不保留
-                _state.value = loaded.copy(connected = running, engineReady = running)
+                val activeId = loaded.customYamlProfileId.ifBlank {
+                    if (loaded.useCustomYaml) legacy?.id ?: "" else ""
+                }
+                _state.value = loaded.copy(connected = running, engineReady = running, customYamlProfileId = activeId)
                 qingyuApp.updateState(_state.value)
             }
             // v0.2.1：已开启远程连接且配置完整时，进入 App 自动拉起远程前台服务（幂等）
@@ -397,6 +418,14 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             val res = withContext(Dispatchers.IO) { api.selectProxy(group.name, memberName) }
             res.onSuccess {
                 addLog("POLICY", "mihomo 控制器已切换 ${group.name} → $memberName")
+                // v0.2.3：策略切换时关闭连接（Loon 高级配置 disconnect-on-policy-change）
+                if (_state.value.general.closeConnOnSwitch) {
+                    api.closeAllConnections().onSuccess {
+                        addLog("POLICY", "策略切换时关闭连接：已断开全部活跃连接，新策略立即生效")
+                    }.onFailure { e ->
+                        addLog("POLICY", "策略切换时关闭连接失败：${e.message ?: "控制器无响应"}")
+                    }
+                }
             }.onFailure { e ->
                 addLog("POLICY", "mihomo 控制器切换失败：${e.message ?: "控制器无响应"}")
                 showToast("内核切换失败：${e.message ?: "控制器无响应"}")
@@ -1039,10 +1068,10 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    // ------------------------------------------------------------ 自定义 Clash YAML（v0.2.2）
+    // ------------------------------------------------------------ 配置管理与多配置档案（v0.2.3）
 
-    /** 从链接下载 Clash / Mihomo YAML（UA: clash-verge/v1.7.7）并保存启用。 */
-    fun importCustomYamlFromUrl(url: String) {
+    /** 从链接下载配置（UA: clash-verge/v1.7.7；自动识别 Clash YAML / Loon .conf）并保存启用。 */
+    fun importCustomYamlFromUrl(url: String, name: String = "") {
         val u = url.trim()
         if (!u.startsWith("http://") && !u.startsWith("https://")) {
             showToast("链接需以 http(s):// 开头")
@@ -1050,76 +1079,247 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         }
         if (_yamlImporting.value) return
         _yamlImporting.value = true
-        addLog("YAML", "开始下载 Clash YAML：$u")
+        addLog("CONFIG", "开始下载配置：$u")
         viewModelScope.launch {
             val res = SubscriptionFetcher.fetchClashYaml(u)
             _yamlImporting.value = false
             res.onSuccess { body ->
-                val name = runCatching { java.net.URI(u).host }.getOrNull()?.ifBlank { null } ?: "订阅 Clash YAML"
-                saveCustomYaml(name, body)
+                val autoName = name.trim().ifBlank {
+                    runCatching { java.net.URI(u).host }.getOrNull()?.ifBlank { null } ?: "订阅配置"
+                }
+                saveCustomYaml(autoName, body, u)
             }.onFailure { e ->
                 val msg = e.message ?: "网络错误"
-                addLog("YAML", "下载 Clash YAML 失败：$msg")
+                addLog("CONFIG", "下载配置失败：$msg")
                 showToast("下载失败：$msg")
             }
         }
     }
 
-    /** 粘贴 YAML 文本导入并启用。 */
+    /** 深链 `qingyu://import?url=...&name=...` 与界面「从 URL 导入」共用入口。 */
+    fun importConfigFromUrl(url: String, name: String = "") = importCustomYamlFromUrl(url, name)
+
+    /** 粘贴文本导入并启用（自动识别 Clash YAML / Loon .conf）。 */
     fun importCustomYamlText(name: String, text: String) {
-        saveCustomYaml(name.ifBlank { "本地粘贴的 Clash YAML" }, text)
+        saveCustomYaml(name.ifBlank { "本地粘贴的配置" }, text, "")
     }
 
-    private fun saveCustomYaml(name: String, raw: String) {
+    /** 本地文件导入（系统文件选择器返回的 content:// Uri）：在 IO 线程读取后导入。 */
+    fun importConfigFromUri(uri: Uri, displayName: String? = null) {
+        if (_yamlImporting.value) return
+        _yamlImporting.value = true
+        viewModelScope.launch {
+            val read = withContext(Dispatchers.IO) { runCatching { readUriConfig(uri) } }
+            _yamlImporting.value = false
+            read.onSuccess { (fileName, content) ->
+                val useName = displayName?.trim()?.takeIf { it.isNotBlank() } ?: fileName
+                addLog("CONFIG", "本地文件导入：$useName（${content.toByteArray(Charsets.UTF_8).size} 字节）")
+                saveCustomYaml(useName, content, uri.toString())
+            }.onFailure { e ->
+                val msg = e.message ?: "读取文件失败"
+                addLog("CONFIG", "读取本地文件失败：$msg")
+                showToast("读取失败：$msg")
+            }
+        }
+    }
+
+    /** 加载内置「轻羽默认模板」并保存为可编辑配置档案 + 立即启用。 */
+    fun loadDefaultTemplate() {
+        saveCustomYaml(DefaultTemplate.PROFILE_NAME, DefaultTemplate.YAML, "builtin://qingyu-default-template")
+    }
+
+    private fun saveCustomYaml(name: String, raw: String, sourceUrl: String) {
         if (raw.isBlank()) {
-            showToast("YAML 内容为空")
+            showToast("配置内容为空")
             return
         }
-        val cleanName = name.trim().take(60).ifBlank { "自定义 Clash YAML" }
         viewModelScope.launch {
             val outcome = withContext(Dispatchers.IO) {
-                runCatching { CustomYaml.write(qingyuApp, raw) to CustomYaml.stats(qingyuApp) }
+                runCatching {
+                    val res = ProfileManager.importText(qingyuApp, name, raw, sourceUrl).getOrThrow()
+                    ProfileManager.activate(qingyuApp, res.meta.id).getOrThrow()
+                    res
+                }
             }
-            outcome.onSuccess { (_, stats) ->
-                mutate { it.copy(useCustomYaml = true, customYamlName = cleanName) }
+            outcome.onSuccess { res ->
+                val meta = res.meta
+                mutate { it.copy(useCustomYaml = true, customYamlName = meta.name, customYamlProfileId = meta.id) }
+                _profileRevision.value = _profileRevision.value + 1
                 addLog(
-                    "YAML",
-                    "已导入并启用自定义 Clash YAML：$cleanName（${stats.sizeLabel} · ${stats.lines} 行 · proxies ${stats.proxies} · proxy-groups ${stats.groups} · rules ${stats.rules}）"
+                    "CONFIG",
+                    "已保存并启用配置档案「${meta.name}」：${meta.sourceLabel} · ${meta.sizeLabel} · ${meta.lineCount} 行 · ${meta.summary} · 转换/解析提醒 ${meta.warningCount} 条"
                 )
-                showToast("已导入并启用自定义 YAML，点仪表盘开启即可运行！")
+                if (res.converted) {
+                    addLog("CONFIG", "Loon .conf 已转换为 mihomo YAML：${meta.summary}（提醒 ${meta.warningCount} 条，详见配置管理与导入）")
+                    showToast("Loon 转换完成并启用：${meta.summary}（${meta.warningCount} 条提醒）")
+                } else {
+                    showToast("已导入并启用「${meta.name}」，点仪表盘开启即可运行！")
+                }
             }.onFailure { e ->
                 val msg = e.message ?: "未知错误"
-                addLog("YAML", "保存自定义 YAML 失败：$msg")
-                showToast("保存失败：$msg")
+                addLog("CONFIG", "保存配置档案失败：$msg")
+                showToast("导入失败：$msg")
             }
         }
     }
 
-    /** 启用 / 切回自定义 Clash YAML（重连内核后生效）。 */
-    fun setUseCustomYaml(enabled: Boolean) {
-        if (enabled && !CustomYaml.exists(qingyuApp)) {
-            showToast("还没有导入 Clash YAML，请先下载或粘贴")
-            return
+    /** 激活指定配置档案（复制为 custom_config.yaml，重连内核后生效）。 */
+    fun activateProfile(id: String) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val meta = ProfileManager.get(qingyuApp, id) ?: error("配置档案不存在")
+                    ProfileManager.activate(qingyuApp, id).getOrThrow()
+                    meta
+                }
+            }
+            res.onSuccess { meta ->
+                mutate { it.copy(useCustomYaml = true, customYamlName = meta.name, customYamlProfileId = meta.id) }
+                _profileRevision.value = _profileRevision.value + 1
+                addLog("CONFIG", "已激活配置档案「${meta.name}」（${meta.sourceLabel} · ${meta.sizeLabel}）")
+                showToast("已启用「${meta.name}」，重连内核后生效")
+            }.onFailure { e ->
+                showToast("启用失败：${e.message ?: "未知错误"}")
+            }
         }
-        if (_state.value.useCustomYaml == enabled) return
-        mutate { it.copy(useCustomYaml = enabled) }
-        val name = _state.value.customYamlName.ifBlank { CustomYaml.FILE_NAME }
-        addLog(
-            "YAML",
-            if (enabled) "已启用自定义 Clash YAML：$name（重连内核后生效）"
-            else "已切回内置配置（按界面状态生成，重连内核后生效）"
-        )
-        showToast(if (enabled) "已启用自定义 YAML：$name" else "已切回内置配置")
     }
 
-    /** 删除已保存的自定义 YAML（同时切回内置配置）。 */
+    fun renameProfile(id: String, newName: String) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { ProfileManager.rename(qingyuApp, id, newName) }
+            res.onSuccess { meta ->
+                if (_state.value.customYamlProfileId == meta.id) mutate { it.copy(customYamlName = meta.name) }
+                _profileRevision.value = _profileRevision.value + 1
+                addLog("CONFIG", "重命名配置档案：${meta.name}")
+                showToast("已重命名为「${meta.name}」")
+            }.onFailure { e ->
+                showToast("重命名失败：${e.message ?: "未知错误"}")
+            }
+        }
+    }
+
+    fun deleteProfile(id: String) {
+        viewModelScope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching {
+                    val wasActive = _state.value.customYamlProfileId == id
+                    val res = ProfileManager.delete(qingyuApp, id).getOrThrow()
+                    var next: ProfileMeta? = null
+                    if (wasActive) {
+                        next = res.remaining.firstOrNull()
+                        if (next != null) {
+                            ProfileManager.activate(qingyuApp, next.id).getOrThrow()
+                        } else {
+                            CustomYaml.delete(qingyuApp)
+                        }
+                    }
+                    Triple(res, next, wasActive)
+                }
+            }
+            outcome.onSuccess { (res, next, wasActive) ->
+                val deletedName = res.deleted?.name ?: "配置"
+                if (wasActive) {
+                    if (next != null) {
+                        mutate { it.copy(useCustomYaml = true, customYamlName = next.name, customYamlProfileId = next.id) }
+                        addLog("CONFIG", "已删除配置档案「$deletedName」，自动切换到「${next.name}」")
+                        showToast("已删除「$deletedName」，已切换到「${next.name}」")
+                    } else {
+                        mutate { it.copy(useCustomYaml = false, customYamlName = "", customYamlProfileId = "") }
+                        addLog("CONFIG", "已删除配置档案「$deletedName」，已切回内置配置")
+                        showToast("已删除「$deletedName」，已切回内置配置")
+                    }
+                } else {
+                    addLog("CONFIG", "已删除配置档案「$deletedName」")
+                    showToast("已删除「$deletedName」")
+                }
+                _profileRevision.value = _profileRevision.value + 1
+            }.onFailure { e ->
+                showToast("删除失败：${e.message ?: "未知错误"}")
+            }
+        }
+    }
+
+    /** 启用 / 切回内置示例配置（重连内核后生效）。关闭时保留已保存的档案，可随时再启用。 */
+    fun setUseCustomYaml(enabled: Boolean) {
+        if (!enabled) {
+            if (!_state.value.useCustomYaml && _state.value.customYamlProfileId.isBlank()) return
+            mutate { it.copy(useCustomYaml = false, customYamlProfileId = "") }
+            addLog("CONFIG", "已切回内置示例配置（已保存的配置档案保留，可随时再启用）")
+            showToast("已切回内置示例配置")
+            return
+        }
+        if (_state.value.useCustomYaml) return
+        viewModelScope.launch {
+            val meta = withContext(Dispatchers.IO) {
+                runCatching {
+                    val target = ProfileManager.get(qingyuApp, _state.value.customYamlProfileId)
+                        ?: ProfileManager.list(qingyuApp).firstOrNull()
+                    if (target != null) {
+                        ProfileManager.activate(qingyuApp, target.id).getOrThrow()
+                        target
+                    } else {
+                        val legacy = ProfileManager.migrateLegacy(
+                            qingyuApp,
+                            _state.value.customYamlName.ifBlank { "旧版自定义 YAML" },
+                        )
+                        if (legacy != null) ProfileManager.activate(qingyuApp, legacy.id).getOrThrow()
+                        legacy
+                    }
+                }
+            }
+            meta.onSuccess { m ->
+                if (m == null) {
+                    showToast("还没有保存的配置，请先导入或加载默认模板")
+                } else {
+                    mutate { it.copy(useCustomYaml = true, customYamlName = m.name, customYamlProfileId = m.id) }
+                    _profileRevision.value = _profileRevision.value + 1
+                    addLog("CONFIG", "已启用自定义配置：${m.name}（重连内核后生效）")
+                    showToast("已启用「${m.name}」，重连内核后生效")
+                }
+            }.onFailure { e ->
+                showToast("启用失败：${e.message ?: "未知错误"}")
+            }
+        }
+    }
+
+    /** 删除 custom_config.yaml 并切回内置配置（保留配置档案列表）。 */
     fun deleteCustomYaml() {
         viewModelScope.launch {
             withContext(Dispatchers.IO) { CustomYaml.delete(qingyuApp) }
-            mutate { it.copy(useCustomYaml = false, customYamlName = "") }
-            addLog("YAML", "已删除自定义 Clash YAML（切回内置配置）")
-            showToast("已删除自定义 Clash YAML")
+            mutate { it.copy(useCustomYaml = false, customYamlName = "", customYamlProfileId = "") }
+            _profileRevision.value = _profileRevision.value + 1
+            addLog("CONFIG", "已删除 custom_config.yaml（切回内置配置）")
+            showToast("已切回内置示例配置")
         }
+    }
+
+    private fun readUriConfig(uri: Uri): Pair<String, String> {
+        val resolver = qingyuApp.contentResolver
+        var name = ""
+        runCatching {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) name = c.getString(idx).orEmpty()
+                }
+            }
+        }
+        if (name.isBlank()) name = uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { null } ?: "本地配置文件"
+        val input = resolver.openInputStream(uri) ?: error("无法打开所选文件")
+        val bytes = input.use { stream ->
+            val buf = ByteArrayOutputStream()
+            val chunk = ByteArray(16 * 1024)
+            var total = 0
+            while (true) {
+                val n = stream.read(chunk)
+                if (n < 0) break
+                total += n
+                if (total > ProfileManager.MAX_BYTES) error("文件超过 ${ProfileManager.MAX_BYTES / 1024 / 1024} MB 上限")
+                buf.write(chunk, 0, n)
+            }
+            buf.toByteArray()
+        }
+        return name to String(bytes, Charsets.UTF_8)
     }
 
     // ------------------------------------------------------------ 软件更新
@@ -1290,14 +1490,18 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             if (cur.remoteDaemonInstalled) {
                 withContext(Dispatchers.IO) { RootDaemonInstaller.uninstall() }
             }
-            // v0.2.2：已导入的自定义 Clash YAML 一并删除（AppState 默认 useCustomYaml=false）
-            val hadCustomYaml = cur.useCustomYaml || CustomYaml.exists(qingyuApp)
-            withContext(Dispatchers.IO) { CustomYaml.delete(qingyuApp) }
+            // v0.2.3：已保存的配置档案与 custom_config.yaml 一并清除（AppState 默认 useCustomYaml=false）
+            val hadCustomYaml = cur.useCustomYaml || CustomYaml.exists(qingyuApp) || ProfileManager.list(qingyuApp).isNotEmpty()
+            withContext(Dispatchers.IO) {
+                CustomYaml.delete(qingyuApp)
+                ProfileManager.clearAll(qingyuApp)
+            }
+            _profileRevision.value = _profileRevision.value + 1
             _rootDaemonStatus.value = null
             DiagLog.clear()
             DiagLog.add("APP", "已重置示例配置（保留主题与图表偏好）")
             if (cur.remoteDaemonInstalled) DiagLog.add("REMOTE", "重置：已卸载 Root 开机常驻守护")
-            if (hadCustomYaml) DiagLog.add("YAML", "重置：已删除自定义 Clash YAML")
+            if (hadCustomYaml) DiagLog.add("CONFIG", "重置：已删除全部配置档案与自定义 YAML")
             _toast.value = "已重置示例配置"
         }
     }

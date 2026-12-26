@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.Uri
 import android.net.VpnService
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -97,7 +98,16 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleDeepLink(intent: Intent?) {
-        val data = intent?.data ?: return
+        if (intent == null) return
+        // v0.2.3：从文件管理器 / 浏览器 / 微信「用其他应用打开」→ ACTION_VIEW 打开 .yaml / .yml / .conf
+        if (intent.action == Intent.ACTION_VIEW) {
+            val viewData = intent.data
+            if (viewData != null && viewData.scheme != "qingyu") {
+                handleViewFile(viewData)
+                return
+            }
+        }
+        val data = intent.data ?: return
         if (data.scheme != "qingyu") return
         when (data.host) {
             "on" -> {
@@ -111,13 +121,16 @@ class MainActivity : ComponentActivity() {
             }
             "mode" -> viewModel.setMode(data.getQueryParameter("v") ?: "rule")
             "import" -> {
+                // v0.2.3：qingyu://import?url=...&name=... → 自动识别 Clash YAML / Loon .conf 并导入配置档案
                 val url = data.getQueryParameter("url")
+                val name = data.getQueryParameter("name").orEmpty()
                 if (url.isNullOrBlank()) {
                     viewModel.showToast("深链缺少 url 参数")
                 } else {
-                    viewModel.importSubscription(url)
-                    viewModel.navigateTo("uri_import")
+                    DiagLog.add("DEEPLINK", "qingyu://import → 导入配置（自动识别 Clash YAML / Loon .conf）")
+                    viewModel.importConfigFromUrl(url, name)
                 }
+                viewModel.navigateTo("import_yaml")
             }
             "node" -> {
                 val id = data.getQueryParameter("id")
@@ -126,6 +139,23 @@ class MainActivity : ComponentActivity() {
             "update" -> viewModel.refreshSubscriptions()
             else -> DiagLog.add("DEEPLINK", "未识别的深链：$data")
         }
+    }
+
+    /** 处理 ACTION_VIEW：外部应用「用轻羽打开」.yaml / .yml / .conf 文件。 */
+    private fun handleViewFile(uri: Uri) {
+        val path = (uri.lastPathSegment ?: uri.path ?: uri.toString()).lowercase()
+        val looksConf = path.endsWith(".yaml") || path.endsWith(".yml") || path.endsWith(".conf") || path.endsWith(".txt")
+        if (!looksConf) {
+            val mime = runCatching { contentResolver.getType(uri) }.getOrNull().orEmpty().lowercase()
+            val looksMime = mime.contains("yaml") || mime.contains("yml") || mime.contains("conf") || mime.startsWith("text/")
+            if (!looksMime) {
+                DiagLog.add("DEEPLINK", "忽略非配置文件：$uri（type=$mime）")
+                return
+            }
+        }
+        DiagLog.add("DEEPLINK", "ACTION_VIEW 打开配置文件：$uri")
+        viewModel.importConfigFromUri(uri)
+        viewModel.navigateTo("import_yaml")
     }
 }
 

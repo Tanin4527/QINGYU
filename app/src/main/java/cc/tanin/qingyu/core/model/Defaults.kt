@@ -6,7 +6,7 @@ package cc.tanin.qingyu.core.model
  */
 object Defaults {
 
-    const val APP_VERSION = "0.2.2"
+    const val APP_VERSION = "0.2.3"
 
     val rejectPolicies = listOf(
         "REJECT", "REJECT-IMG", "REJECT-VIDEO", "REJECT-DICT", "REJECT-ARRAY", "REJECT-DROP",

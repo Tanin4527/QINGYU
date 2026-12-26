@@ -3,7 +3,7 @@
 「轻羽」原生安卓工程：与 `projects/qingyu/LOON-SPEC.md` 和 v0.8.1 原型（`projects/qingyu/prototype/index.html`）一一对齐，
 用 Kotlin + Jetpack Compose 实现 iOS 27 Liquid Glass 界面、5 个底部 Tab 与全屏子页，并通过 **GitHub Actions** 自动打出可安装的 `.apk`。
 
-> **诚实边界（v0.2.2）**
+> **诚实边界（v0.2.3）**
 > - 工程可以干净编译、安装、打开，界面上的节点 / 策略 / 规则 / 订阅 / DNS / Host Map / Root 双模式 / 深链均可交互并持久化到 DataStore。
 > - **已接入 MetaCubeX/mihomo（Clash.Meta）真内核**：CI 构建时下载官方 `v1.19.36` 的 android-arm64-v8 可执行文件，解压为 `jniLibs/arm64-v8a/libmihomo.so` 打进 APK；启动后以 `GET http://127.0.0.1:9090/version`（Bearer 随机 secret）验证内核真实在跑才显示「已连接」。
 > - **Root 模式**：`su -c` 以 root 运行 mihomo，`tun.enable: true`（`stack: mixed` · `auto-route` · `auto-detect-interface` · `dns-hijack any:53`）直开 `/dev/tun`，不占用系统 VPN 槽位；TPROXY 选项仅写入 `tproxy-port: 7893`，**不执行 iptables TPROXY 规则**（回落直开 TUN）。
@@ -12,7 +12,9 @@
 > - 演示数据全部是 `example.com` 占位，不含任何真实节点凭据；默认示例节点没有真实凭据，用示例配置点连接时 mihomo 会如实报错（诊断日志 / 弹窗展示真实错误），导入真实节点或订阅后才会真正转发。
 > - 连接后测速（`GET /proxies/{node}/delay`）、切换节点（`PUT /proxies/{group}`）、实时流量（`/traffic`）、连接列表（`/connections`）均为 mihomo 控制器真实数据；未连接时测速仍为本地估算，日志里如实标注。
 > - **节点 / 规则 / DNS 的修改在下次连接时生效**（运行时只有策略组成员与分流模式可即时通过控制器切换）。
-> - **v0.2.2 自定义 Clash YAML**：可把机场 Clash / Mihomo YAML（下载或粘贴）存到 `filesDir/mihomo/custom_config.yaml` 并作为内核基础配置；运行时仍会注入 `external-controller` / `secret` / `mixed-port` / `allow-lan` / Root `tun`，保证仪表盘、实时连接、策略切换与远程中继照常工作。自定义 YAML 运行期间，界面里的节点 / 规则页仍显示内置示例数据，实际转发完全按自定义 YAML。
+> - **v0.2.2 自定义 Clash YAML**：可把机场 Clash / Mihomo YAML（下载或粘贴）存到 `filesDir/mihomo/custom_config.yaml` 并作为内核基础配置；运行时仍会注入 `external-controller` / `secret` / `mixed-port` / `allow-lan` / Root `tun`，保证仪表盘、实时连接、策略切换与远程中继照常工作。
+> - **v0.2.3 Loon .conf → mihomo 转换 + 多配置档案 + 本地文件导入 + 默认模板**：自动识别 Loon `.conf` 并转换为 mihomo YAML（节点 / `[Remote Proxy]` → `proxy-providers` / `[Remote Filter]` → `use` + `filter` / 策略组 / 规则 / `[Remote Rule]` → `rule-providers` / `[Host]` → `hosts` + `dns.nameserver-policy`），零静默丢弃：每条不支持的 Rewrite / Script / Plugin / MITM / Proxy Chain / 协议 / 参数都会列在导入页的转换提醒里。转换仅静态解析配置文本，**不验证远程订阅内容格式与真实节点连通性**（Loon 私有的 `.lsr` 规则集 / Loon 节点列表订阅可能不被 mihomo 直接读取，导入页会给出提醒）。
+> - **v0.2.3 通用参数 → 高级路由与嗅探**：`策略切换时关闭连接`（切换后 `DELETE /connections`）、`SNI 辅助规则匹配 sniffer`（运行时注入 `sniffer:`）、`GeoIP / ASN 数据库 URL`（非空时注入 `geox-url:`）、`资源解析器 URL`（仅保存，不执行外部脚本）。自定义 YAML 运行期间，界面里的节点 / 规则页仍显示内置示例数据，实际转发完全按自定义 YAML。
 
 ---
 
@@ -28,7 +30,7 @@
 | Compose BOM | 2024.11.00（Material 3 + material-icons-extended） |
 | 仓库 | `projects/qingyu/android/` 整个目录作为 GitHub 仓库根目录 |
 
-`applicationId = "cc.tanin.qingyu"`，`versionName = "0.2.2"`，`versionCode = 6`（`minSdk 26 · targetSdk 35 · 仅 arm64-v8a`）。
+`applicationId = "cc.tanin.qingyu"`，`versionName = "0.2.3"`，`versionCode = 7`（`minSdk 26 · targetSdk 35 · 仅 arm64-v8a`）。
 
 ---
 
@@ -336,3 +338,34 @@ python3 tools/sanity_check.py   # 校验 XML / YAML / 括号配平 / 无硬编�
   - `:app:compileDebugKotlin` 一次通过；`:app:testDebugUnitTest` 9/9 通过（新增 `CustomYamlTest` 2/2）。
   - `:app:assembleDebug` 与 `:app:assembleRelease`（R8 + 资源压缩，lintVital 因沙箱内存限制跳过）成功：`app-release.apk` 约 2.0 MB，`aapt2 dump badging` 确认 `versionCode=6 / versionName=0.2.2`，`ic_preview_*`、4 套 `ic_launcher_*_fg` 与 `raw/qingyu_remote_daemon` 均保留（本地无 `libmihomo.so`，由 CI 下载）。
 - **真机待验证项**：4 套图标在桌面（圆角方形 / 圆形 / 水滴形）的最终观感；自定义 Clash YAML 连接后节点 / 流量 / 连接列表是否按导入配置工作；Root 模式下自定义 YAML 的 `tun` 注入与实际 `/dev/tun` 转发。
+
+---
+
+## 13. v0.2.3 更新（Loon `.conf` → mihomo 转换 + 多配置档案 / 文件导入 / 默认模板 + 高级路由与嗅探）
+
+> 全部 0.2.2 能力保持不变（mihomo v1.19.36、Root 直开 `/dev/tun`、远程诊断 + Root `service.d` 守护、4 套可切换图标、403 绕过更新器、零叠影切 Tab、Loon / iOS 27 分级设置、同一把 `keystore/qingyu-debug.p12`）。
+
+- **Loon `.conf` → mihomo YAML 转换器（`core/loon/LoonConfConverter.kt`）**：
+  - `isLoonConf(text)` 自动识别 `[General]` / `[Proxy]` / `[Proxy Group]` / `[Rule]` / `[Remote Proxy]` / `[Remote Filter]` / `[Remote Rule]` / `[Host]` 等段头；输入自动去 BOM、统一 CRLF → LF。
+  - `[General]`：`dns-server` / `doh-server` / `doq-server` / `doh3-server` → `dns.nameserver`；`real-ip` → `fake-ip-filter`；`bypass-tun` → `tun.route-exclude-address`；`hijack-dns` → `tun.dns-hijack`；`allow-wifi-access` → `allow-lan`；`ipv6-vif` / `ip-mode` → `ipv6`；`disable-stun` / `disable-udp-ports` → 规则；同时识别 `wifi-access-socks5-port` 与 Loon 旧拼写 **`wifi-access-socket5-port`**；其余 Loon 行为参数（`skip-proxy` / `test-timeout` / `resource-parser` / `disconnect-on-policy-change` / `sni-sniffing` / `ssid-trigger` 等）逐条说明去向。
+  - `[Proxy]`：Shadowsocks（含 `obfs-name=http|tls` → `plugin: obfs` + `plugin-opts`、ShadowTLS v3、`udp-over-tcp`）、ShadowsocksR、HTTP / HTTPS、SOCKS5、VMess（`over-tls` / `tls-name` / `transport=ws|grpc|h2` / `alterId`）、VLESS（兼容旧式空 cipher 占位、`flow`、Reality `public-key` / `short-id`）、Trojan、Hysteria2（`salamander-password` / `server-ports` / `hop-interval` / `alpn` / `download-bandwidth`）、AnyTLS、OpenSnell / Snell（v1–v4）、WireGuard（尽力而为）。`block-quic` / `ip-mode` / `server-dns` 等无对应参数聚合提醒；不支持的协议（Tailscale / Mieru / Custom / 未知）明确警告并跳过，不让转换失败。
+  - `[Remote Proxy]` → `proxy-providers`（`type: http` / `url` / `interval` / `path: ./providers/*.yaml` / `health-check`）；名称记录为 provider 集合，`[Proxy Group]` 引用时写入 `use: [...]` 而不是 `proxies:`；`enabled=false` 跳过并提醒。
+  - `[Remote Filter]`：`NodeSelect` → 仅 `use: [...]` 的 select 组；`NameKeyword` → `filter: '(?i)关键词'`；`NameRegex` 保留 `(?i)` / `|` / 负向先行，glob 风格（如 `*HK`）安全转为 `(?i)^.*HK$`。无可用订阅时回落 `proxies: ["DIRECT"]` 并提醒。
+  - `[Proxy Group]`：`select` / `url-test` / `fallback` / `load-balance`（`url` / `interval` / `tolerance` / `algorithm` → `strategy`）；`ssid` 近似为 `select`（警告 + 指向轻羽 Wi-Fi 自动化）；剥离 `img-url` / `img-bg-color` / `hidden` / `tag`；`policy-regex-filter` → `filter:`（仅对引用订阅生效）；成员去重、悬空引用警告并忽略、循环引用自动打断；**空组永远回落 `proxies: ["DIRECT"]`**，绝不输出空 `proxies:` 列表。
+  - `[Rule]`：`DOMAIN*` / `IP-CIDR*` / `GEOIP` / `IP-ASN` / `SRC-PORT` / `DEST-PORT` → `DST-PORT` / `AND` / `OR` / `NOT`（递归转换子规则）/ `PROCESS-NAME` / `URL-REGEX` / `no-resolve`；`REJECT-IMG/VIDEO/DICT/ARRAY` → `REJECT`，`REJECT-DROP` 保留；`PROTOCOL,TCP|UDP` → `NETWORK,TCP|UDP`，`PROTOCOL,QUIC|STUN` 近似为 `AND,((NETWORK,UDP),(DST-PORT,443|3478))`；`FINAL` → `MATCH`（缺失时自动追加 `MATCH,DIRECT` 并警告）；`USER-AGENT` / `PROTOCOL,HTTP` / 比较端口等无对应规则警告并跳过。
+  - `[Remote Rule]` → `rule-providers`（`type: http` / `behavior: classical` / `interval: 86400` / `path: ./ruleset/*.yaml`）+ `RULE-SET,<tag>,<policy>`；`enabled=false` 跳过。
+  - `[Host]`：`ip` / 多 IP → `hosts:`；`server:...` → `dns.nameserver-policy`；`ssid:...` 明确警告无对应；域名别名（CNAME）写入 `hosts` 并提醒 mihomo 不做跳转；`use-in-proxy` 聚合提醒。
+  - 其它区块（`[MITM]` / `[Rewrite]` / `[Remote Rewrite]` / `[Script]` / `[Remote Script]` / `[Plugin]` / `[Proxy Chain]` 等）逐条写入 `ConversionReport.warnings`（`ca-p12` / `ca-passphrase` 仅提示已忽略、绝不回显内容）。
+  - **内部 YAML 校验 `sanityCheck(yaml)`**：每次转换后自动检查空策略组 / 空 `proxies` 列表 / 缺少 `MATCH` 兜底 / BOM / CRLF；所有节点、策略组、订阅、规则集名称一律双引号包裹（`yq()`），正则以单引号保留反斜杠（`ysq()`）。
+- **多配置档案（`core/engine/ProfileManager.kt`）**：`filesDir/mihomo/profiles/<id>.yaml` + `profiles.json`（`ProfileMeta`：`id` / `name` / `sourceType` / `sourceUrl` / `updatedAt` / `sizeBytes` / `lineCount` / `summary` / `warningCount` / `warnings`）。激活时复制到 `filesDir/mihomo/custom_config.yaml`，100% 兼容旧内核读取路径；首次启动自动把旧版 `custom_config.yaml` 迁移为第一个档案（若旧文件其实是 Loon `.conf` 会顺手转换修复）。
+- **「配置管理与导入」页（`ui/screens/ImportYamlScreen.kt` 重写）**：配置档案列表（点击启用 / 重命名 / 删除二次确认 / `Clash YAML` 或 `Loon 转换` 徽标 / 大小 / 行数 / 提醒条数 / 当前档案完整提醒列表与统计）；**本地文件导入**（`ActivityResultContracts.OpenDocument` 任意 MIME，兼容微信 / QQ / 浏览器下载）；**从 URL 导入**与**粘贴文本导入**自动识别 Clash YAML 或 Loon `.conf`；**「加载默认模板」**；**「切回内置示例配置」**（保留档案）。
+- **轻羽默认模板（`core/loon/DefaultTemplate.kt`）**：对齐 Loon 官方 `example.conf` 思路，可直接被 mihomo 加载运行——DNS（119.29.29.29 / 223.5.5.5 + 国内 DoH + `fake-ip` + 国外 DoH `fallback` + `GEOIP,CN` 回落）、策略组 `全球代理` / `自动选择` / `故障转移` / `流媒体` / `AI 服务` / `苹果服务` / `广告拦截` / `漏网之鱼`（全部带 `DIRECT` 兜底成员）、完整局域网 / 广告 / 苹果 / AI / 流媒体 / 国内直连 / `GEOIP,CN,DIRECT` / `MATCH,漏网之鱼` 规则与中文注释。点「加载默认模板」后保存为真实可编辑的配置档案并启用。
+- **深链与文件关联（`MainActivity.kt` + `AndroidManifest.xml`）**：`qingyu://import?url=...&name=...` 改为自动识别并导入配置档案后跳转 `import_yaml`；新增 `ACTION_VIEW` 文件关联（`content://` / `file://` 的 `.yaml` / `.yml` / `.conf` 以及 `application/x-yaml` 等 MIME），从文件管理器 / 微信 / QQ / 浏览器「用轻羽打开」直接导入。
+- **Loon「高级配置」真机新增项（`GeneralConfig` + `GeneralScreen.kt` → `高级路由与嗅探`）**：`closeConnOnSwitch`（默认开，切换策略组/节点后立即 `DELETE /connections`）、`sniSniffing`（默认开，运行时注入 `sniffer:` 的 TLS 443/8443 + HTTP 80/8080-8880）、`geoIpUrl` / `asnUrl`（非空时注入 `geox-url: mmdb/asn`，留空用 mihomo 内置 MetaCubeX）、`resourceParserUrl`（仅保存 URL）。全部带默认值，旧 DataStore JSON 平滑加载。
+- **版本与校验**：`versionCode = 7` / `versionName = "0.2.3"`，`Defaults.APP_VERSION` / `YamlExporter.VERSION_LABEL` / `SubscriptionFetcher` UA / `MihomoEngine` 文案同步；`sanity_check.py` 新增 Loon 转换器 / 默认模板 / ProfileManager / 高级路由与嗅探 / 深链与文件关联 / LoonConfConverterTest 断言。
+- **本地验证（沙箱临时 JDK 17 + Gradle 8.10.2 + Android SDK 35，验证后已清理工具链）**：
+  - `python3 tools/sanity_check.py` → exit 0（52 个 .kt/.kts）。
+  - `:app:compileDebugKotlin`、`:app:compileReleaseKotlin` 通过；`:app:testDebugUnitTest` **17/17** 通过（新增 `LoonConfConverterTest` 8/8：真实复杂 Loon 配置端到端、官方旧版 `example.conf` 语法、缺 FINAL 兜底、空组兜底、悬空策略回落、未知协议、默认模板校验等）。
+  - `:app:assembleDebug` 成功（`aapt2 dump badging`：`versionCode='7' versionName='0.2.3'`）；`assembleRelease` 的 R8 步骤因沙箱内存限制（4GB）未能完成，由 CI 完成 R8 + 资源压缩。
+  - 另用 PyYAML 对转换输出与默认模板做了独立解析验证（顶层键、策略组 `use`/`filter`、规则、hosts、providers 均为合法 YAML 结构）。
+- **真机待验证项**：真实机场 Loon `.conf`（含 `[Remote Proxy]` 订阅返回格式、`.lsr` 远程规则集内容是否为 Clash 规则格式）经转换后 mihomo 内核实际加载与分流；`proxy-providers` 路径 `./providers/*.yaml` 在 Root / 免 Root 工作目录下的读写权限；`ACTION_VIEW` 在各家文件管理器 / 微信「用其他应用打开」的跳转差异；`sniffer` / `geox-url` 注入后对真实流量的影响；`策略切换时关闭连接` 后活跃连接是否立即重建。

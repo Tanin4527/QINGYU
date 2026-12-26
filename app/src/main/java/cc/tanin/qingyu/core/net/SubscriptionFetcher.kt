@@ -39,7 +39,7 @@ object SubscriptionFetcher {
             require(url.startsWith("http://") || url.startsWith("https://")) { "订阅链接需以 http(s):// 开头" }
             val request = Request.Builder()
                 .url(url)
-                .header("User-Agent", "QingYu/0.2.2 (Android)")
+                .header("User-Agent", "QingYu/0.2.3 (Android)")
                 .build()
             client.newCall(request).execute().use { resp ->
                 if (!resp.isSuccessful) error("HTTP ${resp.code}")
@@ -58,7 +58,7 @@ object SubscriptionFetcher {
     }
 
     /**
-     * v0.2.2 下载 Clash / Mihomo YAML（导入自定义配置用）。
+     * v0.2.3 下载配置（Clash / Mihomo YAML 或 Loon .conf，导入时自动识别）。
      * 带 `User-Agent: clash-verge/v1.7.7`：机场 / 订阅面板据此返回完整 Clash YAML，而不是 Base64 节点列表。
      */
     suspend fun fetchClashYaml(url: String): Result<String> = withContext(Dispatchers.IO) {

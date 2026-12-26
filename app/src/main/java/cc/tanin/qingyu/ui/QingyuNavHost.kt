@@ -406,18 +406,24 @@ fun QingyuNavHost(
                     onReset = { viewModel.resetAll() },
                 )
             }
-            // ------------------------------------------------ 导入 Clash YAML（v0.2.2）
+            // ------------------------------------------------ 配置管理与导入（v0.2.3：多配置档案 + Loon 转换）
             composable("import_yaml") {
                 val state by viewModel.state.collectAsState()
                 val importing by viewModel.yamlImporting.collectAsState()
+                val revision by viewModel.profileRevision.collectAsState()
                 ImportYamlScreen(
                     state = state,
                     importing = importing,
+                    profileRevision = revision,
                     onBack = { navController.popBackStack() },
-                    onDownload = { url -> viewModel.importCustomYamlFromUrl(url) },
+                    onDownload = { url, name -> viewModel.importCustomYamlFromUrl(url, name) },
                     onImportText = { name, text -> viewModel.importCustomYamlText(name, text) },
+                    onImportUri = { uri -> viewModel.importConfigFromUri(uri) },
+                    onActivateProfile = { viewModel.activateProfile(it) },
+                    onRenameProfile = { id, name -> viewModel.renameProfile(id, name) },
+                    onDeleteProfile = { viewModel.deleteProfile(it) },
+                    onLoadDefaultTemplate = { viewModel.loadDefaultTemplate() },
                     onSetUseCustomYaml = { viewModel.setUseCustomYaml(it) },
-                    onDeleteCustomYaml = { viewModel.deleteCustomYaml() },
                     onToast = { viewModel.showToast(it) },
                 )
             }
