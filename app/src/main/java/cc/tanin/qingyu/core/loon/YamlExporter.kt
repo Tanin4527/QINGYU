@@ -25,7 +25,7 @@ import java.util.Locale
  */
 object YamlExporter {
 
-    private const val VERSION_LABEL = "v0.3.6"
+    private const val VERSION_LABEL = "v0.3.7"
 
     /**
      * fake-ip-filter 默认清单（S-02）：系统连通性 / captive portal / NTP / STUN / 局域网 /

@@ -338,6 +338,10 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 _state.value = next
                 qingyuApp.updateState(next)
+            } else {
+                // H-03：全新安装 / 默认配置时 loaded 为 null 或与默认状态相同，也必须把 stateLoaded 置为 true，
+                // 否则冷启动深链会永远等不到状态就绪。
+                qingyuApp.updateState(_state.value)
             }
             // v0.3.2：计算「当前内核档案」横幅（档案名 / 真实节点数 / 与节点列表是否一致）
             refreshCoreProfileInfo()
@@ -1790,7 +1794,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     // ------------------------------------------------------------ 配置管理与多配置档案（v0.2.3）
 
     /** 从链接下载配置（UA: clash-verge/v1.7.7；自动识别 Clash YAML / Loon .conf）并保存启用。 */
-    fun importCustomYamlFromUrl(url: String, name: String = "") {
+    fun importCustomYamlFromUrl(url: String, name: String = "", autoActivate: Boolean = true) {
         val u = url.trim()
         if (!u.startsWith("http://") && !u.startsWith("https://")) {
             showToast("链接需以 http(s):// 开头")
@@ -1806,7 +1810,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 val autoName = name.trim().ifBlank {
                     runCatching { java.net.URI(u).host }.getOrNull()?.ifBlank { null } ?: "订阅配置"
                 }
-                saveCustomYaml(autoName, body, u)
+                saveCustomYaml(autoName, body, u, autoActivate)
             }.onFailure { e ->
                 val msg = e.message ?: "网络错误"
                 addLog("CONFIG", "下载配置失败：$msg")
@@ -1815,16 +1819,17 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    /** 深链 `qingyu://import?url=...&name=...` 与界面「从 URL 导入」共用入口。 */
-    fun importConfigFromUrl(url: String, name: String = "") = importCustomYamlFromUrl(url, name)
+    /** 深链 `qingyu://import?url=...&name=...` 与界面「从 URL 导入」共用入口；深链传入 autoActivate = false。 */
+    fun importConfigFromUrl(url: String, name: String = "", autoActivate: Boolean = true) =
+        importCustomYamlFromUrl(url, name, autoActivate)
 
     /** 粘贴文本导入并启用（自动识别 Clash YAML / Loon .conf）。 */
     fun importCustomYamlText(name: String, text: String) {
         saveCustomYaml(name.ifBlank { "本地粘贴的配置" }, text, "")
     }
 
-    /** 本地文件导入（系统文件选择器返回的 content:// Uri）：在 IO 线程读取后导入。 */
-    fun importConfigFromUri(uri: Uri, displayName: String? = null) {
+    /** 本地文件导入（系统文件选择器返回的 content:// Uri）：在 IO 线程读取后导入；外部深链传入 autoActivate = false。 */
+    fun importConfigFromUri(uri: Uri, displayName: String? = null, autoActivate: Boolean = true) {
         if (_yamlImporting.value) return
         _yamlImporting.value = true
         viewModelScope.launch {
@@ -1833,7 +1838,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             read.onSuccess { (fileName, content) ->
                 val useName = displayName?.trim()?.takeIf { it.isNotBlank() } ?: fileName
                 addLog("CONFIG", "本地文件导入：$useName（${content.toByteArray(Charsets.UTF_8).size} 字节）")
-                saveCustomYaml(useName, content, uri.toString())
+                saveCustomYaml(useName, content, uri.toString(), autoActivate)
             }.onFailure { e ->
                 val msg = e.message ?: "读取文件失败"
                 addLog("CONFIG", "读取本地文件失败：$msg")
@@ -1847,7 +1852,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         saveCustomYaml(DefaultTemplate.PROFILE_NAME, DefaultTemplate.YAML, "builtin://qingyu-default-template")
     }
 
-    private fun saveCustomYaml(name: String, raw: String, sourceUrl: String) {
+    private fun saveCustomYaml(name: String, raw: String, sourceUrl: String, autoActivate: Boolean = true) {
         if (raw.isBlank()) {
             showToast("配置内容为空")
             return
@@ -1868,13 +1873,23 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             val outcome = withContext(Dispatchers.IO) {
                 runCatching {
                     val res = ProfileManager.importText(qingyuApp, saveName, saveRaw, sourceUrl).getOrThrow()
-                    ProfileManager.activate(qingyuApp, res.meta.id).getOrThrow()
+                    // H-02：外部深链 / 文件导入（autoActivate = false）只保存为未启用档案，不激活、不改当前生效配置
+                    if (autoActivate) ProfileManager.activate(qingyuApp, res.meta.id).getOrThrow()
                     // v0.3.1：导入并激活后立即把 YAML 里真实的 proxy-groups / rules 同步到界面
-                    res to ProfileUiSync.parse(res.yaml)
+                    res to if (autoActivate) ProfileUiSync.parse(res.yaml) else null
                 }
             }
             outcome.onSuccess { (res, synced) ->
                 val meta = res.meta
+                if (synced == null) {
+                    _profileRevision.value = _profileRevision.value + 1
+                    addLog(
+                        "CONFIG",
+                        "已保存为未启用配置档案「${meta.name}」：${meta.sourceLabel} · ${meta.sizeLabel} · ${meta.lineCount} 行 · ${meta.summary}（等待手动启用）"
+                    )
+                    showToast("已保存为未启用档案「${meta.name}」，请在「配置管理与导入」中手动启用")
+                    return@onSuccess
+                }
                 mutate { s ->
                     applySyncedProfileUi(
                         s.copy(useCustomYaml = true, customYamlName = meta.name, customYamlProfileId = meta.id),

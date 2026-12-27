@@ -276,7 +276,7 @@ class MainActivity : ComponentActivity() {
             is DeepLinkRequest.ImportUrl -> {
                 // 日志只写脱敏链接，原始 url 可能带订阅 token。
                 DiagLog.add("DEEPLINK", "用户确认外部请求：${request.summary}")
-                viewModel.importConfigFromUrl(request.url, request.name)
+                viewModel.importConfigFromUrl(request.url, request.name, autoActivate = false)
                 viewModel.navigateTo("import_yaml")
             }
             is DeepLinkRequest.SelectNode -> {
@@ -289,7 +289,7 @@ class MainActivity : ComponentActivity() {
             }
             is DeepLinkRequest.ImportFile -> {
                 DiagLog.add("DEEPLINK", "用户确认外部请求：${request.summary}")
-                viewModel.importConfigFromUri(Uri.parse(request.uri))
+                viewModel.importConfigFromUri(Uri.parse(request.uri), autoActivate = false)
                 viewModel.navigateTo("import_yaml")
             }
             is DeepLinkRequest.Unknown -> {

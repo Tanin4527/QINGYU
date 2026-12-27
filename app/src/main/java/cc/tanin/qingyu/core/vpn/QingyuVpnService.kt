@@ -257,8 +257,8 @@ class QingyuVpnService : VpnService() {
             "开始连接：${if (runMode == RunMode.ROOT) "Root 模式（mihomo 直开 /dev/tun）" else "免 Root 模式（mihomo 本机混合端口 ${MihomoRuntime.MIXED_PORT}）"}"
         )
 
-        // 先干净停掉上一轮
-        if (connected || MihomoRuntime.running.value) runCatching { engine.stop() }
+        // v0.3.7（S-03 收尾）：不再在 engine.start() 之前提前 engine.stop()——
+        // 由 MihomoEngine.start() 先对候选配置跑 mihomo -t 预检，预检失败时旧隧道保持运行。
         runCatching { tunInterface?.close() }
         tunInterface = null
         connected = false
@@ -292,6 +292,16 @@ class QingyuVpnService : VpnService() {
         if (!ok) {
             runCatching { pfd?.close() }
             val err = MihomoRuntime.lastError.value.ifBlank { "mihomo 内核启动失败" }
+            if (engine.isRunning()) {
+                // v0.3.7：新配置预检失败但旧隧道仍在运行（S-03）——保留旧隧道，不 stopSelf、不停内核
+                DiagLog.add("VPN", "新配置未生效，旧隧道保持运行：$err")
+                connected = true
+                mainHandler.post {
+                    broadcastStatus(message = "新配置未生效，旧隧道保持运行：$err")
+                    updateNotification()
+                }
+                return
+            }
             DiagLog.add("VPN", "连接失败：$err")
             connected = false
             // H-12：内核启动失败也要自退出，不残留前台通知。
