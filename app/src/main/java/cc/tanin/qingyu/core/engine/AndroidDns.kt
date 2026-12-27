@@ -4,6 +4,8 @@ import cc.tanin.qingyu.core.loon.YamlExporter
 
 /**
  * 轻羽 v0.3.8 · Android 兼容 DNS 运行时兜底（纯 Kotlin，JVM 可单测）。
+ * v0.3.9 热修：重建 YAML 时必须保留顶层 `dns:` 标题行（此前 subList(0, dnsIdx) 把它整行删掉，导致
+ * `yaml: line 11: mapping values are not allowed in this context` 预检失败）；同时沿用原 dns 段缩进。
  *
  * Android 没有 `/etc/resolv.conf`，mihomo（Go 内核）一旦使用 `"system"` DNS 或 dns 段缺失/未启用，
  * 就会报 `failed to read /etc/resolv.conf: no such file or directory`，所有域名解析失败。
@@ -84,10 +86,20 @@ object AndroidDns {
         if (headerRest.startsWith("{")) {
             val modeVal = Regex("""enhanced-mode\s*:\s*["']?([A-Za-z0-9_-]+)""").find(headerRest)?.groupValues?.get(1)
             val block = generatedBlock(fallback, modeVal?.let { it != "redir-host" } ?: fakeIp, ipv6)
+            // v0.3.9：流式 dns 可能跨多行，找到闭合的 `}` 所在行再整体替换，避免残留悬空的流式行
+            var flowEnd = dnsIdx + 1
+            if (!headerRest.contains("}")) {
+                for (j in dnsIdx + 1 until lines.size) {
+                    if (lines[j].contains("}")) {
+                        flowEnd = j + 1
+                        break
+                    }
+                }
+            }
             val out = ArrayList<String>()
             out.addAll(lines.subList(0, dnsIdx))
             out.addAll(block)
-            out.addAll(lines.subList(dnsIdx + 1, lines.size))
+            out.addAll(lines.subList(flowEnd, lines.size))
             notes.add("dns 段为流式写法，已改写为 Android 兼容的块级 DNS 配置（显式 IP + DoH）")
             return Result(out.joinToString("\n"), true, notes)
         }
@@ -96,6 +108,8 @@ object AndroidDns {
         val inner = ArrayList<String>()
         for (i in dnsIdx + 1 until end) inner.add(lines[i])
         var changed = false
+        // v0.3.9：沿用 dns 段原有键缩进（默认 2 空格），避免 4 空格缩进的自定义 YAML 被插成混合缩进
+        val indent = detectInnerIndent(inner)
 
         // 1) 把 dns 段里所有 "system" 服务器替换为显式安全 DNS（列表项 / 行内列表 / 标量值）
         var systemReplaced = 0
@@ -115,13 +129,14 @@ object AndroidDns {
         val enableRegex = Regex("^\\s+enable\\s*:(.*)$")
         val enableIdx = inner.indexOfFirst { enableRegex.matches(it) }
         if (enableIdx < 0) {
-            inner.add(0, "  enable: true")
+            inner.add(0, "${indent}enable: true")
             changed = true
             notes.add("dns.enable 缺失，已补 enable: true")
         } else {
             val rest = enableRegex.matchEntire(inner[enableIdx])!!.groupValues[1].trim()
             if (rest.equals("false", ignoreCase = true)) {
-                inner[enableIdx] = "  enable: true"
+                val lead = inner[enableIdx].takeWhile { it == ' ' || it == '\t' }
+                inner[enableIdx] = "${lead.ifEmpty { indent }}enable: true"
                 changed = true
                 notes.add("dns.enable=false 已改为 true（Android 没有 /etc/resolv.conf，关闭 DNS 会回落到系统解析失败）")
             }
@@ -142,31 +157,35 @@ object AndroidDns {
             changed = true
             notes.add(note)
         }
+        val item = "$indent  "
         ensureKey(
             "default-nameserver",
-            listOf("  default-nameserver:", "    - 223.5.5.5", "    - 119.29.29.29"),
+            listOf("${indent}default-nameserver:", "$item- 223.5.5.5", "$item- 119.29.29.29"),
             "已补 default-nameserver（223.5.5.5 / 119.29.29.29，用于解析 DoH 域名本身）",
         )
         ensureKey(
             "nameserver",
             listOf(
-                "  nameserver:",
-                "    - 223.5.5.5",
-                "    - 119.29.29.29",
-                "    - \"https://dns.alidns.com/dns-query\"",
-                "    - \"https://doh.pub/dns-query\"",
+                "${indent}nameserver:",
+                "$item- 223.5.5.5",
+                "$item- 119.29.29.29",
+                "$item- \"https://dns.alidns.com/dns-query\"",
+                "$item- \"https://doh.pub/dns-query\"",
             ),
             "已补 nameserver（显式 IP + 国内 DoH，绝不使用 system）",
         )
         ensureKey(
             "proxy-server-nameserver",
-            listOf("  proxy-server-nameserver:", "    - 223.5.5.5", "    - 119.29.29.29"),
+            listOf("${indent}proxy-server-nameserver:", "$item- 223.5.5.5", "$item- 119.29.29.29"),
             "已补 proxy-server-nameserver（显式 IP，解析节点域名不依赖 /etc/resolv.conf）",
         )
 
         if (!changed) return Result(yaml, false, emptyList())
         val out = ArrayList<String>()
         out.addAll(lines.subList(0, dnsIdx))
+        // v0.3.9 热修：subList(0, dnsIdx) 不含 dnsIdx 本身，必须把顶层 `dns:` 标题行原样补回，
+        // 否则 `  enable: true` 会直接接在上一个顶层键后面（yaml: line 11: mapping values are not allowed）。
+        out.add(lines[dnsIdx])
         out.addAll(inner)
         out.addAll(lines.subList(end, lines.size))
         return Result(out.joinToString("\n"), true, notes)
@@ -194,6 +213,19 @@ object AndroidDns {
             out.add("    geoip-code: CN")
         }
         return out
+    }
+
+    /** v0.3.9：探测 dns 段内键层级的最小缩进（默认 2 空格）；忽略空行、注释与列表项。 */
+    private fun detectInnerIndent(inner: List<String>): String {
+        var min = Int.MAX_VALUE
+        for (line in inner) {
+            if (line.isBlank()) continue
+            val trimmedStart = line.trimStart()
+            if (trimmedStart.startsWith("#") || trimmedStart.startsWith("-")) continue
+            val lead = line.length - trimmedStart.length
+            if (lead > 0 && lead < min) min = lead
+        }
+        return if (min == Int.MAX_VALUE) "  " else " ".repeat(min)
     }
 
     /** 顶层 `dns:` 段结束行：下一个 0 缩进、非注释、非文档分隔符的行。 */
