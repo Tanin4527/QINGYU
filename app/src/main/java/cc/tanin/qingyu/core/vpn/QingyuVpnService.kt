@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -124,17 +125,77 @@ class QingyuVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_STOP -> {
+        when {
+            intent == null -> {
+                // H-04：系统回收后 START_STICKY 重建。不能用 RunMode.fromKey(null)
+                // 回落成 VPN（Root 会被静默降级成占位 TUN），先恢复上次真实 runMode。
+                // DataStore 读取是异步的，返回时还不知道结果：保持 START_STICKY，
+                // 否则恢复成功后下一次被回收就不会再重建；读不到时 restore 分支会
+                // 明确 stopForeground + stopSelf()，显式停止后系统不会再重启本服务。
+                restoreAfterSystemRecreate()
+            }
+            intent.action == ACTION_STOP -> {
                 stopVpnAsync(stopSelfAfter = true)
                 return START_NOT_STICKY
             }
             else -> {
-                val runMode = RunMode.fromKey(intent?.getStringExtra(EXTRA_RUN_MODE))
+                val runMode = RunMode.fromKey(intent.getStringExtra(EXTRA_RUN_MODE))
                 startVpn(runMode)
             }
         }
         return START_STICKY
+    }
+
+    /**
+     * H-04：`intent == null`（系统重建）时恢复上次运行模式。
+     *
+     * 内存里已有真实状态（`stateLoaded`）就直接用；否则在协程里读 DataStore
+     * （3 秒超时，不阻塞主线程）。拿到真实状态才 [startVpn]；读不到就不自动
+     * 连接，记日志、广播并自退出，不残留前台通知。
+     */
+    private fun restoreAfterSystemRecreate() {
+        val app = application as? QingyuApp
+        if (app != null && app.stateLoaded) {
+            val runMode = app.latestState.runMode
+            DiagLog.add("VPN", "服务被系统回收，按上次运行模式恢复：${runMode.storageKey}")
+            startVpn(runMode)
+            return
+        }
+        // 读盘期间先保持前台状态；读不到时 stopSelfAfterFailure 会移除通知并自退出。
+        startForegroundCompat()
+        serviceScope.launch {
+            val loaded = lifecycleMutex.withLock {
+                runCatching {
+                    withTimeoutOrNull(3_000) { app?.configStore?.state?.first() }
+                }.getOrNull()
+            }
+            if (loaded == null) {
+                DiagLog.add("VPN", "服务被系统回收，未自动重连（读不到真实配置）")
+                stopSelfAfterFailure("服务被系统回收，未自动重连（读不到真实配置）")
+                return@launch
+            }
+            app?.updateState(loaded)
+            // 读盘期间收到停止指令就不要再把连接拉起来。
+            if (stopping.get()) return@launch
+            DiagLog.add("VPN", "服务被系统回收，按上次运行模式恢复：${loaded.runMode.storageKey}")
+            startVpn(loaded.runMode)
+        }
+    }
+
+    /**
+     * H-12：启动失败统一收尾。主线程广播错误、刷新通知后移除前台通知并
+     * `stopSelf()`，避免失败后通知栏残留一个「未连接」的前台服务。
+     * `updateNotification()` 必须在 `stopForeground(STOP_FOREGROUND_REMOVE)`
+     * 之前调用，否则会把刚移除的通知重新贴回去。
+     */
+    private fun stopSelfAfterFailure(message: String) {
+        connected = false
+        mainHandler.post {
+            broadcastStatus(message = message)
+            updateNotification()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
     }
 
     override fun onRevoke() {
@@ -167,10 +228,8 @@ class QingyuVpnService : VpnService() {
                     DiagLog.add("VPN", "启动异常：${e.message ?: e.javaClass.simpleName}")
                     connected = false
                     runCatching { engine.stop() }
-                    mainHandler.post {
-                        broadcastStatus(message = "启动失败：${e.message ?: "未知错误"}")
-                        updateNotification()
-                    }
+                    // H-12：异常也要自退出，不残留前台通知。
+                    stopSelfAfterFailure("启动失败：${e.message ?: "未知错误"}")
                 }
             }
         }
@@ -209,7 +268,9 @@ class QingyuVpnService : VpnService() {
             mainHandler.post { broadcastStatus(message = root.detail) }
             if (!root.available) {
                 DiagLog.add("VPN", "Root 模式连接中止：${root.detail}")
-                mainHandler.post { updateNotification() }
+                connected = false
+                // H-12：Root 不可用也要自退出，不残留前台通知。
+                stopSelfAfterFailure(root.detail)
                 return
             }
         }
@@ -232,10 +293,9 @@ class QingyuVpnService : VpnService() {
             runCatching { pfd?.close() }
             val err = MihomoRuntime.lastError.value.ifBlank { "mihomo 内核启动失败" }
             DiagLog.add("VPN", "连接失败：$err")
-            mainHandler.post {
-                broadcastStatus(message = err)
-                updateNotification()
-            }
+            connected = false
+            // H-12：内核启动失败也要自退出，不残留前台通知。
+            stopSelfAfterFailure(err)
             return
         }
         tunInterface = pfd
