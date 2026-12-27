@@ -1,5 +1,6 @@
 package cc.tanin.qingyu
 
+import cc.tanin.qingyu.core.engine.AndroidDns
 import cc.tanin.qingyu.core.loon.YamlExporter
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.RunMode
@@ -151,7 +152,95 @@ class YamlExporterTest {
         val off = YamlExporter.buildYaml(state.copy(dns = state.dns.copy(fallback = false)))
         assertFalse(off.contains("fallback-filter:"))
         assertFalse(off.contains("\n  fallback:"))
-        assertFalse(off.contains("default-nameserver:"))
+        // v0.3.8：default-nameserver / proxy-server-nameserver 恒输出显式 IP（Android 不依赖 /etc/resolv.conf）
+        assertTrue(off.contains("\n  default-nameserver:\n    - 223.5.5.5\n    - 119.29.29.29"))
+        assertTrue(off.contains("\n  proxy-server-nameserver:"))
+    }
+
+    // ---- v0.3.8：Android DNS 兜底（绝不使用 system，显式 IP / DoH）
+
+    @Test
+    fun yamlExporterNeverEmitsSystemResolver() {
+        val base = AppState()
+        val state = base.copy(
+            dns = base.dns.copy(
+                dnsServer = listOf("system", "223.5.5.5"),
+                dohServer = listOf("system", "https://dns.alidns.com/dns-query"),
+                doqServer = listOf("system"),
+                doh3Server = listOf("system"),
+                policy = "openai.com → system",
+            )
+        )
+        val yaml = YamlExporter.buildYaml(state)
+        val dnsBlock = yaml.substringAfter("dns:").substringBefore("\ntun:").substringBefore("\nproxies:")
+        assertFalse(
+            "dns 段里不得出现 system：$dnsBlock",
+            Regex("system", RegexOption.IGNORE_CASE).containsMatchIn(dnsBlock),
+        )
+        assertTrue(dnsBlock.contains("  default-nameserver:"))
+        assertTrue(dnsBlock.contains("  nameserver:"))
+        assertTrue(dnsBlock.contains("  proxy-server-nameserver:"))
+        assertTrue(dnsBlock.contains("223.5.5.5"))
+        // 按域名分流 DNS 里的 system 也替换为显式安全 DNS
+        assertTrue(dnsBlock.contains("'openai.com': \"223.5.5.5\""))
+        assertTrue(YamlExporter.isSystemDnsServer("system"))
+        assertTrue(YamlExporter.isSystemDnsServer(" system:// "))
+        assertEquals("223.5.5.5", YamlExporter.sanitizeDnsServer("223.5.5.5"))
+        assertEquals(null, YamlExporter.sanitizeDnsServer("system"))
+    }
+
+    @Test
+    fun androidDnsFixesSystemResolversAndMissingDefaultsInCustomYaml() {
+        val custom = """
+            mixed-port: 7890
+            dns:
+              enable: false
+              nameserver:
+                - system
+              fallback: [system, "https://1.1.1.1/dns-query"]
+              nameserver-policy:
+                'openai.com': system
+            rules:
+              - MATCH,DIRECT
+        """.trimIndent()
+        val res = AndroidDns.ensureAndroidSafe(custom, fallback = true, fakeIp = true, ipv6 = true)
+        assertTrue(res.changed)
+        val dnsBlock = res.yaml.substringAfter("dns:").substringBefore("\nrules:")
+        assertFalse("dns 段里不得残留 system：$dnsBlock", Regex("system", RegexOption.IGNORE_CASE).containsMatchIn(dnsBlock))
+        assertTrue(dnsBlock.contains("enable: true"))
+        assertTrue(dnsBlock.contains("default-nameserver:"))
+        assertTrue(dnsBlock.contains("- 223.5.5.5"))
+        assertTrue(dnsBlock.contains("proxy-server-nameserver:"))
+        // 用户原有的 rules 段保持不变
+        assertTrue(res.yaml.contains("rules:\n  - MATCH,DIRECT"))
+        assertTrue(res.notes.isNotEmpty())
+    }
+
+    @Test
+    fun androidDnsInjectsBlockWhenCustomYamlHasNoDnsSection() {
+        val yaml = "mixed-port: 7890\nrules:\n  - MATCH,DIRECT\n"
+        val res = AndroidDns.ensureAndroidSafe(yaml, fallback = true, fakeIp = false, ipv6 = true)
+        assertTrue(res.changed)
+        assertTrue(res.yaml.contains("\ndns:\n"))
+        assertTrue(res.yaml.contains("enable: true"))
+        assertTrue(res.yaml.contains("enhanced-mode: redir-host"))
+        assertTrue(res.yaml.contains("default-nameserver:"))
+        assertTrue(res.yaml.contains("nameserver:"))
+        assertTrue(res.yaml.contains("https://dns.alidns.com/dns-query"))
+        assertTrue(res.yaml.contains("https://doh.pub/dns-query"))
+        assertTrue(res.yaml.contains("fallback:"))
+        assertTrue(res.yaml.contains("https://1.1.1.1/dns-query"))
+        assertTrue(res.yaml.contains("https://dns.google/dns-query"))
+        // 原有内容保留在前
+        assertTrue(res.yaml.startsWith(yaml.trimEnd()))
+    }
+
+    @Test
+    fun androidDnsLeavesHealthyExplicitDnsUnchanged() {
+        val healthy = YamlExporter.buildYaml(AppState())
+        val res = AndroidDns.ensureAndroidSafe(healthy)
+        assertFalse(res.changed)
+        assertEquals(healthy, res.yaml)
     }
 
     @Test

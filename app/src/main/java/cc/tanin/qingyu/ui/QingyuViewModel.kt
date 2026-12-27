@@ -328,10 +328,10 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                         if (activeId.isNotBlank()) ProfileManager.readYaml(qingyuApp, activeId) else CustomYaml.read(qingyuApp)
                     }.getOrDefault("")
                     if (yaml.isNotBlank()) {
-                        val synced = runCatching { ProfileUiSync.parse(yaml) }.getOrNull()
+                        val synced = runCatching { parseProfileUi(yaml, next.nodes) }.getOrNull()
                         if (synced != null && (synced.groupCount > 0 || synced.ruleCount > 0)) {
                             next = applySyncedProfileUi(next, synced)
-                            DiagLog.add("CONFIG", "启动同步：已从当前配置档案读取策略组 ${synced.groupCount} 个 · 规则 ${synced.ruleCount} 条到界面")
+                            DiagLog.add("CONFIG", "启动同步：已从当前配置档案读取策略组 ${synced.groupCount} 个 · 规则 ${synced.ruleCount} 条到界面（筛选策略组已按节点列表 ${next.nodes.size} 个展开）")
                             saveRequests.trySend(next)
                         }
                     }
@@ -529,7 +529,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 runCatching {
                     val meta = ProfileManager.get(qingyuApp, profileId) ?: error("配置档案不存在（id=$profileId）")
                     val yaml = ProfileManager.activate(qingyuApp, profileId).getOrThrow()
-                    Triple(meta, yaml, ProfileUiSync.parse(yaml))
+                    Triple(meta, yaml, parseProfileUi(yaml, _state.value.nodes))
                 }
             }
             res.onSuccess { (meta, yaml, synced) ->
@@ -1314,6 +1314,8 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                     if (passed) okCount++
                     lastDetail = detail
                 }
+                // v0.3.8：订阅刷新后按最新真实节点重新展开当前生效配置档案的 filter: 策略组
+                resyncActiveProfileGroups()
                 _profileRevision.value = _profileRevision.value + 1
                 showToast(
                     when {
@@ -1334,6 +1336,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         val sub = _state.value.subs.firstOrNull { it.id == subId } ?: run { showToast("未找到订阅"); return }
         viewModelScope.launch {
             val (passed, detail) = fetchAndApplySubscription(sub)
+            resyncActiveProfileGroups()
             _profileRevision.value = _profileRevision.value + 1
             showToast(if (passed) detail else "订阅更新失败：$detail")
         }
@@ -1876,7 +1879,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                     // H-02：外部深链 / 文件导入（autoActivate = false）只保存为未启用档案，不激活、不改当前生效配置
                     if (autoActivate) ProfileManager.activate(qingyuApp, res.meta.id).getOrThrow()
                     // v0.3.1：导入并激活后立即把 YAML 里真实的 proxy-groups / rules 同步到界面
-                    res to if (autoActivate) ProfileUiSync.parse(res.yaml) else null
+                    res to if (autoActivate) parseProfileUi(res.yaml, _state.value.nodes) else null
                 }
             }
             outcome.onSuccess { (res, synced) ->
@@ -1926,7 +1929,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 runCatching {
                     val meta = ProfileManager.get(qingyuApp, id) ?: error("配置档案不存在")
                     val yaml = ProfileManager.activate(qingyuApp, id).getOrThrow()
-                    Triple(meta, yaml, ProfileUiSync.parse(yaml))
+                    Triple(meta, yaml, parseProfileUi(yaml, _state.value.nodes))
                 }
             }
             res.onSuccess { (meta, _, synced) ->
@@ -1975,7 +1978,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                         next = res.remaining.firstOrNull()
                         if (next != null) {
                             val yaml = ProfileManager.activate(qingyuApp, next.id).getOrThrow()
-                            nextSynced = ProfileUiSync.parse(yaml)
+                            nextSynced = parseProfileUi(yaml, _state.value.nodes)
                         } else {
                             CustomYaml.delete(qingyuApp)
                         }
@@ -2061,7 +2064,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                         ?: ProfileManager.list(qingyuApp).firstOrNull()
                     if (target != null) {
                         val yaml = ProfileManager.activate(qingyuApp, target.id).getOrThrow()
-                        target to ProfileUiSync.parse(yaml)
+                        target to parseProfileUi(yaml, _state.value.nodes)
                     } else {
                         val legacy = ProfileManager.migrateLegacy(
                             qingyuApp,
@@ -2069,7 +2072,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                         )
                         if (legacy != null) {
                             val yaml = ProfileManager.activate(qingyuApp, legacy.id).getOrThrow()
-                            legacy to ProfileUiSync.parse(yaml)
+                            legacy to parseProfileUi(yaml, _state.value.nodes)
                         } else null
                     }
                 }
@@ -2136,6 +2139,40 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             if (pick.isNotBlank()) selections[g.id] = pick
         }
         return state.copy(groups = groups, rules = rules, groupSelections = selections)
+    }
+
+    /**
+     * v0.3.8：解析配置 YAML 并按当前真实节点（订阅 / 手动添加，自动剔除内置策略与机场提示假节点）
+     * 展开带 `filter:` / `use:` 的策略组，让策略页在启动 mihomo 之前就能看到实际命中的 HK/TW/JP/SG/US 节点。
+     */
+    private fun parseProfileUi(yaml: String, nodes: List<NodeItem>): SyncedProfileUi {
+        val synced = ProfileUiSync.parse(yaml)
+        if (synced.groups.isEmpty()) return synced
+        val expanded = runCatching { ProfileUiSync.expandGroupsWithNodes(synced.groups, nodes) }.getOrDefault(synced.groups)
+        return if (expanded === synced.groups) synced else synced.copy(groups = expanded)
+    }
+
+    /**
+     * v0.3.8：订阅 / 节点刷新后，重新解析当前生效的配置档案并用最新节点展开 `filter:` 策略组。
+     * 这样策略页无需重启 mihomo 就能看到新订阅命中的真实节点名。
+     */
+    private suspend fun resyncActiveProfileGroups() {
+        val cur = _state.value
+        if (!cur.customYamlEnabled) return
+        val profileId = cur.customYamlProfileId
+        val yaml = withContext(Dispatchers.IO) {
+            runCatching {
+                if (profileId.isNotBlank()) ProfileManager.readYaml(qingyuApp, profileId) else CustomYaml.read(qingyuApp)
+            }.getOrNull()
+        }.orEmpty()
+        if (yaml.isBlank()) return
+        val synced = runCatching { parseProfileUi(yaml, _state.value.nodes) }.getOrNull() ?: return
+        if (synced.groups.isEmpty() && synced.rules.isEmpty()) return
+        val filteredGroups = synced.groups.count { it.filter.isNotBlank() }
+        mutate { s -> applySyncedProfileUi(s, synced) }
+        if (filteredGroups > 0) {
+            addLog("CONFIG", "订阅 / 节点更新：已按最新节点重新展开 $filteredGroups 个带过滤条件的策略组")
+        }
     }
 
     /** mihomo 运行中：读取控制器 `/proxies` 的实时 `now` 选择项，同步到界面策略组的当前选中项。 */
@@ -2239,7 +2276,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             }
             res.onSuccess { (meta, yaml) ->
                 if (_state.value.useCustomYaml && _state.value.customYamlProfileId == meta.id) {
-                    val synced = ProfileUiSync.parse(yaml)
+                    val synced = parseProfileUi(yaml, _state.value.nodes)
                     mutate { s ->
                         applySyncedProfileUi(
                             s.copy(useCustomYaml = true, customYamlName = meta.name, customYamlProfileId = meta.id),

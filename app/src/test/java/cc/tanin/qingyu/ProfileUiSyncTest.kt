@@ -3,6 +3,8 @@ package cc.tanin.qingyu
 import cc.tanin.qingyu.core.engine.ProfileUiSync
 import cc.tanin.qingyu.core.loon.DefaultTemplate
 import cc.tanin.qingyu.core.loon.LoonConfConverter
+import cc.tanin.qingyu.core.model.NodeItem
+import cc.tanin.qingyu.core.model.ProxyGroup
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -628,5 +630,134 @@ class ProfileUiSyncTest {
         assertEquals("FINAL", rules[3].matchType)
         assertEquals("PROXY", rules[3].target)
         assertEquals("Final 兜底", rules[3].name)
+    }
+
+    // ============================================================ v0.3.8 按真实节点展开筛选策略组
+
+    private fun sampleNodes(): List<NodeItem> = listOf(
+        NodeItem(id = "n1", name = "🇭🇰 香港 01 | IEPL", source = "sub", subId = "s1"),
+        NodeItem(id = "n2", name = "HK-02 香港专线", source = "sub", subId = "s1"),
+        NodeItem(id = "n3", name = "🇹🇼 台湾 01", source = "sub", subId = "s1"),
+        NodeItem(id = "n4", name = "🇯🇵 日本东京 01", source = "sub", subId = "s1"),
+        NodeItem(id = "n5", name = "🇸🇬 新加坡 01", source = "sub", subId = "s1"),
+        NodeItem(id = "n6", name = "🇺🇸 美国洛杉矶 01", source = "sub", subId = "s1"),
+        NodeItem(id = "n7", name = "🇰🇷 韩国首尔 01", source = "sub", subId = "s1"),
+        NodeItem(id = "n8", name = "🇬🇧 英国伦敦 01", source = "sub", subId = "s1"),
+        NodeItem(id = "n9", name = "🇭🇰 香港 02 | IPLC", source = "local"),
+        NodeItem(id = "n10", name = "剩余流量：114.53 GB", source = "sub", subId = "s1"),
+        NodeItem(id = "direct", name = "DIRECT 直连", source = "builtin", builtin = true, policy = "DIRECT"),
+        NodeItem(id = "reject", name = "REJECT 拦截", source = "builtin", builtin = true, policy = "REJECT"),
+    )
+
+    @Test
+    fun expandGroupsWithNodesMatchesFilterRegexAndSkipsFakeBuiltinNodes() {
+        val parsed = ProfileUiSync.parse(loonConvertedIkeLeeYaml)
+        val expanded = ProfileUiSync.expandGroupsWithNodes(parsed.groups, sampleNodes())
+
+        val hk = expanded.first { it.name == "🇭🇰 香港节点" }
+        // (?i)(HK|Hong Kong|香港)：命中两个香港订阅节点 + 手工添加的本地香港节点，不含 provider 占位名
+        assertEquals(listOf("🇭🇰 香港 01 | IEPL", "HK-02 香港专线", "🇭🇰 香港 02 | IPLC"), hk.items)
+        assertFalse(hk.items.contains("iKeLee"))
+
+        val tw = expanded.first { it.name == "🇹🇼 台湾节点" }
+        assertEquals(listOf("🇹🇼 台湾 01"), tw.items)
+
+        val jp = expanded.first { it.name == "🇯🇵 日本节点" }
+        assertEquals(listOf("🇯🇵 日本东京 01"), jp.items)
+
+        val others = expanded.first { it.name == "🌍 其他地区" }
+        assertTrue(others.items.contains("🇬🇧 英国伦敦 01"))
+        assertFalse(others.items.contains("剩余流量：114.53 GB"))
+        assertFalse(others.items.any { it.startsWith("DIRECT") || it.startsWith("REJECT") })
+
+        // 没有 filter 的策略组（显式 proxies）原样保留
+        val main = expanded.first { it.name == "🚀 默认代理" }
+        assertEquals(parsed.groups.first { it.name == "🚀 默认代理" }.items, main.items)
+
+        // 机场提示假节点不会出现在任何策略组；内置策略节点也不会被当作真实节点
+        assertTrue(expanded.none { g -> g.items.any { it.contains("剩余流量") } })
+        assertTrue(expanded.none { g -> g.items.any { it.contains("DIRECT 直连") || it.contains("REJECT 拦截") } })
+
+        // 幂等：对展开结果再次展开完全一致
+        assertEquals(expanded, ProfileUiSync.expandGroupsWithNodes(expanded, sampleNodes()))
+    }
+
+    @Test
+    fun expandGroupsWithNodesKeepsExplicitProxiesAtTopAndPreservesGroupRefs() {
+        val groups = listOf(
+            ProxyGroup(id = "🚀 默认代理", name = "🚀 默认代理", type = "select", items = listOf("DIRECT")),
+            ProxyGroup(
+                id = "🇭🇰 香港节点",
+                name = "🇭🇰 香港节点",
+                type = "select",
+                filter = "(?i)港|HK|Hong Kong",
+                items = listOf("DIRECT", "🚀 默认代理", "🇯🇵 日本东京 01", "iKeLee"),
+                useProviders = listOf("iKeLee"),
+            ),
+        )
+        val expanded = ProfileUiSync.expandGroupsWithNodes(groups, sampleNodes())
+        val hk = expanded.first { it.name == "🇭🇰 香港节点" }
+        // 显式 proxies（DIRECT、嵌套策略组、精确节点名）保持最上方，后面接 filter 命中的真实节点
+        assertEquals(
+            listOf("DIRECT", "🚀 默认代理", "🇯🇵 日本东京 01", "🇭🇰 香港 01 | IEPL", "HK-02 香港专线", "🇭🇰 香港 02 | IPLC"),
+            hk.items,
+        )
+        assertEquals(groups[0], expanded[0])
+    }
+
+    @Test
+    fun expandGroupsWithNodesInvalidRegexFallsBackGracefully() {
+        val groups = listOf(
+            ProxyGroup(
+                id = "坏正则组",
+                name = "坏正则组",
+                type = "select",
+                filter = "(?i)(HK|香港",
+                items = listOf("DIRECT", "iKeLee"),
+                useProviders = listOf("iKeLee"),
+            ),
+        )
+        // 非法正则：不崩溃，原样保留
+        assertEquals(groups, ProfileUiSync.expandGroupsWithNodes(groups, sampleNodes()))
+        assertEquals(null, ProfileUiSync.compileNodeFilter("(?i)(HK|香港"))
+    }
+
+    @Test
+    fun expandGroupsWithNodesUseProviderWithoutFilterShowsAllRealNodes() {
+        val groups = listOf(
+            ProxyGroup(
+                id = "全部节点",
+                name = "全部节点",
+                type = "select",
+                items = listOf("DIRECT", "iKeLee"),
+                useProviders = listOf("iKeLee"),
+            ),
+        )
+        val expanded = ProfileUiSync.expandGroupsWithNodes(groups, sampleNodes())
+        val g = expanded.first()
+        assertEquals("DIRECT", g.items.first())
+        assertFalse(g.items.contains("iKeLee"))
+        // 显式 DIRECT + 9 个非内置、非假节点的真实节点（含手工添加节点）
+        assertEquals(10, g.items.size)
+        assertTrue(g.items.contains("🇬🇧 英国伦敦 01"))
+        assertFalse(g.items.any { it.contains("剩余流量") })
+    }
+
+    @Test
+    fun expandGroupsWithNodesNoMatchKeepsProviderPlaceholder() {
+        val groups = listOf(
+            ProxyGroup(
+                id = "冷门组",
+                name = "冷门组",
+                type = "select",
+                filter = "(?i)(Mars|火星)",
+                items = listOf("iKeLee"),
+                useProviders = listOf("iKeLee"),
+            ),
+        )
+        // 没有命中节点时保留 provider 占位名（界面不会变空组）
+        assertEquals(groups, ProfileUiSync.expandGroupsWithNodes(groups, sampleNodes()))
+        // 节点列表为空时原样返回
+        assertEquals(groups, ProfileUiSync.expandGroupsWithNodes(groups, emptyList()))
     }
 }

@@ -227,6 +227,51 @@ class SubscriptionMergerTest {
         assertTrue(partial.contains("2 个节点不在内核中"))
     }
 
+    // ============================================================ v0.3.8 幂等修复：已存在的 provider 也要补挂缺失的 use: 筛选组
+
+    @Test fun mergeReattachesExistingProviderToUseGroupsMissingIt() {
+        val shell = shellYaml(3)
+        val subNodes = kittyNodes(32)
+        val subUrl = "https://m1.tohno-0.top/oosaka/d79313e64caa"
+        val first = SubscriptionMerger.merge(shell, "Loon_Auto_Select_Config_By_iKeLee.lcf", "Kitty", subUrl, subNodes)
+        assertTrue(first.providerAttached)
+        assertEquals(9, first.groupsUpdated)
+
+        // 模拟旧版 bug 留下的状态：provider 条目已在 proxy-providers 里，但所有 use: 组都漏了 qingyu-sub-kitty
+        val broken = first.yaml.split('\n').mapNotNull { line ->
+            when {
+                line.trim() == "- qingyu-sub-kitty" -> null
+                line.contains("use:") && line.contains("qingyu-sub-kitty") -> {
+                    line.replace(", qingyu-sub-kitty", "").replace("qingyu-sub-kitty", "ikelee_1")
+                }
+                else -> line
+            }
+        }.joinToString("\n")
+        assertEquals(1, broken.split('\n').count { it.trim() == "qingyu-sub-kitty:" })
+        assertEquals(0, broken.split('\n').count { it.contains("use:") && it.contains("qingyu-sub-kitty") })
+        assertEquals(0, broken.split('\n').count { it.trim() == "- qingyu-sub-kitty" })
+
+        // 再次合体：不重复添加 provider 条目，但要把缺失的 use: 筛选组全部重新挂上
+        val again = SubscriptionMerger.merge(broken, "Loon_Auto_Select_Config_By_iKeLee.lcf", "Kitty", subUrl, subNodes)
+        assertTrue(again.merged)
+        assertTrue(again.providerAttached)
+        assertEquals(9, again.groupsUpdated)
+        assertEquals("qingyu-sub-kitty", again.providerKey)
+        assertTrue(again.logLine.contains("补挂"))
+        assertTrue(again.logLine.contains("9 个筛选策略组"))
+        assertEquals(1, again.yaml.split('\n').count { it.trim() == "qingyu-sub-kitty:" })
+        assertEquals(4, RuntimeGuardrails.auditConfig(again.yaml).providerCount)
+        assertEquals(5, again.yaml.split('\n').count { it.contains("use:") && it.contains("qingyu-sub-kitty") })
+        assertEquals(4, again.yaml.split('\n').count { it.trim() == "- qingyu-sub-kitty" })
+
+        // 完全健康的合体结果再合体：没有缺失组 → providerAttached / merged 均为 false，不重复挂
+        val healthy = SubscriptionMerger.merge(again.yaml, "Loon_Auto_Select_Config_By_iKeLee.lcf", "Kitty", subUrl, subNodes)
+        assertFalse(healthy.merged)
+        assertFalse(healthy.providerAttached)
+        assertEquals(0, healthy.groupsUpdated)
+        assertEquals(1, healthy.yaml.split('\n').count { it.trim() == "qingyu-sub-kitty:" })
+    }
+
     // ============================================================ fixtures
 
     /** 类似 iKeLee.lcf 转换后的配置壳：2 个本地节点 + N 个 proxy-providers + 9 个 use:+filter: 过滤组 + 11 个普通策略组 + 22 条规则。 */

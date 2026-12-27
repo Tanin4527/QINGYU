@@ -1,7 +1,9 @@
 package cc.tanin.qingyu.core.engine
 
+import cc.tanin.qingyu.core.model.NodeItem
 import cc.tanin.qingyu.core.model.ProxyGroup
 import cc.tanin.qingyu.core.model.RuleItem
+import cc.tanin.qingyu.core.parser.UniversalResourceParser
 import java.util.Locale
 
 /**
@@ -53,6 +55,118 @@ object ProfileUiSync {
         val groups = groupsSection?.let { parseGroups(it) }.orEmpty()
         val rules = rulesSection?.let { parseRules(it) }.orEmpty()
         return SyncedProfileUi(groups = groups, rules = rules, groupCount = groups.size, ruleCount = rules.size)
+    }
+
+    // ============================================================ v0.3.8 按真实节点展开筛选策略组
+
+    /** 内置出站 / 策略名：不算 provider 占位名，也不参与节点正则匹配。 */
+    private val BUILTIN_ITEM_NAMES = setOf(
+        "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL",
+    )
+
+    private fun isBuiltinItem(name: String): Boolean {
+        val u = name.trim().uppercase(Locale.US)
+        if (u in BUILTIN_ITEM_NAMES) return true
+        return u.startsWith("REJECT")
+    }
+
+    /**
+     * v0.3.8：把带 `filter:` / `use:` 的策略组按用户真实节点（订阅 / 手动添加，自动剔除内置策略与机场提示假节点）
+     * 展开成界面可直接点选的成员列表：
+     * - 显式 `proxies:` 成员（DIRECT / REJECT / 其他策略组名 / 精确节点名）保持在最上方，顺序不变；
+     * - `use:` 声明的 proxy-providers 占位名替换为匹配 `filter:` 正则的真实节点名（按节点顺序，去重）；
+     * - 正则大小写不敏感，兼容 Go/mihomo 的 `(?i)` 前缀（先剥离再统一忽略大小写）；非法正则时原样保留该组，绝不崩溃；
+     * - 没有任何命中节点时保留原成员（provider 占位名），界面不会变成空组；
+     * - 组本身没有 `filter:` 但有 `use:` 时，展开为全部真实节点；
+     * - 幂等：对展开结果再次调用不会重复追加节点。
+     */
+    fun expandGroupsWithNodes(groups: List<ProxyGroup>, nodes: List<NodeItem>): List<ProxyGroup> {
+        if (groups.isEmpty() || nodes.isEmpty()) return groups
+        val groupNames = groups.mapTo(HashSet()) { it.name.trim() }
+        val realNodeNames = ArrayList<String>()
+        val seenNodes = HashSet<String>()
+        for (n in nodes) {
+            if (n.builtin || n.source == "builtin") continue
+            val nodeName = n.name.trim()
+            if (nodeName.isEmpty()) continue
+            if (UniversalResourceParser.isFakeInfoNodeName(nodeName)) continue
+            if (!seenNodes.add(nodeName)) continue
+            realNodeNames.add(nodeName)
+        }
+        if (realNodeNames.isEmpty()) return groups
+        val nodeNameSet = realNodeNames.toHashSet()
+        var changedAny = false
+        val out = ArrayList<ProxyGroup>(groups.size)
+        for (g in groups) {
+            val providers = providerPlaceholders(g, groupNames, nodeNameSet)
+            val filter = g.filter.trim()
+            if (providers.isEmpty() && filter.isEmpty()) {
+                out.add(g)
+                continue
+            }
+            val explicit = g.items.filter { it !in providers }.distinct()
+            val matched: List<String>? = if (filter.isEmpty()) {
+                realNodeNames
+            } else {
+                matchNodeNames(realNodeNames, filter)
+            }
+            if (matched == null) {
+                // 非法正则：优雅回落，原样保留该组
+                out.add(g)
+                continue
+            }
+            val matchedNew = matched.filter { it !in explicit }
+            val nextItems = when {
+                matchedNew.isNotEmpty() -> (explicit + matchedNew).distinct()
+                // 已展开过（真实节点都在 explicit 里）：保持展开结果，不再把 provider 占位名加回来
+                matched.isNotEmpty() -> explicit.distinct()
+                // 没有任何命中节点：保留原成员（provider 占位名），界面不会变成空组
+                else -> (explicit + providers).distinct()
+            }
+            if (nextItems == g.items) {
+                out.add(g)
+            } else {
+                changedAny = true
+                out.add(g.copy(items = nextItems))
+            }
+        }
+        return if (changedAny) out else groups
+    }
+
+    /**
+     * 识别组里的 provider 占位名：优先用 [ProxyGroup.useProviders]（解析 YAML 时记录的 `use:` 列表）；
+     * 旧持久化状态没有该字段时，对带 filter 的组回落到「既不是组名 / 内置策略 / 真实节点」的成员。
+     */
+    private fun providerPlaceholders(g: ProxyGroup, groupNames: Set<String>, nodeNames: Set<String>): Set<String> {
+        val declared = g.useProviders.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        if (declared.isNotEmpty()) return declared
+        if (g.filter.isBlank()) return emptySet()
+        val out = HashSet<String>()
+        for (item in g.items) {
+            val t = item.trim()
+            if (t.isEmpty()) continue
+            if (t in groupNames || t in nodeNames || isBuiltinItem(t)) continue
+            out.add(item)
+        }
+        return out
+    }
+
+    /**
+     * 编译节点过滤正则：统一大小写不敏感；兼容 Go/mihomo 的全组内联标志 `(?i)` 与命名分组 `(?P<name>...)`；
+     * 非法正则返回 null（调用方原样保留策略组，绝不崩溃）。
+     */
+    internal fun compileNodeFilter(raw: String): Regex? {
+        var pattern = raw.trim()
+        if (pattern.isEmpty()) return null
+        while (pattern.startsWith("(?i)")) pattern = pattern.removePrefix("(?i)").trimStart()
+        pattern = pattern.replace("(?P<", "(?<")
+        if (pattern.isEmpty()) return null
+        return runCatching { Regex(pattern, RegexOption.IGNORE_CASE) }.getOrNull()
+    }
+
+    private fun matchNodeNames(nodeNames: List<String>, rawFilter: String): List<String>? {
+        val regex = compileNodeFilter(rawFilter) ?: return null
+        return nodeNames.filter { name -> runCatching { regex.containsMatchIn(name) }.getOrDefault(false) }
     }
 
     // ============================================================ 内部结构
@@ -318,6 +432,7 @@ object ProfileUiSync {
             type = type,
             filter = filter,
             items = items,
+            useProviders = use,
             url = url,
             interval = interval,
             tolerance = tolerance,

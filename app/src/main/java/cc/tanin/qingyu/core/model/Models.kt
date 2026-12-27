@@ -127,6 +127,8 @@ data class ProxyGroup(
     val type: String = "select",
     val filter: String = "",
     val items: List<String> = emptyList(),
+    /** v0.3.8：YAML 里该组声明的 `use:` 订阅源名（界面按真实节点展开筛选策略组时用来识别 provider 占位名）。 */
+    val useProviders: List<String> = emptyList(),
     val url: String = "http://cp.cloudflare.com/generate_204",
     val interval: Int = 600,
     val tolerance: Int = 50,

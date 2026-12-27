@@ -374,8 +374,8 @@ else:
 app_gradle = (ROOT / "app/build.gradle.kts").read_text(encoding="utf-8")
 for needle in [
     'applicationId = "cc.tanin.qingyu"',
-    'versionName = "0.3.7"',
-    "versionCode = 15",
+    'versionName = "0.3.8"',
+    "versionCode = 16",
     "compileSdk = 35",
     "minSdk = 26",
     "targetSdk = 35",
@@ -400,9 +400,9 @@ for needle in ["cc.tanin.qingyu.core.model.**", "cc.tanin.qingyu.core.net.**", "
 
 # 版本号一致性（gradle / Defaults.APP_VERSION / YamlExporter / SubscriptionFetcher UA）
 ver_files = {
-    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.3.7"',
-    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.3.7"',
-    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.3.7 (Android)",
+    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.3.8"',
+    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.3.8"',
+    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.3.8 (Android)",
 }
 for rel_path, needle in ver_files.items():
     p = ROOT / rel_path
@@ -1179,8 +1179,8 @@ else:
 if "relay · 链式代理" not in (ROOT / "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt").read_text(encoding="utf-8"):
     errors.append("Defaults.kt 缺少（v0.3.1 策略组类型）：relay · 链式代理")
 
-if '请确认安装的是含 arm64-v8a 内核的 0.3.7 安装包' not in engine_text:
-    errors.append("MihomoEngine.kt 缺少（v0.3.1 版本文案）：0.3.7 安装包")
+if '请确认安装的是含 arm64-v8a 内核的 0.3.8 安装包' not in engine_text:
+    errors.append("MihomoEngine.kt 缺少（v0.3.1 版本文案）：0.3.8 安装包")
 
 # ---------------------------------------------------------------- v0.3.2 五大防呆功能
 rg_file = engine_dir / "RuntimeGuardrails.kt"
@@ -1627,6 +1627,57 @@ else:
     ]:
         if needle not in ut:
             errors.append(f"UpdateChannelsTest.kt 缺少：{needle}")
+
+# ---------------------------------------------------------------- v0.3.8 修复节点筛选展开 / 订阅合体幂等 / Android DNS
+for needle in ["fun expandGroupsWithNodes", "useProviders", "fun compileNodeFilter", "isFakeInfoNodeName"]:
+    if needle not in ps_text:
+        errors.append(f"ProfileUiSync.kt 缺少（v0.3.8 节点筛选展开）：{needle}")
+for needle in ["val useProviders: List<String> = emptyList()"]:
+    if needle not in models_text:
+        errors.append(f"Models.kt ProxyGroup 缺少（v0.3.8）：{needle}")
+for needle in ["parseProfileUi", "ProfileUiSync.expandGroupsWithNodes", "resyncActiveProfileGroups"]:
+    if needle not in vm_text:
+        errors.append(f"QingyuViewModel.kt 缺少（v0.3.8 筛选组真实节点展开接线）：{needle}")
+android_dns = engine_dir / "AndroidDns.kt"
+if not android_dns.exists():
+    errors.append("缺少 core/engine/AndroidDns.kt（v0.3.8 Android DNS 兜底）")
+else:
+    ad_text = android_dns.read_text(encoding="utf-8")
+    for needle in [
+        "object AndroidDns", "fun ensureAndroidSafe", "sanitizeServers", "223.5.5.5", "119.29.29.29",
+        "https://dns.alidns.com/dns-query", "https://doh.pub/dns-query", "https://1.1.1.1/dns-query",
+        "https://dns.google/dns-query", "default-nameserver", "proxy-server-nameserver", "system",
+        "/etc/resolv.conf",
+    ]:
+        if needle not in ad_text:
+            errors.append(f"AndroidDns.kt 缺少：{needle}")
+if "AndroidDns.ensureAndroidSafe" not in engine_text:
+    errors.append("MihomoEngine.kt 缺少（v0.3.8 Android DNS 兜底接线）：AndroidDns.ensureAndroidSafe")
+for needle in ["fun isSystemDnsServer", "fun sanitizeDnsServer", "DEFAULT_BOOTSTRAP_NAMESERVERS", "DEFAULT_FALLBACK_NAMESERVERS"]:
+    if needle not in (loon_dir / "YamlExporter.kt").read_text(encoding="utf-8"):
+        errors.append(f"YamlExporter.kt 缺少（v0.3.8 Android DNS）：{needle}")
+for needle in ["reattached", "attachProviderToUseGroups(lines, providerKey)"]:
+    if needle not in mg_text:
+        errors.append(f"SubscriptionMerger.kt 缺少（v0.3.8 幂等补挂）：{needle}")
+ut3 = ui_test.read_text(encoding="utf-8") if ui_test.exists() else ""
+for needle in [
+    "expandGroupsWithNodesMatchesFilterRegexAndSkipsFakeBuiltinNodes",
+    "expandGroupsWithNodesKeepsExplicitProxiesAtTopAndPreservesGroupRefs",
+    "expandGroupsWithNodesInvalidRegexFallsBackGracefully",
+    "expandGroupsWithNodesUseProviderWithoutFilterShowsAllRealNodes",
+    "expandGroupsWithNodesNoMatchKeepsProviderPlaceholder",
+]:
+    if needle not in ut3:
+        errors.append(f"ProfileUiSyncTest.kt 缺少（v0.3.8）：{needle}")
+if "mergeReattachesExistingProviderToUseGroupsMissingIt" not in (merger_test.read_text(encoding="utf-8") if merger_test.exists() else ""):
+    errors.append("SubscriptionMergerTest.kt 缺少（v0.3.8）：mergeReattachesExistingProviderToUseGroupsMissingIt")
+yaml_test_text = (ROOT / "app/src/test/java/cc/tanin/qingyu/YamlExporterTest.kt").read_text(encoding="utf-8")
+for needle in [
+    "yamlExporterNeverEmitsSystemResolver", "androidDnsFixesSystemResolversAndMissingDefaultsInCustomYaml",
+    "androidDnsInjectsBlockWhenCustomYamlHasNoDnsSection", "androidDnsLeavesHealthyExplicitDnsUnchanged",
+]:
+    if needle not in yaml_test_text:
+        errors.append(f"YamlExporterTest.kt 缺少（v0.3.8 DNS）：{needle}")
 
 # ---------------------------------------------------------------- 汇总
 if warnings:

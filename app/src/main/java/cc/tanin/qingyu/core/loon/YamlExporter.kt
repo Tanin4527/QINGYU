@@ -25,7 +25,26 @@ import java.util.Locale
  */
 object YamlExporter {
 
-    private const val VERSION_LABEL = "v0.3.7"
+    private const val VERSION_LABEL = "v0.3.8"
+
+    /** v0.3.8：Android 兼容 DNS 默认值（显式 IP / DoH；绝不使用会读 /etc/resolv.conf 的 "system"）。 */
+    val DEFAULT_NAMESERVERS: List<String> = listOf("223.5.5.5", "119.29.29.29")
+    val DEFAULT_BOOTSTRAP_NAMESERVERS: List<String> = listOf("223.5.5.5", "119.29.29.29")
+    val DEFAULT_DOH_NAMESERVERS: List<String> = listOf("https://dns.alidns.com/dns-query", "https://doh.pub/dns-query")
+    val DEFAULT_FALLBACK_NAMESERVERS: List<String> = listOf("https://1.1.1.1/dns-query", "https://dns.google/dns-query")
+
+    /** `system` / `system://` 在 Android 上会读取不存在的 `/etc/resolv.conf` 而解析失败。 */
+    fun isSystemDnsServer(raw: String): Boolean {
+        val v = raw.trim().trim('"', '\'')
+        return v.equals("system", ignoreCase = true) || v.equals("system://", ignoreCase = true)
+    }
+
+    /** 丢弃空值与 "system"；其余原样保留（用于 nameserver / DoH / fallback 等列表）。 */
+    fun sanitizeDnsServer(raw: String): String? {
+        val v = raw.trim().trim('"', '\'')
+        if (v.isEmpty() || isSystemDnsServer(v)) return null
+        return raw.trim()
+    }
 
     /**
      * fake-ip-filter 默认清单（S-02）：系统连通性 / captive portal / NTP / STUN / 局域网 /
@@ -243,16 +262,27 @@ object YamlExporter {
         // -------------------------------------------------------------- dns
         val dns = state.dns
         val dnsList = ArrayList<String>()
-        dns.dnsServer.filter { it != "system" }.forEach { dnsList.add(it) }
-        dns.dohServer.forEach { dnsList.add(it) }
-        dns.doqServer.forEach { dnsList.add(it) }
-        dns.doh3Server.forEach { dnsList.add(it) }
+        fun addDns(raw: String) {
+            val clean = sanitizeDnsServer(raw) ?: return
+            if (clean !in dnsList) dnsList.add(clean)
+        }
+        dns.dnsServer.forEach { addDns(it) }
+        dns.dohServer.forEach { addDns(it) }
+        dns.doqServer.forEach { addDns(it) }
+        dns.doh3Server.forEach { addDns(it) }
         push("dns:")
         push("  enable: true")
         push("  enhanced-mode: ${if (dns.mode == "redir-host") "redir-host" else "fake-ip"}")
         push("  ipv6: $ipv6")
+        // v0.3.8：Android 上没有 /etc/resolv.conf，绝不依赖 "system"；
+        // default-nameserver / proxy-server-nameserver 恒输出显式 IP（解析 DoH 域名与节点域名本身，避免成环）。
+        push("  default-nameserver:")
+        DEFAULT_BOOTSTRAP_NAMESERVERS.forEach { u -> push("    - $u") }
+        val safeDnsList = dnsList.ifEmpty { DEFAULT_NAMESERVERS }
         push("  nameserver:")
-        (dnsList.ifEmpty { listOf("223.5.5.5") }).forEach { u -> push("    - ${yamlStr(u)}") }
+        safeDnsList.forEach { u -> push("    - ${yamlStr(u)}") }
+        push("  proxy-server-nameserver:")
+        safeDnsList.forEach { u -> push("    - ${yamlStr(u)}") }
 
         val policyPairs = ArrayList<Pair<String, String>>()
         val policySkipped = ArrayList<String>()
@@ -264,7 +294,9 @@ object YamlExporter {
             val m = policyRegex.find(line)
             if (m != null) {
                 val key = m.groupValues[1].trim('"', '\'').trim()
-                policyPairs.add(key to m.groupValues[2])
+                // v0.3.8：按域名分流 DNS 写成 system 时同样替换为显式安全 DNS
+                val server = sanitizeDnsServer(m.groupValues[2]) ?: DEFAULT_NAMESERVERS.first()
+                policyPairs.add(key to server)
             } else {
                 policySkipped.add(line)
             }
@@ -278,17 +310,9 @@ object YamlExporter {
             policySkipped.forEach { l -> push("#   $l") }
         }
         if (dns.fallback) {
-            // fallback 开关真接上：default-nameserver 必须是纯 IP（解析 DoH 域名本身）；
-            // proxy-server-nameserver 解析节点域名，避免与 nameserver 互相等待/成环；
-            // fallback 用境外 DoH，fallback-filter 按 GeoIP 过滤被污染结果。
-            push("  default-nameserver:")
-            push("    - 223.5.5.5")
-            push("    - 119.29.29.29")
-            push("  proxy-server-nameserver:")
-            (dnsList.ifEmpty { listOf("223.5.5.5") }).forEach { u -> push("    - ${yamlStr(u)}") }
+            // fallback 用境外 DoH（显式 IP 端点），fallback-filter 按 GeoIP 过滤被污染结果。
             push("  fallback:")
-            push("    - ${yamlStr("https://1.1.1.1/dns-query")}")
-            push("    - ${yamlStr("https://dns.google/dns-query")}")
+            DEFAULT_FALLBACK_NAMESERVERS.forEach { u -> push("    - ${yamlStr(u)}") }
             push("  fallback-filter:")
             push("    geoip: true")
             push("    geoip-code: CN")

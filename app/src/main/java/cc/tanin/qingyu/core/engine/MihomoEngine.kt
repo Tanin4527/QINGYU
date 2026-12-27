@@ -229,7 +229,7 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         if (candidates.isEmpty()) {
             return failBeforeStop(
                 "未找到 mihomo 内核：热更目录（${hotCoreBin.absolutePath}）与内置 ${MihomoRuntime.BIN_NAME}（${bundledBin.absolutePath}）均不存在；" +
-                    "请确认安装的是含 arm64-v8a 内核的 0.3.7 安装包",
+                    "请确认安装的是含 arm64-v8a 内核的 0.3.8 安装包",
                 wasActive,
             )
         }
@@ -798,7 +798,16 @@ class MihomoEngine(private val context: Context) : CoreEngine {
             "ENGINE",
             "防呆护栏已注入：tun.exclude-package 含 ${RuntimeGuardrails.SELF_PACKAGE}；保底直连规则置顶 ${RuntimeGuardrails.relayDirectRules(state.remoteRelayUrl).joinToString(" | ")}"
         )
-        return guarded
+        // v0.3.8：Android 没有 /etc/resolv.conf——dns 段里的 system / 缺失 default-nameserver / 缺失 dns 段
+        // 都会让 Go 内核报「failed to read /etc/resolv.conf」，这里统一改成显式 IP / DoH 兜底。
+        val dnsFixed = AndroidDns.ensureAndroidSafe(
+            yaml = guarded,
+            fallback = state.dns.fallback,
+            fakeIp = state.dns.mode != "redir-host",
+            ipv6 = state.general.ipMode != "v4-only",
+        )
+        dnsFixed.notes.forEach { note -> DiagLog.add("ENGINE", "Android DNS 兜底：$note") }
+        return dnsFixed.yaml
     }
 
     /**

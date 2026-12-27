@@ -145,14 +145,21 @@ object SubscriptionMerger {
         var providerKey = ""
         var providerAttached = false
         var groupsUpdated = 0
+        var reattached = false
         if (url.isNotEmpty()) {
             val baseKey = PROVIDER_PREFIX + slug(subName)
             val escapedUrl = YamlExporter.yamlStr(url)
             val urlLine = "    url: $escapedUrl"
             val alreadyIdx = lines.indexOfFirst { it.trim() == urlLine.trim() }
             if (alreadyIdx >= 0) {
-                // 幂等：同一个订阅链接已经在 proxy-providers 里 → 不重复挂载
+                // v0.3.8 幂等修复：同一个订阅链接已在 proxy-providers 里 → 不重复挂载 provider 条目，
+                // 但仍要把该 provider 补挂到缺失它的 use: 筛选策略组（旧版直接跳过 attach，导致筛选组永远是空 / 只显示 provider 占位）。
                 providerKey = existingProviderKey(lines, alreadyIdx) ?: baseKey
+                val attached = attachProviderToUseGroups(lines, providerKey)
+                lines = attached.first.toMutableList()
+                groupsUpdated = attached.second
+                providerAttached = groupsUpdated > 0
+                reattached = groupsUpdated > 0
             } else {
                 providerKey = uniqueProviderKey(text, baseKey)
                 val block = ArrayList<String>()
@@ -180,12 +187,14 @@ object SubscriptionMerger {
         val logLine = buildString {
             if (mergedNames.isNotEmpty()) {
                 append("已将订阅「$subLabel」真实节点（${mergedNames.size} 个）并入配置档案「$name」运行")
+                if (providerAttached) {
+                    append("；订阅源 $providerKey 已挂载")
+                    if (groupsUpdated > 0) append("到 $groupsUpdated 个筛选策略组")
+                }
+            } else if (reattached) {
+                append("已将订阅源 $providerKey 补挂到配置档案「$name」的 $groupsUpdated 个筛选策略组")
             } else if (providerAttached) {
                 append("已将订阅「$subLabel」订阅源并入配置档案「$name」（mihomo 启动时在线拉取真实节点）")
-            }
-            if (providerAttached && mergedNames.isNotEmpty()) {
-                append("；订阅源 $providerKey 已挂载")
-                if (groupsUpdated > 0) append("到 $groupsUpdated 个筛选策略组")
             }
         }
         return Result(
