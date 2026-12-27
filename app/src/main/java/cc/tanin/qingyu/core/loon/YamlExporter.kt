@@ -27,6 +27,29 @@ object YamlExporter {
 
     private const val VERSION_LABEL = "v0.3.6"
 
+    /**
+     * fake-ip-filter 默认清单（S-02）：系统连通性 / captive portal / NTP / STUN / 局域网 /
+     * VoWiFi 等必须拿真实 IP 的域名。导出时与用户 `dns.realIp` 合并去重，用户项在前。
+     */
+    internal val DEFAULT_FAKE_IP_FILTER: List<String> = listOf(
+        "+.apple.com",
+        "+.icloud.com",
+        "*.lan",
+        "+.local",
+        "+.msftconnecttest.com",
+        "+.msftncsi.com",
+        "connectivitycheck.gstatic.com",
+        "captive.apple.com",
+        "time.*.com",
+        "ntp.*.com",
+        "pool.ntp.org",
+        "+.stun.*.*",
+        "localhost.ptlogin2.qq.com",
+        "+.pub.3gppnetwork.org",
+        "+.push.apple.com",
+        "Mijia Cloud",
+    )
+
     /** 全局 TLS 指纹（Loon TLS Fingerprint → mihomo global-client-fingerprint）：default 返回空串（不写入）。 */
     fun globalFingerprintValue(key: String): String {
         val k = key.trim().lowercase(Locale.US)
@@ -104,7 +127,12 @@ object YamlExporter {
             if (n.password.isNotEmpty()) out.add("    password: ${yamlStr(n.password)}")
         }
 
-        if (n.sni.isNotBlank()) out.add("    sni: ${yamlStr(n.sni)}")
+        if (n.sni.isNotBlank()) {
+            // mihomo 的 VMess / VLESS 只认 servername:（写 sni: 会被静默忽略）；
+            // Trojan / Hysteria2 / AnyTLS 等仍用 sni:。
+            val sniKey = if (type == "vmess" || type == "vless") "servername" else "sni"
+            out.add("    $sniKey: ${yamlStr(n.sni)}")
+        }
         if (n.skipCert) out.add("    skip-cert-verify: true")
         if (n.fastOpen) out.add("    tfo: true")
         if (!n.udp) out.add("    udp: false")
@@ -136,7 +164,7 @@ object YamlExporter {
         if (relayName != null && relayName != n.name) out.add("    dialer-proxy: ${yamlStr(relayName)}")
         // v0.3.0：节点级 TLS 指纹（节点 tls-profile → client-fingerprint）；
         // Reality 节点即便未指定也保持原先写入 chrome 的行为。
-        if (type == "vmess" || type == "vless" || type == "trojan" || type == "hysteria2") {
+        if (type == "vmess" || type == "vless" || type == "trojan" || type == "hysteria2" || type == "anytls") {
             var fp = nodeFingerprintValue(n.tlsProfile, globalFingerprint)
             if (fp.isEmpty() && n.realityPublicKey.isNotBlank()) {
                 fp = globalFingerprintValue(globalFingerprint).ifEmpty { "chrome" }
@@ -154,7 +182,9 @@ object YamlExporter {
         val chainByExit = HashMap<String, String>()
         activeChains.forEach { c -> if (c.relay != c.exit) chainByExit[c.exit] = c.relay }
         val proxyNodes = state.nodes.filter { !it.builtin }
-        val ipv6 = state.options["ipv6"] ?: false
+        // IPv6 唯一真相是 general.ipMode：v4-only 关，其余（dual / prefer-v4 / prefer-v6 / v6-only）开。
+        // 不再读旧的 options["ipv6"]，避免界面显示双栈、导出却是 ipv6: false。
+        val ipv6 = state.general.ipMode != "v4-only"
         val mode = when (state.mode) {
             "global" -> "global"
             "direct" -> "direct"
@@ -171,6 +201,11 @@ object YamlExporter {
         push("allow-lan: ${state.general.allowWifiAccess}")
         push("mode: $mode")
         push("log-level: info")
+        // 控制器 CORS 限制：不写时 mihomo 默认 allow-origins: ['*'] + allow-private-network: true，
+        // 任意网页都能跨域打本地控制器；显式收紧为不允许任何来源。
+        push("external-controller-cors:")
+        push("  allow-origins: []")
+        push("  allow-private-network: false")
         val globalFp = globalFingerprintValue(state.general.globalFingerprint)
         if (globalFp.isNotEmpty()) push("global-client-fingerprint: $globalFp")
         push("ipv6: $ipv6")
@@ -242,11 +277,30 @@ object YamlExporter {
             push("# 未识别的「按域名分流 DNS」行（需手工整理）：")
             policySkipped.forEach { l -> push("#   $l") }
         }
-        val fakeFilter = dns.realIp.split(Regex("[\\n,]+")).map { it.trim() }.filter { it.isNotEmpty() }
-        if (fakeFilter.isNotEmpty()) {
-            push("  fake-ip-filter:")
-            fakeFilter.forEach { x -> push("    - ${yamlSingle(x)}") }
+        if (dns.fallback) {
+            // fallback 开关真接上：default-nameserver 必须是纯 IP（解析 DoH 域名本身）；
+            // proxy-server-nameserver 解析节点域名，避免与 nameserver 互相等待/成环；
+            // fallback 用境外 DoH，fallback-filter 按 GeoIP 过滤被污染结果。
+            push("  default-nameserver:")
+            push("    - 223.5.5.5")
+            push("    - 119.29.29.29")
+            push("  proxy-server-nameserver:")
+            (dnsList.ifEmpty { listOf("223.5.5.5") }).forEach { u -> push("    - ${yamlStr(u)}") }
+            push("  fallback:")
+            push("    - ${yamlStr("https://1.1.1.1/dns-query")}")
+            push("    - ${yamlStr("https://dns.google/dns-query")}")
+            push("  fallback-filter:")
+            push("    geoip: true")
+            push("    geoip-code: CN")
         }
+        // fake-ip-filter 恒输出：用户 dns.realIp ∪ 默认清单，去重且用户项在前；
+        // 即使 realIp 为空也要输出默认清单。
+        val fakeFilter = (
+            dns.realIp.split(Regex("[\\n,]+")).map { it.trim() }.filter { it.isNotEmpty() } +
+                DEFAULT_FAKE_IP_FILTER
+            ).distinct()
+        push("  fake-ip-filter:")
+        fakeFilter.forEach { x -> push("    - ${yamlSingle(x)}") }
         push("# 加密 DNS 失败回落普通 DNS：${if (!dns.fallback) "否" else "是"}")
         push("")
 
