@@ -374,8 +374,8 @@ else:
 app_gradle = (ROOT / "app/build.gradle.kts").read_text(encoding="utf-8")
 for needle in [
     'applicationId = "cc.tanin.qingyu"',
-    'versionName = "0.3.8"',
-    "versionCode = 16",
+    'versionName = "0.3.9"',
+    "versionCode = 17",
     "compileSdk = 35",
     "minSdk = 26",
     "targetSdk = 35",
@@ -400,9 +400,9 @@ for needle in ["cc.tanin.qingyu.core.model.**", "cc.tanin.qingyu.core.net.**", "
 
 # 版本号一致性（gradle / Defaults.APP_VERSION / YamlExporter / SubscriptionFetcher UA）
 ver_files = {
-    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.3.8"',
-    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.3.8"',
-    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.3.8 (Android)",
+    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.3.9"',
+    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.3.9"',
+    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.3.9 (Android)",
 }
 for rel_path, needle in ver_files.items():
     p = ROOT / rel_path
@@ -1179,8 +1179,8 @@ else:
 if "relay · 链式代理" not in (ROOT / "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt").read_text(encoding="utf-8"):
     errors.append("Defaults.kt 缺少（v0.3.1 策略组类型）：relay · 链式代理")
 
-if '请确认安装的是含 arm64-v8a 内核的 0.3.8 安装包' not in engine_text:
-    errors.append("MihomoEngine.kt 缺少（v0.3.1 版本文案）：0.3.8 安装包")
+if '请确认安装的是含 arm64-v8a 内核的 0.3.9 安装包' not in engine_text:
+    errors.append("MihomoEngine.kt 缺少（v0.3.1 版本文案）：0.3.9 安装包")
 
 # ---------------------------------------------------------------- v0.3.2 五大防呆功能
 rg_file = engine_dir / "RuntimeGuardrails.kt"
@@ -1678,6 +1678,38 @@ for needle in [
 ]:
     if needle not in yaml_test_text:
         errors.append(f"YamlExporterTest.kt 缺少（v0.3.8 DNS）：{needle}")
+
+# ---------------------------------------------------------------- v0.3.9 热修 AndroidDns 漏顶层 dns: 行
+android_dns_path = engine_dir / "AndroidDns.kt"
+if not android_dns_path.exists():
+    errors.append("缺少 core/engine/AndroidDns.kt（v0.3.9 热修）")
+else:
+    ad_hotfix_text = android_dns_path.read_text(encoding="utf-8")
+    for needle in ["out.add(lines[dnsIdx])", "detectInnerIndent", "v0.3.9 热修", "out.addAll(lines.subList(0, dnsIdx))"]:
+        if needle not in ad_hotfix_text:
+            errors.append(f"AndroidDns.kt 缺少（v0.3.9 热修）：{needle}")
+    # 重建输出必须是 subList(0, dnsIdx) 之后紧跟 out.add(lines[dnsIdx])，再拼 inner（允许中间有注释行）
+    if not re.search(
+        r"out\.addAll\(lines\.subList\(0, dnsIdx\)\)\s*\n(?:\s*//[^\n]*\n)*\s*out\.add\(lines\[dnsIdx\]\)\s*\n(?:\s*//[^\n]*\n)*\s*out\.addAll\(inner\)",
+        ad_hotfix_text,
+    ):
+        errors.append("AndroidDns.kt 重建分支顺序不对：subList(0, dnsIdx) 之后必须紧跟 out.add(lines[dnsIdx]) 再 out.addAll(inner)")
+dns_test = ROOT / "app/src/test/java/cc/tanin/qingyu/AndroidDnsTest.kt"
+if not dns_test.exists():
+    errors.append("缺少 AndroidDnsTest.kt（v0.3.9 回归单测）")
+else:
+    dt_text = dns_test.read_text(encoding="utf-8")
+    for needle in [
+        "androidDnsChangedOutputKeepsTopLevelDnsHeaderAndValidIndentation",
+        "androidDnsRealisticProfileKeepsDnsHeaderLineByLine",
+        "androidDnsReplacementOfEnableFalseKeepsHeaderAndIndent",
+        "androidDnsKeepsFourSpaceIndentOfCustomDnsSection",
+        "androidDnsRewritesFlowStyleDnsWithoutDuplicatingHeader",
+        "androidDnsEmptyDnsSectionStillKeepsHeaderWithDefaultIndent",
+        "androidDnsHealthyProfileIsReturnedUntouched",
+    ]:
+        if needle not in dt_text:
+            errors.append(f"AndroidDnsTest.kt 缺少（v0.3.9）：{needle}")
 
 # ---------------------------------------------------------------- 汇总
 if warnings:

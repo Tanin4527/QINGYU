@@ -205,6 +205,9 @@ class YamlExporterTest {
         """.trimIndent()
         val res = AndroidDns.ensureAndroidSafe(custom, fallback = true, fakeIp = true, ipv6 = true)
         assertTrue(res.changed)
+        // v0.3.9：旧断言用 substringAfter("dns:") 找不到时会返回整段导致漏检，这里先确保顶层 dns: 标题行还在
+        assertTrue("顶层 dns: 标题行必须保留：\n${res.yaml}", res.yaml.lines().contains("dns:"))
+        assertEquals("mixed-port: 7890", res.yaml.lines().first())
         val dnsBlock = res.yaml.substringAfter("dns:").substringBefore("\nrules:")
         assertFalse("dns 段里不得残留 system：$dnsBlock", Regex("system", RegexOption.IGNORE_CASE).containsMatchIn(dnsBlock))
         assertTrue(dnsBlock.contains("enable: true"))
