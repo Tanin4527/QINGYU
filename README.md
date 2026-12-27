@@ -25,6 +25,24 @@
 
 ---
 
+## 多 AI / 开发者协作入口
+
+> 当前代码基线：**v0.3.6**（`versionCode 14`）。以下文档面向人类开发者与多个 AI 编码代理，一起把轻羽推进到 v0.4 / v0.5。
+
+| 文档 | 用途 |
+| --- | --- |
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | 0.3.6 代码地图：包职责、启动 / 连接时序、运行时 YAML 管线、当前运行模式、`QingyuConfig` + `CoreAdapter` 多内核蓝图 |
+| [`TASK-BOARD.md`](TASK-BOARD.md) | 可认领任务板：`v0.3.7` 热修 11 项 / `v0.4.0` 内核大改 / `v0.5.x` 终极互通（`ID / Status / Owner / Files Touched / Acceptance Criteria`） |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | 协作规则：单文件归属、分支与 PR、强制验证（`sanity_check` + `compileDebugKotlin` + `testDebugUnitTest`）、诚实规则、安全红线、只读 `/mcp` 诊断说明 |
+| [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md) | PR 检查清单 |
+| [`docs/OPEN-SOURCE-BENCHMARK.md`](docs/OPEN-SOURCE-BENCHMARK.md) | 第一轮深度体检报告（对标 FlClash / CMFA / SFA / NekoBox / v2rayNG / Box for Root） |
+| [`docs/OPEN-SOURCE-ISSUES-DEEPDIVE.md`](docs/OPEN-SOURCE-ISSUES-DEEPDIVE.md) | 第二轮深挖报告（真实 Issues / 源码显微镜 / 前辈避坑史 / 终极蓝图） |
+| [`docs/pr-check.yml.example`](docs/pr-check.yml.example) | 建议的 PR 检查 workflow（由维护者上传为 `.github/workflows/pr-check.yml`） |
+
+开始干活前：先读 `CONTRIBUTING.md`，再从 `TASK-BOARD.md` 认领一个「待认领」条目、把 Owner 写上再开分支。
+
+---
+
 ## 1. 环境与版本
 
 | 项 | 版本 |

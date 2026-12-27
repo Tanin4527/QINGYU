@@ -1,0 +1,74 @@
+# 轻羽 Android · PR 检查 workflow（示例）
+#
+# 用法（仅维护者）：
+#   把本文件内容保存为仓库里的 .github/workflows/pr-check.yml 并提交。
+#   也可以不改 git 历史，用 GitHub Contents API 直接上传：
+#     PUT /repos/Tanin4527/QINGYU/contents/.github/workflows/pr-check.yml
+#   （贡献者 / 沙箱用 GitHub App token 不要推送 .github/workflows/ 下的新文件）
+#
+# 与现有 build-apk.yml 互补：它只在 push main / 手动触发时打包；本 workflow 在每个 PR 上做
+# 静态自检 + 编译 + JVM 单测，不下载 mihomo 二进制、不签名、不上传 APK。
+
+name: PR Check
+
+on:
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: sanity + compileDebugKotlin + testDebugUnitTest (API 35 · JDK 17 · Gradle 8.10.2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android SDK packages (API 35)
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+
+      # 仓库不提交 gradle-wrapper.jar：由 setup-gradle 提供 Gradle 8.10.2（与 build-apk.yml 一致）
+      - name: Set up Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      # 1) 静态自检：XML / YAML / Kotlin 括号 / import / 密钥扫描 / Manifest / 版本断言
+      - name: Static sanity check
+        run: python3 tools/sanity_check.py
+
+      # 2) 编译检查（不需要下载 mihomo 二进制）
+      - name: Compile debug Kotlin
+        run: gradle :app:compileDebugKotlin --no-daemon --stacktrace
+
+      # 3) JVM 单元测试（app/src/test/java/cc/tanin/qingyu/）
+      - name: Unit tests (JVM)
+        run: gradle :app:testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Upload unit test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-check-unit-test-report
+          path: app/build/reports/tests/testDebugUnitTest
+          if-no-files-found: ignore
