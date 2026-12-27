@@ -1,7 +1,7 @@
 # 轻羽 Android · 可认领任务板（TASK-BOARD）
 
-> 基线：`cc.tanin.qingyu` **0.3.6**（`versionCode 14`）。任务来源见各条「来源」：`BENCHMARK` = [`docs/OPEN-SOURCE-BENCHMARK.md`](docs/OPEN-SOURCE-BENCHMARK.md)（第一轮），`DEEPDIVE` = [`docs/OPEN-SOURCE-ISSUES-DEEPDIVE.md`](docs/OPEN-SOURCE-ISSUES-DEEPDIVE.md)（第二轮）。
-> 架构背景见 [`ARCHITECTURE.md`](ARCHITECTURE.md)；协作规则见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
+> 基线：`cc.tanin.qingyu` **0.3.6**（`versionCode 14`）。任务来源见各条「来源」：`BENCHMARK` = [`docs/OPEN-SOURCE-BENCHMARK.md`](docs/OPEN-SOURCE-BENCHMARK.md)（第一轮），`DEEPDIVE` = [`docs/OPEN-SOURCE-ISSUES-DEEPDIVE.md`](docs/OPEN-SOURCE-ISSUES-DEEPDIVE.md)（第二轮），`ROUND3` = [`docs/OPEN-SOURCE-ROUND3-DEEPDIVE.md`](docs/OPEN-SOURCE-ROUND3-DEEPDIVE.md)（第三轮：安全攻击面 / 传输层细节 / 规则与 QuickJS / 性能调优）。
+> 架构背景见 [`ARCHITECTURE.md`](ARCHITECTURE.md)；协作规则见 [`CONTRIBUTING.md`](CONTRIBUTING.md)；**10 工位并行流水线见 [`LANES-10.md`](LANES-10.md)**（分支、独占文件、验收标准、一键派工提示词）。
 
 ## 怎么认领
 
@@ -12,6 +12,25 @@
 
 > 文件路径约定：除特别注明外，均相对 `app/src/main/java/cc/tanin/qingyu/`；单测在 `app/src/test/java/cc/tanin/qingyu/`；仓库根 = `projects/qingyu/android/`。
 > 所有条目完成后都必须满足 `CONTRIBUTING.md` §3 的验证要求（`python3 tools/sanity_check.py` exit 0、`:app:compileDebugKotlin`、`:app:testDebugUnitTest`），并守住 §4 诚实规则与 §5 安全红线。
+
+### 10 工位并行流水线（[`LANES-10.md`](LANES-10.md)）
+
+> 第三轮之后，仓库切成 **10 个文件领地两两不相交的工位**（Muse #01–#10），可以 10 个分支同时开工、互不碰同一个 Kotlin 文件、合并零冲突。**并行开工时以 `LANES-10.md` 的工位卡为准**（每张卡有：Goal、Exact Files Touched、分支名、PR 标题、验证命令、可直接粘贴的派工提示词）；本表负责记录任务状态。
+
+| 工位 | 分支 | 任务 ID | 主文件（独占） |
+| --- | --- | --- | --- |
+| 01 | `fix/muse01-H01-latency-badge` | H-01 | `ui/components/Glass.kt`、`ui/screens/NodesScreen.kt` |
+| 02 | `fix/muse02-H02-H03-deeplink-safety` | H-02、H-03、H-05（MainActivity 那半） | `MainActivity.kt`、`core/parser/DeepLinkParser.kt`（新） |
+| 03 | `fix/muse03-H04-H05-vpn-service` | H-04、H-12 | `core/vpn/QingyuVpnService.kt` |
+| 04 | `fix/muse04-H06-configstore-normalize` | H-06 | `core/data/ConfigStore.kt` |
+| 05 | `fix/muse05-S01-core-updater-sha256` | S-01 | `core/engine/CoreUpdater.kt` |
+| 06 | `fix/muse06-S02-yaml-exporter-sni-dns-ipv6` | S-02 | `core/loon/YamlExporter.kt` |
+| 07 | `fix/muse07-P01-uriparser-protocols` | P-01 | `core/loon/UriParser.kt` |
+| 08 | `fix/muse08-P02-loon-converter-hy1-anytls` | P-02 | `core/loon/LoonConfConverter.kt` |
+| 09 | `fix/muse09-S03-engine-strip-keys` | S-03 | `core/engine/MihomoEngine.kt` |
+| 10 | `feat/muse10-qa-docs-tests` | QA（真机验收清单 + 跨协议回归单测，最后合并） | `docs/ACCEPTANCE-10MIN.md`（新）、`CrossProtocolRegressionTest.kt`（新） |
+
+> 共享文件（`core/model/Models.kt`、`ui/QingyuViewModel.kt`、`core/parser/UniversalResourceParser.kt`、`core/net/*`、`core/remote/*`、`tools/sanity_check.py`、`.github/**`、`app/build.gradle.kts`、本表、`README.md`）**不归任何工位**，工位不许碰；需要它们接线的点见 `LANES-10.md` §1.4 / §3，由维护者合并后统一处理。
 
 ---
 
@@ -32,6 +51,16 @@
 | **H-09** DNS `fallback` 死开关接上 + `fake-ip-filter` 默认清单补齐 | 待认领 | — | `core/loon/YamlExporter.kt`（DNS 块：`default-nameserver` / `nameserver` / `proxy-server-nameserver` / `fallback` + `fallback-filter` / `respect-rules` 等按开关输出）<br>`core/model/Models.kt`（`DnsConfig` 默认 `fake-ip-filter`）<br>`core/model/Defaults.kt`（`DEFAULT_BYPASS_TUN` 如需同步核对）<br>`core/loon/DefaultTemplate.kt`<br>单测 `YamlExporterTest` | 来源 DEEPDIVE C-8 / R-13。`dns.fallback` 开关不再只写注释，打开即输出 `fallback` + `fallback-filter: { geoip: true, geoip-code: CN }`；`default-nameserver` 为纯 IP、`proxy-server-nameserver` 解析节点域名；默认 `fake-ip-filter` 至少含 `+.apple.com`（覆盖 apex）、`*.lan`、`+.local`、`connectivitycheck.gstatic.com`、`captive.apple.com`、`+.msftconnecttest.com`、`+.msftncsi.com`、`time.*.com`、`ntp.*.com`、`pool.ntp.org`、`+.stun.*.*`、`localhost.ptlogin2.qq.com`、`+.pub.3gppnetwork.org`；单测断言导出 YAML 含上述字段且 `198.18.0.0/15` 不进 `bypass-tun`。 |
 | **H-10** 息屏 / 后台轮询降频（耗电） | 待认领 | — | `core/engine/MihomoEngine.kt`（`startWatch` / `startStreaming`：`PowerManager.isInteractive` 门控，息屏把 `/connections` 降到 ≥ 15 秒或暂停，亮屏立刻补一帧）<br>`ui/screens/RemoteControlScreen.kt`（去掉 `while(true) delay(2000)`，改生命周期感知刷新）<br>`app/src/main/res/raw/qingyu_remote_daemon.sh`（`app_service_alive` 降频到 ≤ 每 60 秒一次或缓存）<br>`core/remote/RootDaemonInstaller.kt`（脚本版本标记同步） | 来源 DEEPDIVE C-4 / R-1。息屏后 `/connections` 轮询间隔 ≥ 15 秒（或停止），亮屏立即恢复并补一次；远程页不再有 2 秒死循环；Root 守护 `dumpsys` 频率降到每 60 秒一次以内；`tools/sanity_check.py` 若断言了守护脚本版本标记需同步更新。 |
 | **H-11** 统一加载态 + 输入页 IME insets | 待认领 | — | `ui/components/Glass.kt`（新增 `QyInlineProgress`：小号进度 + 文案 + 可选取消）<br>`ui/screens/ImportYamlScreen.kt`、`YamlPreviewScreen.kt`、`GeneralScreen.kt` 等含输入框页面（`Modifier.imePadding()`）<br>`ui/screens/NodesScreen.kt`、`SettingsSubpages.kt`（订阅刷新 / 测速 / 镜像测速状态改用进度指示）<br>`ui/QingyuNavHost.kt`（如需统一 insets） | 来源 DEEPDIVE C-16 / C-31。订阅刷新、批量测速、内核更新、镜像测速、YAML 导入至少有统一的可见进度（不再只有文案）；所有文本输入页 / YAML 编辑器在 edge-to-edge 下键盘不遮挡输入框；不引入新依赖；真机以 `fontScale 1.5 / 2.0` 走一遍主要页面（PR 如实写「真机已验证 / 未验证」）。 |
+
+### 第三轮新增 · 安全 / 协议关键项（来源 ROUND3，对应 [`LANES-10.md`](LANES-10.md) 05 / 06 / 09 号工位）
+
+> 这 3 条是第三轮（`docs/OPEN-SOURCE-ROUND3-DEEPDIVE.md`）发现的「致命 / 严重」项，**安全不过不发 0.3.7**；文件领地在 `LANES-10.md` 已切好，可并行开工。
+
+| ID | Status | Owner | Files Touched | Acceptance Criteria |
+| --- | --- | --- | --- | --- |
+| **S-01** 热更内核强制 SHA-256 校验 + 16 KB `p_align` + SafeDns | 待认领 | — | `core/engine/CoreUpdater.kt`（`CoreRelease.sha256`、`installGzStream` 在 `chmod 755` / 替换前校验、`hasValidHotCore` 复算、OkHttpClient 走 `RelayDns.SafeDns.INSTANCE`）<br>新增单测 `CoreUpdaterVerifyTest.kt` | 来源 ROUND3 §0#1 / §1.1 修法 A·D / §4.3 C-10。解压后、`chmod` 之前强制完成：① ELF64 的 `PT_LOAD` `p_align` 最大值 ≥ `0x4000`（16 KB 页）；② SHA-256 与可信来源（`release.sha256` 或 `assets[].digest`）一致——拿不到摘要 / 不一致 / 对齐不足一律 **fail-closed** 拒绝安装并保留原内核；`hasValidHotCore()` 还要复算 `meta.sha256`（伪 ELF / 被替换的热更内核不再被当成有效内核）；OkHttpClient 走 `SafeDns`；单测覆盖 `p_align` 0x1000/0x4000/多段/非 ELF、摘要归一化、`sha256("abc")` 向量。**本工位不做** APK 验签 / 换签名密钥（维护者跟进）。 |
+| **S-02** `YamlExporter` 协议字段纠错 + IPv6/`ipMode` 一致 + DNS `fallback` / `fake-ip-filter` + 控制器 CORS | 待认领 | — | `core/loon/YamlExporter.kt`<br>`app/src/test/java/cc/tanin/qingyu/YamlExporterTest.kt` | 来源 ROUND3 §0#6 / §0#8 / §1.2 / §3.1。`proxyEntryLines`：VLESS / VMess 写 **`servername:`**（不再是 `sni:`），Trojan / Hysteria2 / AnyTLS 仍 `sni:`；顶层 `ipv6` 与 `dns.ipv6` 由 `general.ipMode` 派生（`v4-only` 关，其余开）；`dns.fallback = true` 真输出 `default-nameserver`（纯 IP）/ `proxy-server-nameserver` / `fallback` / `fallback-filter: { geoip: true, geoip-code: CN }`；`fake-ip-filter` 恒含默认清单（`+.apple.com`、`*.lan`、`+.local`、`captive.apple.com`、`+.stun.*.*`、`+.pub.3gppnetwork.org` 等）；导出含 `external-controller-cors: { allow-origins: [], allow-private-network: false }`；AnyTLS 进 `client-fingerprint` 协议白名单；单测逐项断言。**本工位不做** `sniffer` 补全 / 自定义 YAML 的 CORS 注入（`MihomoEngine.kt` 维护者跟进）。 |
+| **S-03** `stripManagedTopLevel()` 托管剥离扩容 + `mihomo -t` 预检（停旧隧道之前） | 待认领 | — | `core/engine/MihomoEngine.kt`（托管键扩容 + 纯函数 `stripManagedTopLevelKeys`、`start()` 先 `-t` 再停旧隧道）<br>新增单测 `MihomoEngineStripTest.kt` | 来源 ROUND3 §0#5 / §1.2#3 / BENCHMARK P0-4（C-02）。`stripManagedTopLevel()` 追加剥离 `listeners`、`external-doh-server`、`external-ui` / `external-ui-url` / `external-ui-name`、`tunnels`、`authentication`、`skip-auth-prefixes`、`lan-allowed-ips`、`lan-disallowed-ips`、`interface-name`、`routing-mark`、`experimental`、`profile`（`external-controller-cors` 要透传、不剥），被剥键写 DiagLog；`start()` 把候选配置写 `config.yaml.candidate` 并对每个候选内核跑 `<bin> -t -d <dir> -f <candidate>`（免 Root `ProcessBuilder` / Root `su -c`，10 秒超时），**全部失败 → `fail("配置预检未通过（mihomo -t）：…")` 且不调用 `stopInternal()`（在线隧道继续跑）**，通过后才停旧隧道、替换 `config.yaml`、启动；单测覆盖剥离 / 保留 / `extraManaged`。**本工位不做** `QingyuVpnService` 里提前 `engine.stop()` 的移除（维护者跟进）。 |
 
 ### 同批候补（Round 2 的 0.3.7 清单里、不属于上面 11 项的小修；可与相关 PR 顺手带上）
 

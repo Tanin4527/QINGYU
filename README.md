@@ -32,14 +32,16 @@
 | 文档 | 用途 |
 | --- | --- |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | 0.3.6 代码地图：包职责、启动 / 连接时序、运行时 YAML 管线、当前运行模式、`QingyuConfig` + `CoreAdapter` 多内核蓝图 |
-| [`TASK-BOARD.md`](TASK-BOARD.md) | 可认领任务板：`v0.3.7` 热修 11 项 / `v0.4.0` 内核大改 / `v0.5.x` 终极互通（`ID / Status / Owner / Files Touched / Acceptance Criteria`） |
+| [`TASK-BOARD.md`](TASK-BOARD.md) | 可认领任务板：`v0.3.7` 热修 11 项 + 第三轮安全 / 协议关键项 `S-01`～`S-03`（`ROUND3`）/ `v0.4.0` 内核大改 / `v0.5.x` 终极互通（`ID / Status / Owner / Files Touched / Acceptance Criteria`） |
+| [`LANES-10.md`](LANES-10.md) | **10 工位零冲突并行流水线**（Muse #01–#10）：10 个文件领地两两不相交的分支（`01`～`10`）、每工位 Goal / Exact Files Touched / 分支名 / PR 标题 / 验证命令 / 一键派工提示词 |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | 协作规则：单文件归属、分支与 PR、强制验证（`sanity_check` + `compileDebugKotlin` + `testDebugUnitTest`）、诚实规则、安全红线、只读 `/mcp` 诊断说明 |
 | [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md) | PR 检查清单 |
 | [`docs/OPEN-SOURCE-BENCHMARK.md`](docs/OPEN-SOURCE-BENCHMARK.md) | 第一轮深度体检报告（对标 FlClash / CMFA / SFA / NekoBox / v2rayNG / Box for Root） |
 | [`docs/OPEN-SOURCE-ISSUES-DEEPDIVE.md`](docs/OPEN-SOURCE-ISSUES-DEEPDIVE.md) | 第二轮深挖报告（真实 Issues / 源码显微镜 / 前辈避坑史 / 终极蓝图） |
+| [`docs/OPEN-SOURCE-ROUND3-DEEPDIVE.md`](docs/OPEN-SOURCE-ROUND3-DEEPDIVE.md) | **第三轮硬核深挖报告**（安全攻击面 / 传输层字段级语义 / `.mrs` 与 QuickJS / 性能续航调优 / 真机 10 分钟验收清单） |
 | [`docs/pr-check.yml.example`](docs/pr-check.yml.example) | 建议的 PR 检查 workflow（由维护者上传为 `.github/workflows/pr-check.yml`） |
 
-开始干活前：先读 `CONTRIBUTING.md`，再从 `TASK-BOARD.md` 认领一个「待认领」条目、把 Owner 写上再开分支。
+开始干活前：先读 `CONTRIBUTING.md`，再从 `TASK-BOARD.md` 认领一个「待认领」条目、把 Owner 写上再开分支；想并行开工就直接按 [`LANES-10.md`](LANES-10.md) 选一个工位（文件领地已切好，10 个工位互不碰同一个 Kotlin 文件）。
 
 ---
 
@@ -69,6 +71,8 @@ projects/qingyu/android/
 ├── build.gradle.kts                    # 顶层插件声明（AGP / Kotlin / Compose / Serialization）
 ├── gradle.properties
 ├── gradle/libs.versions.toml           # 版本目录（version catalog）
+├── LANES-10.md                         # 10 工位零冲突并行流水线（Muse #01–#10：分支 / 独占文件 / PR 标题 / 派工提示词）
+├── docs/OPEN-SOURCE-ROUND3-DEEPDIVE.md # 第三轮硬核深挖报告（安全攻击面 / 传输层 / QuickJS / 性能调优 / 验收清单）
 └── app/
     ├── build.gradle.kts                # 包名、SDK 版本、Compose、DataStore、Navigation、Serialization、OkHttp
     ├── proguard-rules.pro
