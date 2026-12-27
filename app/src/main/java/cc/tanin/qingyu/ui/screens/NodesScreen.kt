@@ -151,13 +151,16 @@ fun NodesScreen(
             )
         }
 
-        // v0.3.2：当前内核实际加载（或下次启动将加载）的配置档案横幅 + 诚实测速拦截提示
+        // v0.3.4：当前内核档案横幅 + 诚实测速提示合并为「至多 1 条」横幅，不再叠两个互相打架的黄框
         if (coreProfileInfo != null) {
             item(key = "core_profile_banner", contentType = "header") {
-                CoreProfileBanner(info = coreProfileInfo)
+                CoreProfileBanner(
+                    info = coreProfileInfo,
+                    notice = testNotice.orEmpty(),
+                    onDismissNotice = onDismissTestNotice,
+                )
             }
-        }
-        if (!testNotice.isNullOrBlank()) {
+        } else if (!testNotice.isNullOrBlank()) {
             item(key = "test_notice_card", contentType = "header") {
                 TestNoticeCard(text = testNotice.orEmpty(), onDismiss = onDismissTestNotice)
             }
@@ -436,9 +439,14 @@ fun NodesScreen(
 }
 
 @Composable
-private fun CoreProfileBanner(info: CoreProfileInfo) {
+private fun CoreProfileBanner(
+    info: CoreProfileInfo,
+    notice: String = "",
+    onDismissNotice: () -> Unit = {},
+) {
     val c = LocalQyColors.current
-    val danger = info.listMismatch || info.audit.isEmpty || info.audit.placeholderOnly
+    val hasNotice = notice.isNotBlank()
+    val danger = info.listMismatch || info.audit.isEmpty || info.audit.placeholderOnly || hasNotice
     val shape = RoundedCornerShape(16.dp)
     val bg = if (danger) c.warnSoft else c.accentSoft
     val fg = if (danger) c.warn else c.accent
@@ -467,7 +475,7 @@ private fun CoreProfileBanner(info: CoreProfileInfo) {
                 lineHeight = 17.sp,
             )
         }
-        if (danger) {
+        if (danger && !hasNotice) {
             Spacer(Modifier.height(3.dp))
             Text(
                 text = when {
@@ -479,6 +487,30 @@ private fun CoreProfileBanner(info: CoreProfileInfo) {
                 fontSize = 11.5.sp,
                 lineHeight = 16.sp,
             )
+        }
+        if (hasNotice) {
+            // 诚实测速提示直接并进同一条横幅（不再另起第二个黄框）；文案主语永远是上方「实际加载的档案」
+            Spacer(Modifier.height(4.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = notice,
+                    color = c.text2,
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "知道了",
+                    color = c.warn,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { onDismissNotice() }
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                )
+            }
         }
     }
 }

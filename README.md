@@ -3,7 +3,7 @@
 「轻羽」原生安卓工程：与 `projects/qingyu/LOON-SPEC.md` 和 v0.8.1 原型（`projects/qingyu/prototype/index.html`）一一对齐，
 用 Kotlin + Jetpack Compose 实现 iOS 27 Liquid Glass 界面、5 个底部 Tab 与全屏子页，并通过 **GitHub Actions** 自动打出可安装的 `.apk`。
 
-> **诚实边界（v0.3.3）**
+> **诚实边界（v0.3.4）**
 > - 工程可以干净编译、安装、打开，界面上的节点 / 策略 / 规则 / 订阅 / DNS / Host Map / Root 双模式 / 深链均可交互并持久化到 DataStore。
 > - **已接入 MetaCubeX/mihomo（Clash.Meta）真内核**：CI 构建时下载官方 `v1.19.36` 的 android-arm64-v8 可执行文件，解压为 `jniLibs/arm64-v8a/libmihomo.so` 打进 APK；启动后以 `GET http://127.0.0.1:9090/version`（Bearer 随机 secret）验证内核真实在跑才显示「已连接」。
 > - **Root 模式**：`su -c` 以 root 运行 mihomo，`tun.enable: true`（`stack: mixed` · `auto-route` · `auto-detect-interface` · `dns-hijack any:53`）直开 `/dev/tun`，不占用系统 VPN 槽位；**TPROXY 透明代理（iptables）尚未实现**——不再写入 `tproxy-port`、不执行任何 iptables 规则，Root 模式流量一律由 `/dev/tun` 接管（界面开关已禁用并标注「未实现」）。
@@ -37,7 +37,7 @@
 | Compose BOM | 2024.11.00（Material 3 + material-icons-extended） |
 | 仓库 | `projects/qingyu/android/` 整个目录作为 GitHub 仓库根目录 |
 
-`applicationId = "cc.tanin.qingyu"`，`versionName = "0.3.3"`，`versionCode = 11`（`minSdk 26 · targetSdk 35 · 仅 arm64-v8a`）。
+`applicationId = "cc.tanin.qingyu"`，`versionName = "0.3.4"`，`versionCode = 12`（`minSdk 26 · targetSdk 35 · 仅 arm64-v8a`）。
 
 ---
 
@@ -467,3 +467,17 @@ python3 tools/sanity_check.py   # 校验 XML / YAML / 括号配平 / 无硬编�
 - **`QingyuVpnService.kt` 协程化**：移除 `runBlocking` 与单线程 `Executor`，改为服务级 `CoroutineScope(SupervisorJob() + Dispatchers.IO)` + `lifecycleMutex` 串行化启动 / 停止，`startInternal` 改为 `suspend fun` 直接 `app.configStore.state.first()`；`onDestroy` 调用 `serviceScope.cancel()`，VpnService 生命周期与广播时序不变。
 - **版本与校验**：`versionCode = 11` / `versionName = "0.3.3"` 同步到 `app/build.gradle.kts`、`Defaults.APP_VERSION`、`YamlExporter.VERSION_LABEL`、`SubscriptionFetcher.UA_QINGYU`、`MihomoEngine` 文案、Loon 转换 / 默认模板 / 资源解析器输出头、`tools/sanity_check.py`（新增 v0.3.3 全套断言：Haptics / QyPullRefresh / 搜索 / 日志筛选复制 / 触感开关 / VPN 无 runBlocking）。
 - **如实说明 / 真机待验证**：下拉刷新与触感在模拟器 / 编译环境无法感知，需真机体验；连接页下拉仅额外拉一次 `/connections`（平时仍每 2 秒自动轮询）；策略页搜索只过滤界面上的策略组，不改变实际分流；诊断日志「错误」筛选基于关键词，可能包含提示性文案；触感强度由系统 HapticFeedback 常量决定（未使用 Vibrator 自定义波形），系统关闭震动或省电模式下不会震动。
+
+---
+
+## 18. v0.3.4 更新（修自相矛盾双黄框 / 配置壳 + 订阅池自动合体 / 过滤机场提示假节点 / Root 守护心跳加固）
+
+> 100% 保留 0.3.3 全部能力（同一把 `keystore/qingyu-debug.p12`，可直接覆盖升级）。目标：把 Loon 的「配置模板（`iKeLee.lcf`）+ 订阅节点（`Kitty`）」真正合成一套跑，并修掉截图里互相打架的双黄框。
+
+- **Loon 式「配置壳 + 订阅池」自动合体（新增 `core/engine/SubscriptionMerger.kt`，纯 Kotlin 可单测）**：激活带 `proxy-providers:` 或本地节点 1–2 个的自定义模板时，`MihomoEngine.buildRuntimeYaml()` 会自动把当前活跃订阅的真实节点合并进 `proxies:`、把订阅链接作为真实 `proxy-providers` 条目挂进模板、并把 provider 追加到模板所有带 `use:` 的筛选策略组（如 `iKeLee.lcf` 的 9 个过滤组）；**模板原有 20 个策略组与 22 条规则原样保留**。启动日志写明：`已将订阅「Kitty」真实节点（30 个）并入配置档案「…iKeLee.lcf」运行`。
+- **启动前防呆不再误拦带 `proxy-providers` 的模板**：`preflightDecision()` 对 provider 配置壳一律放行；只有 0 节点 0 provider / 纯示例占位 / 纯 1–2 节点且无订阅池可合体才拦截，且拦截弹窗不再重复弹一遍底部 Toast。
+- **过滤机场提示信息假节点 + 修复地区代码误判**：`UniversalResourceParser.isFakeInfoNodeName()` 识别并过滤「剩余流量 / 距离下次重置 / 套餐到期 / 到期时间 / 官网 / 群组 / 更新订阅 / Traffic / Expire / Reset / Website」等假节点（进入 `skippedProxies` 与 `fakeInfoNodes`，不再显示成 VLESS 节点）；历史版本已入库的假节点在启动时自动清理。`UriParser.guessCode()` 先剥离「114.53 GB / 24 天」这类流量、时长单位，两字母代码要求词边界且全大写或紧邻数字——`GB` 不再被当成英国、`URL/update/Russia` 不再误配。
+- **「节点」页只剩至多 1 条横幅**：内核档案横幅与诚实测速提示合并到同一张卡（有提示时变警示色并给「知道了」），文案主语永远是**实际加载的档案**（`RuntimeGuardrails.testBlockedNotice / testBlockedNodeNotice / testPartialNotice`），不再出现「当前内核加载的是 Kitty，请先切换到 Kitty」；切换档案时自动清掉旧测速提示。横幅会显示「已自动并入订阅「Kitty」30 个真实节点」，且节点匹配数按合体后的真实运行配置统计，不再误报「与节点列表不一致」。
+- **Root 远程守护心跳加固（`res/raw/qingyu_remote_daemon.sh`）**：`curl --connect-timeout 8 --max-time 15` / busybox·toybox `wget -T 15 -t 1`；响应写临时文件 + 硬超时 20 秒直接 kill 客户端本体（不再用命令替换管道，避免被杀掉的子进程占着管道把守护挂死）；`dumpsys` 用 `timeout 8` 包住；`remote.env` 临时读不到不再退出；心跳失败 3 秒快速重试、恢复后日志记录中断时长。App 启动检测到手机上的旧版守护会自动静默升级并重启（`RootDaemonInstaller.upgradeIfOutdated`，脚本带 `# QINGYU_DAEMON_VER=0.3.4-hardened` 标记）。
+- **版本与校验**：`versionCode = 12` / `versionName = "0.3.4"` 同步到 `app/build.gradle.kts`、`Defaults.APP_VERSION`、`YamlExporter.VERSION_LABEL`、`SubscriptionFetcher.UA_QINGYU`、`MihomoEngine` 文案、Loon 转换 / 默认模板 / 资源解析器输出头、`tools/sanity_check.py`（新增 v0.3.4 全套断言）；新增 `SubscriptionMergerTest.kt`（假节点识别、GB 不当英国、Base64 订阅过滤假节点、provider 模板放行、配置壳 + 订阅池合体与幂等、诚实测速提示不自相矛盾）。
+- **如实说明 / 真机待验证**：合体只在**配置壳**上触发（含 `proxy-providers` 或本地 1–2 个节点）；若 `iKeLee.lcf` 的筛选策略组本身没有 `use:` 列表，Kitty 节点仍会作为真实 `proxies` 存在于内核中，但未必被某个分流策略组引用；订阅节点来自上一次「更新订阅」的解析结果（`state.nodes`），合体不额外联网，订阅源则由 mihomo 启动后自行拉取；Root 守护 0.3.4 需 App 升级后首次打开（Root 模式下）自动升级生效，未授予 Root 授权时不会弹窗打扰。

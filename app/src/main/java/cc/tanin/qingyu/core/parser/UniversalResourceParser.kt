@@ -82,6 +82,8 @@ data class ParsedResource(
     val skippedProxies: List<String> = emptyList(),
     val unknownLines: List<String> = emptyList(),
     val notes: List<String> = emptyList(),
+    /** v0.3.4：被过滤掉的机场提示信息假节点名（剩余流量 / 距离下次重置 / 到期时间 / 官网 等，不是真实节点）。 */
+    val fakeInfoNodes: List<String> = emptyList(),
 ) {
     val isFullConfig: Boolean
         get() = kind == ResourceKind.CLASH_YAML || kind == ResourceKind.LOON_CONF
@@ -114,11 +116,51 @@ object UniversalResourceParser {
     fun recognizes(text: String, nameHint: String = ""): Boolean =
         detect(text, nameHint).kind != ResourceKind.UNKNOWN
 
+    // ------------------------------------------------------------ v0.3.4 机场提示信息假节点
+
+    /** 机场订阅常把「剩余流量 / 距离下次重置 / 到期时间 / 官网 / Traffic / Expire / Reset / Website」伪装成节点行。 */
+    private val FAKE_INFO_PATTERNS = listOf(
+        Regex("(?i)(剩余流量|已用流量|流量剩余|总流量|流量重置|距离下次|下次重置|重置剩余|套餐到期|到期时间|到期日|过期时间|有效期至?|套餐信息|订阅信息|更新订阅|订阅更新|官方网站|官网|官方群|群组|发布页|最新地址|备用网址)"),
+        Regex("(?i)(剩余|到期|重置|过期|有效)[:：]?\\s*\\d+(\\.\\d+)?\\s*(天|日|小时|分钟|个月|年|GB|TB|MB|G|M)"),
+        Regex("(?i)(?<![A-Za-z])(traffic|expire|expired|expiration|reset|remaining|website|official|renew)(?![A-Za-z])"),
+    )
+
+    /**
+     * 判断一个节点名是不是机场订阅里的「提示信息假节点」（不是真实可用节点）。
+     * 例：`剩余流量：114.53 GB`、`距离下次重置剩余：24 天`、`套餐到期：2028-05-24`、`官网：example.com` → true；
+     * `🇭🇰 香港 01`、`US-LA-02` → false。
+     */
+    fun isFakeInfoNodeName(name: String): Boolean {
+        val n = name.trim()
+        if (n.isEmpty()) return false
+        return FAKE_INFO_PATTERNS.any { it.containsMatchIn(n) }
+    }
+
+    /** 过滤掉假节点：移入 skippedProxies（附原因）并记入 [ParsedResource.fakeInfoNodes]。 */
+    private fun filterFakeInfoNodes(res: ParsedResource): ParsedResource {
+        if (res.proxies.isEmpty()) return res
+        val real = ArrayList<UriParser.ParsedUriNode>()
+        val fake = ArrayList<String>()
+        for (p in res.proxies) {
+            if (isFakeInfoNodeName(p.name)) fake.add(p.name) else real.add(p)
+        }
+        if (fake.isEmpty()) return res
+        return res.copy(
+            proxies = real,
+            skippedProxies = res.skippedProxies + fake.map { "$it（机场提示信息，非真实节点）" },
+            fakeInfoNodes = fake,
+            notes = res.notes + listOf("已过滤 ${fake.size} 个机场提示信息假节点（剩余流量 / 到期时间 / 官网 等，不是真实节点）"),
+        )
+    }
+
     /**
      * 自动识别并解析任意资源文本。
      * @param nameHint 文件名 / URL 末段之类的提示（用于区分 `.sgmodule` / `.lpx` 等扩展名）
      */
-    fun detect(rawText: String, nameHint: String = ""): ParsedResource {
+    fun detect(rawText: String, nameHint: String = ""): ParsedResource =
+        filterFakeInfoNodes(detectInternal(rawText, nameHint))
+
+    private fun detectInternal(rawText: String, nameHint: String = ""): ParsedResource {
         val text = normalize(rawText)
         val hint = nameHint.trim()
         val lowerHint = hint.lowercase(Locale.US)
@@ -1042,7 +1084,7 @@ object UniversalResourceParser {
      */
     fun toMihomoYaml(resource: ParsedResource, defaultTarget: String = "DIRECT", groupName: String? = "PROXY"): String {
         val out = ArrayList<String>()
-        out.add("# 轻羽 v0.3.3 · 万能资源解析器转换结果（${resource.kind.label}${if (resource.sourceName.isNotBlank()) " · ${resource.sourceName}" else ""}）")
+        out.add("# 轻羽 v0.3.4 · 万能资源解析器转换结果（${resource.kind.label}${if (resource.sourceName.isNotBlank()) " · ${resource.sourceName}" else ""}）")
         compatLines(resource).forEach { line ->
             out.add("# [${line.status.label}] ${line.title} ${line.count}${if (line.detail.isNotBlank()) " · ${line.detail}" else ""}")
         }

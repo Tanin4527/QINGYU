@@ -53,7 +53,7 @@ data class ProfileCandidate(
 
 /** 启动前防呆决策；null 表示无需拦截、可以直接启动。 */
 data class PreflightDecision(
-    /** empty | placeholder | few | providers_not_loaded */
+    /** empty | placeholder | few（v0.3.4：带 proxy-providers 的模板不再拦截） */
     val reason: String,
     val title: String,
     val message: String,
@@ -64,7 +64,7 @@ data class PreflightDecision(
     val alternativeProxyCount: Int = 0,
 )
 
-/** 「节点」页顶部「当前内核档案」横幅数据（v0.3.2）。 */
+/** 「节点」页顶部「当前内核档案」横幅数据（v0.3.2；v0.3.4 增加自动合体的订阅池信息）。 */
 data class CoreProfileInfo(
     val name: String,
     val isBuiltIn: Boolean,
@@ -73,11 +73,15 @@ data class CoreProfileInfo(
     val uiNodeCount: Int,
     val matchedUiNodeCount: Int,
     val listProfileName: String = "",
+    /** v0.3.4：运行时自动并入配置壳的订阅名（如 Kitty）；空 = 未合体。 */
+    val mergedSubName: String = "",
+    /** v0.3.4：自动并入的订阅真实节点数（已剔除机场提示假节点）。 */
+    val mergedNodeCount: Int = 0,
 ) {
     /** 界面节点列表里没有任何一个节点出现在内核即将 / 正在加载的配置里。 */
     val listMismatch: Boolean get() = uiNodeCount > 0 && matchedUiNodeCount == 0
 
-    /** 一行紧凑摘要，例如：`当前内核档案：Kitty（32 个节点）`。 */
+    /** 一行紧凑摘要，例如：`当前内核档案：iKeLee.lcf（32 个节点 + 4 个订阅）· 已自动并入订阅「Kitty」30 个真实节点`。 */
     val bannerText: String
         get() = buildString {
             append(if (running) "当前内核档案：" else "下次启动加载：")
@@ -85,6 +89,13 @@ data class CoreProfileInfo(
             append("（")
             append(audit.summary)
             append("）")
+            if (mergedNodeCount > 0) {
+                append(" · 已自动并入订阅「")
+                append(mergedSubName.ifBlank { "订阅" })
+                append("」")
+                append(mergedNodeCount)
+                append(" 个真实节点")
+            }
             if (listMismatch) {
                 append(" · 与节点列表不一致（列表 $uiNodeCount 个")
                 if (listProfileName.isNotBlank()) append("，来自「$listProfileName」")
@@ -373,17 +384,19 @@ object RuntimeGuardrails {
     }
 
     /**
-     * 启动前预检决策：
+     * 启动前预检决策（v0.3.4：不再误拦带 `proxy-providers:` 的分流模板）：
      * - 0 个节点且 0 个 proxy-providers → 必定拦截（reason=empty），有可用备选档案时附带一键切换；
-     * - 只有示例占位节点（proxyCount>0 且全部命中占位特征）→ 拦截（reason=placeholder）；
-     * - 节点极少（<=2）且另有真实节点更多的存档（如 Kitty）→ 拦截（reason=few）；
-     * - 只有 proxy-providers 还没拉取到节点，且另有真实节点存档 → 提醒（reason=providers_not_loaded）；
+     * - 只有示例占位节点且没有 proxy-providers → 拦截（reason=placeholder）；
+     * - **带 `proxy-providers:` 的正经分流模板（如 `iKeLee.lcf`：2 个本地节点 + 3 个订阅源）一律放行**
+     *   （启动时 [SubscriptionMerger] 会把它与订阅池合体，且 mihomo 自己也会拉 provider）；
+     * - 节点极少（<=2）且没有 provider、也没有可合体的订阅池、又有更多真实节点的备选档案 → 拦截（reason=few）；
      * - 其余（配置健康）→ 返回 null，直接放行。
      */
     fun preflightDecision(
         activeName: String,
         active: ConfigAudit,
         alternatives: List<ProfileCandidate>,
+        hasSubscriptionPool: Boolean = false,
     ): PreflightDecision? {
         val best = alternatives
             .filter { it.audit.realProxyCount > active.realProxyCount && it.audit.realProxyCount > 0 }
@@ -409,20 +422,20 @@ object RuntimeGuardrails {
         }
 
         val reason = when {
+            // 带 proxy-providers 的模板是正经配置壳，不算「节点极少 / 未拉取」——直接放行
+            active.providerCount > 0 -> return null
             active.placeholderOnly -> "placeholder"
-            active.suspiciouslyFew && best != null -> "few"
-            active.providersOnly && best != null -> "providers_not_loaded"
+            active.suspiciouslyFew && !hasSubscriptionPool && best != null -> "few"
             else -> return null
         }
         val title = when (reason) {
             "placeholder" -> "当前配置只有示例节点"
             "few" -> "当前配置节点极少（${active.proxyCount} 个）"
-            "providers_not_loaded" -> "当前配置还没拉取到订阅节点"
             else -> "启动前提醒"
         }
         val detail = when (reason) {
             "placeholder" -> "「$activeName」的 ${active.proxyCount} 个节点看起来全是示例占位（example.com / your-server / 空密码等），启动后大概率没有可用出口。"
-            "few" -> "「$activeName」只有 ${active.proxyCount} 个节点，而其他档案里还有更多真实节点，可能是示例或漏导入。"
+            "few" -> "「$activeName」只有 ${active.proxyCount} 个节点，也没有 proxy-providers / 订阅池可自动合并，而其他档案里还有更多真实节点，可能是示例或漏导入。"
             else -> "「$activeName」只有 proxy-providers（${active.providerCount} 个），还没解析出真实节点。"
         }
         return PreflightDecision(
@@ -570,6 +583,53 @@ object RuntimeGuardrails {
             }
         }
         return count
+    }
+
+    // ============================================================ v0.3.4 诚实测速提示文案（永远以「实际加载的档案」为主语）
+
+    /**
+     * 「全部节点不在当前内核里」的诚实测速提示：主语永远是实际加载的档案 [activeName]，
+     * 建议切换的 [suggestionName] 与之同名时不再输出「请切换到「Kitty」」这种自相矛盾的话。
+     */
+    fun testBlockedNotice(activeName: String, nodeCount: Int, suggestionName: String = ""): String {
+        val active = activeName.trim().ifBlank { "当前配置" }
+        val sug = suggestionName.trim()
+        val tail = if (sug.isNotBlank() && sug != active) {
+            "请先切换到「$sug」档案或重新开启"
+        } else {
+            "请先重新开启连接，或确认该档案已导入真实节点"
+        }
+        return "当前内核加载的是「$active」，不包含这 $nodeCount 个节点；$tail"
+    }
+
+    /** 单个节点不在当前内核里时的诚实测速提示。 */
+    fun testBlockedNodeNotice(activeName: String, nodeName: String, suggestionName: String = ""): String {
+        val active = activeName.trim().ifBlank { "当前配置" }
+        val sug = suggestionName.trim()
+        val tail = if (sug.isNotBlank() && sug != active) {
+            "请先切换到「$sug」档案或重新开启"
+        } else {
+            "请先重新开启连接，或确认该档案已导入该节点"
+        }
+        return "当前内核加载的是「$active」，不包含节点「$nodeName」；$tail"
+    }
+
+    /** 部分节点不在当前内核里时的诚实测速提示。 */
+    fun testPartialNotice(
+        activeName: String,
+        missingCount: Int,
+        sample: String,
+        more: String = "",
+        suggestionName: String = "",
+    ): String {
+        val active = activeName.trim().ifBlank { "当前配置" }
+        val sug = suggestionName.trim()
+        val tail = if (sug.isNotBlank() && sug != active) {
+            "请切换到「$sug」档案"
+        } else {
+            "请切换到包含它们的档案或重新开启"
+        }
+        return "已按当前内核「$active」核对：$missingCount 个节点不在内核中（未测速）：$sample$more；$tail"
     }
 
     // ============================================================ 版本显示

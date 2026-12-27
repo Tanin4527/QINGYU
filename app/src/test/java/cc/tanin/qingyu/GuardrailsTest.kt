@@ -321,8 +321,25 @@ class GuardrailsTest {
         // 配置健康（Kitty 32 真实节点，备选更少）→ 直接放行
         assertNull(RuntimeGuardrails.preflightDecision("Kitty", kittyAudit, listOf(ikelee)))
 
-        // 当前只有 2 个节点（iKeLee.lcf）且另有 32 节点的 Kitty → 拦截（reason=few）并建议切换到 Kitty
-        val few = RuntimeGuardrails.preflightDecision("iKeLee.lcf", ikeleeAudit, listOf(kitty))
+        // v0.3.4：带 proxy-providers 的分流模板（iKeLee.lcf：2 个本地节点 + 3 个 provider）不再被误拦为 few / providers_not_loaded
+        val providerShell = RuntimeGuardrails.auditConfig(twoNodeRealYaml())
+        assertEquals(2, providerShell.providerCount)
+        assertEquals(2, providerShell.proxyCount)
+        assertNull(RuntimeGuardrails.preflightDecision("iKeLee.lcf", providerShell, listOf(kitty)))
+        assertNull(RuntimeGuardrails.preflightDecision("iKeLee.lcf", providerShell, listOf(kitty), hasSubscriptionPool = true))
+
+        // 只有 proxy-providers（0 本地节点）也是正经模板，直接放行
+        val providersOnly = RuntimeGuardrails.auditConfig("proxy-providers:\n  A:\n    type: http\n    url: https://x.example/sub\n")
+        assertNull(RuntimeGuardrails.preflightDecision("订阅档案", providersOnly, listOf(kitty)))
+        assertNull(RuntimeGuardrails.preflightDecision("订阅档案", providersOnly, emptyList()))
+
+        // 纯 2 节点、没有任何 provider 的档案：有订阅池可自动合体 → 不拦；没有订阅池 → 拦截（reason=few）
+        val plainTwo = RuntimeGuardrails.auditConfig(
+            "proxies:\n  - {name: \"HK#1\", type: trojan, server: hk1.ikelee.net, port: 443, password: \"pw1\"}\n  - {name: \"JP#1\", type: ss, server: jp1.ikelee.net, port: 8388, cipher: aes-128-gcm, password: \"pw2\"}\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies: [\"HK#1\", \"JP#1\"]\nrules:\n  - MATCH,PROXY\n"
+        )
+        assertEquals(0, plainTwo.providerCount)
+        assertNull(RuntimeGuardrails.preflightDecision("两节点模板", plainTwo, listOf(kitty), hasSubscriptionPool = true))
+        val few = RuntimeGuardrails.preflightDecision("两节点模板", plainTwo, listOf(kitty))
         assertNotNull(few)
         assertEquals("few", few!!.reason)
         assertEquals("p_kitty", few.alternativeId)
@@ -330,16 +347,7 @@ class GuardrailsTest {
         assertTrue(few.title.contains("2"))
 
         // 只有这一个 2 节点档案（没有更多真实节点的备选）→ 不拦
-        assertNull(RuntimeGuardrails.preflightDecision("iKeLee.lcf", ikeleeAudit, emptyList()))
-
-        // 只有 proxy-providers 还没拉到节点，且另有真实节点存档 → 提醒（providers_not_loaded）
-        val providersOnly = RuntimeGuardrails.auditConfig("proxy-providers:\n  A:\n    type: http\n    url: https://x.example/sub\n")
-        val providersDecision = RuntimeGuardrails.preflightDecision("订阅档案", providersOnly, listOf(kitty))
-        assertNotNull(providersDecision)
-        assertEquals("providers_not_loaded", providersDecision!!.reason)
-        assertEquals("Kitty", providersDecision.alternativeName)
-        // 没有备选时不提醒（内核会自己去拉 provider）
-        assertNull(RuntimeGuardrails.preflightDecision("订阅档案", providersOnly, emptyList()))
+        assertNull(RuntimeGuardrails.preflightDecision("两节点模板", plainTwo, emptyList()))
     }
 
     // ============================================================ 版本显示

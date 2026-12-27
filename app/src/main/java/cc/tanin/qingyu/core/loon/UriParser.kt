@@ -8,6 +8,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import java.net.URLDecoder
+import java.util.Locale
 import kotlin.math.abs
 
 /**
@@ -327,21 +328,90 @@ object UriParser {
         return s to 443
     }
 
+    /** 数字 + 流量单位（"114.53 GB" 的 GB 是流量单位，不是英国）与时长单位（"24 天"）。 */
+    private val numericUnitRegex = Regex("(?i)\\d+(?:\\.\\d+)?\\s*(?:[KMGT]i?B|[KMGT]B|B)\\b")
+    private val durationUnitRegex = Regex("\\d+\\s*(?:天|日|小时|分钟|个月|年|周)")
+
+    /** 中文别名 / 完整英文国家地区名（可信度最高，直接命中）。 */
+    private val regionWordPatterns: List<Pair<Regex, String>> = listOf(
+        Regex("香港|Hong\\s?Kong|HongKong", RegexOption.IGNORE_CASE) to "HK",
+        Regex("日本|Japan|东京|東京|大阪|Tokyo|Osaka", RegexOption.IGNORE_CASE) to "JP",
+        Regex("新加坡|狮城|Singapore", RegexOption.IGNORE_CASE) to "SG",
+        Regex("美国|美國|United\\s?States|USA|洛杉矶|硅谷|西雅图|圣何塞|纽约|芝加哥|达拉斯|Los\\s?Angeles|Seattle|San\\s?Jose|New\\s?York|Chicago", RegexOption.IGNORE_CASE) to "US",
+        Regex("台湾|臺灣|台灣|Taiwan|台北", RegexOption.IGNORE_CASE) to "TW",
+        Regex("韩国|韓國|Korea|首尔|首爾|Seoul", RegexOption.IGNORE_CASE) to "KR",
+        Regex("英国|英國|Britain|London|伦敦|曼彻斯特", RegexOption.IGNORE_CASE) to "GB",
+        Regex("德国|德國|Germany|法兰克福|Frankfurt", RegexOption.IGNORE_CASE) to "DE",
+        Regex("法国|法國|France|巴黎|Paris", RegexOption.IGNORE_CASE) to "FR",
+        Regex("加拿大|Canada|多伦多|温哥华|Toronto|Vancouver", RegexOption.IGNORE_CASE) to "CA",
+        Regex("荷兰|荷蘭|Netherlands|Amsterdam|阿姆斯特丹", RegexOption.IGNORE_CASE) to "NL",
+        Regex("澳大利亚|澳洲|Australia|Sydney|悉尼", RegexOption.IGNORE_CASE) to "AU",
+        Regex("俄罗斯|俄羅斯|Russia|莫斯科|Moscow", RegexOption.IGNORE_CASE) to "RU",
+        Regex("印度|India|Mumbai", RegexOption.IGNORE_CASE) to "IN",
+        Regex("土耳其|Turkey|Istanbul", RegexOption.IGNORE_CASE) to "TR",
+        Regex("马来西亚|馬來西亞|Malaysia", RegexOption.IGNORE_CASE) to "MY",
+        Regex("泰国|泰國|Thailand|Bangkok", RegexOption.IGNORE_CASE) to "TH",
+        Regex("越南|Vietnam", RegexOption.IGNORE_CASE) to "VN",
+        Regex("菲律宾|菲律賓|Philippines", RegexOption.IGNORE_CASE) to "PH",
+        Regex("印尼|印度尼西亚|Indonesia", RegexOption.IGNORE_CASE) to "ID",
+        Regex("澳门|澳門|Macau|Macao", RegexOption.IGNORE_CASE) to "MO",
+        Regex("阿根廷|Argentina", RegexOption.IGNORE_CASE) to "AR",
+        Regex("巴西|Brazil", RegexOption.IGNORE_CASE) to "BR",
+        Regex("意大利|義大利|Italy|米兰", RegexOption.IGNORE_CASE) to "IT",
+        Regex("西班牙|Spain|马德里", RegexOption.IGNORE_CASE) to "ES",
+        Regex("瑞典|Sweden", RegexOption.IGNORE_CASE) to "SE",
+        Regex("瑞士|Switzerland", RegexOption.IGNORE_CASE) to "CH",
+        Regex("奥地利|Austria", RegexOption.IGNORE_CASE) to "AT",
+        Regex("比利时|Belgium", RegexOption.IGNORE_CASE) to "BE",
+        Regex("波兰|Poland", RegexOption.IGNORE_CASE) to "PL",
+        Regex("乌克兰|Ukraine", RegexOption.IGNORE_CASE) to "UA",
+        Regex("芬兰|Finland", RegexOption.IGNORE_CASE) to "FI",
+        Regex("挪威|Norway", RegexOption.IGNORE_CASE) to "NO",
+        Regex("丹麦|Denmark", RegexOption.IGNORE_CASE) to "DK",
+        Regex("爱尔兰|Ireland", RegexOption.IGNORE_CASE) to "IE",
+        Regex("新西兰|紐西蘭|New\\s?Zealand", RegexOption.IGNORE_CASE) to "NZ",
+        Regex("南非|South\\s?Africa", RegexOption.IGNORE_CASE) to "ZA",
+        Regex("墨西哥|Mexico", RegexOption.IGNORE_CASE) to "MX",
+        Regex("智利|Chile", RegexOption.IGNORE_CASE) to "CL",
+        Regex("阿联酋|迪拜|Dubai|UAE", RegexOption.IGNORE_CASE) to "AE",
+        Regex("沙特|Saudi", RegexOption.IGNORE_CASE) to "SA",
+        Regex("以色列|Israel", RegexOption.IGNORE_CASE) to "IL",
+        Regex("埃及|Egypt", RegexOption.IGNORE_CASE) to "EG",
+        Regex("哈萨克|Kazakhstan", RegexOption.IGNORE_CASE) to "KZ",
+    )
+
+    /** 独立的两字母国家/地区代码（必须词边界，避免 Russia→US、update→DE、in/it 等英文单词误判）。 */
+    private val latinCodeRegex = Regex(
+        "(?i)(?<![A-Za-z])(HK|JP|SG|US|TW|KR|UK|GB|DE|FR|CA|NL|AU|RU|IN|TR|MY|TH|VN|PH|ID|MO|AR|BR|IT|ES|SE|CH|AT|BE|PL|UA|FI|NO|DK|IE|NZ|ZA|MX|CL|AE|SA|IL|EG|KZ)(?![A-Za-z])"
+    )
+    private val latinCodeMap = mapOf(
+        "UK" to "GB",
+    )
+
+    /**
+     * 地区 / 国家代码猜测（v0.3.4 修复乱配国旗）：
+     * - 先剥离「114.53 GB / 24 天」这类流量、时长单位，避免把单位 GB 当成英国；
+     * - 中文别名与完整英文国名优先；
+     * - 两字母代码要求词边界，且只认全大写（US / HK / GB）或紧邻数字（us01 / hk-1）的写法，
+     *   避免 Russia→US、update→DE、URL→UR、in/it/no 等英文单词误命中；
+     * - 无任何真实地区命中时统一返回未知代码 "UR"。
+     */
     fun guessCode(name: String): String {
-        val table = listOf(
-            Regex("(香港|HK|Hong\\s?Kong|HongKong)", RegexOption.IGNORE_CASE) to "HK",
-            Regex("(日本|JP|Japan|东京|大阪|Tokyo|Osaka)", RegexOption.IGNORE_CASE) to "JP",
-            Regex("(新加坡|狮城|SG|Singapore)", RegexOption.IGNORE_CASE) to "SG",
-            Regex("(美国|US|USA|United States|洛杉矶|硅谷|西雅图|Los Angeles|Seattle)", RegexOption.IGNORE_CASE) to "US",
-            Regex("(台湾|臺灣|TW|Taiwan|台北)", RegexOption.IGNORE_CASE) to "TW",
-            Regex("(韩国|韓國|KR|Korea|首尔)", RegexOption.IGNORE_CASE) to "KR",
-            Regex("(英国|UK|GB|Britain|London)", RegexOption.IGNORE_CASE) to "GB",
-            Regex("(德国|DE|Germany)", RegexOption.IGNORE_CASE) to "DE",
-            Regex("(法国|FR|France)", RegexOption.IGNORE_CASE) to "FR",
-            Regex("(加拿大|CA|Canada)", RegexOption.IGNORE_CASE) to "CA",
-            Regex("(荷兰|NL|Netherlands)", RegexOption.IGNORE_CASE) to "NL",
-        )
-        for ((regex, code) in table) if (regex.containsMatchIn(name)) return code
+        if (name.isBlank()) return "UR"
+        val s = name.replace(numericUnitRegex, " ").replace(durationUnitRegex, " ")
+        for ((regex, code) in regionWordPatterns) if (regex.containsMatchIn(s)) return code
+        for (m in latinCodeRegex.findAll(s)) {
+            val token = m.groupValues[1]
+            val upper = token.uppercase(Locale.US)
+            val start = m.range.first
+            val end = m.range.last
+            val prev = if (start > 0) s[start - 1] else ' '
+            val next = if (end + 1 < s.length) s[end + 1] else ' '
+            val isUpperToken = token == upper
+            val attachedToDigit = prev.isDigit() || next.isDigit()
+            if (!isUpperToken && !attachedToDigit) continue
+            return latinCodeMap[upper] ?: upper
+        }
         return "UR"
     }
 

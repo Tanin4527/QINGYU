@@ -22,6 +22,7 @@ import cc.tanin.qingyu.core.engine.ConfigAudit
 import cc.tanin.qingyu.core.engine.PreflightDecision
 import cc.tanin.qingyu.core.engine.ProfileCandidate
 import cc.tanin.qingyu.core.engine.RuntimeGuardrails
+import cc.tanin.qingyu.core.engine.SubscriptionMerger
 import cc.tanin.qingyu.core.engine.SyncedProfileUi
 import cc.tanin.qingyu.core.engine.TrafficSnapshot
 import cc.tanin.qingyu.core.icon.AppIconManager
@@ -291,6 +292,14 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                     if (loaded.useCustomYaml) legacy?.id ?: "" else ""
                 }
                 var next = loaded.copy(connected = running, engineReady = running, customYamlProfileId = activeId)
+                // v0.3.4：清掉历史版本写进节点列表的机场提示假节点（剩余流量 / 重置时间 / 官网 等）
+                val pruned = runCatching { pruneFakeSubNodes(next) }.getOrDefault(next)
+                if (pruned !== next) {
+                    val removed = next.nodes.size - pruned.nodes.size
+                    next = pruned
+                    DiagLog.add("SUB", "已清理订阅里的机场提示假节点 $removed 个（剩余流量 / 距离下次重置 等，非真实节点）")
+                    saveRequests.trySend(next)
+                }
                 // v0.3.1：冷启动自动同步当前生效配置档案的真实策略组 / 规则到界面（重启后界面仍显示档案里的真实内容）
                 if (next.customYamlEnabled) {
                     val yaml = runCatching {
@@ -313,6 +322,17 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             // v0.2.1：已开启远程连接且配置完整时，进入 App 自动拉起远程前台服务（幂等）
             if (loaded != null && loaded.remoteEnabled && RemoteRuntime.isConfigured(loaded)) {
                 RemoteController.apply(qingyuApp, loaded)
+                // v0.3.4：已安装过 Root 守护但脚本还是旧版（心跳无硬超时）→ 自动静默升级并重启守护
+                if (loaded.remoteDaemonInstalled && loaded.runMode == RunMode.ROOT) {
+                    viewModelScope.launch(Dispatchers.IO) {
+                        val upgraded = runCatching {
+                            RootDaemonInstaller.upgradeIfOutdated(qingyuApp, loaded.remoteRelayUrl, loaded.remoteDeviceToken)
+                        }.getOrDefault(false)
+                        if (upgraded) {
+                            DiagLog.add("REMOTE", "已自动升级 Root 守护脚本到 v0.3.4（加固心跳超时与断网恢复）")
+                        }
+                    }
+                }
             }
             // v0.2.1：自愈桌面图标别名（已一致则不做任何写入）
             if (loaded != null) runCatching { AppIconManager.apply(qingyuApp, loaded.appIcon) }
@@ -388,6 +408,13 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         _state.value = next
         qingyuApp.updateState(next)
         saveRequests.trySend(next)
+        // v0.3.4：切换配置档案时清掉旧的诚实测速提示（避免下文提示还在说上一个档案，和上方横幅打架）
+        if (next.useCustomYaml != current.useCustomYaml ||
+            next.customYamlProfileId != current.customYamlProfileId ||
+            next.customYamlName != current.customYamlName
+        ) {
+            _testNotice.value = null
+        }
         // v0.3.2：档案 / 节点 / 策略组 / 订阅变化时刷新「当前内核档案」横幅
         if (next.useCustomYaml != current.useCustomYaml ||
             next.customYamlProfileId != current.customYamlProfileId ||
@@ -445,7 +472,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             } else {
                 addLog("PREFLIGHT", "启动前防呆拦截（${decision.reason}）：${decision.title} · ${decision.message.replace('\n', ' ')}")
                 addLog("PREFLIGHT", "mihomo 实际将加载：${decision.activeName}（${decision.activeAudit.summary}，proxy-providers ${decision.activeAudit.providerCount} 个）")
-                showToast(decision.title)
+                // v0.3.4：弹窗已经显示标题，不再重复弹一遍底部 Toast
                 _preflight.value = decision
             }
         }
@@ -535,6 +562,9 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     private fun computePreflightDecision(state: AppState): PreflightDecision? {
         val (activeName, activeYaml, builtIn) = activeConfigSnapshot(state)
         val audit = RuntimeGuardrails.auditConfig(activeYaml)
+        val pool = SubscriptionMerger.poolOf(state)
+        val hasPool = pool.nodes.isNotEmpty()
+        val mergeable = !builtIn && SubscriptionMerger.isShellConfig(audit) && hasPool
         val subName = state.subs.firstOrNull { it.active }?.name.orEmpty()
         val uiNodeCount = state.nodes.count { !it.builtin }
         val listSource = when {
@@ -542,8 +572,14 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             builtIn -> "内置示例节点"
             else -> "界面节点列表"
         }
-        // 节点一致性提醒：明确日志写出 mihomo 实际加载的是哪个配置（与「节点」页列表来源可能不一致）
-        if (!builtIn && state.customYamlName.isNotBlank() && subName.isNotBlank() && subName != state.customYamlName) {
+        if (mergeable) {
+            // v0.3.4：Loon 式「配置壳 + 订阅池」——不再把它们当成「不一致」去拦，启动时会自动合体
+            DiagLog.add(
+                "PREFLIGHT",
+                "配置模板「$activeName」+ 订阅池「${pool.subName}」真实节点（${pool.nodes.size} 个）：启动时将自动合体运行（保留模板策略组与规则）"
+            )
+        } else if (!builtIn && state.customYamlName.isNotBlank() && subName.isNotBlank() && subName != state.customYamlName) {
+            // 节点一致性提醒：明确日志写出 mihomo 实际加载的是哪个配置（与「节点」页列表来源可能不一致）
             DiagLog.add(
                 "PREFLIGHT",
                 "节点一致性提醒：mihomo 将加载档案「$activeName」（${audit.summary}），而「节点」页节点来自$listSource（$uiNodeCount 个）" +
@@ -557,7 +593,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 val y = ProfileManager.readYaml(qingyuApp, meta.id)
                 if (y.isBlank()) null else ProfileCandidate(meta.id, meta.name, RuntimeGuardrails.auditConfig(y))
             }
-        return RuntimeGuardrails.preflightDecision(activeName, audit, alternatives)
+        return RuntimeGuardrails.preflightDecision(activeName, audit, alternatives, hasSubscriptionPool = hasPool)
     }
 
     /** 重新计算「当前内核档案」横幅（在 IO 线程读档案 / 请求 `/proxies`）。 */
@@ -574,10 +610,15 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     private fun computeCoreProfileInfo(state: AppState): CoreProfileInfo {
         val running = MihomoRuntime.running.value
         val (name, yaml, builtIn) = activeConfigSnapshot(state)
-        val audit = if (yaml.isBlank()) {
+        // v0.3.4：按「真正会写进 mihomo 的配置」统计——配置壳会自动并入订阅池真实节点，避免误报「与节点列表不一致」
+        val merged = if (!builtIn && yaml.isNotBlank()) {
+            runCatching { SubscriptionMerger.mergeForState(yaml, state, name) }.getOrNull()
+        } else null
+        val effectiveYaml = if (merged != null && merged.merged) merged.yaml else yaml
+        val audit = if (effectiveYaml.isBlank()) {
             ConfigAudit()
         } else {
-            RuntimeGuardrails.auditConfig(yaml)
+            RuntimeGuardrails.auditConfig(effectiveYaml)
         }
         val uiNodes = state.nodes.filter { !it.builtin }
         val loaded: Set<String> = if (running) {
@@ -596,6 +637,8 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             uiNodeCount = uiNodes.size,
             matchedUiNodeCount = matched,
             listProfileName = listProfile,
+            mergedSubName = if (merged != null && merged.merged) merged.subName else "",
+            mergedNodeCount = if (merged != null && merged.merged) merged.mergedNodeNames.size else 0,
         )
     }
 
@@ -1036,8 +1079,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             if (node.name !in liveNames) {
                 val activeName = activeProfileDisplayName()
                 val suggestion = withContext(Dispatchers.IO) { findProfileContainingNodes(listOf(node.name)) }
-                val msg = "当前内核加载的是「$activeName」，不包含节点「${node.name}」；" +
-                    (if (suggestion != null) "请先切换到「${suggestion.name}」档案或重新开启" else "请先切换到包含该节点的档案或重新开启")
+                val msg = RuntimeGuardrails.testBlockedNodeNotice(activeName, node.name, suggestion?.name.orEmpty())
                 addLog("TEST", "诚实测速拦截：$msg")
                 showToast(msg)
                 _testNotice.value = msg
@@ -1093,8 +1135,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 val missing = nodes.filterNot { it.name in liveNames }
                 if (matched.isEmpty()) {
                     val suggestion = withContext(Dispatchers.IO) { findProfileContainingNodes(missing.map { it.name }) }
-                    val msg = "当前内核加载的是「$activeName」，不包含这 ${nodes.size} 个节点；" +
-                        (if (suggestion != null) "请先切换到「${suggestion.name}」档案或重新开启" else "请先切换到包含这些节点的档案或重新开启")
+                    val msg = RuntimeGuardrails.testBlockedNotice(activeName, nodes.size, suggestion?.name.orEmpty())
                     addLog("TEST", "诚实测速拦截：$msg")
                     showToast(msg)
                     _testNotice.value = msg
@@ -1103,8 +1144,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 if (missing.isNotEmpty()) {
                     val sample = missing.take(3).joinToString("、") { "「${it.name}」" }
                     val more = if (missing.size > 3) " 等" else ""
-                    val msg = "已按当前内核「$activeName」核对：${missing.size} 个节点不在内核中（未测速）：$sample$more；" +
-                        "请切换到包含它们的档案"
+                    val msg = RuntimeGuardrails.testPartialNotice(activeName, missing.size, sample, more)
                     addLog("TEST", "诚实测速：$msg")
                     _testNotice.value = msg
                 } else {
@@ -1300,6 +1340,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                     append("订阅「${sub.name}」更新成功：解析出 ${newNodes.size} 个节点")
                     append("（${f.format} · $uaNote · ${bytes} 字节）")
                     if (parsed.skippedProxies.isNotEmpty()) append(" · 跳过 ${parsed.skippedProxies.size} 个不支持的节点")
+                    if (parsed.fakeInfoNodes.isNotEmpty()) append(" · 已过滤 ${parsed.fakeInfoNodes.size} 个机场提示假节点（非真实节点）")
                     if (clashProfile != null) append(" · Clash YAML 已保存为配置档案「${sub.name}」（可在配置管理一键启用）")
                 }
                 addLog("SUB", detail)
@@ -1313,10 +1354,41 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         )
     }
 
+    /**
+     * v0.3.4：清理历史版本写入 `state.nodes` 的机场提示假节点（剩余流量 / 重置时间 / 到期 / 官网 等），
+     * 并同步策略组 / 筛选 / 链 / 规则 / 选中项引用（空策略组回落 DIRECT）。无假节点时原样返回（同一实例）。
+     */
+    private fun pruneFakeSubNodes(state: AppState): AppState {
+        val fakeIds = state.nodes
+            .filter { it.source == "sub" && !it.builtin && UniversalResourceParser.isFakeInfoNodeName(it.name) }
+            .map { it.id }
+            .toSet()
+        if (fakeIds.isEmpty()) return state
+        val fallback = state.groups.firstOrNull()?.id ?: "direct"
+        return state.copy(
+            nodes = state.nodes.filter { it.id !in fakeIds },
+            groups = state.groups.map { g ->
+                if (g.items.none { it in fakeIds }) g else {
+                    val items = g.items.filter { it !in fakeIds }
+                    g.copy(items = items.ifEmpty { listOf("direct") })
+                }
+            },
+            chains = state.chains.filter { it.relay !in fakeIds && it.exit !in fakeIds },
+            filters = state.filters.map { f ->
+                if (f.items.any { it in fakeIds }) f.copy(items = f.items.filter { it !in fakeIds }) else f
+            },
+            rules = state.rules.map { r -> if (r.action == "proxy" && r.target in fakeIds) r.copy(target = fallback) else r },
+            ruleSets = state.ruleSets.map { rs -> if (rs.action == "proxy" && rs.target in fakeIds) rs.copy(target = fallback) else rs },
+            groupSelections = state.groupSelections.filterValues { it !in fakeIds },
+        )
+    }
+
     private fun buildSubNodes(sub: SubItem, parsed: ParsedResource): List<NodeItem> {
         val used = HashSet<String>()
         val out = ArrayList<NodeItem>()
         parsed.proxies.forEach { p ->
+            // v0.3.4：机场提示信息假节点（剩余流量 / 距离下次重置 / 到期时间 / 官网 等）不作为真实节点写入
+            if (UniversalResourceParser.isFakeInfoNodeName(p.name)) return@forEach
             var name = p.name.ifBlank { p.proto }
             var suffix = 1
             while (!used.add(name)) { suffix++; name = "${p.name} ($suffix)" }

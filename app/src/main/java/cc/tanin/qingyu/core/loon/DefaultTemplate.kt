@@ -1,7 +1,7 @@
 package cc.tanin.qingyu.core.loon
 
 /**
- * 轻羽内置「默认配置模板」（v0.3.3，对齐 Loon 官方 example.conf 的思路：开箱即用、注释说明去哪填节点/订阅）。
+ * 轻羽内置「默认配置模板」（v0.3.4，对齐 Loon 官方 example.conf 的思路：开箱即用、注释说明去哪填节点/订阅）。
  *
  * 这份模板本身就是一份**合法、可直接被 mihomo 加载运行**的 Clash / Mihomo YAML：
  * - 所有策略组都带有有效兜底成员（`DIRECT` / `REJECT` / 内置策略组），不会出现 mihomo 拒绝加载的空组；
@@ -17,7 +17,7 @@ object DefaultTemplate {
 
     const val PROFILE_NAME = "轻羽默认模板"
 
-    const val YAML: String = """# 轻羽默认配置模板（v0.3.3）· 结构对齐 Loon 官方 example.conf，可直接被 mihomo 加载运行
+    const val YAML: String = """# 轻羽默认配置模板（v0.3.4）· 结构对齐 Loon 官方 example.conf，可直接被 mihomo 加载运行
 # ─────────────────────────────────────────────────────────────────────────────
 # 怎么用：
 #   1. 这是可编辑的默认模板，已保存为「轻羽默认模板」配置档案；

@@ -1,0 +1,329 @@
+package cc.tanin.qingyu
+
+import cc.tanin.qingyu.core.engine.ConfigAudit
+import cc.tanin.qingyu.core.engine.ProfileCandidate
+import cc.tanin.qingyu.core.engine.RuntimeGuardrails
+import cc.tanin.qingyu.core.engine.SubscriptionMerger
+import cc.tanin.qingyu.core.loon.UriParser
+import cc.tanin.qingyu.core.model.AppState
+import cc.tanin.qingyu.core.model.NodeItem
+import cc.tanin.qingyu.core.model.SubItem
+import cc.tanin.qingyu.core.parser.ResourceKind
+import cc.tanin.qingyu.core.parser.UniversalResourceParser
+import java.util.Base64
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * v0.3.4 单元测试：
+ * - 机场提示信息假节点识别与过滤（剩余流量：114.53 GB / 距离下次重置剩余：24 天 / 到期 / 官网 / Traffic / Expire ...）；
+ * - 地区代码猜测不再把流量单位 GB 当英国、不把 URL/update/Russia 误判为国家；
+ * - preflightDecision 不再误拦带 proxy-providers 的正经配置壳；
+ * - Loon 式「配置壳 iKeLee.lcf + 订阅池 Kitty」自动合体：并入真实节点、挂载订阅源、保留策略组与规则；
+ * - 诚实测速提示永远命名「实际加载的档案」，不会出现「当前内核加载的是 Kitty，请切换到 Kitty」这种自相矛盾。
+ */
+class SubscriptionMergerTest {
+
+    // ============================================================ 假节点 / 地区代码
+
+    @Test fun fakeInfoNodeNamesAreDetected() {
+        val fakes = listOf(
+            "剩余流量：114.53 GB",
+            "距离下次重置剩余：24 天",
+            "套餐到期：2028-05-24",
+            "到期时间：2028-05-24",
+            "官网：kitty-air.example.com",
+            "官方群组：t.me/example",
+            "更新订阅：https://example.com",
+            "Traffic: 114.53 GB",
+            "Expire: 2028-05-24",
+            "Reset: 24 days",
+            "Website: example.com",
+            "剩余：53.2 GB",
+        )
+        for (name in fakes) {
+            assertTrue("应识别为假节点：$name", UniversalResourceParser.isFakeInfoNodeName(name))
+        }
+        val reals = listOf(
+            "🇭🇰 香港 01",
+            "🇯🇵 日本东京 IEPL-02",
+            "US-LA-03",
+            "新加坡-BGP-01",
+            "VIP 优化线路 04",
+            "Hysteria2 专线 05",
+        )
+        for (name in reals) {
+            assertFalse("不应误判真实节点：$name", UniversalResourceParser.isFakeInfoNodeName(name))
+        }
+    }
+
+    @Test fun guessCodeDoesNotTreatTrafficUnitsOrEnglishWordsAsCountries() {
+        // 「114.53 GB」的 GB 是流量单位，不是英国
+        assertEquals("UR", UriParser.guessCode("剩余流量：114.53 GB"))
+        assertEquals("UR", UriParser.guessCode("距离下次重置剩余：24 天"))
+        assertEquals("UR", UriParser.guessCode("URL 更新"))
+        assertEquals("UR", UriParser.guessCode("update node 01"))
+        assertEquals("UR", UriParser.guessCode("in it no at"))
+        // 真实地区仍能正确识别
+        assertEquals("GB", UriParser.guessCode("英国 伦敦 01"))
+        assertEquals("GB", UriParser.guessCode("GB-London-01"))
+        assertEquals("HK", UriParser.guessCode("🇭🇰 香港 01"))
+        assertEquals("US", UriParser.guessCode("US 01"))
+        assertEquals("US", UriParser.guessCode("us01"))
+        assertEquals("RU", UriParser.guessCode("Russia 01"))
+        assertEquals("JP", UriParser.guessCode("日本 东京 02"))
+    }
+
+    @Test fun parserFiltersFakeNodesFromBase64Subscription() {
+        fun b64(s: String) = Base64.getEncoder().encodeToString(s.toByteArray(Charsets.UTF_8))
+        val uuid = "11111111-2222-3333-4444-555555555555"
+        val lines = listOf(
+            "vless://$uuid@us1.oh-node.com:443?encryption=none&security=tls&sni=us1.oh-node.com#%F0%9F%87%AD%F0%9F%87%B0%20%E9%A6%99%E6%B8%AF%2001", // 🇭🇰 香港 01
+            "vless://$uuid@us1.oh-node.com:443?encryption=none&security=tls&sni=us1.oh-node.com#%E5%89%A9%E4%BD%99%E6%B5%81%E9%87%8F%EF%BC%9A114.53%20GB",
+            "vless://$uuid@us1.oh-node.com:443?encryption=none&security=tls&sni=us1.oh-node.com#%E8%B7%9D%E7%A6%BB%E4%B8%8B%E6%AC%A1%E9%87%8D%E7%BD%AE%E5%89%A9%E4%BD%99%EF%BC%9A24%20%E5%A4%A9",
+            "vless://$uuid@us1.oh-node.com:443?encryption=none&security=tls&sni=us1.oh-node.com#%E6%97%A5%E6%9C%AC%20%E4%B8%9C%E4%BA%AC%2002",
+        ).joinToString("\n")
+        val parsed = UniversalResourceParser.detect(b64(lines), "kitty")
+        assertEquals(ResourceKind.V2RAY_BASE64, parsed.kind)
+        assertEquals(2, parsed.proxies.size)
+        assertEquals(2, parsed.fakeInfoNodes.size)
+        assertTrue(parsed.fakeInfoNodes.any { it.contains("剩余流量") })
+        assertTrue(parsed.fakeInfoNodes.any { it.contains("距离下次重置") })
+        assertTrue(parsed.proxies.none { it.name.contains("剩余流量") || it.name.contains("重置") })
+        val nodes = UniversalResourceParser.toNodeItems(parsed)
+        assertEquals(2, nodes.size)
+        assertEquals("HK", nodes[0].code)
+        assertEquals("JP", nodes[1].code)
+        // 被过滤的假节点记入 skippedProxies 并注明原因
+        assertTrue(parsed.skippedProxies.any { it.contains("机场提示信息") })
+    }
+
+    // ============================================================ 预检：带 proxy-providers 的配置壳放行
+
+    @Test fun preflightDoesNotBlockProviderShellProfile() {
+        val shell = RuntimeGuardrails.auditConfig(shellYaml(3))
+        assertEquals(2, shell.proxyCount)
+        assertEquals(3, shell.providerCount)
+        val kitty = ProfileCandidate("p_kitty", "Kitty", RuntimeGuardrails.auditConfig(kittyPoolYaml()))
+        // 旧版会误拦为 few（2 个节点）；v0.3.4 必须放行
+        assertNull(RuntimeGuardrails.preflightDecision("Loon_Auto_Select_Config_By_iKeLee.lcf", shell, listOf(kitty)))
+        assertNull(RuntimeGuardrails.preflightDecision("Loon_Auto_Select_Config_By_iKeLee.lcf", shell, listOf(kitty), hasSubscriptionPool = true))
+        // 0 本地节点只有 provider 也放行
+        val providerOnly = ConfigAudit(proxyCount = 0, providerCount = 2)
+        assertNull(RuntimeGuardrails.preflightDecision("纯订阅壳", providerOnly, listOf(kitty)))
+        // 真正空的配置仍然拦截
+        assertNotNull(RuntimeGuardrails.preflightDecision("空配置", ConfigAudit(), listOf(kitty)))
+    }
+
+    // ============================================================ 配置壳 + 订阅池自动合体
+
+    @Test fun mergeInjectsSubscriptionNodesAndProviderIntoShellKeepingGroupsAndRules() {
+        val shell = shellYaml(3)
+        val subNodes = kittyNodes(32) // 含 2 个假节点 → 真实 30 个
+        assertEquals(32, subNodes.size)
+        val res = SubscriptionMerger.merge(
+            shellYaml = shell,
+            profileName = "Loon_Auto_Select_Config_By_iKeLee.lcf",
+            subName = "Kitty",
+            subUrl = "https://m1.tohno-0.top/oosaka/d79313e64caa",
+            subNodes = subNodes,
+        )
+        assertTrue(res.merged)
+        assertEquals("Kitty", res.subName)
+        assertEquals(30, res.mergedNodeNames.size)
+        assertEquals(2, res.skippedFakeCount)
+        assertTrue(res.providerAttached)
+        assertEquals("qingyu-sub-kitty", res.providerKey)
+        // 9 个 use:+filter: 过滤组都挂上了合成订阅源
+        assertEquals(9, res.groupsUpdated)
+        assertTrue(res.logLine.contains("已将订阅「Kitty」真实节点（30 个）并入配置档案「Loon_Auto_Select_Config_By_iKeLee.lcf」运行"))
+
+        val merged = res.yaml
+        // 原模板 2 个本地节点 + 30 个真实节点 = 32；3 个原 provider + 1 个合成 provider = 4
+        val audit = RuntimeGuardrails.auditConfig(merged)
+        assertEquals(32, audit.proxyCount)
+        assertEquals(4, audit.providerCount)
+        assertEquals(0, audit.placeholderCount)
+        assertTrue(audit.proxyNames.contains("HK#1"))
+        assertTrue(audit.proxyNames.contains("🇭🇰 香港 01"))
+        assertTrue(audit.proxyNames.contains("🇺🇸 美国 28"))
+        assertFalse(audit.proxyNames.any { it.contains("剩余流量") || it.contains("距离下次重置") })
+
+        // 订阅源写进 proxy-providers，URL 与 UA 头都在
+        assertTrue(merged.contains("  qingyu-sub-kitty:\n"))
+        assertTrue(merged.contains("url: \"https://m1.tohno-0.top/oosaka/d79313e64caa\""))
+        assertTrue(merged.contains("path: ./providers/qingyu-sub-kitty.yaml"))
+
+        // 9 个带 use: 的过滤组都追加了 qingyu-sub-kitty（5 个流式 + 4 个块级写法都要追加）
+        val useLines = merged.split('\n').filter { Regex("^\\s+use\\s*:").containsMatchIn(it) }
+        val inlineUse = useLines.filter { it.substringAfter("use:").trim().isNotEmpty() }
+        assertEquals(5, inlineUse.size)
+        assertTrue(inlineUse.all { it.contains("qingyu-sub-kitty") })
+        assertEquals(4, merged.split('\n').count { it.trim() == "- qingyu-sub-kitty" })
+
+        // 模板的 20 个策略组与 22 条规则保持原样
+        val groupLines = merged.split('\n').count { l -> l.trim().startsWith("- name: \"") && (l.contains("节点") || l.contains("策略 ")) }
+        assertEquals(20, groupLines)
+        assertEquals(22, merged.split('\n').count { Regex("^\\s+-\\s+(DOMAIN|IP-CIDR|GEOIP|MATCH|GEOSITE|PROCESS|DST-PORT)").containsMatchIn(it) })
+
+        // 幂等：对合体结果再合体一次，不再重复追加节点 / provider
+        val again = SubscriptionMerger.merge(merged, "Loon_Auto_Select_Config_By_iKeLee.lcf", "Kitty", "https://m1.tohno-0.top/oosaka/d79313e64caa", subNodes)
+        assertEquals(32, RuntimeGuardrails.auditConfig(again.yaml).proxyCount)
+        assertEquals(4, RuntimeGuardrails.auditConfig(again.yaml).providerCount)
+        assertEquals(0, again.mergedNodeNames.size)
+        assertEquals(1, again.yaml.split('\n').count { it.trim() == "qingyu-sub-kitty:" })
+        assertEquals(4, again.yaml.split('\n').count { it.trim() == "- qingyu-sub-kitty" })
+        assertEquals(4, RuntimeGuardrails.auditConfig(again.yaml).providerCount)
+    }
+
+    @Test fun mergeSkipsNonShellProfilesSuchAsKittyItself() {
+        val kitty = kittyPoolYaml()
+        val res = SubscriptionMerger.merge(kitty, "Kitty", "Kitty", "https://example.invalid/sub", kittyNodes(4))
+        assertFalse(res.merged)
+        assertEquals(kitty, res.yaml)
+        // 健康的多节点订阅档案不满足「配置壳」条件
+        assertFalse(SubscriptionMerger.isShellConfig(RuntimeGuardrails.auditConfig(kitty)))
+        assertTrue(SubscriptionMerger.isShellConfig(RuntimeGuardrails.auditConfig(shellYaml(1))))
+        assertFalse(SubscriptionMerger.isShellConfig(ConfigAudit(proxyCount = 0, providerCount = 0)))
+    }
+
+    @Test fun mergeForStateUsesActiveSubscriptionPoolAndLogsFakeSkippedCount() {
+        val state = AppState(
+            nodes = kittyNodes(32),
+            subs = listOf(SubItem(id = "sub_kitty", name = "Kitty", url = "https://sub.example/kitty", active = true)),
+        )
+        val res = SubscriptionMerger.mergeForState(shellYaml(3), state, "Loon_Auto_Select_Config_By_iKeLee.lcf")
+        assertTrue(res.merged)
+        assertEquals(30, res.mergedNodeNames.size)
+        assertEquals(2, res.skippedFakeCount)
+        assertTrue(res.logLine.contains("已将订阅「Kitty」真实节点（30 个）并入配置档案「Loon_Auto_Select_Config_By_iKeLee.lcf」运行"))
+    }
+
+    // ============================================================ 诚实测速提示文案（绝不出现 Kitty 不含 Kitty 节点）
+
+    @Test fun testNoticeAlwaysNamesActualLoadedProfile() {
+        val loaded = "Loon_Auto_Select_Config_By_iKeLee.lcf"
+        val notice = RuntimeGuardrails.testBlockedNotice(loaded, 30, "Kitty")
+        assertTrue(notice.contains("当前内核加载的是「$loaded」"))
+        assertTrue(notice.contains("不包含这 30 个节点"))
+        assertTrue(notice.contains("请先切换到「Kitty」档案"))
+        assertFalse(notice.contains("加载的是「Kitty」"))
+
+        // 建议档案与实际加载档案同名时，绝不自相矛盾（不再说「加载的是 Kitty，请切换到 Kitty」）
+        val self = RuntimeGuardrails.testBlockedNotice("Kitty", 30, "Kitty")
+        assertTrue(self.contains("当前内核加载的是「Kitty」"))
+        assertFalse(self.contains("请先切换到「Kitty」"))
+        assertTrue(self.contains("重新开启"))
+
+        val single = RuntimeGuardrails.testBlockedNodeNotice(loaded, "🇭🇰 香港 01", "Kitty")
+        assertTrue(single.contains("当前内核加载的是「$loaded」"))
+        assertTrue(single.contains("「🇭🇰 香港 01」"))
+        val partial = RuntimeGuardrails.testPartialNotice(loaded, 2, "「A」", " 等")
+        assertTrue(partial.contains("已按当前内核「$loaded」核对"))
+        assertTrue(partial.contains("2 个节点不在内核中"))
+    }
+
+    // ============================================================ fixtures
+
+    /** 类似 iKeLee.lcf 转换后的配置壳：2 个本地节点 + N 个 proxy-providers + 9 个 use:+filter: 过滤组 + 11 个普通策略组 + 22 条规则。 */
+    private fun shellYaml(providerCount: Int): String {
+        val sb = StringBuilder()
+        sb.appendLine("mixed-port: 7890")
+        sb.appendLine("mode: rule")
+        sb.appendLine("proxies:")
+        sb.appendLine("  - name: \"HK#1\"")
+        sb.appendLine("    type: trojan")
+        sb.appendLine("    server: hk1.ikelee.net")
+        sb.appendLine("    port: 443")
+        sb.appendLine("    password: \"pw1\"")
+        sb.appendLine("  - {name: \"JP#1\", type: ss, server: jp1.ikelee.net, port: 8388, cipher: aes-128-gcm, password: \"pw2\"}")
+        sb.appendLine("proxy-providers:")
+        for (i in 1..providerCount) {
+            sb.appendLine("  ikelee_$i:")
+            sb.appendLine("    type: http")
+            sb.appendLine("    url: \"https://sub.ikelee.example/$i\"")
+            sb.appendLine("    path: ./providers/ikelee_$i.yaml")
+        }
+        sb.appendLine("proxy-groups:")
+        val regions = listOf("香港", "日本", "新加坡", "美国", "台湾", "韩国", "英国", "德国", "法国")
+        regions.forEachIndexed { i, r ->
+            if (i % 2 == 0) {
+                sb.appendLine("  - name: \"$r 节点\"")
+                sb.appendLine("    type: url-test")
+                sb.appendLine("    use: [\"ikelee_1\"]")
+                sb.appendLine("    filter: \"(?i)$r\"")
+                sb.appendLine("    url: http://www.gstatic.com/generate_204")
+                sb.appendLine("    interval: 300")
+            } else {
+                sb.appendLine("  - name: \"$r 节点\"")
+                sb.appendLine("    type: url-test")
+                sb.appendLine("    use:")
+                sb.appendLine("      - ikelee_1")
+                sb.appendLine("    filter: \"(?i)$r\"")
+            }
+        }
+        for (i in 1..11) {
+            sb.appendLine("  - name: \"策略 $i\"")
+            sb.appendLine("    type: select")
+            sb.appendLine("    proxies:")
+            sb.appendLine("      - \"香港 节点\"")
+            sb.appendLine("      - DIRECT")
+        }
+        sb.appendLine("rules:")
+        for (i in 1..21) {
+            sb.appendLine("  - DOMAIN-SUFFIX,site$i.example,DIRECT")
+        }
+        sb.appendLine("  - MATCH,策略 1")
+        return sb.toString()
+    }
+
+    /** Kitty 风格的订阅池节点：28 个真实 + 2 个机场提示假节点（共 30 个），与 [kittyNodes] 数量对齐由调用方控制。 */
+    private fun kittyNodes(total: Int): List<NodeItem> {
+        val out = ArrayList<NodeItem>()
+        val regions = listOf("🇭🇰 香港", "🇯🇵 日本", "🇸🇬 新加坡", "🇺🇸 美国")
+        val realCount = (total - 2).coerceAtLeast(0)
+        for (i in 1..realCount) {
+            val region = regions[(i - 1) % regions.size]
+            out.add(
+                NodeItem(
+                    id = "sub_$i",
+                    code = UriParser.guessCode(region),
+                    name = String.format("%s %02d", region, i),
+                    proto = "VLESS",
+                    host = "us1.oh-node.com:443",
+                    source = "sub",
+                    subId = "sub_kitty",
+                    uuid = "11111111-2222-3333-4444-555555555555",
+                    tls = true,
+                    sni = "us1.oh-node.com",
+                )
+            )
+        }
+        if (total >= 2) {
+            out.add(NodeItem(id = "sub_fake1", code = "UR", name = "剩余流量：114.53 GB", proto = "VLESS", host = "us1.oh-node.com:443", source = "sub", subId = "sub_kitty"))
+            out.add(NodeItem(id = "sub_fake2", code = "UR", name = "距离下次重置剩余：24 天", proto = "VLESS", host = "us1.oh-node.com:443", source = "sub", subId = "sub_kitty"))
+        }
+        return out
+    }
+
+    /** Kitty 自己的健康 Clash YAML（4 个真实节点，无 proxy-providers → 不是配置壳）。 */
+    private fun kittyPoolYaml(): String {
+        val sb = StringBuilder()
+        sb.appendLine("mixed-port: 7890")
+        sb.appendLine("proxies:")
+        for (i in 1..4) {
+            sb.appendLine("  - {name: \"🇭🇰 香港 0$i\", type: vless, server: hk$i.kitty-air.net, port: 443, uuid: 11111111-2222-3333-4444-555555555555, tls: true}")
+        }
+        sb.appendLine("proxy-groups:")
+        sb.appendLine("  - name: PROXY")
+        sb.appendLine("    type: select")
+        sb.appendLine("    proxies: [\"🇭🇰 香港 01\", \"DIRECT\"]")
+        sb.appendLine("rules:")
+        sb.appendLine("  - MATCH,PROXY")
+        return sb.toString()
+    }
+}

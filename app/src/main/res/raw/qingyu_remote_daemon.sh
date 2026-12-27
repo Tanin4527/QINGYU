@@ -1,4 +1,7 @@
 #!/system/bin/sh
+# QINGYU_DAEMON_VER=0.3.4-hardened
+# v0.3.4 加固：curl --connect-timeout 8 --max-time 15 / wget -T 15，请求写临时文件 + 硬超时 20s 杀死客户端，
+# 绝不让一次断网 / 切网 / 锁屏把主循环挂死；连续失败 3s 快速重试，恢复后记录中断时长。
 # 轻羽 · 远程诊断常驻守护（Layer 2 · Magisk / KernelSU service.d 开机自启）
 # 由轻羽 App「AI / MCP 远程连接 → 安装开机常驻守护」写入 /data/adb/service.d/99-qingyu-remote.sh（chmod 755）。
 # 配置读取 /data/adb/qingyu/remote.env（chmod 600）：RELAY_URL / DEVICE_TOKEN / PKG
@@ -20,6 +23,7 @@ ENV_FILE="$BASE/remote.env"
 PID_FILE="$BASE/remote-daemon.pid"
 LOG_FILE="$BASE/remote-daemon.log"
 CMDS_TMP="$BASE/cmds.tmp"
+RESP_TMP="$BASE/http.resp.tmp"
 APP_FILES="${QINGYU_APP_FILES:-/data/user/0/cc.tanin.qingyu/files}"
 MIX_DIR="$APP_FILES/mihomo"
 MIX_PID="$MIX_DIR/mihomo.pid"
@@ -91,41 +95,65 @@ pick_wget() {
   return 1
 }
 
+run_with_timeout() {
+  # run_with_timeout <seconds> <cmd...>：有 timeout 命令就用它兜底，防止 dumpsys 等系统调用卡死主循环
+  _rt_sec="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$_rt_sec" "$@" 2>/dev/null
+    return $?
+  fi
+  "$@"
+}
+
 http_post() {
-  # $1 = path（如 /v1/device/heartbeat）  $2 = JSON body  → 标准输出为响应体
+  # $1 = path（如 /v1/device/heartbeat）  $2 = JSON body → 标准输出为响应体
+  # v0.3.4：
+  # - curl 带 --connect-timeout 8 --max-time 15；busybox / toybox wget 带 -T 15 -t 1；
+  # - 响应写入 $RESP_TMP 文件（不走命令替换管道，避免被杀死的子进程占着管道把主循环挂死）；
+  # - 直接后台启动客户端进程（不套子 shell），硬超时 20s 后 kill 的就是客户端本体。
   _path="$1"
   _body="$2"
   _url="${RELAY_URL}${_path}"
   pick_wget || return 127
-  (
-    if [ "$WGET_CMD" = "curl" ]; then
-      curl -sS -m 8 -X POST \
-        -H "Authorization: Bearer $DEVICE_TOKEN" \
-        -H "Content-Type: application/json" \
-        -H "Accept: application/json" \
-        -H "User-Agent: QingYu-RootDaemon" \
-        --data "$_body" "$_url" 2>/dev/null
-    else
-      $WGET_CMD -q -O - \
-        --header "Authorization: Bearer $DEVICE_TOKEN" \
-        --header "Content-Type: application/json" \
-        --header "Accept: application/json" \
-        --post-data "$_body" "$_url" 2>/dev/null
-    fi
-  ) &
-  _hp=$!
+  : > "$RESP_TMP" 2>/dev/null || RESP_TMP="/data/local/tmp/qingyu-http-$$.tmp"
+  : > "$RESP_TMP" 2>/dev/null || true
+  if [ "$WGET_CMD" = "curl" ]; then
+    curl -sS --connect-timeout 8 --max-time 15 -X POST \
+      -H "Authorization: Bearer $DEVICE_TOKEN" \
+      -H "Content-Type: application/json" \
+      -H "Accept: application/json" \
+      -H "User-Agent: QingYu-RootDaemon" \
+      --data "$_body" "$_url" > "$RESP_TMP" 2>/dev/null &
+    _hp=$!
+  else
+    $WGET_CMD -q -T 15 -t 1 -O "$RESP_TMP" \
+      --header "Authorization: Bearer $DEVICE_TOKEN" \
+      --header "Content-Type: application/json" \
+      --header "Accept: application/json" \
+      --post-data "$_body" "$_url" 2>/dev/null &
+    _hp=$!
+  fi
   _n=0
-  while [ "$_n" -lt 9 ]; do
+  _rc=124
+  while [ "$_n" -lt 20 ]; do
     if ! kill -0 "$_hp" 2>/dev/null; then
-      wait "$_hp"
-      return $?
+      wait "$_hp" 2>/dev/null
+      _rc=$?
+      break
     fi
     sleep 1 2>/dev/null || true
     _n=$((_n + 1))
   done
-  kill "$_hp" 2>/dev/null || true
-  wait "$_hp" 2>/dev/null || true
-  return 124
+  if [ "$_rc" = "124" ] && kill -0 "$_hp" 2>/dev/null; then
+    kill "$_hp" 2>/dev/null || true
+    sleep 1 2>/dev/null || true
+    kill -9 "$_hp" 2>/dev/null || true
+    wait "$_hp" 2>/dev/null || true
+  fi
+  cat "$RESP_TMP" 2>/dev/null
+  rm -f "$RESP_TMP" 2>/dev/null
+  return $_rc
 }
 
 mihomo_pid() {
@@ -148,7 +176,7 @@ mihomo_running() {
 
 app_service_alive() {
   command -v dumpsys >/dev/null 2>&1 || return 1
-  dumpsys activity services "$PKG" 2>/dev/null | grep -q "QingyuRemoteService"
+  run_with_timeout 8 dumpsys activity services "$PKG" | grep -q "QingyuRemoteService"
 }
 
 app_installed() {
@@ -311,8 +339,13 @@ main_loop() {
     _cur=$(read_pid)
     [ "$_cur" != "$$" ] && exit 0
   fi
+  mkdir -p "$BASE" 2>/dev/null || true
   echo "$$" > "$PID_FILE"
-  log "守护启动 pid=$$"
+  trap 'rm -f "$PID_FILE"; log "守护收到终止信号，已退出 pid=$$"; exit 0' TERM INT HUP
+  log "守护启动 pid=$$ ver=0.3.4-hardened"
+  _fails=0
+  _last_ok=$(date +%s 2>/dev/null)
+  _env_warn=0
   # service.d 在 late_start 阶段运行：等系统开机完成（最多约 2 分钟）再开始心跳
   _w=0
   while [ "$_w" -lt 60 ]; do
@@ -327,10 +360,15 @@ main_loop() {
       log "脚本已被移除，守护退出"
       break
     fi
+    # v0.3.4：配置临时读不到不再退出（防止切网 / 存储抖动把守护弄死）；每 12 轮提醒一次
     if ! load_env; then
-      log "缺少配置 $ENV_FILE，守护退出"
-      break
+      _env_warn=$((_env_warn + 1))
+      if [ $((_env_warn % 12)) -eq 1 ]; then log "读取 $ENV_FILE 失败，5 秒后重试（守护不退出）"; fi
+      trim_log
+      sleep 5 2>/dev/null || sleep 5
+      continue
     fi
+    _env_warn=0
     # 每 3 轮（约 30 秒）检查一次 App 远程前台服务，不在就尝试复活
     if [ $((_tick % 3)) -eq 0 ]; then
       if ! app_service_alive; then
@@ -345,16 +383,25 @@ main_loop() {
     _body="{\"source\":\"root-daemon\",\"daemonAlive\":true,\"daemonPid\":$$,\"runMode\":\"root\",\"mihomoRunning\":$_mr,\"appServiceAlive\":$_sa,\"lastLogTail\":\"$_tail\",\"at\":$_now}"
     _resp=$(http_post "/v1/device/heartbeat" "$_body")
     _rc=$?
+    _nap=10
     if [ "$_rc" = "0" ] && [ -n "$_resp" ]; then
-      log "心跳成功 appServiceAlive=$_sa mihomoRunning=$_mr"
+      if [ "$_fails" -gt 0 ]; then
+        log "心跳恢复（之前连续失败 $_fails 次，最后成功于 ${_last_ok:-未知}，本次 $_now）"
+      else
+        log "心跳成功 appServiceAlive=$_sa mihomoRunning=$_mr"
+      fi
+      _fails=0
+      _last_ok="$_now"
       if [ "$_sa" = "false" ]; then
         handle_root_commands "$_resp"
       fi
     else
-      log "心跳失败 rc=$_rc"
+      _fails=$((_fails + 1))
+      log "心跳失败 rc=$_rc（连续第 $_fails 次，3 秒后重试）"
+      _nap=3
     fi
     trim_log
-    sleep 10 2>/dev/null || sleep 10
+    sleep "$_nap" 2>/dev/null || sleep 3
   done
   rm -f "$PID_FILE"
   log "守护退出"

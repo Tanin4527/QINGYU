@@ -29,6 +29,9 @@ object RootDaemonInstaller {
     const val LOG_FILE = "/data/adb/qingyu/remote-daemon.log"
     const val PKG = "cc.tanin.qingyu"
 
+    /** v0.3.4：内嵌守护脚本版本标记（与 res/raw/qingyu_remote_daemon.sh 第二行一致）；旧版脚本自动静默升级。 */
+    const val SCRIPT_VERSION_MARK = "# QINGYU_DAEMON_VER=0.3.4-hardened"
+
     data class DaemonStatus(
         val rootOk: Boolean = false,
         val scriptInstalled: Boolean = false,
@@ -103,6 +106,25 @@ object RootDaemonInstaller {
             DiagLog.add("REMOTE", "已安装 Root 开机常驻守护：$SERVICE_D_SCRIPT（chmod 755）· 配置 $ENV_FILE（chmod 600）")
             out.ifBlank { "已安装并启动守护" }
         }
+    }
+
+    /**
+     * v0.3.4：已装守护但脚本不是新版（无硬超时，切网/锁屏后心跳可能长时间静默）时，静默重装并重启守护。
+     * 返回 true = 确实升级了。su 不可用时静默返回 false（不打扰用户，也不弹授权框死等）。
+     */
+    fun upgradeIfOutdated(context: Context, relayUrl: String, deviceToken: String): Boolean {
+        val probe = buildString {
+            append("F=${shQuote(SERVICE_D_SCRIPT)}; ")
+            append("if [ ! -f \"\$F\" ]; then echo QY_MISSING; ")
+            append("elif grep -q ${shQuote(SCRIPT_VERSION_MARK)} \"\$F\" 2>/dev/null; then echo QY_UP_TO_DATE; ")
+            append("else echo QY_OUTDATED; fi")
+        }
+        val (code, out) = runSu(probe, timeoutSeconds = 8)
+        if (code != 0 || out.isBlank()) return false
+        if (out.contains("QY_UP_TO_DATE")) return false
+        if (out.contains("QY_MISSING")) return false
+        if (!out.contains("QY_OUTDATED")) return false
+        return install(context, relayUrl, deviceToken).isSuccess
     }
 
     /** 卸载守护：停止进程并删除脚本、remote.env 与 PID 文件（保留日志便于排查）。 */

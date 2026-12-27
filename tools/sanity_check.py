@@ -374,8 +374,8 @@ else:
 app_gradle = (ROOT / "app/build.gradle.kts").read_text(encoding="utf-8")
 for needle in [
     'applicationId = "cc.tanin.qingyu"',
-    'versionName = "0.3.3"',
-    "versionCode = 11",
+    'versionName = "0.3.4"',
+    "versionCode = 12",
     "compileSdk = 35",
     "minSdk = 26",
     "targetSdk = 35",
@@ -400,9 +400,9 @@ for needle in ["cc.tanin.qingyu.core.model.**", "cc.tanin.qingyu.core.net.**", "
 
 # 版本号一致性（gradle / Defaults.APP_VERSION / YamlExporter / SubscriptionFetcher UA）
 ver_files = {
-    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.3.3"',
-    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.3.3"',
-    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.3.3 (Android)",
+    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.3.4"',
+    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.3.4"',
+    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.3.4 (Android)",
 }
 for rel_path, needle in ver_files.items():
     p = ROOT / rel_path
@@ -1179,8 +1179,8 @@ else:
 if "relay · 链式代理" not in (ROOT / "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt").read_text(encoding="utf-8"):
     errors.append("Defaults.kt 缺少（v0.3.1 策略组类型）：relay · 链式代理")
 
-if '请确认安装的是含 arm64-v8a 内核的 0.3.3 安装包' not in engine_text:
-    errors.append("MihomoEngine.kt 缺少（v0.3.1 版本文案）：0.3.3 安装包")
+if '请确认安装的是含 arm64-v8a 内核的 0.3.4 安装包' not in engine_text:
+    errors.append("MihomoEngine.kt 缺少（v0.3.1 版本文案）：0.3.4 安装包")
 
 # ---------------------------------------------------------------- v0.3.2 五大防呆功能
 rg_file = engine_dir / "RuntimeGuardrails.kt"
@@ -1383,6 +1383,80 @@ for needle in ["fun setHapticsEnabled", "fun refreshConnectionsNow"]:
         errors.append(f"QingyuViewModel.kt 缺少（v0.3.3）：{needle}")
 if "onSetHapticsEnabled = { viewModel.setHapticsEnabled(it) }" not in nh_now:
     errors.append("QingyuNavHost.kt 缺少（v0.3.3 触感开关接线）：onSetHapticsEnabled")
+
+# ---------------------------------------------------------------- v0.3.4 配置壳+订阅池合体 / 过滤假节点 / 双黄框合一 / 守护加固
+merger_file = engine_dir / "SubscriptionMerger.kt"
+if not merger_file.exists():
+    errors.append("缺少 core/engine/SubscriptionMerger.kt（v0.3.4 配置壳 + 订阅池自动合体）")
+else:
+    mg_text = merger_file.read_text(encoding="utf-8")
+    for needle in [
+        "object SubscriptionMerger", "fun isShellConfig", "fun poolOf", "fun mergeForState", "fun merge(",
+        "attachProviderToUseGroups", "PROVIDER_PREFIX", "已将订阅「", "并入配置档案", "proxy-providers", "use:",
+    ]:
+        if needle not in mg_text:
+            errors.append(f"SubscriptionMerger.kt 缺少：{needle}")
+
+for needle in [
+    "SubscriptionMerger.mergeForState", "merged.logLine", "merged.yaml",
+]:
+    if needle not in engine_text:
+        errors.append(f"MihomoEngine.kt 缺少（v0.3.4 合体）：{needle}")
+if "SubscriptionMerger.mergeForState" not in vm_text:
+    errors.append("QingyuViewModel.kt 缺少（v0.3.4 合体后的内核档案横幅）：SubscriptionMerger.mergeForState")
+for needle in [
+    "pruneFakeSubNodes", "SubscriptionMerger.poolOf", "isShellConfig",
+    "RuntimeGuardrails.testBlockedNotice", "RuntimeGuardrails.testBlockedNodeNotice", "RuntimeGuardrails.testPartialNotice",
+    "hasSubscriptionPool = hasPool", "配置模板「$activeName」+ 订阅池",
+]:
+    if needle not in vm_text:
+        errors.append(f"QingyuViewModel.kt 缺少（v0.3.4）：{needle}")
+if "showToast(decision.title)" in vm_text:
+    errors.append("QingyuViewModel.kt 仍在预检弹窗时重复 showToast(decision.title)（v0.3.4 应移除）")
+
+if "isFakeInfoNodeName" not in (ROOT / "app/src/main/java/cc/tanin/qingyu/core/parser/UniversalResourceParser.kt").read_text(encoding="utf-8"):
+    errors.append("UniversalResourceParser.kt 缺少 isFakeInfoNodeName（v0.3.4 过滤机场提示假节点）")
+ur_text = (ROOT / "app/src/main/java/cc/tanin/qingyu/core/loon/UriParser.kt").read_text(encoding="utf-8")
+for needle in ["numericUnitRegex", "durationUnitRegex", "latinCodeRegex", "regionWordPatterns"]:
+    if needle not in ur_text:
+        errors.append(f"UriParser.kt 缺少（v0.3.4 地区代码修正）：{needle}")
+for needle in ["hasSubscriptionPool", "testBlockedNotice", "testBlockedNodeNotice", "testPartialNotice", "mergedSubName", "mergedNodeCount", "已自动并入订阅"]:
+    if needle not in rg_text:
+        errors.append(f"RuntimeGuardrails.kt 缺少（v0.3.4）：{needle}")
+if "providers_not_loaded" in rg_text:
+    errors.append("RuntimeGuardrails.kt 仍在拦截 providers_not_loaded（v0.3.4 不应误拦带 proxy-providers 的模板）")
+
+for needle in ["onDismissNotice", "notice = testNotice.orEmpty()", "CoreProfileBanner("]:
+    if needle not in nodes_text:
+        errors.append(f"NodesScreen.kt 缺少（v0.3.4 双黄框合一）：{needle}")
+
+daemon_text = daemon_sh.read_text(encoding="utf-8") if daemon_sh.exists() else ""
+for needle in [
+    "QINGYU_DAEMON_VER=0.3.4-hardened", "--connect-timeout 8 --max-time 15", "-T 15", "RESP_TMP",
+    "run_with_timeout", "心跳恢复", "心跳失败 rc=$_rc", "_nap=3",
+]:
+    if needle not in daemon_text:
+        errors.append(f"qingyu_remote_daemon.sh 缺少（v0.3.4 守护加固）：{needle}")
+if "curl -sS -m 8" in daemon_text:
+    errors.append("qingyu_remote_daemon.sh 仍使用旧版 curl -m 8（v0.3.4 应带 --connect-timeout 8 --max-time 15）")
+rda_text = (ROOT / "app/src/main/java/cc/tanin/qingyu/core/remote/RootDaemonInstaller.kt").read_text(encoding="utf-8")
+for needle in ["SCRIPT_VERSION_MARK", "upgradeIfOutdated", "QY_UP_TO_DATE", "QY_OUTDATED"]:
+    if needle not in rda_text:
+        errors.append(f"RootDaemonInstaller.kt 缺少（v0.3.4 守护自动升级）：{needle}")
+
+merger_test = ROOT / "app/src/test/java/cc/tanin/qingyu/SubscriptionMergerTest.kt"
+if not merger_test.exists():
+    errors.append("缺少 SubscriptionMergerTest.kt（v0.3.4 单元测试）")
+else:
+    mt = merger_test.read_text(encoding="utf-8")
+    for needle in [
+        "fakeInfoNodeNamesAreDetected", "guessCodeDoesNotTreatTrafficUnitsOrEnglishWordsAsCountries",
+        "parserFiltersFakeNodesFromBase64Subscription", "preflightDoesNotBlockProviderShellProfile",
+        "mergeInjectsSubscriptionNodesAndProviderIntoShellKeepingGroupsAndRules",
+        "mergeSkipsNonShellProfilesSuchAsKittyItself", "testNoticeAlwaysNamesActualLoadedProfile",
+    ]:
+        if needle not in mt:
+            errors.append(f"SubscriptionMergerTest.kt 缺少：{needle}")
 
 # ---------------------------------------------------------------- 汇总
 if warnings:

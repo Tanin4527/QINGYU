@@ -230,7 +230,7 @@ class MihomoEngine(private val context: Context) : CoreEngine {
             MihomoRuntime.setApi(null)
             return fail(
                 "未找到 mihomo 内核：热更目录（${hotCoreBin.absolutePath}）与内置 ${MihomoRuntime.BIN_NAME}（${bundledBin.absolutePath}）均不存在；" +
-                    "请确认安装的是含 arm64-v8a 内核的 0.3.3 安装包"
+                    "请确认安装的是含 arm64-v8a 内核的 0.3.4 安装包"
             )
         }
         var lastError = ""
@@ -562,11 +562,20 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         val base: String = if (state.useCustomYaml) {
             val custom = CustomYaml.read(context)
             if (custom.isNotBlank()) {
+                val profileName = state.customYamlName.ifBlank { CustomYaml.FILE_NAME }
                 DiagLog.add(
                     "ENGINE",
-                    "使用自定义 Clash YAML 作为基础配置：${state.customYamlName.ifBlank { CustomYaml.FILE_NAME }}（${custom.toByteArray(Charsets.UTF_8).size} 字节）",
+                    "使用自定义 Clash YAML 作为基础配置：$profileName（${custom.toByteArray(Charsets.UTF_8).size} 字节）",
                 )
-                custom
+                // v0.3.4 Loon 式「配置壳 + 订阅池」自动合体：
+                // iKeLee.lcf 这类带 proxy-providers / 本地节点 <= 2 的分流模板，启动时自动并入订阅池里的真实节点。
+                val merged = runCatching { SubscriptionMerger.mergeForState(custom, state, profileName) }.getOrNull()
+                if (merged != null && merged.merged) {
+                    DiagLog.add("ENGINE", merged.logLine)
+                    merged.yaml
+                } else {
+                    custom
+                }
             } else {
                 DiagLog.add("ENGINE", "已启用自定义 YAML 但 custom_config.yaml 不存在或为空，回落内置配置（按界面状态生成）")
                 YamlExporter.buildYaml(state)
