@@ -378,14 +378,47 @@ fun PillChip(text: String, selected: Boolean, onClick: () -> Unit) {
     }
 }
 
+/** 测速徽标的 5 种状态：拦截 / 未测 / 超时 / 失败 / 正常延迟。 */
+enum class LatencyBadgeState { REJECT, UNTESTED, TIMEOUT, FAILED, OK }
+
+data class LatencyBadgeSpec(val state: LatencyBadgeState, val label: String)
+
+/**
+ * 测速徽标纯映射（可单测，不依赖 Compose）：
+ * - rejected（内置 REJECT* 策略节点）→「拦截」，与 ms 无关；
+ * - ms > 0 →「N ms」；
+ * - ms <= 0 且 error 含超时字样 →「超时」；error 非空 →「失败」；
+ * - 其余 ms <= 0（新建未测节点）→「未测」，不再误报「拦截」。
+ */
+fun latencyBadgeSpec(ms: Int, error: String = "", rejected: Boolean = false): LatencyBadgeSpec = when {
+    rejected -> LatencyBadgeSpec(LatencyBadgeState.REJECT, "拦截")
+    ms > 0 -> LatencyBadgeSpec(LatencyBadgeState.OK, "$ms ms")
+    error.contains("timeout", ignoreCase = true) ||
+        error.contains("timed out", ignoreCase = true) ||
+        error.contains("超时") ->
+        LatencyBadgeSpec(LatencyBadgeState.TIMEOUT, "超时")
+    error.isNotBlank() -> LatencyBadgeSpec(LatencyBadgeState.FAILED, "失败")
+    else -> LatencyBadgeSpec(LatencyBadgeState.UNTESTED, "未测")
+}
+
 @Composable
-fun LatencyBadge(ms: Int, onClick: (() -> Unit)? = null) {
+fun LatencyBadge(
+    ms: Int,
+    error: String = "",
+    rejected: Boolean = false,
+    onClick: (() -> Unit)? = null,
+) {
     val c = LocalQyColors.current
-    val (fg, bg) = when {
-        ms == 0 -> c.text2 to c.surface3
-        ms < 120 -> c.ok to c.okSoft
-        ms < 260 -> c.warn to c.warnSoft
-        else -> c.bad to c.badSoft
+    val spec = latencyBadgeSpec(ms = ms, error = error, rejected = rejected)
+    val (fg, bg) = when (spec.state) {
+        LatencyBadgeState.REJECT, LatencyBadgeState.FAILED -> c.bad to c.badSoft
+        LatencyBadgeState.TIMEOUT -> c.warn to c.warnSoft
+        LatencyBadgeState.UNTESTED -> c.text2 to c.surface3
+        LatencyBadgeState.OK -> when {
+            ms < 120 -> c.ok to c.okSoft
+            ms < 260 -> c.warn to c.warnSoft
+            else -> c.bad to c.badSoft
+        }
     }
     val pillModifier = if (onClick != null) {
         Modifier.clip(PillShape).background(bg).clickable { onClick() }
@@ -396,7 +429,7 @@ fun LatencyBadge(ms: Int, onClick: (() -> Unit)? = null) {
         modifier = pillModifier.padding(horizontal = 9.dp, vertical = 4.dp),
     ) {
         Text(
-            text = if (ms == 0) "拦截" else "$ms ms",
+            text = spec.label,
             color = fg,
             fontSize = 11.5.sp,
             fontWeight = FontWeight.SemiBold,
