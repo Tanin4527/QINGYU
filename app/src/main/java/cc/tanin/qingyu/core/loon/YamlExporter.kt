@@ -25,7 +25,7 @@ import java.util.Locale
  */
 object YamlExporter {
 
-    private const val VERSION_LABEL = "v0.3.2"
+    private const val VERSION_LABEL = "v0.3.3"
 
     /** 全局 TLS 指纹（Loon TLS Fingerprint → mihomo global-client-fingerprint）：default 返回空串（不写入）。 */
     fun globalFingerprintValue(key: String): String {

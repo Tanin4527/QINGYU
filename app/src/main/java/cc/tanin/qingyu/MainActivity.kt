@@ -14,6 +14,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -27,6 +28,7 @@ import cc.tanin.qingyu.core.vpn.QingyuVpnService
 import cc.tanin.qingyu.ui.QingyuNavHost
 import cc.tanin.qingyu.ui.QingyuViewModel
 import cc.tanin.qingyu.ui.components.ConnectPreflightDialog
+import cc.tanin.qingyu.ui.components.LocalQyHapticsEnabled
 import cc.tanin.qingyu.ui.theme.QingyuTheme
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -183,6 +185,10 @@ private fun QingyuRoot(
     val theme by remember {
         viewModel.state.map { it.theme }.distinctUntilChanged()
     }.collectAsState(initial = viewModel.state.value.theme)
+    // v0.3.3：全局触感震动开关（设置 → 外观与主题 → 触感震动反馈），关闭后全 App 触感即时静默
+    val hapticsEnabled by remember {
+        viewModel.state.map { it.hapticsEnabled }.distinctUntilChanged()
+    }.collectAsState(initial = viewModel.state.value.hapticsEnabled)
     val context = LocalContext.current
     val preflight by viewModel.preflight.collectAsState()
 
@@ -211,21 +217,23 @@ private fun QingyuRoot(
         onDispose { runCatching { context.unregisterReceiver(receiver) } }
     }
 
-    QingyuTheme(theme = theme) {
-        QingyuNavHost(
-            viewModel = viewModel,
-            toastMessage = toastMessage,
-            onToastConsumed = onToastConsumed,
-            onToggleConnect = onToggleConnect,
-        )
-        // v0.3.2：启动前防呆弹窗（挂在根组合，任何入口触发连接都会经过）
-        preflight?.let { decision ->
-            ConnectPreflightDialog(
-                decision = decision,
-                onSwitchAndConnect = { id -> viewModel.preflightSwitchAndConnect(id) },
-                onProceedAnyway = { viewModel.preflightProceedAnyway() },
-                onDismiss = { viewModel.dismissPreflight() },
+    CompositionLocalProvider(LocalQyHapticsEnabled provides hapticsEnabled) {
+        QingyuTheme(theme = theme) {
+            QingyuNavHost(
+                viewModel = viewModel,
+                toastMessage = toastMessage,
+                onToastConsumed = onToastConsumed,
+                onToggleConnect = onToggleConnect,
             )
+            // v0.3.2：启动前防呆弹窗（挂在根组合，任何入口触发连接都会经过）
+            preflight?.let { decision ->
+                ConnectPreflightDialog(
+                    decision = decision,
+                    onSwitchAndConnect = { id -> viewModel.preflightSwitchAndConnect(id) },
+                    onProceedAnyway = { viewModel.preflightProceedAnyway() },
+                    onDismiss = { viewModel.dismissPreflight() },
+                )
+            }
         }
     }
 }

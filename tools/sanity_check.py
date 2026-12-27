@@ -374,8 +374,8 @@ else:
 app_gradle = (ROOT / "app/build.gradle.kts").read_text(encoding="utf-8")
 for needle in [
     'applicationId = "cc.tanin.qingyu"',
-    'versionName = "0.3.2"',
-    "versionCode = 10",
+    'versionName = "0.3.3"',
+    "versionCode = 11",
     "compileSdk = 35",
     "minSdk = 26",
     "targetSdk = 35",
@@ -400,9 +400,9 @@ for needle in ["cc.tanin.qingyu.core.model.**", "cc.tanin.qingyu.core.net.**", "
 
 # 版本号一致性（gradle / Defaults.APP_VERSION / YamlExporter / SubscriptionFetcher UA）
 ver_files = {
-    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.3.2"',
-    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.3.2"',
-    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.3.2 (Android)",
+    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.3.3"',
+    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.3.3"',
+    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.3.3 (Android)",
 }
 for rel_path, needle in ver_files.items():
     p = ROOT / rel_path
@@ -1179,8 +1179,8 @@ else:
 if "relay · 链式代理" not in (ROOT / "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt").read_text(encoding="utf-8"):
     errors.append("Defaults.kt 缺少（v0.3.1 策略组类型）：relay · 链式代理")
 
-if '请确认安装的是含 arm64-v8a 内核的 0.3.2 安装包' not in engine_text:
-    errors.append("MihomoEngine.kt 缺少（v0.3.1 版本文案）：0.3.2 安装包")
+if '请确认安装的是含 arm64-v8a 内核的 0.3.3 安装包' not in engine_text:
+    errors.append("MihomoEngine.kt 缺少（v0.3.1 版本文案）：0.3.3 安装包")
 
 # ---------------------------------------------------------------- v0.3.2 五大防呆功能
 rg_file = engine_dir / "RuntimeGuardrails.kt"
@@ -1284,6 +1284,105 @@ else:
     ]:
         if needle not in gt:
             errors.append(f"GuardrailsTest.kt 缺少：{needle}")
+
+# ---------------------------------------------------------------- v0.3.3 手感专版（全局触感 / 下拉刷新 / 搜索 / 日志筛选复制 / VPN 协程化）
+haptics_file = ROOT / "app/src/main/java/cc/tanin/qingyu/ui/components/Haptics.kt"
+if not haptics_file.exists():
+    errors.append("缺少 ui/components/Haptics.kt（v0.3.3 全局触感反馈）")
+else:
+    hp_text = haptics_file.read_text(encoding="utf-8")
+    for needle in ["class QyHaptics", "fun rememberQyHaptics(", "LocalHapticFeedback", "HapticFeedbackType", "fun tick()", "fun confirm()", "fun warn()"]:
+        if needle not in hp_text:
+            errors.append(f"Haptics.kt 缺少：{needle}")
+
+pr_file = ROOT / "app/src/main/java/cc/tanin/qingyu/ui/components/QyPullRefresh.kt"
+if not pr_file.exists():
+    errors.append("缺少 ui/components/QyPullRefresh.kt（v0.3.3 下拉刷新容器）")
+else:
+    pr_text = pr_file.read_text(encoding="utf-8")
+    for needle in ["@file:OptIn(ExperimentalMaterial3Api::class)", "fun QyPullRefreshBox", "PullToRefreshBox", "rememberPullToRefreshState", "PullToRefreshDefaults.Indicator", "state.distanceFraction", "snapshotFlow", "rememberQyHaptics"]:
+        if needle not in pr_text:
+            errors.append(f"QyPullRefresh.kt 缺少：{needle}")
+
+dash_now = (screens_dir / "DashboardScreen.kt").read_text(encoding="utf-8")
+for needle in ["rememberQyHaptics", "haptics.confirm()"]:
+    if needle not in dash_now:
+        errors.append(f"DashboardScreen.kt 缺少（v0.3.3 电源键触感）：{needle}")
+
+policies_now = (screens_dir / "PoliciesScreen.kt").read_text(encoding="utf-8")
+for needle in [
+    "rememberQyHaptics", "haptics.confirm()", "QyPullRefreshBox", "isRefreshing: Boolean = false",
+    "搜索策略组 / 成员节点", "filteredGroups", "没有匹配", "onRefresh = onTestAll",
+]:
+    if needle not in policies_now:
+        errors.append(f"PoliciesScreen.kt 缺少（v0.3.3 搜索 / 下拉测速 / 触感）：{needle}")
+
+nodes_now = (screens_dir / "NodesScreen.kt").read_text(encoding="utf-8")
+for needle in ["QyPullRefreshBox", "onRefresh = onRefreshSubs", "isRefreshing: Boolean = false", "rememberQyHaptics", "haptics.confirm()"]:
+    if needle not in nodes_now:
+        errors.append(f"NodesScreen.kt 缺少（v0.3.3 下拉更新订阅 / 测速触感）：{needle}")
+
+conn_now = (screens_dir / "ConnectionsScreen.kt").read_text(encoding="utf-8")
+for needle in [
+    "QyPullRefreshBox", "isRefreshing: Boolean = false", "onRefresh: () -> Unit = {}", "QyField",
+    "搜索主机 / 域名 / 规则 / 策略链", "matchesConnection", "rememberQyHaptics",
+]:
+    if needle not in conn_now:
+        errors.append(f"ConnectionsScreen.kt 缺少（v0.3.3 搜索 / 下拉刷新）：{needle}")
+
+log_now = (screens_dir / "DiagLogScreen.kt").read_text(encoding="utf-8")
+for needle in [
+    '"全部"', '"错误"', '"REMOTE"', '"ENGINE"', '"VPN"', '"CONFIG"', "matchesLogFilter",
+    "复制全部日志", "LocalClipboardManager", "AnnotatedString", "QyPullRefreshBox", "↑ 最新",
+    "rememberLazyListState", "rememberQyHaptics", "Toast.makeText",
+]:
+    if needle not in log_now:
+        errors.append(f"DiagLogScreen.kt 缺少（v0.3.3 日志筛选 / 复制 / 跳转）：{needle}")
+
+rules_now = (screens_dir / "RulesScreen.kt").read_text(encoding="utf-8")
+for needle in ["rememberQyHaptics", "haptics.warn()", "haptics.confirm()", "haptics.tick()"]:
+    if needle not in rules_now:
+        errors.append(f"RulesScreen.kt 缺少（v0.3.3 规则长按 / 切换 / 删除触感）：{needle}")
+
+nh_now = (ROOT / "app/src/main/java/cc/tanin/qingyu/ui/QingyuNavHost.kt").read_text(encoding="utf-8")
+for needle in [
+    "rememberQyHaptics", "haptics.tick()", "isRefreshing = testingAll", "isRefreshing = subsRefreshing",
+    "isRefreshing = connectionsRefreshing", "viewModel.refreshConnectionsNow()",
+]:
+    if needle not in nh_now:
+        errors.append(f"QingyuNavHost.kt 缺少（v0.3.3 底部 Tab 触感 / 下拉刷新接线）：{needle}")
+
+for needle in ["val subsRefreshing: StateFlow<Boolean>", "val testingAll: StateFlow<Boolean>", "val connectionsRefreshing: StateFlow<Boolean>", "fun refreshConnectionsNow()"]:
+    if needle not in vm_text:
+        errors.append(f"QingyuViewModel.kt 缺少（v0.3.3 下拉刷新状态）：{needle}")
+
+vpn_now = vpn_file.read_text(encoding="utf-8") if vpn_file.exists() else ""
+if "runBlocking(" in vpn_now or "runBlocking {" in vpn_now:
+    errors.append("QingyuVpnService.kt 仍使用 runBlocking（v0.3.3 应改为非阻塞协程作用域）")
+for needle in ["supervisorJob", "CoroutineScope", "lifecycleMutex", "suspend fun startInternal", "serviceScope.cancel()"]:
+    if needle not in vpn_now.replace("SupervisorJob", "supervisorJob"):
+        errors.append(f"QingyuVpnService.kt 缺少（v0.3.3 协程化）：{needle}")
+
+# v0.3.3：全局持久化触感震动开关（用户追问「震动带开关了吗？」）
+for needle in ["hapticsEnabled: Boolean = true"]:
+    if needle not in models_text:
+        errors.append(f"Models.kt AppState 缺少（v0.3.3 触感开关）：{needle}")
+for needle in ["LocalQyHapticsEnabled", "enabled: Boolean = LocalQyHapticsEnabled.current", "if (currentEnabled)"]:
+    if needle not in (haptics_file.read_text(encoding="utf-8") if haptics_file.exists() else ""):
+        errors.append(f"Haptics.kt 缺少（v0.3.3 全局触感开关）：{needle}")
+main_now = (ROOT / "app/src/main/java/cc/tanin/qingyu/MainActivity.kt").read_text(encoding="utf-8")
+for needle in ["LocalQyHapticsEnabled provides hapticsEnabled", "it.hapticsEnabled"]:
+    if needle not in main_now:
+        errors.append(f"MainActivity.kt 缺少（v0.3.3 注入触感开关）：{needle}")
+subpages_now = (screens_dir / "SettingsSubpages.kt").read_text(encoding="utf-8")
+for needle in ["触感震动反馈", "hapticsEnabled: Boolean = true", "onSetHapticsEnabled", "触感反馈", "performHapticFeedback"]:
+    if needle not in subpages_now:
+        errors.append(f"SettingsSubpages.kt 缺少（v0.3.3 外观与主题 → 触感震动反馈开关）：{needle}")
+for needle in ["fun setHapticsEnabled", "fun refreshConnectionsNow"]:
+    if needle not in vm_text:
+        errors.append(f"QingyuViewModel.kt 缺少（v0.3.3）：{needle}")
+if "onSetHapticsEnabled = { viewModel.setHapticsEnabled(it) }" not in nh_now:
+    errors.append("QingyuNavHost.kt 缺少（v0.3.3 触感开关接线）：onSetHapticsEnabled")
 
 # ---------------------------------------------------------------- 汇总
 if warnings:

@@ -25,10 +25,14 @@ import cc.tanin.qingyu.core.engine.MihomoRuntime
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.RunMode
 import cc.tanin.qingyu.core.root.RootManager
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.runBlocking
-import java.util.concurrent.Executors
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -39,7 +43,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * - **免 Root 模式**：用 `VpnService.Builder` 建立无路由占位 TUN（`addAddress("172.19.0.1", 30)`，
  *   不添加默认路由、不劫持流量；按 `state.appBypass` 排除应用），再由 [MihomoEngine] 以应用进程启动
  *   `libmihomo.so`，提供本机 `mixed-port: 7890` 与本地控制器 `127.0.0.1:9090`。
- * - 启动、停止全部在单线程 [worker] 上执行（su / 进程等待不能阻塞主线程）。
+ * - 启动、停止全部在服务级协程作用域 [serviceScope] 上由 [lifecycleMutex] 串行执行（su / 进程等待不能阻塞主线程，全部以挂起函数 + 协程串行执行）。
  * - 只有 [MihomoEngine.start] 内部轮询 `GET /version` 成功后才广播 `connected=true`；
  *   失败时广播真实错误文本（[EXTRA_MESSAGE]），绝不伪造已连接。
  */
@@ -88,7 +92,9 @@ class QingyuVpnService : VpnService() {
     }
 
     private val engine: MihomoEngine by lazy { MihomoEngine(applicationContext) }
-    private val worker = Executors.newSingleThreadExecutor()
+    /** v0.3.3：服务级协程作用域 + 互斥锁，取代原来的单线程 Executor 与 runBlocking。 */
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val lifecycleMutex = Mutex()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val stopping = AtomicBoolean(false)
 
@@ -145,7 +151,7 @@ class QingyuVpnService : VpnService() {
         MihomoRuntime.setRunning(false)
         engine.onUnexpectedExit = null
         instance = null
-        runCatching { worker.shutdownNow() }
+        serviceScope.cancel()
         super.onDestroy()
     }
 
@@ -155,8 +161,8 @@ class QingyuVpnService : VpnService() {
         currentRunMode = runMode
         stopping.set(false)
         startForegroundCompat()
-        runCatching {
-            worker.execute {
+        serviceScope.launch {
+            lifecycleMutex.withLock {
                 runCatching { startInternal(runMode) }.onFailure { e ->
                     DiagLog.add("VPN", "启动异常：${e.message ?: e.javaClass.simpleName}")
                     connected = false
@@ -167,12 +173,10 @@ class QingyuVpnService : VpnService() {
                     }
                 }
             }
-        }.onFailure { e ->
-            DiagLog.add("VPN", "无法调度启动任务：${e.message}")
         }
     }
 
-    private fun startInternal(runMode: RunMode) {
+    private suspend fun startInternal(runMode: RunMode) {
         val app = application as? QingyuApp
         // v0.2.1：服务可能在 App 进程刚被拉起（UI 未打开 / 由远程指令或 Root 守护 am 启动）时运行，
         // 此时 latestState 还只是默认示例数据——先同步从 DataStore 读出真实配置，再生成运行时 YAML。
@@ -180,7 +184,7 @@ class QingyuVpnService : VpnService() {
             app.latestState
         } else {
             val loaded = runCatching {
-                runBlocking(Dispatchers.IO) { app?.configStore?.state?.first() }
+                app?.configStore?.state?.first()
             }.getOrNull()
             if (loaded != null) {
                 app?.updateState(loaded)
@@ -270,14 +274,17 @@ class QingyuVpnService : VpnService() {
 
     private fun stopVpnAsync(stopSelfAfter: Boolean) {
         if (!stopping.compareAndSet(false, true)) return
-        runCatching {
-            worker.execute {
-                runCatching { engine.stop() }.onFailure { e -> DiagLog.add("VPN", "停止内核异常：${e.message}") }
-                runCatching { tunInterface?.close() }
-                tunInterface = null
-                val wasConnected = connected
-                connected = false
-                if (wasConnected) DiagLog.add("VPN", "轻羽连接已断开")
+        serviceScope.launch {
+            try {
+                lifecycleMutex.withLock {
+                    runCatching { engine.stop() }.onFailure { e -> DiagLog.add("VPN", "停止内核异常：${e.message}") }
+                    runCatching { tunInterface?.close() }
+                    tunInterface = null
+                    val wasConnected = connected
+                    connected = false
+                    if (wasConnected) DiagLog.add("VPN", "轻羽连接已断开")
+                }
+            } finally {
                 mainHandler.post {
                     broadcastStatus()
                     updateNotification()
@@ -288,9 +295,6 @@ class QingyuVpnService : VpnService() {
                     stopping.set(false)
                 }
             }
-        }.onFailure {
-            stopping.set(false)
-            if (stopSelfAfter) stopSelf()
         }
     }
 

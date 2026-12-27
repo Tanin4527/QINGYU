@@ -3,7 +3,7 @@
 「轻羽」原生安卓工程：与 `projects/qingyu/LOON-SPEC.md` 和 v0.8.1 原型（`projects/qingyu/prototype/index.html`）一一对齐，
 用 Kotlin + Jetpack Compose 实现 iOS 27 Liquid Glass 界面、5 个底部 Tab 与全屏子页，并通过 **GitHub Actions** 自动打出可安装的 `.apk`。
 
-> **诚实边界（v0.3.2）**
+> **诚实边界（v0.3.3）**
 > - 工程可以干净编译、安装、打开，界面上的节点 / 策略 / 规则 / 订阅 / DNS / Host Map / Root 双模式 / 深链均可交互并持久化到 DataStore。
 > - **已接入 MetaCubeX/mihomo（Clash.Meta）真内核**：CI 构建时下载官方 `v1.19.36` 的 android-arm64-v8 可执行文件，解压为 `jniLibs/arm64-v8a/libmihomo.so` 打进 APK；启动后以 `GET http://127.0.0.1:9090/version`（Bearer 随机 secret）验证内核真实在跑才显示「已连接」。
 > - **Root 模式**：`su -c` 以 root 运行 mihomo，`tun.enable: true`（`stack: mixed` · `auto-route` · `auto-detect-interface` · `dns-hijack any:53`）直开 `/dev/tun`，不占用系统 VPN 槽位；**TPROXY 透明代理（iptables）尚未实现**——不再写入 `tproxy-port`、不执行任何 iptables 规则，Root 模式流量一律由 `/dev/tun` 接管（界面开关已禁用并标注「未实现」）。
@@ -37,7 +37,7 @@
 | Compose BOM | 2024.11.00（Material 3 + material-icons-extended） |
 | 仓库 | `projects/qingyu/android/` 整个目录作为 GitHub 仓库根目录 |
 
-`applicationId = "cc.tanin.qingyu"`，`versionName = "0.3.2"`，`versionCode = 10`（`minSdk 26 · targetSdk 35 · 仅 arm64-v8a`）。
+`applicationId = "cc.tanin.qingyu"`，`versionName = "0.3.3"`，`versionCode = 11`（`minSdk 26 · targetSdk 35 · 仅 arm64-v8a`）。
 
 ---
 
@@ -450,3 +450,20 @@ python3 tools/sanity_check.py   # 校验 XML / YAML / 括号配平 / 无硬编�
 - **版本与校验**：`versionCode = 10` / `versionName = "0.3.2"` 同步到 `app/build.gradle.kts`、`Defaults.APP_VERSION`、`YamlExporter.VERSION_LABEL`、`SubscriptionFetcher.UA_QINGYU`、`MihomoEngine` 文案、Loon 转换 / 默认模板 / 资源解析器输出头、`tools/sanity_check.py`。
 - **单元测试 `GuardrailsTest.kt`（13 例）**：tun.exclude-package 缺失 / 已有去重 / 流式 / 段缺失；块级与流式 rules 置顶、去重、自定义 relay 主机与 IP 规则、缺失 rules 创建；空 / 占位 / 混合 / Kitty 32 节点审计、proxy-providers 与 providersOnly；预检 empty / placeholder / few / providers_not_loaded / 健康配置放行；版本显示；内置 YAML 与自定义 Kitty YAML 走完整护栏后仍可用且幂等。
 - **如实说明 / 真机待验证**：预检只做配置文本静态审计，不验证节点真实连通性；`tun.exclude-package` 与中继 DIRECT 规则需要重新启动内核才生效；节点列表来自订阅更新，不会随配置档案自动切换（横幅会如实标出不一致）；免 Root 模式不启用 mihomo TUN，`exclude-package` 仅写入配置备用。真机待验证：升级 `0.3.2` 后激活 iKeLee.lcf 点开启是否弹出预检弹窗、一键切 Kitty 启动后 `/mcp` 心跳不断、测速数量与当前内核一致、通知权限横幅一键授权后 `check_update` 弹出通知且 `notified:true`。
+
+---
+
+## 17. v0.3.3 更新（手感专版：全局触感震动 + 触感开关 / 下拉刷新 / 策略与连接搜索 / 日志筛选复制）
+
+> 100% 保留 0.3.2 全部能力（同一把 `keystore/qingyu-debug.p12`，可直接覆盖升级）。目标：按 iOS / Loon 的「手感」打磨日常操作，并把 29 组 Loon 配置、长日志、实时连接真正变成手机上顺手可用的界面。
+
+- **新增 `ui/components/Haptics.kt` · 全局触感反馈**：`rememberQyHaptics()` 基于 Compose `LocalHapticFeedback` 封装 `tick()`（清脆轻触，`TextHandleMove`）/ `confirm()`（确认，`LongPress`）/ `warn()`（警示，`LongPress`），全部调用包 `runCatching`，系统关闭震动时安全忽略。已接入：仪表盘电源键连接 / 断开；策略页成员选择与「全部测速」；节点页延迟徽章与「测速」；规则页长按菜单、启用 / 禁用、删除确认、规则集删除；底部 Tab 切换；下拉刷新越过阈值吸附与松手刷新；诊断日志筛选、复制、清空、回到最新。
+- **全局持久化触感开关（设置 → 外观与主题 →「触感震动反馈」）**：`AppState.hapticsEnabled: Boolean = true`（DataStore 持久化，重置配置恢复默认开）；`MainActivity` 用 `CompositionLocalProvider(LocalQyHapticsEnabled provides hapticsEnabled)` 注入根组合，`rememberQyHaptics(enabled = LocalQyHapticsEnabled.current)` 实时读取 —— 关闭后全 App 所有触感立即静默，重新打开时在设置页立刻给一次确认触感；`QingyuViewModel.setHapticsEnabled` 写日志「已开启 / 已关闭触感震动反馈」。
+- **下拉刷新（Material 3 `PullToRefreshBox`，Compose BOM 2024.11.00 / Material 3 1.3.1）**：新增统一容器 `ui/components/QyPullRefresh.kt`（`@file:OptIn(ExperimentalMaterial3Api::class)`，用主题色 `surface` + `accent` 的 `PullToRefreshDefaults.Indicator`；监听 `state.distanceFraction >= 1f` 越过阈值时 `tick()` 吸附触感，松手 `confirm()`）。接入 4 个核心列表：**节点页** → `refreshSubscriptions()` 更新全部订阅；**策略页** → `testAllLatency()` 诚实测速；**连接页** → `refreshConnectionsNow()` 立即 `GET /connections` 一次（内核未连接如实提示「内核未连接，暂无实时连接可刷新」）；**诊断日志页** → 回到最新日志并短暂显示刷新指示。刷新状态来自 ViewModel 的 `subsRefreshing / testingAll / connectionsRefreshing`，不再用假延时。
+- **搜索栏（Liquid Glass 风格 `QyField`，带一键 ✕ 清空）**：
+  - **策略页**：按策略组名、类型、成员节点名、当前选中项过滤，标题行显示「匹配 X/Y 个策略组」，空结果给出「没有匹配「…」的策略组或成员节点」——29 组 Loon 配置（如 `iKeLee.lcf`）也能秒找；
+  - **连接页**：按主机 / 域名 / 规则 / 规则内容 / 进程 / 类型 / 协议 / 策略链过滤，累计条数变为「活跃连接 · 匹配 X/Y」，空结果给出「没有匹配「…」的活跃连接（共 N 条）」。
+- **诊断日志页升级（`DiagLogScreen.kt`）**：筛选胶囊 **全部 / 错误 / REMOTE / ENGINE / VPN / CONFIG**（错误按「失败 / 错误 / 异常 / 超时 / 无法 / error / fail / exception / timeout」关键词，其余按真实 `[TAG]` 前缀）；顶部与筛选栏一键 **「复制全部日志」/「复制筛选 N 条」**（`LocalClipboardManager` + `AnnotatedString`，Toast 确认「已复制全部 N 条日志」+ 触感）；长日志时右下角出现「↑ 最新」悬浮按钮回顶；空日志 / 空筛选结果 / 刷新中均有中文提示；错误筛选行用 `warn` 色突出。
+- **`QingyuVpnService.kt` 协程化**：移除 `runBlocking` 与单线程 `Executor`，改为服务级 `CoroutineScope(SupervisorJob() + Dispatchers.IO)` + `lifecycleMutex` 串行化启动 / 停止，`startInternal` 改为 `suspend fun` 直接 `app.configStore.state.first()`；`onDestroy` 调用 `serviceScope.cancel()`，VpnService 生命周期与广播时序不变。
+- **版本与校验**：`versionCode = 11` / `versionName = "0.3.3"` 同步到 `app/build.gradle.kts`、`Defaults.APP_VERSION`、`YamlExporter.VERSION_LABEL`、`SubscriptionFetcher.UA_QINGYU`、`MihomoEngine` 文案、Loon 转换 / 默认模板 / 资源解析器输出头、`tools/sanity_check.py`（新增 v0.3.3 全套断言：Haptics / QyPullRefresh / 搜索 / 日志筛选复制 / 触感开关 / VPN 无 runBlocking）。
+- **如实说明 / 真机待验证**：下拉刷新与触感在模拟器 / 编译环境无法感知，需真机体验；连接页下拉仅额外拉一次 `/connections`（平时仍每 2 秒自动轮询）；策略页搜索只过滤界面上的策略组，不改变实际分流；诊断日志「错误」筛选基于关键词，可能包含提示性文案；触感强度由系统 HapticFeedback 常量决定（未使用 Vibrator 自定义波形），系统关闭震动或省电模式下不会震动。

@@ -61,6 +61,7 @@ import cc.tanin.qingyu.ui.screens.SoftwareUpdateScreen
 import cc.tanin.qingyu.ui.screens.UriImportScreen
 import cc.tanin.qingyu.ui.screens.WifiAutoScreen
 import cc.tanin.qingyu.ui.screens.YamlPreviewScreen
+import cc.tanin.qingyu.ui.components.rememberQyHaptics
 import cc.tanin.qingyu.ui.theme.LocalQyColors
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -183,6 +184,7 @@ fun QingyuNavHost(
             }
             composable("policy") {
                 val state by viewModel.state.collectAsState()
+                val testingAll by viewModel.testingAll.collectAsState()
                 PoliciesScreen(
                     state = state,
                     onSelectItem = { groupId, itemId -> viewModel.selectGroupItem(groupId, itemId) },
@@ -191,6 +193,7 @@ fun QingyuNavHost(
                     onMoveGroup = { id, delta -> viewModel.moveGroup(id, delta) },
                     onDeleteGroup = { viewModel.deleteGroup(it) },
                     onTestAll = { viewModel.testAllLatency() },
+                    isRefreshing = testingAll,
                 )
             }
             composable("rules") {
@@ -215,6 +218,7 @@ fun QingyuNavHost(
                 val state by viewModel.state.collectAsState()
                 val coreProfileInfo by viewModel.coreProfileInfo.collectAsState()
                 val testNotice by viewModel.testNotice.collectAsState()
+                val subsRefreshing by viewModel.subsRefreshing.collectAsState()
                 NodesScreen(
                     state = state,
                     onRefreshSubs = { viewModel.refreshSubscriptions() },
@@ -236,6 +240,7 @@ fun QingyuNavHost(
                     coreProfileInfo = coreProfileInfo,
                     testNotice = testNotice,
                     onDismissTestNotice = { viewModel.dismissTestNotice() },
+                    isRefreshing = subsRefreshing,
                 )
             }
             composable("settings") {
@@ -291,11 +296,14 @@ fun QingyuNavHost(
                 val state by viewModel.state.collectAsState()
                 val connections by viewModel.connections.collectAsState()
                 val engineVersion by viewModel.engineVersion.collectAsState()
+                val connectionsRefreshing by viewModel.connectionsRefreshing.collectAsState()
                 ConnectionsScreen(
                     connections = connections,
                     engineVersion = engineVersion,
                     connected = state.connected && state.engineReady,
                     onBack = { navController.popBackStack() },
+                    isRefreshing = connectionsRefreshing,
+                    onRefresh = { viewModel.refreshConnectionsNow() },
                 )
             }
             composable("uri_import") {
@@ -401,6 +409,8 @@ fun QingyuNavHost(
                     onSetTheme = { viewModel.setTheme(it) },
                     tabOrder = state.tabOrder,
                     onMoveTab = { route, delta -> viewModel.moveTab(route, delta) },
+                    hapticsEnabled = state.hapticsEnabled,
+                    onSetHapticsEnabled = { viewModel.setHapticsEnabled(it) },
                 )
             }
             composable("software_update") {
@@ -490,6 +500,7 @@ fun QingyuNavHost(
 @Composable
 private fun QyBottomBar(currentRoute: String, order: List<String>, onSelect: (String) -> Unit) {
     val c = LocalQyColors.current
+    val haptics = rememberQyHaptics()
     // v0.3.0：按用户自定义顺序排布（规范化：只保留已知路由、补齐缺失、设置固定最后）
     val ordered = remember(order) {
         val known = Defaults.TAB_ROUTES.filter { it != "settings" }
@@ -506,7 +517,10 @@ private fun QyBottomBar(currentRoute: String, order: List<String>, onSelect: (St
             val selected = currentRoute == tab.route
             NavigationBarItem(
                 selected = selected,
-                onClick = { onSelect(tab.route) },
+                onClick = {
+                    if (!selected) haptics.tick()
+                    onSelect(tab.route)
+                },
                 icon = {
                     Icon(
                         imageVector = tab.icon,

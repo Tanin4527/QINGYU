@@ -57,6 +57,7 @@ import cc.tanin.qingyu.ui.components.LatencyBadge
 import cc.tanin.qingyu.ui.components.PillChip
 import cc.tanin.qingyu.ui.components.QyField
 import cc.tanin.qingyu.ui.components.QyProgress
+import cc.tanin.qingyu.ui.components.QyPullRefreshBox
 import cc.tanin.qingyu.ui.components.QySwitch
 import cc.tanin.qingyu.ui.components.QyTopBar
 import cc.tanin.qingyu.ui.components.SectionHeader
@@ -64,6 +65,7 @@ import cc.tanin.qingyu.ui.components.SettingsGroupRow
 import cc.tanin.qingyu.ui.components.Tag
 import cc.tanin.qingyu.ui.components.TopActionButton
 import cc.tanin.qingyu.ui.components.glassGroupItem
+import cc.tanin.qingyu.ui.components.rememberQyHaptics
 import cc.tanin.qingyu.ui.theme.LocalQyColors
 
 private fun matchesNode(n: NodeItem, q: String): Boolean =
@@ -92,8 +94,10 @@ fun NodesScreen(
     coreProfileInfo: CoreProfileInfo? = null,
     testNotice: String? = null,
     onDismissTestNotice: () -> Unit = {},
+    isRefreshing: Boolean = false,
 ) {
     val c = LocalQyColors.current
+    val haptics = rememberQyHaptics()
     var search by remember { mutableStateOf("") }
     var sortByLatency by remember { mutableStateOf(false) }
     var showAddSub by remember { mutableStateOf(false) }
@@ -124,10 +128,16 @@ fun NodesScreen(
     val enabledFilters = remember(state.filters) { state.filters.count { it.on } }
     val enabledChains = remember(state.chains) { state.chains.count { it.on } }
 
-    LazyColumn(
+    QyPullRefreshBox(
+        isRefreshing = isRefreshing,
+        onRefresh = onRefreshSubs,
         modifier = Modifier
             .fillMaxSize()
             .background(c.bg),
+    ) {
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
     ) {
         item(key = "topbar", contentType = "header") {
@@ -217,7 +227,10 @@ fun NodesScreen(
                         onClick = { sortByLatency = !sortByLatency },
                     )
                     Spacer(Modifier.width(8.dp))
-                    TopActionButton(text = "测速", onClick = onTestAll, primary = false)
+                    TopActionButton(text = "测速", onClick = {
+                        haptics.confirm()
+                        onTestAll()
+                    }, primary = false)
                 }
                 Spacer(Modifier.height(12.dp))
             }
@@ -346,9 +359,10 @@ fun NodesScreen(
         item(key = "footer_note", contentType = "footer") {
             Column {
                 Spacer(Modifier.height(8.dp))
-                InfoNote("连接 mihomo 内核后测速为真实延迟（GET /proxies/{node}/delay）；未连接时为按地区估算的本地数值，不代表真实延迟。订阅更新通过 OkHttp 拉取真实链接。")
+                InfoNote("连接 mihomo 内核后测速为真实延迟（GET /proxies/{node}/delay）；未连接时为按地区估算的本地数值，不代表真实延迟。订阅更新通过 OkHttp 拉取真实链接。下拉可一键更新全部订阅。")
             }
         }
+    }
     }
 
     if (showAddSub) {
@@ -609,6 +623,7 @@ private fun NodeRow(
     onDelete: (() -> Unit)?,
 ) {
     val c = LocalQyColors.current
+    val haptics = rememberQyHaptics()
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
@@ -640,7 +655,10 @@ private fun NodeRow(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            LatencyBadge(ms = node.ms, onClick = onTest)
+            LatencyBadge(ms = node.ms, onClick = {
+                haptics.confirm()
+                onTest()
+            })
             if (onDelete != null) {
                 Text(
                     text = "✕",

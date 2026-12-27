@@ -62,9 +62,11 @@ import cc.tanin.qingyu.ui.components.PillChip
 import cc.tanin.qingyu.ui.components.PolicyMemberPicker
 import cc.tanin.qingyu.ui.components.QyButton
 import cc.tanin.qingyu.ui.components.QyField
+import cc.tanin.qingyu.ui.components.QyPullRefreshBox
 import cc.tanin.qingyu.ui.components.QyTopBar
 import cc.tanin.qingyu.ui.components.TopActionButton
 import cc.tanin.qingyu.ui.components.buildMemberOptions
+import cc.tanin.qingyu.ui.components.rememberQyHaptics
 import cc.tanin.qingyu.ui.theme.LocalQyColors
 
 private val GroupTypes = listOf("select", "url-test", "fallback", "load-balance", "ssid")
@@ -87,8 +89,12 @@ fun PoliciesScreen(
     onMoveGroup: (String, Int) -> Unit,
     onDeleteGroup: (String) -> Unit,
     onTestAll: () -> Unit,
+    isRefreshing: Boolean = false,
 ) {
     val c = LocalQyColors.current
+    val haptics = rememberQyHaptics()
+    // v0.3.3：顶部搜索栏——按策略组名 / 成员节点名过滤（29 组的 Loon 配置如 iKeLee.lcf 必备）
+    var search by remember { mutableStateOf("") }
     // v0.3.0：默认全部折叠（旧版 firstOrNull() 会自动展开第一个组）
     var expandedId by remember { mutableStateOf<String?>(null) }
     var showAdd by remember { mutableStateOf(false) }
@@ -98,14 +104,30 @@ fun PoliciesScreen(
     var sortMode by remember { mutableStateOf(false) }
     // id → 名称：只在节点 / 策略组变化时计算
     val labels = remember(state.nodes, state.groups) { buildItemLabels(state) }
+    val q = remember(search) { search.trim().lowercase() }
+    val filteredGroups = remember(state.groups, state.nodes, state.groupSelections, labels, q) {
+        if (q.isEmpty()) state.groups
+        else state.groups.filter { g ->
+            g.name.lowercase().contains(q) ||
+                g.type.lowercase().contains(q) ||
+                g.items.any { m -> (labels[m] ?: m).lowercase().contains(q) } ||
+                selectedIdOf(state, g).let { sel -> (labels[sel] ?: sel).lowercase().contains(q) }
+        }
+    }
     val editing = editingId?.let { id -> state.groups.firstOrNull { it.id == id } }
 
-    LazyColumn(
+    QyPullRefreshBox(
+        isRefreshing = isRefreshing,
+        onRefresh = onTestAll,
         modifier = Modifier
             .fillMaxSize()
             .background(c.bg),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
     ) {
+      LazyColumn(
+        modifier = Modifier
+            .fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
+      ) {
         item(key = "topbar", contentType = "header") {
             QyTopBar(
                 title = "策略",
@@ -144,6 +166,33 @@ fun PoliciesScreen(
                 },
             )
         }
+        item(key = "search_bar", contentType = "header") {
+            Column {
+                QyField(
+                    value = search,
+                    onValueChange = { search = it },
+                    label = "搜索策略组 / 成员节点",
+                    placeholder = "如 香港、OpenAI、DIRECT",
+                    trailingIcon = if (search.isNotEmpty()) {
+                        {
+                            Text(
+                                text = "✕",
+                                color = c.text3,
+                                fontSize = 14.sp,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        haptics.tick()
+                                        search = ""
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                            )
+                        }
+                    } else null,
+                )
+                Spacer(Modifier.height(10.dp))
+            }
+        }
         item(key = "summary", contentType = "header") {
             Row(
                 modifier = Modifier
@@ -152,12 +201,16 @@ fun PoliciesScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "${state.groups.size} 个策略组" + if (sortMode) " · 排序模式" else "",
+                    text = if (q.isNotEmpty()) "匹配 ${filteredGroups.size}/${state.groups.size} 个策略组"
+                    else "${state.groups.size} 个策略组" + if (sortMode) " · 排序模式" else "",
                     color = if (sortMode) c.accent else c.text2,
                     fontSize = 13.sp,
                     modifier = Modifier.weight(1f),
                 )
-                TopActionButton(text = "全部测速", onClick = onTestAll)
+                TopActionButton(text = "全部测速", onClick = {
+                    haptics.confirm()
+                    onTestAll()
+                })
                 Spacer(Modifier.width(8.dp))
                 TopActionButton(text = "+ 策略组", onClick = { showAdd = true }, primary = true)
             }
@@ -166,9 +219,13 @@ fun PoliciesScreen(
             item(key = "empty", contentType = "header") {
                 GlassGroup { EmptyState("暂无策略组，点右上角「+ 策略组」创建") }
             }
+        } else if (filteredGroups.isEmpty()) {
+            item(key = "search_empty", contentType = "header") {
+                GlassGroup { EmptyState("没有匹配「$search」的策略组或成员节点") }
+            }
         }
         items(
-            items = state.groups,
+            items = filteredGroups,
             key = { group -> "group_${group.id}" },
             contentType = { "group" },
         ) { group ->
@@ -178,8 +235,8 @@ fun PoliciesScreen(
                 expanded = expandedId == group.id,
                 selected = selectedIdOf(state, group),
                 sortMode = sortMode,
-                canMoveUp = state.groups.firstOrNull()?.id != group.id,
-                canMoveDown = state.groups.lastOrNull()?.id != group.id,
+                canMoveUp = filteredGroups.firstOrNull()?.id != group.id,
+                canMoveDown = filteredGroups.lastOrNull()?.id != group.id,
                 onToggleExpand = { expandedId = if (expandedId == group.id) null else group.id },
                 onSelectItem = onSelectItem,
                 onEdit = { editingId = group.id },
@@ -191,9 +248,10 @@ fun PoliciesScreen(
         item(key = "note", contentType = "footer") {
             Column {
                 Spacer(Modifier.height(2.dp))
-                InfoNote("策略组支持嵌套其他策略组；fallback 按成员顺序故障转移，url-test 自动选延迟最低，load-balance 按算法分配。长按或展开后点「编辑策略组」可修改全部参数与成员。")
+                InfoNote("策略组支持嵌套其他策略组；fallback 按成员顺序故障转移，url-test 自动选延迟最低，load-balance 按算法分配。长按或展开后点「编辑策略组」可修改全部参数与成员。顶部搜索可按策略组名或成员节点名过滤；下拉可触发全部测速。")
             }
         }
+      }
     }
 
     if (showAdd) {
@@ -255,6 +313,7 @@ private fun GroupCard(
     onMoveDown: () -> Unit,
 ) {
     val c = LocalQyColors.current
+    val haptics = rememberQyHaptics()
     val typeLabel = Defaults.groupTypeLabels[group.type] ?: group.type
     val typeShort = typeLabel.substringBefore(" ·")
     val selectedLabel = remember(labels, selected) { labels[selected] ?: selected.ifBlank { "-" } }
@@ -269,7 +328,10 @@ private fun GroupCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable { onToggleExpand() }
+                .clickable {
+                    haptics.tick()
+                    onToggleExpand()
+                }
                 .padding(horizontal = 15.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -332,7 +394,10 @@ private fun GroupCard(
                                 label = labels[memberId] ?: memberId.ifBlank { "-" },
                                 selected = memberId == selected,
                                 modifier = Modifier.weight(1f),
-                                onClick = { onSelectItem(group.id, memberId) },
+                                onClick = {
+                                    haptics.confirm()
+                                    onSelectItem(group.id, memberId)
+                                },
                             )
                         }
                         if (pair.size == 1) Spacer(Modifier.weight(1f))

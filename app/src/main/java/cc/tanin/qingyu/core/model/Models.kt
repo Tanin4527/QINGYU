@@ -428,6 +428,8 @@ data class AppState(
     val autoCheckUpdate: Boolean = true,
     /** line | bar */
     val chartType: String = "line",
+    /** v0.3.3：全局触感震动反馈开关（默认开；关闭后电源键 / 策略切换 / 规则长按 / Tab 切换 / 下拉刷新 / 日志复制全部静默） */
+    val hapticsEnabled: Boolean = true,
     val runMode: RunMode = RunMode.VPN,
     val rootOpts: RootOptions = RootOptions(),
     /** 每个策略组当前选中的成员 id（对应原型 qy_sel_<gid>） */

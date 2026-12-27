@@ -63,6 +63,7 @@ import cc.tanin.qingyu.ui.components.SegmentedToggle
 import cc.tanin.qingyu.ui.components.Tag
 import cc.tanin.qingyu.ui.components.TopActionButton
 import cc.tanin.qingyu.ui.components.glassGroupItem
+import cc.tanin.qingyu.ui.components.rememberQyHaptics
 import cc.tanin.qingyu.ui.theme.LocalQyColors
 
 private val RuleSubTabs = listOf("分流规则", "远程规则集")
@@ -96,6 +97,7 @@ fun RulesScreen(
     onDeleteRuleSet: (String) -> Unit,
 ) {
     val c = LocalQyColors.current
+    val haptics = rememberQyHaptics()
     var subTab by remember { mutableStateOf(0) } // 0 rules / 1 sets
     var search by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf("all") }
@@ -248,7 +250,10 @@ fun RulesScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         RuleFilterChips.forEach { (key, label) ->
-                            PillChip(text = label, selected = filter == key, onClick = { filter = key })
+                            PillChip(text = label, selected = filter == key, onClick = {
+                                haptics.tick()
+                                filter = key
+                            })
                         }
                     }
                     Spacer(Modifier.height(10.dp))
@@ -464,7 +469,10 @@ fun RulesScreen(
         ConfirmDialog(
             title = "删除规则",
             message = "确定删除「${rule.name.ifBlank { rule.matchType }}」？",
-            onConfirm = { onDeleteRule(rule.id) },
+            onConfirm = {
+                haptics.warn()
+                onDeleteRule(rule.id)
+            },
             onDismiss = { pendingDeleteRule = null },
         )
     }
@@ -473,7 +481,10 @@ fun RulesScreen(
         ConfirmDialog(
             title = "删除规则集",
             message = "确定删除「${set.name}」？",
-            onConfirm = { onDeleteRuleSet(set.id) },
+            onConfirm = {
+                haptics.warn()
+                onDeleteRuleSet(set.id)
+            },
             onDismiss = { pendingDeleteSet = null },
         )
     }
@@ -589,6 +600,7 @@ private fun RuleRow(
     onMoveDown: () -> Unit,
 ) {
     val c = LocalQyColors.current
+    val haptics = rememberQyHaptics()
     var menu by remember(rule.id) { mutableStateOf(false) }
     val targetText = remember(labels, rule.action, rule.target) {
         when (rule.action) {
@@ -612,7 +624,13 @@ private fun RuleRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .combinedClickable(onClick = onClick, onLongClick = { menu = true })
+                .combinedClickable(
+                    onClick = onClick,
+                    onLongClick = {
+                        haptics.warn()
+                        menu = true
+                    },
+                )
                 .padding(horizontal = 14.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -660,6 +678,7 @@ private fun RuleRow(
                 text = { Text(text = if (rule.on) "禁用" else "启用", color = c.text, fontSize = 14.sp) },
                 onClick = {
                     menu = false
+                    haptics.confirm()
                     onToggle()
                 },
             )
@@ -690,6 +709,7 @@ private fun RuleRow(
                 text = { Text(text = "删除", color = c.bad, fontSize = 14.sp) },
                 onClick = {
                     menu = false
+                    haptics.warn()
                     onDelete()
                 },
             )

@@ -230,7 +230,7 @@ class MihomoEngine(private val context: Context) : CoreEngine {
             MihomoRuntime.setApi(null)
             return fail(
                 "未找到 mihomo 内核：热更目录（${hotCoreBin.absolutePath}）与内置 ${MihomoRuntime.BIN_NAME}（${bundledBin.absolutePath}）均不存在；" +
-                    "请确认安装的是含 arm64-v8a 内核的 0.3.2 安装包"
+                    "请确认安装的是含 arm64-v8a 内核的 0.3.3 安装包"
             )
         }
         var lastError = ""

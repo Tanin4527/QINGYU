@@ -238,6 +238,16 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     private val _testNotice = MutableStateFlow<String?>(null)
     val testNotice: StateFlow<String?> = _testNotice.asStateFlow()
 
+    /** v0.3.3：下拉刷新进行中状态（节点页更新订阅 / 策略页全部测速 / 连接页刷新实时连接）。 */
+    private val _subsRefreshing = MutableStateFlow(false)
+    val subsRefreshing: StateFlow<Boolean> = _subsRefreshing.asStateFlow()
+
+    private val _testingAll = MutableStateFlow(false)
+    val testingAll: StateFlow<Boolean> = _testingAll.asStateFlow()
+
+    private val _connectionsRefreshing = MutableStateFlow(false)
+    val connectionsRefreshing: StateFlow<Boolean> = _connectionsRefreshing.asStateFlow()
+
     private val _routeRequests = MutableSharedFlow<String>(replay = 1, extraBufferCapacity = 4)
     val routeRequests: SharedFlow<String> = _routeRequests.asSharedFlow()
 
@@ -408,6 +418,12 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             addLog("VPN", message)
             showToast(message)
         }
+    }
+
+    /** v0.3.3：全局触感震动反馈开关（设置 → 外观与主题）；持久化在 AppState.hapticsEnabled。 */
+    fun setHapticsEnabled(enabled: Boolean) {
+        mutate { it.copy(hapticsEnabled = enabled) }
+        addLog("APP", if (enabled) "已开启触感震动反馈" else "已关闭触感震动反馈")
     }
 
     // ------------------------------------------------------------ v0.3.2 启动前防呆（Pre-flight Guardrail）
@@ -1058,74 +1074,100 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         }
         val url = _state.value.general.proxyTestUrl
         val timeoutMs = (_state.value.general.testTimeout.coerceIn(1, 15)) * 1000
+        if (_testingAll.value) return
         showToast("正在核对内核节点并实测延迟…")
+        _testingAll.value = true
         viewModelScope.launch {
-            // v0.3.2 诚实测速护栏：先查 GET /proxies，只对真实加载在 mihomo 里的节点发 /delay
-            val liveNames = withContext(Dispatchers.IO) { api.fetchProxyNames().getOrNull() }
-            if (liveNames == null) {
-                val msg = "读取内核节点列表失败（控制器无响应），未能测速"
-                addLog("TEST", "诚实测速：$msg")
-                showToast(msg)
-                _testNotice.value = msg
-                return@launch
-            }
-            val activeName = activeProfileDisplayName()
-            val matched = nodes.filter { it.name in liveNames }
-            val missing = nodes.filterNot { it.name in liveNames }
-            if (matched.isEmpty()) {
-                val suggestion = withContext(Dispatchers.IO) { findProfileContainingNodes(missing.map { it.name }) }
-                val msg = "当前内核加载的是「$activeName」，不包含这 ${nodes.size} 个节点；" +
-                    (if (suggestion != null) "请先切换到「${suggestion.name}」档案或重新开启" else "请先切换到包含这些节点的档案或重新开启")
-                addLog("TEST", "诚实测速拦截：$msg")
-                showToast(msg)
-                _testNotice.value = msg
-                return@launch
-            }
-            if (missing.isNotEmpty()) {
-                val sample = missing.take(3).joinToString("、") { "「${it.name}」" }
-                val more = if (missing.size > 3) " 等" else ""
-                val msg = "已按当前内核「$activeName」核对：${missing.size} 个节点不在内核中（未测速）：$sample$more；" +
-                    "请切换到包含它们的档案"
-                addLog("TEST", "诚实测速：$msg")
-                _testNotice.value = msg
-            } else {
-                _testNotice.value = null
-            }
-            addLog("TEST", "开始真实延迟测试：${matched.size} 个已加载节点 · $url（超时 ${timeoutMs / 1000}s，并发 4）")
-            val results: List<Pair<String, Int?>> = withContext(Dispatchers.IO) {
-                coroutineScope {
-                    val out = ArrayList<Pair<String, Int?>>(matched.size)
-                    for (chunk in matched.chunked(4)) {
-                        val deferred = chunk.map { node ->
-                            async {
-                                node.id to api.testDelay(node.name, url, timeoutMs).getOrNull()
-                            }
-                        }
-                        out.addAll(deferred.awaitAll())
-                    }
-                    out
+            try {
+                // v0.3.2 诚实测速护栏：先查 GET /proxies，只对真实加载在 mihomo 里的节点发 /delay
+                val liveNames = withContext(Dispatchers.IO) { api.fetchProxyNames().getOrNull() }
+                if (liveNames == null) {
+                    val msg = "读取内核节点列表失败（控制器无响应），未能测速"
+                    addLog("TEST", "诚实测速：$msg")
+                    showToast(msg)
+                    _testNotice.value = msg
+                    return@launch
                 }
-            }
-            val msById = results.toMap()
-            val missingIds = missing.map { it.id }.toSet()
-            val okCount = msById.values.count { it != null }
-            mutate { s ->
-                s.copy(nodes = s.nodes.map { n ->
-                    when {
-                        n.builtin -> n
-                        n.id in missingIds -> n.copy(ms = 0)
-                        msById.containsKey(n.id) -> n.copy(ms = msById[n.id] ?: 0)
-                        else -> n
+                val activeName = activeProfileDisplayName()
+                val matched = nodes.filter { it.name in liveNames }
+                val missing = nodes.filterNot { it.name in liveNames }
+                if (matched.isEmpty()) {
+                    val suggestion = withContext(Dispatchers.IO) { findProfileContainingNodes(missing.map { it.name }) }
+                    val msg = "当前内核加载的是「$activeName」，不包含这 ${nodes.size} 个节点；" +
+                        (if (suggestion != null) "请先切换到「${suggestion.name}」档案或重新开启" else "请先切换到包含这些节点的档案或重新开启")
+                    addLog("TEST", "诚实测速拦截：$msg")
+                    showToast(msg)
+                    _testNotice.value = msg
+                    return@launch
+                }
+                if (missing.isNotEmpty()) {
+                    val sample = missing.take(3).joinToString("、") { "「${it.name}」" }
+                    val more = if (missing.size > 3) " 等" else ""
+                    val msg = "已按当前内核「$activeName」核对：${missing.size} 个节点不在内核中（未测速）：$sample$more；" +
+                        "请切换到包含它们的档案"
+                    addLog("TEST", "诚实测速：$msg")
+                    _testNotice.value = msg
+                } else {
+                    _testNotice.value = null
+                }
+                addLog("TEST", "开始真实延迟测试：${matched.size} 个已加载节点 · $url（超时 ${timeoutMs / 1000}s，并发 4）")
+                val results: List<Pair<String, Int?>> = withContext(Dispatchers.IO) {
+                    coroutineScope {
+                        val out = ArrayList<Pair<String, Int?>>(matched.size)
+                        for (chunk in matched.chunked(4)) {
+                            val deferred = chunk.map { node ->
+                                async {
+                                    node.id to api.testDelay(node.name, url, timeoutMs).getOrNull()
+                                }
+                            }
+                            out.addAll(deferred.awaitAll())
+                        }
+                        out
                     }
-                })
+                }
+                val msById = results.toMap()
+                val missingIds = missing.map { it.id }.toSet()
+                val okCount = msById.values.count { it != null }
+                mutate { s ->
+                    s.copy(nodes = s.nodes.map { n ->
+                        when {
+                            n.builtin -> n
+                            n.id in missingIds -> n.copy(ms = 0)
+                            msById.containsKey(n.id) -> n.copy(ms = msById[n.id] ?: 0)
+                            else -> n
+                        }
+                    })
+                }
+                val doneMsg = if (missing.isEmpty()) {
+                    "实测完成：$okCount/${matched.size} 成功"
+                } else {
+                    "已测 ${matched.size} 个：$okCount 成功；${missing.size} 个不在当前内核「$activeName」中（未测速）"
+                }
+                addLog("TEST", "真实延迟测试完成：$okCount/${matched.size} 成功" + if (missing.isNotEmpty()) "；${missing.size} 个不在内核中已跳过" else "")
+                showToast(doneMsg)
+            } finally {
+                _testingAll.value = false
             }
-            val doneMsg = if (missing.isEmpty()) {
-                "实测完成：$okCount/${matched.size} 成功"
-            } else {
-                "已测 ${matched.size} 个：$okCount 成功；${missing.size} 个不在当前内核「$activeName」中（未测速）"
+        }
+    }
+
+    /** v0.3.3：立即拉取一次实时连接（连接页下拉刷新用）；内核未运行如实提示。 */
+    fun refreshConnectionsNow() {
+        if (_connectionsRefreshing.value) return
+        val api = MihomoRuntime.activeApi()
+        if (api == null) {
+            showToast("内核未连接，暂无实时连接可刷新")
+            return
+        }
+        _connectionsRefreshing.value = true
+        viewModelScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) { api.fetchConnections() }
+                result.onSuccess { MihomoRuntime.setConnections(it) }
+                    .onFailure { showToast("刷新实时连接失败：${it.message ?: "控制器无响应"}") }
+            } finally {
+                _connectionsRefreshing.value = false
             }
-            addLog("TEST", "真实延迟测试完成：$okCount/${matched.size} 成功" + if (missing.isNotEmpty()) "；${missing.size} 个不在内核中已跳过" else "")
-            showToast(doneMsg)
         }
     }
 
@@ -1194,23 +1236,29 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     fun updateAllSubscriptions() {
         val subs = _state.value.subs
         if (subs.isEmpty()) { showToast("还没有订阅"); return }
+        if (_subsRefreshing.value) return
+        _subsRefreshing.value = true
         viewModelScope.launch {
-            var okCount = 0
-            var lastDetail = ""
-            subs.forEach { sub ->
-                val (passed, detail) = fetchAndApplySubscription(sub)
-                if (passed) okCount++
-                lastDetail = detail
-            }
-            _profileRevision.value = _profileRevision.value + 1
-            showToast(
-                when {
-                    okCount > 0 && subs.size == 1 -> lastDetail
-                    okCount > 0 -> "已更新 $okCount/${subs.size} 个订阅：$lastDetail"
-                    lastDetail.isNotBlank() -> lastDetail
-                    else -> "订阅更新失败"
+            try {
+                var okCount = 0
+                var lastDetail = ""
+                subs.forEach { sub ->
+                    val (passed, detail) = fetchAndApplySubscription(sub)
+                    if (passed) okCount++
+                    lastDetail = detail
                 }
-            )
+                _profileRevision.value = _profileRevision.value + 1
+                showToast(
+                    when {
+                        okCount > 0 && subs.size == 1 -> lastDetail
+                        okCount > 0 -> "已更新 $okCount/${subs.size} 个订阅：$lastDetail"
+                        lastDetail.isNotBlank() -> lastDetail
+                        else -> "订阅更新失败"
+                    }
+                )
+            } finally {
+                _subsRefreshing.value = false
+            }
         }
     }
 

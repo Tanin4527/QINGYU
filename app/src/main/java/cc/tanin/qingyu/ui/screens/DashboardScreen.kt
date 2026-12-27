@@ -68,6 +68,7 @@ import cc.tanin.qingyu.ui.components.ModePill
 import cc.tanin.qingyu.ui.components.SegmentedToggle
 import cc.tanin.qingyu.ui.components.SectionHeader
 import cc.tanin.qingyu.ui.components.StatusPill
+import cc.tanin.qingyu.ui.components.rememberQyHaptics
 import cc.tanin.qingyu.ui.currentExitLabel
 import cc.tanin.qingyu.ui.currentExitNode
 import cc.tanin.qingyu.ui.selectedItemId
@@ -352,6 +353,7 @@ private fun HeroCard(
     onToggleChart: () -> Unit,
 ) {
     val c = LocalQyColors.current
+    val haptics = rememberQyHaptics()
     val connected = state.connected
     val engineReady = state.engineReady
     val shape = HeroShape
@@ -420,7 +422,10 @@ private fun HeroCard(
                         brush = if (connected) Brush.linearGradient(listOf(c.accent, c.accent2)) else SolidColor(c.surface3),
                         shape = CircleShape,
                     )
-                    .clickable { onToggleConnect() },
+                    .clickable {
+                        haptics.confirm()
+                        onToggleConnect()
+                    },
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(

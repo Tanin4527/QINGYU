@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.Vibration
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
@@ -51,6 +52,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -79,6 +82,7 @@ import cc.tanin.qingyu.ui.components.SettingsGroupRow
 import cc.tanin.qingyu.ui.components.StatusPill
 import cc.tanin.qingyu.ui.components.Tag
 import cc.tanin.qingyu.ui.components.glassGroupItem
+import cc.tanin.qingyu.ui.components.rememberQyHaptics
 import cc.tanin.qingyu.ui.theme.LocalQyColors
 import java.util.Locale
 
@@ -135,10 +139,14 @@ fun AppearanceThemeScreen(
     onSetTheme: (String) -> Unit,
     tabOrder: List<String> = Defaults.TAB_ROUTES,
     onMoveTab: (String, Int) -> Unit = { _, _ -> },
+    hapticsEnabled: Boolean = true,
+    onSetHapticsEnabled: (Boolean) -> Unit = {},
 ) {
     val known = Defaults.TAB_ROUTES.filter { it != "settings" }
     val ordered = tabOrder.filter { it in known }.distinct().let { seen -> seen + known.filter { it !in seen } } + "settings"
     val c = LocalQyColors.current
+    val haptics = rememberQyHaptics()
+    val systemHaptic = LocalHapticFeedback.current
     val icons = listOf(Icons.Rounded.BrightnessAuto, Icons.Rounded.LightMode, Icons.Rounded.DarkMode)
     val badges = listOf(SubBadgeIndigo, SubBadgeOrange, SubBadgeSlate)
     Column(
@@ -165,11 +173,44 @@ fun AppearanceThemeScreen(
                     trailing = if (active) {
                         { Icon(imageVector = Icons.Rounded.Check, contentDescription = "已选", tint = c.accent, modifier = Modifier.width(20.dp).height(20.dp)) }
                     } else null,
-                    onClick = { onSetTheme(key) },
+                    onClick = {
+                        haptics.tick()
+                        onSetTheme(key)
+                    },
                 )
             }
         }
         InfoNote("主题即时生效：跟随系统会随系统深浅色自动切换；深色主题使用 OLED 纯黑底，浅色主题为 iOS 27 液态玻璃浅色卡片。")
+
+        // ---- v0.3.3：全局触感震动反馈开关（持久化到 AppState.hapticsEnabled）
+        SectionHeader(title = "触感反馈")
+        GlassGroup {
+            SettingsGroupRow(
+                title = "触感震动反馈",
+                sub = if (hapticsEnabled) {
+                    "已开启 · 电源键、策略切换、测速、规则长按、底部 Tab 与下拉刷新都会轻微震动"
+                } else {
+                    "已关闭 · 全局触感已静默，打开后立即恢复"
+                },
+                icon = Icons.Rounded.Vibration,
+                iconStart = SubBadgeTeal.first,
+                iconEnd = SubBadgeTeal.second,
+                showDivider = false,
+                trailing = {
+                    QySwitch(
+                        checked = hapticsEnabled,
+                        onCheckedChange = { enabled ->
+                            onSetHapticsEnabled(enabled)
+                            if (enabled) {
+                                // 开启瞬间全局开关刚打开，直接给一次确认触感（系统禁用震动时安全忽略）
+                                runCatching { systemHaptic.performHapticFeedback(HapticFeedbackType.LongPress) }
+                            }
+                        },
+                    )
+                },
+            )
+        }
+        InfoNote("关闭后立即生效：仪表盘电源键连接 / 断开、策略页成员选择与全部测速、规则长按菜单 / 启用禁用 / 删除确认、底部 Tab 切换、下拉刷新阈值吸附、诊断日志复制等都不再震动；本开关随配置持久保存，重置配置后恢复为默认开启。")
 
         // ---- v0.3.0：底部导航顺序（可自定义；设置固定最后，防止把自己锁在外面）
         SectionHeader(title = "底部导航顺序")
