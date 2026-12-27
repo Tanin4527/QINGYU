@@ -6,7 +6,7 @@ package cc.tanin.qingyu.core.model
  */
 object Defaults {
 
-    const val APP_VERSION = "0.3.0"
+    const val APP_VERSION = "0.3.1"
 
     /** Loon 内置策略（12 项，含 NO-DROP 变体）；mihomo 只认 DIRECT / REJECT / REJECT-DROP，导出时折叠。 */
     val rejectPolicies = listOf(
@@ -81,6 +81,7 @@ object Defaults {
         "url-test" to "url-test · 自动测速最低延迟",
         "fallback" to "fallback · 故障转移（第一个可用）",
         "load-balance" to "load-balance · 负载均衡",
+        "relay" to "relay · 链式代理",
         "ssid" to "ssid · 按 Wi-Fi / 蜂窝切换",
     )
 

@@ -16,6 +16,8 @@ import cc.tanin.qingyu.core.engine.MihomoConnections
 import cc.tanin.qingyu.core.engine.MihomoRuntime
 import cc.tanin.qingyu.core.engine.ProfileManager
 import cc.tanin.qingyu.core.engine.ProfileMeta
+import cc.tanin.qingyu.core.engine.ProfileUiSync
+import cc.tanin.qingyu.core.engine.SyncedProfileUi
 import cc.tanin.qingyu.core.engine.TrafficSnapshot
 import cc.tanin.qingyu.core.icon.AppIconManager
 import cc.tanin.qingyu.core.loon.DefaultTemplate
@@ -257,8 +259,23 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 val activeId = loaded.customYamlProfileId.ifBlank {
                     if (loaded.useCustomYaml) legacy?.id ?: "" else ""
                 }
-                _state.value = loaded.copy(connected = running, engineReady = running, customYamlProfileId = activeId)
-                qingyuApp.updateState(_state.value)
+                var next = loaded.copy(connected = running, engineReady = running, customYamlProfileId = activeId)
+                // v0.3.1：冷启动自动同步当前生效配置档案的真实策略组 / 规则到界面（重启后界面仍显示档案里的真实内容）
+                if (next.customYamlEnabled) {
+                    val yaml = runCatching {
+                        if (activeId.isNotBlank()) ProfileManager.readYaml(qingyuApp, activeId) else CustomYaml.read(qingyuApp)
+                    }.getOrDefault("")
+                    if (yaml.isNotBlank()) {
+                        val synced = runCatching { ProfileUiSync.parse(yaml) }.getOrNull()
+                        if (synced != null && (synced.groupCount > 0 || synced.ruleCount > 0)) {
+                            next = applySyncedProfileUi(next, synced)
+                            DiagLog.add("CONFIG", "启动同步：已从当前配置档案读取策略组 ${synced.groupCount} 个 · 规则 ${synced.ruleCount} 条到界面")
+                            saveRequests.trySend(next)
+                        }
+                    }
+                }
+                _state.value = next
+                qingyuApp.updateState(next)
             }
             // v0.2.1：已开启远程连接且配置完整时，进入 App 自动拉起远程前台服务（幂等）
             if (loaded != null && loaded.remoteEnabled && RemoteRuntime.isConfigured(loaded)) {
@@ -299,6 +316,8 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 if (_state.value.connected != running || _state.value.engineReady != running) {
                     mutate { it.copy(connected = running, engineReady = running) }
                 }
+                // v0.3.1：内核运行起来后，从 mihomo /proxies 读取各策略组的实时选择项（now）同步到界面
+                if (running && _state.value.customYamlEnabled) syncLiveProxySelections()
             }
         }
         viewModelScope.launch {
@@ -467,12 +486,15 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     // ------------------------------------------------------------ 策略组
 
     fun selectGroupItem(groupId: String, itemId: String) {
-        val group = _state.value.groups.firstOrNull { it.id == groupId } ?: return
-        mutate { it.copy(groupSelections = it.groupSelections + (groupId to itemId)) }
+        // v0.3.1：同步出来的策略组 id 就是真实组名（与 mihomo 控制器 /proxies/{name} 一致）；这里也兼容按组名查找
+        val group = _state.value.groups.firstOrNull { it.id == groupId }
+            ?: _state.value.groups.firstOrNull { it.name == groupId }
+            ?: return
+        mutate { it.copy(groupSelections = it.groupSelections + (group.id to itemId)) }
         val label = YamlExporter.itemLabel(_state.value, itemId)
         addLog("POLICY", "${group.name} → $label")
         showToast("${group.name} 已切至 $label")
-        // 内核运行中：通过 REST 控制器 PUT /proxies/{group} 实时切换
+        // 内核运行中：通过 REST 控制器 PUT /proxies/{group.name} 实时切换（路径段用真实组名）
         val api = MihomoRuntime.activeApi() ?: return
         val memberName = YamlExporter.groupItemLabel(_state.value, itemId)
         viewModelScope.launch {
@@ -539,8 +561,10 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         val name = updated.name.trim()
         if (name.isBlank()) { showToast("请输入策略组名称"); return }
         mutate { s ->
+            // v0.3.1：自定义配置同步来的策略组成员是 YAML 里的真实节点名（不在 state.nodes 里），编辑时原样保留
             val validItems = updated.items.filter { id ->
-                id == "direct" || s.nodes.any { it.id == id } || (id != updated.id && s.groups.any { it.id == id })
+                id.isNotBlank() && id != updated.id &&
+                    (s.useCustomYaml || id == "direct" || s.nodes.any { it.id == id } || s.groups.any { it.id == id })
             }.distinct().ifEmpty { listOf("direct") }
             val next = updated.copy(
                 name = name,
@@ -1417,23 +1441,33 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 runCatching {
                     val res = ProfileManager.importText(qingyuApp, saveName, saveRaw, sourceUrl).getOrThrow()
                     ProfileManager.activate(qingyuApp, res.meta.id).getOrThrow()
-                    res
+                    // v0.3.1：导入并激活后立即把 YAML 里真实的 proxy-groups / rules 同步到界面
+                    res to ProfileUiSync.parse(res.yaml)
                 }
             }
-            outcome.onSuccess { res ->
+            outcome.onSuccess { (res, synced) ->
                 val meta = res.meta
-                mutate { it.copy(useCustomYaml = true, customYamlName = meta.name, customYamlProfileId = meta.id) }
+                mutate { s ->
+                    applySyncedProfileUi(
+                        s.copy(useCustomYaml = true, customYamlName = meta.name, customYamlProfileId = meta.id),
+                        synced,
+                    )
+                }
                 _profileRevision.value = _profileRevision.value + 1
                 addLog(
                     "CONFIG",
                     "已保存并启用配置档案「${meta.name}」：${meta.sourceLabel} · ${meta.sizeLabel} · ${meta.lineCount} 行 · ${meta.summary} · 转换/解析提醒 ${meta.warningCount} 条"
                 )
+                if (synced.groupCount > 0 || synced.ruleCount > 0) {
+                    addLog("CONFIG", "已同步策略组 ${synced.groupCount} 个 · 规则 ${synced.ruleCount} 条到界面")
+                }
                 if (res.converted) {
                     addLog("CONFIG", "Loon .conf 已转换为 mihomo YAML：${meta.summary}（提醒 ${meta.warningCount} 条，详见配置管理与导入）")
                     showToast("Loon 转换完成并启用：${meta.summary}（${meta.warningCount} 条提醒）")
                 } else {
-                    showToast("已导入并启用「${meta.name}」，点仪表盘开启即可运行！")
+                    showToast("已导入并启用「${meta.name}」：策略组 ${synced.groupCount} 个 · 规则 ${synced.ruleCount} 条，点仪表盘开启即可运行！")
                 }
+                syncLiveProxySelections()
             }.onFailure { e ->
                 val msg = e.message ?: "未知错误"
                 addLog("CONFIG", "保存配置档案失败：$msg")
@@ -1442,21 +1476,30 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    /** 激活指定配置档案（复制为 custom_config.yaml，重连内核后生效）。 */
+    /** 激活指定配置档案（复制为 custom_config.yaml，重连内核后生效）；v0.3.1：同步档案真实策略组 / 规则到界面。 */
     fun activateProfile(id: String) {
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) {
                 runCatching {
                     val meta = ProfileManager.get(qingyuApp, id) ?: error("配置档案不存在")
-                    ProfileManager.activate(qingyuApp, id).getOrThrow()
-                    meta
+                    val yaml = ProfileManager.activate(qingyuApp, id).getOrThrow()
+                    Triple(meta, yaml, ProfileUiSync.parse(yaml))
                 }
             }
-            res.onSuccess { meta ->
-                mutate { it.copy(useCustomYaml = true, customYamlName = meta.name, customYamlProfileId = meta.id) }
+            res.onSuccess { (meta, _, synced) ->
+                mutate { s ->
+                    applySyncedProfileUi(
+                        s.copy(useCustomYaml = true, customYamlName = meta.name, customYamlProfileId = meta.id),
+                        synced,
+                    )
+                }
                 _profileRevision.value = _profileRevision.value + 1
                 addLog("CONFIG", "已激活配置档案「${meta.name}」（${meta.sourceLabel} · ${meta.sizeLabel}）")
-                showToast("已启用「${meta.name}」，重连内核后生效")
+                if (synced.groupCount > 0 || synced.ruleCount > 0) {
+                    addLog("CONFIG", "已同步策略组 ${synced.groupCount} 个 · 规则 ${synced.ruleCount} 条到界面")
+                }
+                showToast("已启用「${meta.name}」：策略组 ${synced.groupCount} 个 · 规则 ${synced.ruleCount} 条，重连内核后生效")
+                syncLiveProxySelections()
             }.onFailure { e ->
                 showToast("启用失败：${e.message ?: "未知错误"}")
             }
@@ -1484,26 +1527,48 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                     val wasActive = _state.value.customYamlProfileId == id
                     val res = ProfileManager.delete(qingyuApp, id).getOrThrow()
                     var next: ProfileMeta? = null
+                    var nextSynced: SyncedProfileUi? = null
                     if (wasActive) {
                         next = res.remaining.firstOrNull()
                         if (next != null) {
-                            ProfileManager.activate(qingyuApp, next.id).getOrThrow()
+                            val yaml = ProfileManager.activate(qingyuApp, next.id).getOrThrow()
+                            nextSynced = ProfileUiSync.parse(yaml)
                         } else {
                             CustomYaml.delete(qingyuApp)
                         }
                     }
-                    Triple(res, next, wasActive)
+                    DeleteProfileOutcome(res, next, nextSynced, wasActive)
                 }
             }
-            outcome.onSuccess { (res, next, wasActive) ->
+            outcome.onSuccess { out ->
+                val res = out.result
+                val next = out.next
+                val nextSynced = out.synced
                 val deletedName = res.deleted?.name ?: "配置"
-                if (wasActive) {
+                if (out.wasActive) {
                     if (next != null) {
-                        mutate { it.copy(useCustomYaml = true, customYamlName = next.name, customYamlProfileId = next.id) }
+                        mutate { s ->
+                            var base = s.copy(useCustomYaml = true, customYamlName = next.name, customYamlProfileId = next.id)
+                            if (nextSynced != null) base = applySyncedProfileUi(base, nextSynced)
+                            base
+                        }
                         addLog("CONFIG", "已删除配置档案「$deletedName」，自动切换到「${next.name}」")
+                        if (nextSynced != null && (nextSynced.groupCount > 0 || nextSynced.ruleCount > 0)) {
+                            addLog("CONFIG", "已同步策略组 ${nextSynced.groupCount} 个 · 规则 ${nextSynced.ruleCount} 条到界面")
+                        }
                         showToast("已删除「$deletedName」，已切换到「${next.name}」")
+                        syncLiveProxySelections()
                     } else {
-                        mutate { it.copy(useCustomYaml = false, customYamlName = "", customYamlProfileId = "") }
+                        mutate {
+                            it.copy(
+                                useCustomYaml = false,
+                                customYamlName = "",
+                                customYamlProfileId = "",
+                                groups = Defaults.groups,
+                                rules = Defaults.rules,
+                                groupSelections = Defaults.selections,
+                            )
+                        }
                         addLog("CONFIG", "已删除配置档案「$deletedName」，已切回内置配置")
                         showToast("已删除「$deletedName」，已切回内置配置")
                     }
@@ -1518,42 +1583,72 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    /**
+     * v0.3.1：切回内置示例配置 —— 界面策略组 / 规则恢复为内置默认（[Defaults.groups] / [Defaults.rules]），
+     * **不删除**已保存的配置档案（可随时再启用）。
+     */
+    fun resetToBuiltInConfig() {
+        mutate {
+            it.copy(
+                useCustomYaml = false,
+                customYamlProfileId = "",
+                groups = Defaults.groups,
+                rules = Defaults.rules,
+                groupSelections = Defaults.selections,
+            )
+        }
+        addLog("CONFIG", "已切回内置示例配置：界面恢复内置策略组 ${Defaults.groups.size} 个 · 规则 ${Defaults.rules.size} 条（已保存的配置档案保留，可随时再启用）")
+        showToast("已切回内置示例配置")
+    }
+
     /** 启用 / 切回内置示例配置（重连内核后生效）。关闭时保留已保存的档案，可随时再启用。 */
     fun setUseCustomYaml(enabled: Boolean) {
         if (!enabled) {
-            if (!_state.value.useCustomYaml && _state.value.customYamlProfileId.isBlank()) return
-            mutate { it.copy(useCustomYaml = false, customYamlProfileId = "") }
-            addLog("CONFIG", "已切回内置示例配置（已保存的配置档案保留，可随时再启用）")
-            showToast("已切回内置示例配置")
+            if (!_state.value.useCustomYaml && _state.value.customYamlProfileId.isBlank() &&
+                _state.value.groups == Defaults.groups && _state.value.rules == Defaults.rules
+            ) return
+            resetToBuiltInConfig()
             return
         }
         if (_state.value.useCustomYaml) return
         viewModelScope.launch {
-            val meta = withContext(Dispatchers.IO) {
+            val res = withContext(Dispatchers.IO) {
                 runCatching {
                     val target = ProfileManager.get(qingyuApp, _state.value.customYamlProfileId)
                         ?: ProfileManager.list(qingyuApp).firstOrNull()
                     if (target != null) {
-                        ProfileManager.activate(qingyuApp, target.id).getOrThrow()
-                        target
+                        val yaml = ProfileManager.activate(qingyuApp, target.id).getOrThrow()
+                        target to ProfileUiSync.parse(yaml)
                     } else {
                         val legacy = ProfileManager.migrateLegacy(
                             qingyuApp,
                             _state.value.customYamlName.ifBlank { "旧版自定义 YAML" },
                         )
-                        if (legacy != null) ProfileManager.activate(qingyuApp, legacy.id).getOrThrow()
-                        legacy
+                        if (legacy != null) {
+                            val yaml = ProfileManager.activate(qingyuApp, legacy.id).getOrThrow()
+                            legacy to ProfileUiSync.parse(yaml)
+                        } else null
                     }
                 }
             }
-            meta.onSuccess { m ->
+            res.onSuccess { m ->
                 if (m == null) {
                     showToast("还没有保存的配置，请先导入或加载默认模板")
                 } else {
-                    mutate { it.copy(useCustomYaml = true, customYamlName = m.name, customYamlProfileId = m.id) }
+                    val (target, synced) = m
+                    mutate { s ->
+                        applySyncedProfileUi(
+                            s.copy(useCustomYaml = true, customYamlName = target.name, customYamlProfileId = target.id),
+                            synced,
+                        )
+                    }
                     _profileRevision.value = _profileRevision.value + 1
-                    addLog("CONFIG", "已启用自定义配置：${m.name}（重连内核后生效）")
-                    showToast("已启用「${m.name}」，重连内核后生效")
+                    addLog("CONFIG", "已启用自定义配置：${target.name}（重连内核后生效）")
+                    if (synced.groupCount > 0 || synced.ruleCount > 0) {
+                        addLog("CONFIG", "已同步策略组 ${synced.groupCount} 个 · 规则 ${synced.ruleCount} 条到界面")
+                    }
+                    showToast("已启用「${target.name}」：策略组 ${synced.groupCount} 个 · 规则 ${synced.ruleCount} 条，重连内核后生效")
+                    syncLiveProxySelections()
                 }
             }.onFailure { e ->
                 showToast("启用失败：${e.message ?: "未知错误"}")
@@ -1565,12 +1660,71 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     fun deleteCustomYaml() {
         viewModelScope.launch {
             withContext(Dispatchers.IO) { CustomYaml.delete(qingyuApp) }
-            mutate { it.copy(useCustomYaml = false, customYamlName = "", customYamlProfileId = "") }
+            mutate {
+                it.copy(
+                    useCustomYaml = false,
+                    customYamlName = "",
+                    customYamlProfileId = "",
+                    groups = Defaults.groups,
+                    rules = Defaults.rules,
+                    groupSelections = Defaults.selections,
+                )
+            }
             _profileRevision.value = _profileRevision.value + 1
             addLog("CONFIG", "已删除 custom_config.yaml（切回内置配置）")
             showToast("已切回内置示例配置")
         }
     }
+
+    // ------------------------------------------------------------ 配置 → 界面同步（v0.3.1）
+
+    /**
+     * 把 [ProfileUiSync] 解析出的真实策略组 / 规则写入界面状态：
+     * - 策略组 / 规则非空才替换（配置里确实没有对应段时保留界面现有内容，避免界面被清空）；
+     * - 每个策略组默认选中第一个成员（已有且仍有效的选中项保留）。
+     */
+    private fun applySyncedProfileUi(state: AppState, synced: SyncedProfileUi): AppState {
+        val groups = if (synced.groups.isNotEmpty()) synced.groups else state.groups
+        val rules = if (synced.rules.isNotEmpty()) synced.rules else state.rules
+        val selections = LinkedHashMap<String, String>()
+        groups.forEach { g ->
+            val prev = state.groupSelections[g.id]
+            val pick = if (prev != null && g.items.contains(prev)) prev else g.items.firstOrNull().orEmpty()
+            if (pick.isNotBlank()) selections[g.id] = pick
+        }
+        return state.copy(groups = groups, rules = rules, groupSelections = selections)
+    }
+
+    /** mihomo 运行中：读取控制器 `/proxies` 的实时 `now` 选择项，同步到界面策略组的当前选中项。 */
+    private fun syncLiveProxySelections() {
+        val api = MihomoRuntime.activeApi() ?: return
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { api.fetchProxiesNow() }
+            res.onSuccess { nowMap ->
+                if (nowMap.isEmpty()) return@onSuccess
+                var changed = 0
+                mutate { s ->
+                    var selections = s.groupSelections
+                    s.groups.forEach { g ->
+                        val now = nowMap[g.name]?.trim().orEmpty()
+                        if (now.isNotBlank() && g.items.contains(now) && selections[g.id] != now) {
+                            selections = selections + (g.id to now)
+                            changed++
+                        }
+                    }
+                    if (changed == 0) s else s.copy(groupSelections = selections)
+                }
+                if (changed > 0) addLog("POLICY", "已从 mihomo 实时同步 ${changed} 个策略组的当前选择")
+            }
+        }
+    }
+
+    private data class DeleteProfileOutcome(
+        val result: ProfileManager.DeleteOutcome,
+        val next: ProfileMeta?,
+        val synced: SyncedProfileUi?,
+        val wasActive: Boolean,
+    )
 
     private fun readUriConfig(uri: Uri): Pair<String, String> {
         val resolver = qingyuApp.contentResolver
@@ -1630,13 +1784,29 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
 
     // ------------------------------------------------------------ 配置全文编辑器（v0.3.0）
 
-    /** 全文编辑保存：覆盖指定配置档案（若正在生效同步 custom_config.yaml），重算统计并刷新列表。 */
+    /** 全文编辑保存：覆盖指定配置档案（若正在生效同步 custom_config.yaml），重算统计并刷新列表；v0.3.1：生效档案保存后同步界面。 */
     fun saveProfileYaml(profileId: String, raw: String) {
         viewModelScope.launch {
-            val res = withContext(Dispatchers.IO) { ProfileManager.updateYaml(qingyuApp, profileId, raw) }
-            res.onSuccess { meta ->
-                if (_state.value.customYamlProfileId == meta.id) {
-                    mutate { it.copy(useCustomYaml = true, customYamlName = meta.name, customYamlProfileId = meta.id) }
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val meta = ProfileManager.updateYaml(qingyuApp, profileId, raw).getOrThrow()
+                    val active = _state.value.useCustomYaml && _state.value.customYamlProfileId == meta.id
+                    meta to if (active) ProfileManager.readYaml(qingyuApp, meta.id) else ""
+                }
+            }
+            res.onSuccess { (meta, yaml) ->
+                if (_state.value.useCustomYaml && _state.value.customYamlProfileId == meta.id) {
+                    val synced = ProfileUiSync.parse(yaml)
+                    mutate { s ->
+                        applySyncedProfileUi(
+                            s.copy(useCustomYaml = true, customYamlName = meta.name, customYamlProfileId = meta.id),
+                            synced,
+                        )
+                    }
+                    if (synced.groupCount > 0 || synced.ruleCount > 0) {
+                        addLog("CONFIG", "已同步策略组 ${synced.groupCount} 个 · 规则 ${synced.ruleCount} 条到界面")
+                    }
+                    syncLiveProxySelections()
                 }
                 _profileRevision.value = _profileRevision.value + 1
                 addLog("CONFIG", "全文编辑已保存：${meta.name}（${meta.sizeLabel} · ${meta.lineCount} 行 · ${meta.summary}）")

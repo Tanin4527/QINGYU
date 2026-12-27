@@ -461,4 +461,7 @@ data class AppState(
     val customYamlName: String = "",
     // ---- v0.2.3 多配置档案（ProfileManager）：当前激活的配置档案 id（空 = 旧版单文件 / 内置） ----
     val customYamlProfileId: String = "",
-)
+) {
+    /** v0.3.1：语义同 [useCustomYaml]（历史命名别名，便于配置同步逻辑里直观表达「是否启用自定义配置」）。 */
+    val customYamlEnabled: Boolean get() = useCustomYaml
+}

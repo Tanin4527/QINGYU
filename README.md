@@ -3,7 +3,7 @@
 「轻羽」原生安卓工程：与 `projects/qingyu/LOON-SPEC.md` 和 v0.8.1 原型（`projects/qingyu/prototype/index.html`）一一对齐，
 用 Kotlin + Jetpack Compose 实现 iOS 27 Liquid Glass 界面、5 个底部 Tab 与全屏子页，并通过 **GitHub Actions** 自动打出可安装的 `.apk`。
 
-> **诚实边界（v0.3.0）**
+> **诚实边界（v0.3.1）**
 > - 工程可以干净编译、安装、打开，界面上的节点 / 策略 / 规则 / 订阅 / DNS / Host Map / Root 双模式 / 深链均可交互并持久化到 DataStore。
 > - **已接入 MetaCubeX/mihomo（Clash.Meta）真内核**：CI 构建时下载官方 `v1.19.36` 的 android-arm64-v8 可执行文件，解压为 `jniLibs/arm64-v8a/libmihomo.so` 打进 APK；启动后以 `GET http://127.0.0.1:9090/version`（Bearer 随机 secret）验证内核真实在跑才显示「已连接」。
 > - **Root 模式**：`su -c` 以 root 运行 mihomo，`tun.enable: true`（`stack: mixed` · `auto-route` · `auto-detect-interface` · `dns-hijack any:53`）直开 `/dev/tun`，不占用系统 VPN 槽位；TPROXY 选项仅写入 `tproxy-port: 7893`，**不执行 iptables TPROXY 规则**（回落直开 TUN）。
@@ -20,6 +20,7 @@
 > - **v0.3.0 Tailscale 组网 / TLS 指纹 / auto-route**：Tailscale 仅在启用且校验通过时向运行时 YAML 注入 `type: tailscale` 出站（`qingyu-tailscale`，字段与官方文档一致；首次访问懒启动超时属正常）；`TLS Fingerprint` 写入 `global-client-fingerprint`（节点 `tls-profile` 优先）；`不作为默认路由` 写入 `tun.auto-route: false`。
 > - **v0.3.0 AI / MCP**：Loon 3.5.5 风格设置页（启用 / 接入 / 功能权限 / 敏感权限）；授权 Key 复制后 2 分钟自动清空剪贴板、有效期选择为占位、一键重置；云端中继地址 `[secret]/mcp`（复用自建中继，无需 Tailscale）；客户端示例自动填入真实 URL + Key。**本机 MCP 端口 2729 的监听服务仍为 Phase 2**（当前只保存授权与权限开关），敏感权限（抓包 / 脚本 / MITM 管理）同样仅记录授权。
 > - **v0.3.0 远程 `check_update`**：远程指令白名单新增 `check_update`（检查最新 Release，有新版发系统通知）。**中继侧还需在 `relay/index.js` 的 `COMMAND_TYPES` 加入 `check_update`**，否则中继会以 `invalid_command_type` 拒绝。
+> - **v0.3.1 激活配置自动同步真实策略组 / 规则到界面**：`ProfileUiSync`（纯 Kotlin）从当前生效配置档案的 mihomo / Clash YAML 原文解析真实 `proxy-groups:`（含 `use:` 订阅名补进成员、`filter`、`url/interval/tolerance/strategy`，支持块风格与流风格）与 `rules:`（类型 / 匹配内容 / 策略目标 / `no-resolve`，`MATCH` 归一化为 `FINAL`），在激活档案、导入并启用、全文编辑生效档案、删除后自动切换、冷启动时自动写入 `AppState.groups / AppState.rules / groupSelections`，日志记录 `已同步策略组 N 个 · 规则 M 条到界面`；mihomo 运行中还会读取 `/proxies` 的实时 `now` 选择项；切回内置配置时恢复内置默认策略组 / 规则且保留已保存档案。**边界**：同步只从 YAML → 界面（单向），在策略 / 规则页对策略组或规则的编辑不会回写进 `custom_config.yaml`（以档案原文为准；需要持久修改请用「全文编辑」）；策略组成员里的真实节点名直接显示（不额外同步 `proxies:` 到节点页）。
 
 ---
 
@@ -35,7 +36,7 @@
 | Compose BOM | 2024.11.00（Material 3 + material-icons-extended） |
 | 仓库 | `projects/qingyu/android/` 整个目录作为 GitHub 仓库根目录 |
 
-`applicationId = "cc.tanin.qingyu"`，`versionName = "0.3.0"`，`versionCode = 8`（`minSdk 26 · targetSdk 35 · 仅 arm64-v8a`）。
+`applicationId = "cc.tanin.qingyu"`，`versionName = "0.3.1"`，`versionCode = 9`（`minSdk 26 · targetSdk 35 · 仅 arm64-v8a`）。
 
 ---
 
@@ -404,3 +405,25 @@ python3 tools/sanity_check.py   # 校验 XML / YAML / 括号配平 / 无硬编�
 - **版本与校验**：`versionCode = 8` / `versionName = "0.3.0"`；`sanity_check.py` 新增 v0.3.0 全套断言并通过；`UniversalResourceParserTest`（18 例，含单行 Base64 订阅回归）+ `YamlExporterTest` 指纹 / 节点导出复用用例全部通过。
 - **本地验证**：`:app:compileDebugKotlin`、`:app:compileReleaseKotlin` 通过；`:app:testDebugUnitTest` **34/34** 通过；沙箱 4 GB 内存下 D8/R8 打包仍 OOM（与 0.2.3 一致，由 CI 完成 APK 打包）。
 - **真机待验证**：真实机场各种订阅返回（Kitty Base64 → 节点数是否与面板一致、Clash YAML 另存档案加载）；热更内核在 Root 模式下 `su` 启动；免 Root 热更内核自动回落内置的日志；Tailscale 出站懒启动与登录 URL；Loon 插件 `.lpx` 中所需 MITM 的复写 / 脚本仍仅记录；MCP 本机 2729 服务与 `check_update` 中继放行待 Phase 2 / main 侧更新。
+
+---
+
+## 15. v0.3.1 更新（激活配置自动同步真实策略组 / 规则到界面）
+
+> 100% 保留 0.3.0 全部能力（mihomo v1.19.36、Root 直开 `/dev/tun`、中继 + Root `service.d` 守护、Loon `.conf` 转换、多配置档案、热更内核、万能资源解析器、Tailscale、AI/MCP、`check_update`、同一把 `keystore/qingyu-debug.p12`）。
+
+- **新增 `core/engine/ProfileUiSync.kt`（纯 Kotlin，JVM 单测可测）**：
+  - 解析 `proxy-groups:` → `List<ProxyGroup>`：保留 `name`、`type`（select / url-test / fallback / load-balance / relay / ssid）、`proxies` 成员列表，并把 `use:` 里的 `proxy-providers` 名称补进成员列表（只靠订阅选节点的策略组在界面里不再空组）；保留 `filter`、`url`、`interval`、`tolerance`、`strategy / algorithm`。
+  - 解析 `rules:` → `List<RuleItem>`：保留类型 `matchType`、匹配内容 `pattern`、策略目标 `target` / `action`（DIRECT → direct、REJECT* → reject、其余 → proxy）、`no-resolve` → `noResolve`、`on = true` 与友好自动名称；mihomo 的 `MATCH` 兜底规则归一化为应用内规范类型 `FINAL`（规则页顶部 Final 卡直接显示真实兜底策略）。
+  - 支持块风格（`- name: …` + 缩进子键 / 块级 `proxies:` 列表）与流风格（`- { name: …, type: …, proxies: […] }`、顶层 `proxy-groups: [ … ]` / `rules: [ … ]`），正确处理 YAML 单引号（`''`）、双引号（`\"` 等转义）与行内注释；返回 `SyncedProfileUi(groups, rules, groupCount, ruleCount)`。
+  - 同步出的 `ProxyGroup.id` 就是真实策略组名（与 mihomo 控制器 `PUT /proxies/{name}` 路径段一致），规则策略目标、嵌套策略组成员名可直接对应。
+- **接入 `QingyuViewModel`**：
+  - `activateProfile(id)`、`saveCustomYaml(...)`（URL / 粘贴 / 文件 / 默认模板 / 万能解析器转换导入并启用）、`setUseCustomYaml(true)`、`deleteProfile(id)` 自动切换到下一个档案、`saveProfileYaml(...)` 全文编辑生效档案保存后：立即 `ProfileUiSync.parse(yaml)` → 更新 `state.groups / state.rules`，为每个策略组补默认选中第一个成员（已有且仍有效的选中项保留），并记录日志 `已同步策略组 N 个 · 规则 M 条到界面`。
+  - **冷启动**：`init` 中若 `state.customYamlEnabled && state.customYamlProfileId.isNotBlank()`，自动读取生效档案 YAML 同步一次到界面并落盘（重启后仍显示档案真实策略组 / 规则），日志 `启动同步：…`。
+  - **内核运行中**：同步后 / 内核刚启动时调用 `MihomoApiClient.fetchProxiesNow()` 读取 `/proxies` 的实时 `now` 选择项，回填 `groupSelections`（日志 `已从 mihomo 实时同步 N 个策略组的当前选择`）。
+  - **切回内置**：新增 `resetToBuiltInConfig()`（`setUseCustomYaml(false)`、`deleteCustomYaml()`、删除最后一个生效档案时调用）把界面策略组 / 规则 / 选中项恢复为 `Defaults`，**不删除**已保存的配置档案。
+  - **策略页切换**：`selectGroupItem` 按 `group.id` / `group.name` 查找策略组，内核运行中 `PUT /proxies/{group.name}` 使用真实组名与成员真实名称；`updateGroup` 在自定义配置模式下保留 YAML 里的真实节点名成员（不会被编辑过滤掉）。
+- **版本与校验**：`versionCode = 9` / `versionName = "0.3.1"`（`app/build.gradle.kts`、`Defaults.APP_VERSION`、`YamlExporter.VERSION_LABEL`、`SubscriptionFetcher` UA、`MihomoEngine` 文案、Loon 转换 / 默认模板 / 资源解析器输出头、`sanity_check.py` 同步）。
+- **单元测试 `ProfileUiSyncTest.kt`（6 例）**：真实 Clash YAML（Kitty 风格：块 + 流式 `proxy-groups` + 各类 `rules` 含 `no-resolve` / `REJECT` / `MATCH`）、Loon 转换 YAML（iKeLee.lcf 风格：20 个策略组含 `use:` / `filter:` / `strategy:` + 22 条规则 + `MATCH`）、顶层流式列表与引号 / 转义 / 行内注释、空配置与无关文本、内置默认模板（8 组 / 36 条规则）、真实 Loon `.conf` → `LoonConfConverter` 转换输出 → `ProfileUiSync` 端到端（6 组 / 4 条规则，与转换报告一致）。
+- **本地验证（沙箱临时 JDK 17 + Gradle 8.10.2 + Android SDK 35，验证后已清理 `/workspace/.toolchain`）**：`python3 tools/sanity_check.py` → exit 0（62 个 .kt/.kts）；`:app:compileDebugKotlin`、`:app:compileReleaseKotlin` 通过；`:app:testDebugUnitTest` **40/40** 通过；4 GB 沙箱内存下 D8/R8 打包由 CI 完成。
+- **如实说明 / 真机待验证**：同步为 YAML → 界面单向（在策略 / 规则页对策略组或规则的编辑不会回写 `custom_config.yaml`，以档案原文为准，持久修改请用「全文编辑」）；`proxies:` 不额外同步到节点页，策略组成员直接显示 YAML 里的真实节点名；`MATCH` 在界面统一显示为 `FINAL`；`use:` 订阅策略组的成员显示 provider 名称（仍需 mihomo 加载 provider 后才有真实节点可选）。真机待验证：升级 `0.3.1` 后激活 `iKeLee.lcf` 转换档案 / Kitty Clash 档案 → 策略页 20 组等真实数量、规则页 22 条 + Final 真实兜底、重启后仍保持、内核运行中切换成员 `PUT /proxies/{组名}` 生效并关闭旧连接、`/proxies` 实时选择回填。

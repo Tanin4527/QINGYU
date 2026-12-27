@@ -374,8 +374,8 @@ else:
 app_gradle = (ROOT / "app/build.gradle.kts").read_text(encoding="utf-8")
 for needle in [
     'applicationId = "cc.tanin.qingyu"',
-    'versionName = "0.3.0"',
-    "versionCode = 8",
+    'versionName = "0.3.1"',
+    "versionCode = 9",
     "compileSdk = 35",
     "minSdk = 26",
     "targetSdk = 35",
@@ -400,9 +400,9 @@ for needle in ["cc.tanin.qingyu.core.model.**", "cc.tanin.qingyu.core.net.**", "
 
 # 版本号一致性（gradle / Defaults.APP_VERSION / YamlExporter / SubscriptionFetcher UA）
 ver_files = {
-    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.3.0"',
-    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.3.0"',
-    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.3.0 (Android)",
+    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.3.1"',
+    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.3.1"',
+    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.3.1 (Android)",
 }
 for rel_path, needle in ver_files.items():
     p = ROOT / rel_path
@@ -1134,6 +1134,53 @@ try:
             errors.append(f"ic_preview_{k}.webp 分辨率过低 {prev_im.size}（期望 ≥320px 保持高清）")
 except ImportError:
     warnings.append("Pillow / numpy 未安装，跳过图标安全区像素检查")
+
+# ---------------------------------------------------------------- v0.3.1 激活配置自动同步真实策略组 / 规则到界面
+ui_sync = engine_dir / "ProfileUiSync.kt"
+if not ui_sync.exists():
+    errors.append("缺少 core/engine/ProfileUiSync.kt（v0.3.1 配置 → 界面同步）")
+else:
+    ps_text = ui_sync.read_text(encoding="utf-8")
+    for needle in [
+        "data class SyncedProfileUi", "object ProfileUiSync", "fun parse(yaml: String)",
+        "groupCount", "ruleCount", '"proxy-groups"', '"rules"', '"url-test"', "fallback",
+        "load-balance", "relay", "ssid", "proxies", "use", "filter", "strategy", "algorithm",
+        "tolerance", "interval", "no-resolve", "noResolve", "FINAL", "MATCH", "unquoteScalar",
+    ]:
+        if needle not in ps_text:
+            errors.append(f"ProfileUiSync.kt 缺少：{needle}")
+
+for needle in [
+    "ProfileUiSync.parse", "已同步策略组 ${synced.groupCount} 个 · 规则 ${synced.ruleCount} 条到界面",
+    "applySyncedProfileUi", "resetToBuiltInConfig", "syncLiveProxySelections", "fetchProxiesNow",
+    "customYamlEnabled", "已从 mihomo 实时同步", "启动同步", "Defaults.groups", "Defaults.rules",
+    "selectProxy(group.name, memberName)",
+]:
+    if needle not in vm_text:
+        errors.append(f"QingyuViewModel.kt 缺少（v0.3.1 配置同步）：{needle}")
+
+for needle in ["customYamlEnabled", "useCustomYaml"]:
+    if needle not in models_text:
+        errors.append(f"Models.kt 缺少（v0.3.1）：{needle}")
+
+ui_test = ROOT / "app/src/test/java/cc/tanin/qingyu/ProfileUiSyncTest.kt"
+if not ui_test.exists():
+    errors.append("缺少 ProfileUiSyncTest.kt（v0.3.1 单元测试）")
+else:
+    ut2 = ui_test.read_text(encoding="utf-8")
+    for needle in [
+        "clashKittyYamlBlockAndFlowGroupsAndRulesSync", "loonConvertedIkeLeeYamlWithUseAndFilterGroupsSync",
+        "flowTopLevelListsQuotesEscapesAndCommentsAreHandled", "emptyOrUnrelatedYamlReturnsEmptySync",
+        "defaultTemplateSyncsAllGroupsAndRules", "convertedRealisticLoonConfSyncsGroupsAndRules",
+    ]:
+        if needle not in ut2:
+            errors.append(f"ProfileUiSyncTest.kt 缺少：{needle}")
+
+if "relay · 链式代理" not in (ROOT / "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt").read_text(encoding="utf-8"):
+    errors.append("Defaults.kt 缺少（v0.3.1 策略组类型）：relay · 链式代理")
+
+if '请确认安装的是含 arm64-v8a 内核的 0.3.1 安装包' not in engine_text:
+    errors.append("MihomoEngine.kt 缺少（v0.3.1 版本文案）：0.3.1 安装包")
 
 # ---------------------------------------------------------------- 汇总
 if warnings:
