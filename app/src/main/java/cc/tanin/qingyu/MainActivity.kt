@@ -13,35 +13,60 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
 import cc.tanin.qingyu.core.engine.DiagLog
 import cc.tanin.qingyu.core.model.RunMode
+import cc.tanin.qingyu.core.parser.DeepLinkParser
+import cc.tanin.qingyu.core.parser.DeepLinkRequest
 import cc.tanin.qingyu.core.vpn.QingyuVpnService
 import cc.tanin.qingyu.ui.QingyuNavHost
 import cc.tanin.qingyu.ui.QingyuViewModel
 import cc.tanin.qingyu.ui.components.ConnectPreflightDialog
 import cc.tanin.qingyu.ui.components.LocalQyHapticsEnabled
+import cc.tanin.qingyu.ui.theme.LocalQyColors
 import cc.tanin.qingyu.ui.theme.QingyuTheme
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 
 /**
  * 轻羽主 Activity：
  * - edge-to-edge + Compose 根容器；
- * - `qingyu://on|off|mode|import|node|update` 深链处理（对应 v0.8.1 原型深链页）；
- * - VPN 授权弹窗（`VpnService.prepare`）与 [QingyuVpnService] 的启停、状态广播接收。
+ * - `qingyu://on|off|mode|import|node|update` 深链与 ACTION_VIEW 文件导入：
+ *   先经 [DeepLinkParser] 解析并排队，等真实状态读盘完成后再弹确认框，
+ *   用户确认前不执行任何外部请求；
+ * - VPN 授权弹窗（`VpnService.prepare`，仅免 Root 模式）与 [QingyuVpnService]
+ *   的启停、状态广播接收。
  */
 class MainActivity : ComponentActivity() {
 
     private val viewModel: QingyuViewModel by viewModels()
+
+    /** 已解析、等待状态就绪或等待用户逐个确认的外部请求队列。 */
+    private val pendingDeepLinks = ArrayDeque<DeepLinkRequest>()
+
+    /** 当前正在弹窗确认的外部请求；同一时间只展示一个。 */
+    private var pendingRequest by mutableStateOf<DeepLinkRequest?>(null)
+
+    /** 是否已有一个协程在等待 [QingyuApp.stateLoaded]，避免重复轮询。 */
+    private var waitingForStateLoaded = false
 
     private val vpnConsentLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -67,6 +92,9 @@ class MainActivity : ComponentActivity() {
                 onToastConsumed = onToastConsumed,
                 onToggleConnect = onToggleConnect,
                 onConnectApproved = { proceedVpnConnect() },
+                pendingDeepLink = pendingRequest,
+                onConfirmDeepLink = { confirmPendingDeepLink() },
+                onCancelDeepLink = { cancelPendingDeepLink() },
             )
         }
         handleDeepLink(intent)
@@ -76,6 +104,12 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleDeepLink(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // 冷启动排队的请求若在后台期间已等到状态就绪，回到前台时再弹确认框。
+        flushPendingDeepLinks()
     }
 
     private fun toggleConnect() {
@@ -88,8 +122,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** 预检通过（或用户选择「仍然启动」/ 一键切换后）：发起系统 VPN 授权并启动内核。 */
+    /**
+     * 预检通过（或用户选择「仍然启动」/ 一键切换后）：启动内核。
+     *
+     * Root 模式走 TUN / Root 通道，不需要系统 VPN 授权，直接启动；
+     * 只有免 Root 的 VPN 模式才调用 [VpnService.prepare] 并按需弹授权框。
+     */
     private fun proceedVpnConnect() {
+        if (viewModel.state.value.runMode == RunMode.ROOT) {
+            connectNow()
+            return
+        }
         val prepare = VpnService.prepare(this)
         if (prepare != null) {
             vpnConsentLauncher.launch(prepare)
@@ -108,65 +151,152 @@ class MainActivity : ComponentActivity() {
         QingyuVpnService.start(this, runMode.storageKey)
     }
 
+    /**
+     * 外部入口只做解析与排队，绝不直接执行：
+     * - `qingyu://...` 交给 [DeepLinkParser.parse]；
+     * - ACTION_VIEW 的 content/file 配置文件交给 [DeepLinkParser.parseActionView]；
+     * - 未知 / 参数非法的请求只记日志与提示，不改变任何状态。
+     */
     private fun handleDeepLink(intent: Intent?) {
         if (intent == null) return
-        // v0.2.3：从文件管理器 / 浏览器 / 微信「用其他应用打开」→ ACTION_VIEW 打开 .yaml / .yml / .conf
-        if (intent.action == Intent.ACTION_VIEW) {
-            val viewData = intent.data
-            if (viewData != null && viewData.scheme != "qingyu") {
-                handleViewFile(viewData)
-                return
-            }
-        }
         val data = intent.data ?: return
+
+        if (intent.action == Intent.ACTION_VIEW && data.scheme != "qingyu") {
+            handleViewFile(data)
+            return
+        }
         if (data.scheme != "qingyu") return
-        when (data.host) {
-            "on" -> {
-                DiagLog.add("DEEPLINK", "qingyu://on")
-                toggleConnect()
-            }
-            "off" -> {
-                DiagLog.add("DEEPLINK", "qingyu://off")
-                viewModel.setConnected(false)
-                QingyuVpnService.stop(this)
-            }
-            "mode" -> viewModel.setMode(data.getQueryParameter("v") ?: "rule")
-            "import" -> {
-                // v0.2.3：qingyu://import?url=...&name=... → 自动识别 Clash YAML / Loon .conf 并导入配置档案
-                val url = data.getQueryParameter("url")
-                val name = data.getQueryParameter("name").orEmpty()
-                if (url.isNullOrBlank()) {
-                    viewModel.showToast("深链缺少 url 参数")
-                } else {
-                    DiagLog.add("DEEPLINK", "qingyu://import → 导入配置（自动识别 Clash YAML / Loon .conf）")
-                    viewModel.importConfigFromUrl(url, name)
+
+        val request = DeepLinkParser.parse(data.toString()) ?: return
+        enqueueDeepLink(request)
+    }
+
+    /** ACTION_VIEW：外部应用「用轻羽打开」.yaml / .yml / .conf 文件，同样先排队确认。 */
+    private fun handleViewFile(uri: Uri) {
+        val mime = runCatching { contentResolver.getType(uri) }.getOrNull().orEmpty()
+        val source = referrer?.host?.takeIf { it.isNotBlank() }
+            ?: uri.authority.orEmpty()
+        val request = DeepLinkParser.parseActionView(
+            rawUri = uri.toString(),
+            mimeType = mime,
+            source = source,
+        )
+        if (request == null) {
+            // 不把完整 URI 写进日志：content URI 可能带文档 id 等外部信息。
+            DiagLog.add(
+                "DEEPLINK",
+                "忽略非配置文件：scheme=${uri.scheme.orEmpty()}，type=${mime.ifBlank { "未知" }}",
+            )
+            return
+        }
+        enqueueDeepLink(request)
+    }
+
+    private fun enqueueDeepLink(request: DeepLinkRequest) {
+        if (request is DeepLinkRequest.Unknown || !request.requiresConfirm) {
+            DiagLog.add("DEEPLINK", request.summary)
+            viewModel.showToast(request.summary)
+            return
+        }
+        pendingDeepLinks.addLast(request)
+        DiagLog.add("DEEPLINK", "收到外部请求，等待确认：${request.summary}")
+        flushPendingDeepLinks()
+    }
+
+    /**
+     * 冷启动竞态防护：真实状态从 DataStore 读完前只排队，不弹框、不 mutate，
+     * 避免把默认示例状态写回。状态就绪后只把队首请求送进确认框，
+     * 因此每个请求最多被展示 / 执行一次。
+     */
+    private fun flushPendingDeepLinks() {
+        if (pendingRequest != null || pendingDeepLinks.isEmpty()) return
+        if (!isStateLoaded()) {
+            waitForStateLoaded()
+            return
+        }
+        pendingRequest = pendingDeepLinks.removeFirst()
+    }
+
+    private fun isStateLoaded(): Boolean =
+        (application as? QingyuApp)?.stateLoaded == true
+
+    private fun waitForStateLoaded() {
+        if (waitingForStateLoaded) return
+        waitingForStateLoaded = true
+        lifecycleScope.launch {
+            try {
+                while (!isStateLoaded()) {
+                    delay(100)
                 }
-                viewModel.navigateTo("import_yaml")
+            } finally {
+                waitingForStateLoaded = false
             }
-            "node" -> {
-                val id = data.getQueryParameter("id")
-                if (id.isNullOrBlank()) viewModel.showToast("深链缺少 id 参数") else viewModel.selectNode(id)
-            }
-            "update" -> viewModel.refreshSubscriptions()
-            else -> DiagLog.add("DEEPLINK", "未识别的深链：$data")
+            flushPendingDeepLinks()
         }
     }
 
-    /** 处理 ACTION_VIEW：外部应用「用轻羽打开」.yaml / .yml / .conf 文件。 */
-    private fun handleViewFile(uri: Uri) {
-        val path = (uri.lastPathSegment ?: uri.path ?: uri.toString()).lowercase()
-        val looksConf = path.endsWith(".yaml") || path.endsWith(".yml") || path.endsWith(".conf") || path.endsWith(".txt")
-        if (!looksConf) {
-            val mime = runCatching { contentResolver.getType(uri) }.getOrNull().orEmpty().lowercase()
-            val looksMime = mime.contains("yaml") || mime.contains("yml") || mime.contains("conf") || mime.startsWith("text/")
-            if (!looksMime) {
-                DiagLog.add("DEEPLINK", "忽略非配置文件：$uri（type=$mime）")
-                return
+    private fun confirmPendingDeepLink() {
+        val request = pendingRequest ?: return
+        // 先清掉当前请求再执行，保证同一请求不会被重复确认或重复执行。
+        pendingRequest = null
+        executeDeepLink(request)
+        flushPendingDeepLinks()
+    }
+
+    private fun cancelPendingDeepLink() {
+        val request = pendingRequest ?: return
+        pendingRequest = null
+        DiagLog.add("DEEPLINK", "用户拒绝外部请求：${request.summary}")
+        viewModel.showToast("已取消外部请求")
+        flushPendingDeepLinks()
+    }
+
+    /** 仅在用户已确认、且真实状态已就绪后调用。 */
+    private fun executeDeepLink(request: DeepLinkRequest) {
+        when (request) {
+            DeepLinkRequest.Connect -> {
+                if (viewModel.state.value.connected) {
+                    // qingyu://on 幂等：已连接时什么都不做，绝不 toggle 成断开。
+                    DiagLog.add("DEEPLINK", "qingyu://on：已连接，保持连接")
+                    viewModel.showToast("已连接")
+                } else {
+                    DiagLog.add("DEEPLINK", "用户确认外部请求：${request.summary}")
+                    viewModel.requestConnectPreflight()
+                }
+            }
+            DeepLinkRequest.Disconnect -> {
+                DiagLog.add("DEEPLINK", "用户确认外部请求：${request.summary}")
+                viewModel.setConnected(false)
+                QingyuVpnService.stop(this)
+            }
+            is DeepLinkRequest.SetMode -> {
+                DiagLog.add("DEEPLINK", "用户确认外部请求：${request.summary}")
+                viewModel.setMode(request.mode)
+            }
+            is DeepLinkRequest.ImportUrl -> {
+                // 日志只写脱敏链接，原始 url 可能带订阅 token。
+                DiagLog.add("DEEPLINK", "用户确认外部请求：${request.summary}")
+                viewModel.importConfigFromUrl(request.url, request.name)
+                viewModel.navigateTo("import_yaml")
+            }
+            is DeepLinkRequest.SelectNode -> {
+                DiagLog.add("DEEPLINK", "用户确认外部请求：${request.summary}")
+                viewModel.selectNode(request.id)
+            }
+            DeepLinkRequest.RefreshSubscriptions -> {
+                DiagLog.add("DEEPLINK", "用户确认外部请求：${request.summary}")
+                viewModel.refreshSubscriptions()
+            }
+            is DeepLinkRequest.ImportFile -> {
+                DiagLog.add("DEEPLINK", "用户确认外部请求：${request.summary}")
+                viewModel.importConfigFromUri(Uri.parse(request.uri))
+                viewModel.navigateTo("import_yaml")
+            }
+            is DeepLinkRequest.Unknown -> {
+                DiagLog.add("DEEPLINK", request.summary)
+                viewModel.showToast(request.summary)
             }
         }
-        DiagLog.add("DEEPLINK", "ACTION_VIEW 打开配置文件：$uri")
-        viewModel.importConfigFromUri(uri)
-        viewModel.navigateTo("import_yaml")
     }
 }
 
@@ -181,6 +311,9 @@ private fun QingyuRoot(
     onToastConsumed: () -> Unit,
     onToggleConnect: () -> Unit,
     onConnectApproved: () -> Unit,
+    pendingDeepLink: DeepLinkRequest?,
+    onConfirmDeepLink: () -> Unit,
+    onCancelDeepLink: () -> Unit,
 ) {
     val theme by remember {
         viewModel.state.map { it.theme }.distinctUntilChanged()
@@ -232,6 +365,48 @@ private fun QingyuRoot(
                     onSwitchAndConnect = { id -> viewModel.preflightSwitchAndConnect(id) },
                     onProceedAnyway = { viewModel.preflightProceedAnyway() },
                     onDismiss = { viewModel.dismissPreflight() },
+                )
+            }
+            // H-02：外部深链 / 文件导入确认框。未确认不执行，取消只记日志。
+            pendingDeepLink?.let { request ->
+                val colors = LocalQyColors.current
+                AlertDialog(
+                    onDismissRequest = onCancelDeepLink,
+                    containerColor = colors.surface,
+                    titleContentColor = colors.text,
+                    title = {
+                        Text(
+                            text = "来自外部的请求",
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    },
+                    text = {
+                        Text(
+                            text = "${request.summary}\n\n确认后才会执行；取消不会改变当前状态。",
+                            color = colors.text2,
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp,
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(onClick = onConfirmDeepLink) {
+                            Text(
+                                text = "确定",
+                                color = colors.accent,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = onCancelDeepLink) {
+                            Text(
+                                text = "取消",
+                                color = colors.text2,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    },
                 )
             }
         }
