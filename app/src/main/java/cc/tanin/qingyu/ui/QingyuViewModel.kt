@@ -17,6 +17,11 @@ import cc.tanin.qingyu.core.engine.MihomoRuntime
 import cc.tanin.qingyu.core.engine.ProfileManager
 import cc.tanin.qingyu.core.engine.ProfileMeta
 import cc.tanin.qingyu.core.engine.ProfileUiSync
+import cc.tanin.qingyu.core.engine.CoreProfileInfo
+import cc.tanin.qingyu.core.engine.ConfigAudit
+import cc.tanin.qingyu.core.engine.PreflightDecision
+import cc.tanin.qingyu.core.engine.ProfileCandidate
+import cc.tanin.qingyu.core.engine.RuntimeGuardrails
 import cc.tanin.qingyu.core.engine.SyncedProfileUi
 import cc.tanin.qingyu.core.engine.TrafficSnapshot
 import cc.tanin.qingyu.core.icon.AppIconManager
@@ -217,6 +222,22 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     private val _profileRevision = MutableStateFlow(0)
     val profileRevision: StateFlow<Int> = _profileRevision.asStateFlow()
 
+    /** v0.3.2：「节点」页顶部「当前内核档案」横幅数据（加载 / 将加载的档案与真实节点数、是否与节点列表一致）。 */
+    private val _coreProfileInfo = MutableStateFlow<CoreProfileInfo?>(null)
+    val coreProfileInfo: StateFlow<CoreProfileInfo?> = _coreProfileInfo.asStateFlow()
+
+    /** v0.3.2：启动前防呆拦截弹窗（null = 无拦截）。 */
+    private val _preflight = MutableStateFlow<PreflightDecision?>(null)
+    val preflight: StateFlow<PreflightDecision?> = _preflight.asStateFlow()
+
+    /** v0.3.2：预检通过 / 用户选择「仍然启动」/ 一键切换后，通知 Activity 发起 VPN 授权与启动。 */
+    private val _connectApproved = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+    val connectApproved: SharedFlow<Unit> = _connectApproved.asSharedFlow()
+
+    /** v0.3.2：诚实测速拦截提示（当前内核不包含这些节点等），显示在「节点」页顶部。 */
+    private val _testNotice = MutableStateFlow<String?>(null)
+    val testNotice: StateFlow<String?> = _testNotice.asStateFlow()
+
     private val _routeRequests = MutableSharedFlow<String>(replay = 1, extraBufferCapacity = 4)
     val routeRequests: SharedFlow<String> = _routeRequests.asSharedFlow()
 
@@ -277,6 +298,8 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 _state.value = next
                 qingyuApp.updateState(next)
             }
+            // v0.3.2：计算「当前内核档案」横幅（档案名 / 真实节点数 / 与节点列表是否一致）
+            refreshCoreProfileInfo()
             // v0.2.1：已开启远程连接且配置完整时，进入 App 自动拉起远程前台服务（幂等）
             if (loaded != null && loaded.remoteEnabled && RemoteRuntime.isConfigured(loaded)) {
                 RemoteController.apply(qingyuApp, loaded)
@@ -318,6 +341,8 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 // v0.3.1：内核运行起来后，从 mihomo /proxies 读取各策略组的实时选择项（now）同步到界面
                 if (running && _state.value.customYamlEnabled) syncLiveProxySelections()
+                // v0.3.2：运行状态变化后刷新「当前内核档案」横幅（运行中 → 以 /proxies 实际加载为准）
+                refreshCoreProfileInfo()
             }
         }
         viewModelScope.launch {
@@ -353,6 +378,16 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         _state.value = next
         qingyuApp.updateState(next)
         saveRequests.trySend(next)
+        // v0.3.2：档案 / 节点 / 策略组 / 订阅变化时刷新「当前内核档案」横幅
+        if (next.useCustomYaml != current.useCustomYaml ||
+            next.customYamlProfileId != current.customYamlProfileId ||
+            next.customYamlName != current.customYamlName ||
+            next.nodes != current.nodes ||
+            next.groups != current.groups ||
+            next.subs != current.subs
+        ) {
+            refreshCoreProfileInfo()
+        }
     }
 
     // ------------------------------------------------------------ 连接 / 模式
@@ -373,6 +408,179 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             addLog("VPN", message)
             showToast(message)
         }
+    }
+
+    // ------------------------------------------------------------ v0.3.2 启动前防呆（Pre-flight Guardrail）
+
+    /**
+     * 点击连接（仪表盘电源键 / `qingyu://on`）先跑预检：
+     * - 当前配置 0 节点且 0 proxy-providers，或全部是示例占位节点，或节点极少（<=2）而另有更多真实节点的档案
+     *   → 不直接启动，弹出防呆弹窗（一键切换到有节点的档案 / 仍然启动）；
+     * - 预检通过 → 通过 [connectApproved] 通知 Activity 发起 VPN 授权并启动内核。
+     */
+    fun requestConnectPreflight() {
+        viewModelScope.launch {
+            val decision = withContext(Dispatchers.IO) {
+                runCatching { computePreflightDecision(_state.value) }.getOrNull()
+            }
+            if (decision == null) {
+                _preflight.value = null
+                _connectApproved.tryEmit(Unit)
+            } else {
+                addLog("PREFLIGHT", "启动前防呆拦截（${decision.reason}）：${decision.title} · ${decision.message.replace('\n', ' ')}")
+                addLog("PREFLIGHT", "mihomo 实际将加载：${decision.activeName}（${decision.activeAudit.summary}，proxy-providers ${decision.activeAudit.providerCount} 个）")
+                showToast(decision.title)
+                _preflight.value = decision
+            }
+        }
+    }
+
+    /** 关闭防呆弹窗（不启动）。 */
+    fun dismissPreflight() {
+        _preflight.value = null
+    }
+
+    /** 防呆弹窗里「仍然启动」：用户明确知道无节点 / 示例节点仍要启动。 */
+    fun preflightProceedAnyway() {
+        _preflight.value = null
+        addLog("PREFLIGHT", "用户选择「仍然启动」（忽略防呆提醒）")
+        _connectApproved.tryEmit(Unit)
+    }
+
+    /** 防呆弹窗里一键「切换到有节点的档案并启动」：先激活档案并同步界面，再发起启动。 */
+    fun preflightSwitchAndConnect(profileId: String) {
+        _preflight.value = null
+        if (profileId.isBlank()) {
+            _connectApproved.tryEmit(Unit)
+            return
+        }
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val meta = ProfileManager.get(qingyuApp, profileId) ?: error("配置档案不存在（id=$profileId）")
+                    val yaml = ProfileManager.activate(qingyuApp, profileId).getOrThrow()
+                    Triple(meta, yaml, ProfileUiSync.parse(yaml))
+                }
+            }
+            res.onSuccess { (meta, yaml, synced) ->
+                mutate { s ->
+                    applySyncedProfileUi(
+                        s.copy(useCustomYaml = true, customYamlName = meta.name, customYamlProfileId = meta.id),
+                        synced,
+                    )
+                }
+                _profileRevision.value = _profileRevision.value + 1
+                addLog("CONFIG", "预检一键切换：已激活有节点的档案「${meta.name}」（${meta.sourceLabel} · ${meta.sizeLabel}）")
+                if (synced.groupCount > 0 || synced.ruleCount > 0) {
+                    addLog("CONFIG", "已同步策略组 ${synced.groupCount} 个 · 规则 ${synced.ruleCount} 条到界面")
+                }
+                syncLiveProxySelections()
+                val audit = RuntimeGuardrails.auditConfig(yaml)
+                if (audit.isEmpty) {
+                    addLog("PREFLIGHT", "预检切换后「${meta.name}」仍没有可用节点（0 个节点、0 个订阅），已取消启动")
+                    showToast("「${meta.name}」没有可用节点，未启动")
+                    refreshCoreProfileInfo()
+                } else {
+                    addLog("PREFLIGHT", "预检一键切换完成：即将用「${meta.name}」启动（${audit.summary}）")
+                    showToast("已切换到「${meta.name}」，正在启动…")
+                    refreshCoreProfileInfo()
+                    _connectApproved.tryEmit(Unit)
+                }
+            }.onFailure { e ->
+                val msg = e.message ?: "未知错误"
+                addLog("PREFLIGHT", "预检一键切换失败：$msg")
+                showToast("切换失败：$msg")
+            }
+        }
+    }
+
+    fun dismissTestNotice() {
+        _testNotice.value = null
+    }
+
+    /** 当前激活配置快照：名称 / YAML 文本 / 是否内置配置。 */
+    private fun activeConfigSnapshot(state: AppState): Triple<String, String, Boolean> {
+        return if (state.useCustomYaml) {
+            val id = state.customYamlProfileId
+            val meta = if (id.isNotBlank()) ProfileManager.get(qingyuApp, id) else null
+            val name = state.customYamlName.ifBlank { meta?.name ?: "自定义配置" }
+            val yaml = if (id.isNotBlank()) ProfileManager.readYaml(qingyuApp, id) else CustomYaml.read(qingyuApp)
+            Triple(name, yaml, false)
+        } else {
+            Triple("内置示例配置", YamlExporter.buildYaml(state), true)
+        }
+    }
+
+    private fun activeProfileDisplayName(): String {
+        val s = _state.value
+        return if (s.useCustomYaml) s.customYamlName.ifBlank { "自定义配置" } else "内置示例配置"
+    }
+
+    private fun computePreflightDecision(state: AppState): PreflightDecision? {
+        val (activeName, activeYaml, builtIn) = activeConfigSnapshot(state)
+        val audit = RuntimeGuardrails.auditConfig(activeYaml)
+        val subName = state.subs.firstOrNull { it.active }?.name.orEmpty()
+        val uiNodeCount = state.nodes.count { !it.builtin }
+        val listSource = when {
+            subName.isNotBlank() && uiNodeCount > 0 -> "活跃订阅「$subName」"
+            builtIn -> "内置示例节点"
+            else -> "界面节点列表"
+        }
+        // 节点一致性提醒：明确日志写出 mihomo 实际加载的是哪个配置（与「节点」页列表来源可能不一致）
+        if (!builtIn && state.customYamlName.isNotBlank() && subName.isNotBlank() && subName != state.customYamlName) {
+            DiagLog.add(
+                "PREFLIGHT",
+                "节点一致性提醒：mihomo 将加载档案「$activeName」（${audit.summary}），而「节点」页节点来自$listSource（$uiNodeCount 个）" +
+                    "——两者不一致，测速只会对当前内核里真实存在的节点生效"
+            )
+        }
+        DiagLog.add("PREFLIGHT", "启动前预检：mihomo 将加载「$activeName」（${audit.summary}，proxy-providers ${audit.providerCount} 个）")
+        val alternatives = ProfileManager.list(qingyuApp)
+            .filter { !(state.useCustomYaml && it.id == state.customYamlProfileId) }
+            .mapNotNull { meta ->
+                val y = ProfileManager.readYaml(qingyuApp, meta.id)
+                if (y.isBlank()) null else ProfileCandidate(meta.id, meta.name, RuntimeGuardrails.auditConfig(y))
+            }
+        return RuntimeGuardrails.preflightDecision(activeName, audit, alternatives)
+    }
+
+    /** 重新计算「当前内核档案」横幅（在 IO 线程读档案 / 请求 `/proxies`）。 */
+    private fun refreshCoreProfileInfo() {
+        val snapshot = _state.value
+        viewModelScope.launch {
+            val info = runCatching {
+                withContext(Dispatchers.IO) { computeCoreProfileInfo(snapshot) }
+            }.getOrNull()
+            if (info != null) _coreProfileInfo.value = info
+        }
+    }
+
+    private fun computeCoreProfileInfo(state: AppState): CoreProfileInfo {
+        val running = MihomoRuntime.running.value
+        val (name, yaml, builtIn) = activeConfigSnapshot(state)
+        val audit = if (yaml.isBlank()) {
+            ConfigAudit()
+        } else {
+            RuntimeGuardrails.auditConfig(yaml)
+        }
+        val uiNodes = state.nodes.filter { !it.builtin }
+        val loaded: Set<String> = if (running) {
+            val live = MihomoRuntime.activeApi()?.let { api -> api.fetchProxyNames().getOrNull() }
+            if (!live.isNullOrEmpty()) live else audit.proxyNames.toSet()
+        } else {
+            audit.proxyNames.toSet()
+        }
+        val matched = uiNodes.count { it.name in loaded }
+        val listProfile = state.subs.firstOrNull { it.active }?.name.orEmpty()
+        return CoreProfileInfo(
+            name = name,
+            isBuiltIn = builtIn,
+            running = running,
+            audit = audit,
+            uiNodeCount = uiNodes.size,
+            matchedUiNodeCount = matched,
+            listProfileName = listProfile,
+        )
     }
 
     fun setMode(mode: String) {
@@ -441,6 +649,12 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     fun setRootOpt(key: String, value: Boolean) {
         if (_state.value.runMode != RunMode.ROOT) {
             showToast("当前为免 Root 模式，切换到 Root 后可配置")
+            return
+        }
+        if (key == "tproxy") {
+            // v0.3.2 TPROXY 诚实护栏：iptables TPROXY 尚未实现，不再假开关
+            showToast("TPROXY 透明代理（iptables）尚未实现：Root 模式当前走 /dev/tun 直开 TUN")
+            addLog("ROOT", "TPROXY 选项已忽略：iptables TPROXY 规则尚未接入，Root 模式流量仍由 mihomo /dev/tun 接管")
             return
         }
         mutate { s ->
@@ -794,6 +1008,25 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         val timeoutMs = (_state.value.general.testTimeout.coerceIn(1, 15)) * 1000
         addLog("TEST", "真实延迟测试：${node.name} → $url（超时 ${timeoutMs / 1000}s）")
         viewModelScope.launch {
+            // v0.3.2 诚实测速护栏：先查 GET /proxies，确认该节点真的加载在当前内核里才发 /delay
+            val liveNames = withContext(Dispatchers.IO) { api.fetchProxyNames().getOrNull() }
+            if (liveNames == null) {
+                val msg = "读取内核节点列表失败（控制器无响应），未能测速"
+                addLog("TEST", "诚实测速：$msg")
+                showToast(msg)
+                _testNotice.value = msg
+                return@launch
+            }
+            if (node.name !in liveNames) {
+                val activeName = activeProfileDisplayName()
+                val suggestion = withContext(Dispatchers.IO) { findProfileContainingNodes(listOf(node.name)) }
+                val msg = "当前内核加载的是「$activeName」，不包含节点「${node.name}」；" +
+                    (if (suggestion != null) "请先切换到「${suggestion.name}」档案或重新开启" else "请先切换到包含该节点的档案或重新开启")
+                addLog("TEST", "诚实测速拦截：$msg")
+                showToast(msg)
+                _testNotice.value = msg
+                return@launch
+            }
             val result = withContext(Dispatchers.IO) { api.testDelay(node.name, url, timeoutMs) }
             result.onSuccess { ms ->
                 mutate { s -> s.copy(nodes = s.nodes.map { if (it.id == nodeId) it.copy(ms = ms) else it }) }
@@ -825,13 +1058,44 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         }
         val url = _state.value.general.proxyTestUrl
         val timeoutMs = (_state.value.general.testTimeout.coerceIn(1, 15)) * 1000
-        addLog("TEST", "开始真实延迟测试：${nodes.size} 个节点 · $url（超时 ${timeoutMs / 1000}s，并发 4）")
-        showToast("正在实测 ${nodes.size} 个节点延迟…")
+        showToast("正在核对内核节点并实测延迟…")
         viewModelScope.launch {
+            // v0.3.2 诚实测速护栏：先查 GET /proxies，只对真实加载在 mihomo 里的节点发 /delay
+            val liveNames = withContext(Dispatchers.IO) { api.fetchProxyNames().getOrNull() }
+            if (liveNames == null) {
+                val msg = "读取内核节点列表失败（控制器无响应），未能测速"
+                addLog("TEST", "诚实测速：$msg")
+                showToast(msg)
+                _testNotice.value = msg
+                return@launch
+            }
+            val activeName = activeProfileDisplayName()
+            val matched = nodes.filter { it.name in liveNames }
+            val missing = nodes.filterNot { it.name in liveNames }
+            if (matched.isEmpty()) {
+                val suggestion = withContext(Dispatchers.IO) { findProfileContainingNodes(missing.map { it.name }) }
+                val msg = "当前内核加载的是「$activeName」，不包含这 ${nodes.size} 个节点；" +
+                    (if (suggestion != null) "请先切换到「${suggestion.name}」档案或重新开启" else "请先切换到包含这些节点的档案或重新开启")
+                addLog("TEST", "诚实测速拦截：$msg")
+                showToast(msg)
+                _testNotice.value = msg
+                return@launch
+            }
+            if (missing.isNotEmpty()) {
+                val sample = missing.take(3).joinToString("、") { "「${it.name}」" }
+                val more = if (missing.size > 3) " 等" else ""
+                val msg = "已按当前内核「$activeName」核对：${missing.size} 个节点不在内核中（未测速）：$sample$more；" +
+                    "请切换到包含它们的档案"
+                addLog("TEST", "诚实测速：$msg")
+                _testNotice.value = msg
+            } else {
+                _testNotice.value = null
+            }
+            addLog("TEST", "开始真实延迟测试：${matched.size} 个已加载节点 · $url（超时 ${timeoutMs / 1000}s，并发 4）")
             val results: List<Pair<String, Int?>> = withContext(Dispatchers.IO) {
                 coroutineScope {
-                    val out = ArrayList<Pair<String, Int?>>(nodes.size)
-                    for (chunk in nodes.chunked(4)) {
+                    val out = ArrayList<Pair<String, Int?>>(matched.size)
+                    for (chunk in matched.chunked(4)) {
                         val deferred = chunk.map { node ->
                             async {
                                 node.id to api.testDelay(node.name, url, timeoutMs).getOrNull()
@@ -843,16 +1107,37 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
             val msById = results.toMap()
+            val missingIds = missing.map { it.id }.toSet()
             val okCount = msById.values.count { it != null }
             mutate { s ->
                 s.copy(nodes = s.nodes.map { n ->
-                    if (n.builtin) n
-                    else if (msById.containsKey(n.id)) n.copy(ms = msById[n.id] ?: 0) else n
+                    when {
+                        n.builtin -> n
+                        n.id in missingIds -> n.copy(ms = 0)
+                        msById.containsKey(n.id) -> n.copy(ms = msById[n.id] ?: 0)
+                        else -> n
+                    }
                 })
             }
-            addLog("TEST", "真实延迟测试完成：$okCount/${nodes.size} 成功（失败按 0 显示）")
-            showToast("实测完成：$okCount/${nodes.size} 成功")
+            val doneMsg = if (missing.isEmpty()) {
+                "实测完成：$okCount/${matched.size} 成功"
+            } else {
+                "已测 ${matched.size} 个：$okCount 成功；${missing.size} 个不在当前内核「$activeName」中（未测速）"
+            }
+            addLog("TEST", "真实延迟测试完成：$okCount/${matched.size} 成功" + if (missing.isNotEmpty()) "；${missing.size} 个不在内核中已跳过" else "")
+            showToast(doneMsg)
         }
+    }
+
+    /** 找出哪份已保存档案包含指定节点名（诚实测速拦截时给出「请切换到「Kitty」」建议）。 */
+    private fun findProfileContainingNodes(names: List<String>): ProfileMeta? {
+        if (names.isEmpty()) return null
+        return ProfileManager.list(qingyuApp).mapNotNull { meta ->
+            val yaml = ProfileManager.readYaml(qingyuApp, meta.id)
+            if (yaml.isBlank()) return@mapNotNull null
+            val hit = names.count { name -> name.isNotBlank() && yaml.contains(name) }
+            if (hit > 0) meta to hit else null
+        }.maxByOrNull { it.second }?.first
     }
 
     fun addSub(name: String, url: String, interval: String, usedGb: Double, totalGb: Double, expire: String) {

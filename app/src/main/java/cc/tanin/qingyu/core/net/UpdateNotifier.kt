@@ -19,7 +19,9 @@ import cc.tanin.qingyu.core.model.Defaults
  *
  * - 复用 [UpdateManager.fetchLatestRelease]（releases/latest 302 取 tag，不消耗 api.github.com 配额）；
  * - 有新版本时发一条系统通知（渠道 `qingyu_updates`，点按打开轻羽）；无新版本 / 失败只写诊断日志；
- * - Android 13+ 需要 POST_NOTIFICATIONS 已授权且系统通知总开关开启，否则静默跳过通知（日志仍记录）。
+ * - Android 13+ 需要 POST_NOTIFICATIONS 已授权且系统通知总开关开启，否则静默跳过通知（日志仍记录）；
+ *   v0.3.2：返回结果里带 `notified: false` + 明确的 `reason`（如 `notification_permission_denied`），
+ *   让 `/mcp` 的 `check_update` 回执一眼看出为什么没弹通知。
  */
 object UpdateNotifier {
 
@@ -36,6 +38,8 @@ object UpdateNotifier {
         val downloadUrl: String = "",
         val htmlUrl: String = "",
         val notified: Boolean = false,
+        /** 未发通知的原因：notification_permission_denied / notifications_disabled / notify_disabled_by_command / notify_failed；已发或无需发时为空。 */
+        val reason: String = "",
     )
 
     /** 检查最新 Release；有新版时按需发通知。 */
@@ -47,17 +51,28 @@ object UpdateNotifier {
                 val label = UpdateManager.versionLabel(release.tag_name)
                 val asset = UpdateManager.pickApkAsset(release.assets)
                 if (newer) {
+                    val blockedReason = if (notify) notificationBlockedReason(context) else "notify_disabled_by_command"
                     val notified = if (notify) postNewVersionNotification(context, label, release.body) else false
-                    DiagLog.add("UPDATE", "远程指令 check_update：发现新版本 $label（当前 v$current）${if (notified) " · 已发系统通知" else " · 通知未发送（无权限或已关闭）"}")
+                    val reason = when {
+                        notified -> ""
+                        blockedReason.isNotBlank() -> blockedReason
+                        else -> "notify_failed"
+                    }
+                    DiagLog.add(
+                        "UPDATE",
+                        "远程指令 check_update：发现新版本 $label（当前 v$current）" +
+                            if (notified) " · 已发系统通知" else " · 通知未发送（reason=$reason）"
+                    )
                     CheckResult(
                         ok = true,
                         newer = true,
                         currentVersion = current,
                         latestVersion = label,
-                        message = "发现新版本 $label",
+                        message = if (notified) "发现新版本 $label" else "发现新版本 $label（通知未发送：$reason）",
                         downloadUrl = asset?.browser_download_url.orEmpty(),
                         htmlUrl = release.html_url,
                         notified = notified,
+                        reason = reason,
                     )
                 } else {
                     DiagLog.add("UPDATE", "远程指令 check_update：已是最新版本 v$current（远端 $label）")
@@ -79,15 +94,23 @@ object UpdateNotifier {
         )
     }
 
-    /** 发新版本通知；返回是否真正提交给 NotificationManager。 */
-    fun postNewVersionNotification(context: Context, versionLabel: String, releaseBody: String = ""): Boolean = runCatching {
-        val manager = context.getSystemService(NotificationManager::class.java) ?: return false
-        if (!manager.areNotificationsEnabled()) return false
+    /** 当前无法发通知的原因；空串表示权限与总开关都正常（可以尝试发通知）。 */
+    fun notificationBlockedReason(context: Context): String {
+        // Android 13+ 先看运行时权限：未授权时 areNotificationsEnabled() 也会是 false，要报出更准确的原因
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
-            return false
+            return "notification_permission_denied"
         }
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return "notifications_disabled"
+        if (!manager.areNotificationsEnabled()) return "notifications_disabled"
+        return ""
+    }
+
+    /** 发新版本通知；返回是否真正提交给 NotificationManager。 */
+    fun postNewVersionNotification(context: Context, versionLabel: String, releaseBody: String = ""): Boolean = runCatching {
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return false
+        if (notificationBlockedReason(context).isNotEmpty()) return false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && manager.getNotificationChannel(CHANNEL_ID) == null) {
             val channel = NotificationChannel(CHANNEL_ID, CHANNEL_NAME, NotificationManager.IMPORTANCE_DEFAULT).apply {
                 description = "轻羽新版本 / 内核更新提醒"

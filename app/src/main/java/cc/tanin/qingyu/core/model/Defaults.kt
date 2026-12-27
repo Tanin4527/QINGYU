@@ -6,7 +6,7 @@ package cc.tanin.qingyu.core.model
  */
 object Defaults {
 
-    const val APP_VERSION = "0.3.1"
+    const val APP_VERSION = "0.3.2"
 
     /** Loon 内置策略（12 项，含 NO-DROP 变体）；mihomo 只认 DIRECT / REJECT / REJECT-DROP，导出时折叠。 */
     val rejectPolicies = listOf(
@@ -138,7 +138,7 @@ object Defaults {
     val rootOptMeta = listOf(
         Triple("mitm", "MITM HTTPS 解密", "本地 MITM 代理层，解密 HTTPS 供 Rewrite 与改包脚本使用"),
         Triple("sysCa", "系统级 CA 自动挂载", "挂载到 /system/etc/security/cacerts 或 APEX Conscrypt"),
-        Triple("tproxy", "TPROXY 透明代理", "iptables 透明代理，不占用 VPN 图标"),
+        Triple("tproxy", "TPROXY 透明代理", "未实现：iptables TPROXY 规则尚未接入，Root 模式目前一律走 /dev/tun 直开 TUN"),
         Triple("pinBypass", "银行 / 支付 App 默认绕过（SSL Pinning）", "对银行与支付类 App 默认直接绕过 MITM"),
     )
 

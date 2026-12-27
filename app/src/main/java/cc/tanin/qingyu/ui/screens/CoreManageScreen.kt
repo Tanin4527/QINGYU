@@ -90,8 +90,8 @@ fun CoreManageScreen(
                 )
             } else {
                 SettingsGroupRow(
-                    title = "内置内核 ${MihomoRuntime.BUNDLED_CORE_VERSION}",
-                    sub = "APK 内置 libmihomo.so（arm64-v8a，legacy packaging 解压到 nativeLibraryDir）",
+                    title = "内置构建资产 ${MihomoRuntime.BUNDLED_CORE_VERSION}",
+                    sub = "APK 内置 libmihomo.so（arm64-v8a，legacy packaging 解压到 nativeLibraryDir）；实际版本号以二进制 GET /version 自报为准",
                     trailing = { StatusPill(text = "内置", active = false) },
                     showDivider = false,
                 )
@@ -99,7 +99,7 @@ fun CoreManageScreen(
         }
         if (hotActive) {
             Spacer(Modifier.height(8.dp))
-            InfoNote("内核启动时优先使用热更内核；若热更内核缺失、校验失败或启动失败，会自动回落到 APK 内置 ${MihomoRuntime.BUNDLED_CORE_VERSION}，不会影响正常连接。")
+            InfoNote("内核启动时优先使用热更内核；若热更内核缺失、校验失败或启动失败，会自动回落到 APK 内置构建资产 ${MihomoRuntime.BUNDLED_CORE_VERSION}，不会影响正常连接。内置资产标签与二进制 /version 自报不一致时，界面一律以 /version 为准并标注「构建资产」。")
         }
 
         SectionHeader(title = "更新通道")
@@ -240,7 +240,7 @@ fun CoreManageScreen(
         GlassGroup {
             Column(modifier = Modifier.padding(14.dp)) {
                 Text(
-                    text = if (hotActive) "删除热更内核与元数据，重连后使用 APK 内置 ${MihomoRuntime.BUNDLED_CORE_VERSION}。" else "当前正在使用内置内核；恢复操作只会清理残余的热更文件。",
+                    text = if (hotActive) "删除热更内核与元数据，重连后使用 APK 内置构建资产 ${MihomoRuntime.BUNDLED_CORE_VERSION}。" else "当前正在使用内置内核；恢复操作只会清理残余的热更文件。",
                     color = c.text2,
                     fontSize = 12.5.sp,
                     lineHeight = 17.sp,
@@ -270,7 +270,7 @@ fun CoreManageScreen(
     if (confirmRestore) {
         ConfirmDialog(
             title = "恢复内置内核",
-            message = "将删除热更内核（filesDir/mihomo/core/mihomo）与元数据，重连内核后改用 APK 内置 ${MihomoRuntime.BUNDLED_CORE_VERSION}。",
+            message = "将删除热更内核（filesDir/mihomo/core/mihomo）与元数据，重连内核后改用 APK 内置构建资产 ${MihomoRuntime.BUNDLED_CORE_VERSION}。",
             confirmText = "恢复内置",
             onConfirm = { onRestore() },
             onDismiss = { confirmRestore = false },

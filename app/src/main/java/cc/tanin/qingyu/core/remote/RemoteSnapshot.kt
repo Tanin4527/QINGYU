@@ -3,6 +3,7 @@ package cc.tanin.qingyu.core.remote
 import cc.tanin.qingyu.core.engine.DiagLog
 import cc.tanin.qingyu.core.engine.MihomoConnection
 import cc.tanin.qingyu.core.engine.MihomoRuntime
+import cc.tanin.qingyu.core.engine.RuntimeGuardrails
 import cc.tanin.qingyu.core.loon.YamlExporter
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.Defaults
@@ -34,7 +35,10 @@ object RemoteSnapshot {
             put("runMode", state.runMode.storageKey)
             put("connected", state.connected && MihomoRuntime.running.value)
             put("mihomoRunning", MihomoRuntime.running.value)
-            put("mihomoVersion", MihomoRuntime.version.value.ifBlank { MihomoRuntime.BUNDLED_CORE_VERSION })
+            // v0.3.2 诚实版本：mihomoVersion = 二进制 /version 自报（未运行为空）；内置资产标签单独给出
+            put("mihomoVersion", MihomoRuntime.version.value)
+            put("mihomoVersionDisplay", RuntimeGuardrails.versionDisplay(MihomoRuntime.version.value, MihomoRuntime.BUNDLED_CORE_VERSION))
+            put("bundledAssetTag", MihomoRuntime.BUNDLED_CORE_VERSION)
             put("mode", state.mode)
             put("traffic", buildJsonObject {
                 put("up", traffic.upBytesPerSec)

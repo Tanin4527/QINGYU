@@ -5,6 +5,7 @@ import android.os.PowerManager
 import cc.tanin.qingyu.QingyuApp
 import cc.tanin.qingyu.core.engine.DiagLog
 import cc.tanin.qingyu.core.engine.MihomoRuntime
+import cc.tanin.qingyu.core.engine.RuntimeGuardrails
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.Defaults
 import cc.tanin.qingyu.core.net.UpdateNotifier
@@ -90,7 +91,10 @@ class RemoteCommandExecutor(private val context: Context) {
             put("runMode", s.runMode.storageKey)
             put("connected", s.connected && MihomoRuntime.running.value)
             put("mihomoRunning", MihomoRuntime.running.value)
-            put("mihomoVersion", MihomoRuntime.version.value.ifBlank { MihomoRuntime.BUNDLED_CORE_VERSION })
+            // v0.3.2 诚实版本：mihomoVersion = 二进制 /version 自报（未运行为空）；内置资产标签单独给出
+            put("mihomoVersion", MihomoRuntime.version.value)
+            put("mihomoVersionDisplay", RuntimeGuardrails.versionDisplay(MihomoRuntime.version.value, MihomoRuntime.BUNDLED_CORE_VERSION))
+            put("bundledAssetTag", MihomoRuntime.BUNDLED_CORE_VERSION)
             put("mode", s.mode)
             put("traffic", buildJsonObject {
                 put("up", traffic.upBytesPerSec)
@@ -249,6 +253,7 @@ class RemoteCommandExecutor(private val context: Context) {
             put("latestVersion", res.latestVersion)
             put("newer", res.newer)
             put("notified", res.notified)
+            if (res.reason.isNotBlank()) put("reason", res.reason)
             if (res.downloadUrl.isNotBlank()) put("downloadUrl", res.downloadUrl)
             if (res.htmlUrl.isNotBlank()) put("htmlUrl", res.htmlUrl)
         }

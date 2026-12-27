@@ -374,8 +374,8 @@ else:
 app_gradle = (ROOT / "app/build.gradle.kts").read_text(encoding="utf-8")
 for needle in [
     'applicationId = "cc.tanin.qingyu"',
-    'versionName = "0.3.1"',
-    "versionCode = 9",
+    'versionName = "0.3.2"',
+    "versionCode = 10",
     "compileSdk = 35",
     "minSdk = 26",
     "targetSdk = 35",
@@ -400,9 +400,9 @@ for needle in ["cc.tanin.qingyu.core.model.**", "cc.tanin.qingyu.core.net.**", "
 
 # 版本号一致性（gradle / Defaults.APP_VERSION / YamlExporter / SubscriptionFetcher UA）
 ver_files = {
-    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.3.1"',
-    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.3.1"',
-    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.3.1 (Android)",
+    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.3.2"',
+    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.3.2"',
+    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.3.2 (Android)",
 }
 for rel_path, needle in ver_files.items():
     p = ROOT / rel_path
@@ -1179,8 +1179,111 @@ else:
 if "relay · 链式代理" not in (ROOT / "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt").read_text(encoding="utf-8"):
     errors.append("Defaults.kt 缺少（v0.3.1 策略组类型）：relay · 链式代理")
 
-if '请确认安装的是含 arm64-v8a 内核的 0.3.1 安装包' not in engine_text:
-    errors.append("MihomoEngine.kt 缺少（v0.3.1 版本文案）：0.3.1 安装包")
+if '请确认安装的是含 arm64-v8a 内核的 0.3.2 安装包' not in engine_text:
+    errors.append("MihomoEngine.kt 缺少（v0.3.1 版本文案）：0.3.2 安装包")
+
+# ---------------------------------------------------------------- v0.3.2 五大防呆功能
+rg_file = engine_dir / "RuntimeGuardrails.kt"
+if not rg_file.exists():
+    errors.append("缺少 core/engine/RuntimeGuardrails.kt（v0.3.2 防呆护栏纯逻辑）")
+else:
+    rg_text = rg_file.read_text(encoding="utf-8")
+    for needle in [
+        "object RuntimeGuardrails", "SELF_PACKAGE", "cc.tanin.qingyu",
+        "qingyu-relay.tanin4527.workers.dev", "fun ensureTunExcludePackage", "fun prependRules",
+        "fun applyRuntimeGuardrails", "exclude-package", "DIRECT", "fun auditConfig",
+        "fun preflightDecision", "placeholderOnly", "proxy-providers", "fun versionDisplay",
+        "data class ConfigAudit", "data class PreflightDecision", "data class CoreProfileInfo",
+    ]:
+        if needle not in rg_text:
+            errors.append(f"RuntimeGuardrails.kt 缺少：{needle}")
+
+for needle in [
+    "RuntimeGuardrails.applyRuntimeGuardrails", "RuntimeGuardrails.SELF_PACKAGE",
+    "exclude-package", "RuntimeGuardrails.versionDisplay", "TPROXY 尚未实现", "防呆护栏已注入",
+    "mihomo 实际将加载",
+]:
+    if needle not in engine_text:
+        errors.append(f"MihomoEngine.kt 缺少（v0.3.2 防呆）：{needle}")
+if 'if (state.rootOpts.tproxy) sb.append("tproxy-port' in engine_text:
+    errors.append("MihomoEngine.kt 仍在写入 tproxy-port（v0.3.2 TPROXY 诚实护栏：iptables 未实现，不应伪装 TPROXY 生效）")
+
+api_text = (engine_dir / "MihomoApiClient.kt").read_text(encoding="utf-8")
+if "fun fetchProxyNames" not in api_text:
+    errors.append("MihomoApiClient.kt 缺少：fun fetchProxyNames（v0.3.2 诚实测速先查 /proxies）")
+
+for needle in [
+    "requestConnectPreflight", "preflightSwitchAndConnect", "preflightProceedAnyway",
+    "computePreflightDecision", "connectApproved", "coreProfileInfo",
+    "fetchProxyNames", "诚实测速拦截", "testNotice",
+]:
+    if needle not in vm_text:
+        errors.append(f"QingyuViewModel.kt 缺少（v0.3.2 防呆）：{needle}")
+
+upd_notifier = ROOT / "app/src/main/java/cc/tanin/qingyu/core/net/UpdateNotifier.kt"
+un_text = upd_notifier.read_text(encoding="utf-8") if upd_notifier.exists() else ""
+for needle in ["notification_permission_denied", "notificationBlockedReason", "val reason: String", "notify_disabled_by_command"]:
+    if needle not in un_text:
+        errors.append(f"UpdateNotifier.kt 缺少（v0.3.2 通知权限透明）：{needle}")
+
+rce_text = (ROOT / "app/src/main/java/cc/tanin/qingyu/core/remote/RemoteCommandExecutor.kt").read_text(encoding="utf-8")
+for needle in ['put("reason", res.reason)', "bundledAssetTag", "mihomoVersionDisplay"]:
+    if needle not in rce_text:
+        errors.append(f"RemoteCommandExecutor.kt 缺少（v0.3.2）：{needle}")
+
+main_text = (ROOT / "app/src/main/java/cc/tanin/qingyu/MainActivity.kt").read_text(encoding="utf-8")
+for needle in ["requestConnectPreflight", "connectApproved", "ConnectPreflightDialog", "proceedVpnConnect"]:
+    if needle not in main_text:
+        errors.append(f"MainActivity.kt 缺少（v0.3.2 启动前预检）：{needle}")
+
+nodes_text = (ROOT / "app/src/main/java/cc/tanin/qingyu/ui/screens/NodesScreen.kt").read_text(encoding="utf-8")
+for needle in ["CoreProfileBanner", "core_profile_banner", "TestNoticeCard", "test_notice_card", "coreProfileInfo"]:
+    if needle not in nodes_text:
+        errors.append(f"NodesScreen.kt 缺少（v0.3.2 内核档案横幅 / 测速提示）：{needle}")
+
+subpages_text = (ROOT / "app/src/main/java/cc/tanin/qingyu/ui/screens/SettingsSubpages.kt").read_text(encoding="utf-8")
+if "NotificationPermissionBanner" not in subpages_text:
+    errors.append("SettingsSubpages.kt（软件更新页）缺少 NotificationPermissionBanner（v0.3.2 通知权限横幅）")
+settings_text = (ROOT / "app/src/main/java/cc/tanin/qingyu/ui/screens/SettingsScreen.kt").read_text(encoding="utf-8")
+for needle in ["NotificationPermissionBanner", "RuntimeGuardrails.versionDisplay", "内置构建资产"]:
+    if needle not in settings_text:
+        errors.append(f"SettingsScreen.kt 缺少（v0.3.2）：{needle}")
+root_screen_text = (ROOT / "app/src/main/java/cc/tanin/qingyu/ui/screens/RootModeScreen.kt").read_text(encoding="utf-8")
+for needle in ["未实现", "尚未实现", "tproxyUnimplemented"]:
+    if needle not in root_screen_text:
+        errors.append(f"RootModeScreen.kt 缺少（v0.3.2 TPROXY 诚实提示）：{needle}")
+
+banner_file = ROOT / "app/src/main/java/cc/tanin/qingyu/ui/components/NotificationPermissionBanner.kt"
+if not banner_file.exists():
+    errors.append("缺少 ui/components/NotificationPermissionBanner.kt（v0.3.2 通知权限引导）")
+else:
+    nb_text = banner_file.read_text(encoding="utf-8")
+    for needle in ["RequestPermission", "POST_NOTIFICATIONS", "ACTION_APP_NOTIFICATION_SETTINGS", "开启通知权限以接收推更新"]:
+        if needle not in nb_text:
+            errors.append(f"NotificationPermissionBanner.kt 缺少：{needle}")
+
+if not (ROOT / "app/src/main/java/cc/tanin/qingyu/ui/components/ConnectPreflightDialog.kt").exists():
+    errors.append("缺少 ui/components/ConnectPreflightDialog.kt（v0.3.2 启动前防呆弹窗）")
+
+if "TPROXY 透明代理" not in (ROOT / "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt").read_text(encoding="utf-8") or "尚未接入" not in (ROOT / "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt").read_text(encoding="utf-8"):
+    errors.append("Defaults.kt 缺少（v0.3.2 TPROXY 诚实说明）：尚未接入")
+
+guardrails_test = ROOT / "app/src/test/java/cc/tanin/qingyu/GuardrailsTest.kt"
+if not guardrails_test.exists():
+    errors.append("缺少 GuardrailsTest.kt（v0.3.2 防呆护栏单元测试）")
+else:
+    gt = guardrails_test.read_text(encoding="utf-8")
+    for needle in [
+        "injectsSelfIntoMissingTunExcludePackage", "preservesOtherPackagesAndDedupesSelfInTunExcludePackage",
+        "handlesFlowStyleTunExcludePackage", "prependsRelayDirectRuleToBlockRulesKeepingOrder",
+        "prependsRelayDirectRuleToFlowRulesAndDedupes", "addsCustomRelayHostAndIpRelayRule",
+        "createsRulesSectionWhenAbsent", "auditsEmptyPlaceholderAndRealProxies",
+        "countsProxyProvidersAndProvidersOnly", "preflightBlocksEmptyAndPlaceholderWithKittyAlternative",
+        "preflightPassesHealthyConfigAndFewNodeOnlyWithAlternative", "versionDisplayLabelsBundledAssetWhenDifferent",
+        "applyRuntimeGuardrailsKeepsBuiltInYamlUsable",
+    ]:
+        if needle not in gt:
+            errors.append(f"GuardrailsTest.kt 缺少：{needle}")
 
 # ---------------------------------------------------------------- 汇总
 if warnings:

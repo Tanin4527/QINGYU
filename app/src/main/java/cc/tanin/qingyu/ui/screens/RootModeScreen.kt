@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
@@ -30,6 +31,7 @@ import cc.tanin.qingyu.ui.components.QySwitch
 import cc.tanin.qingyu.ui.components.QyTopBar
 import cc.tanin.qingyu.ui.components.SectionHeader
 import cc.tanin.qingyu.ui.components.SegmentedToggle
+import cc.tanin.qingyu.ui.components.Tag
 import cc.tanin.qingyu.ui.components.TopActionButton
 import cc.tanin.qingyu.ui.theme.LocalQyColors
 
@@ -81,7 +83,7 @@ fun RootModeScreen(
                 Spacer(Modifier.height(10.dp))
                 CapabilityRow(
                     title = "Root（Magisk / KernelSU）",
-                    desc = "同一 mihomo 内核通过 su 运行，直开 /dev/tun（stack: mixed · auto-route · auto-detect-interface · dns-hijack any:53），不占用系统 VPN 槽位；TPROXY 仅写入 tproxy-port ${MihomoRuntime.TPROXY_PORT}，iptables 规则未执行（回落直开 TUN）；MITM / 系统级 CA 仍仅保存选项。",
+                    desc = "同一 mihomo 内核通过 su 运行，直开 /dev/tun（stack: mixed · auto-route · auto-detect-interface · dns-hijack any:53），不占用系统 VPN 槽位；TPROXY 透明代理（iptables）尚未实现，Root 模式目前一律走 /dev/tun（不写入 tproxy-port、不执行 iptables）；MITM / 系统级 CA 仍仅保存选项。",
                     current = isRoot,
                 )
             }
@@ -90,31 +92,39 @@ fun RootModeScreen(
         SectionHeader(title = "Root 模式选项")
         GlassGroup {
             Defaults.rootOptMeta.forEachIndexed { index, (key, label, sub) ->
+                val tproxyUnimplemented = key == "tproxy"
                 val checked = when (key) {
                     "mitm" -> o.mitm
                     "sysCa" -> o.sysCa
-                    "tproxy" -> o.tproxy
+                    // v0.3.2 TPROXY 诚实护栏：iptables TPROXY 尚未实现，永远显示关闭
+                    "tproxy" -> false
                     "pinBypass" -> o.pinBypass
                     else -> false
                 }
                 GlassRow(
-                    title = label,
+                    title = if (tproxyUnimplemented) "$label（未实现）" else label,
                     sub = sub,
-                    titleColor = if (isRoot) c.text else c.text3,
+                    titleColor = if (isRoot && !tproxyUnimplemented) c.text else c.text3,
                     showDivider = index < Defaults.rootOptMeta.lastIndex,
                     trailing = {
-                        QySwitch(
-                            checked = checked,
-                            enabled = isRoot,
-                            onCheckedChange = { onSetRootOpt(key, it) },
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (tproxyUnimplemented) {
+                                Tag(text = "未实现", kind = "muted")
+                                Spacer(Modifier.width(6.dp))
+                            }
+                            QySwitch(
+                                checked = checked,
+                                enabled = isRoot && !tproxyUnimplemented,
+                                onCheckedChange = { onSetRootOpt(key, it) },
+                            )
+                        }
                     },
                 )
             }
         }
         Spacer(Modifier.height(6.dp))
         InfoNote(
-            if (isRoot) "Root 模式下可自由开关以上选项，配置会实时保存；连接时 mihomo 直开 /dev/tun，TPROXY 只写入 tproxy-port（不执行 iptables 规则），MITM / 系统 CA 仍仅保存选项。"
+            if (isRoot) "Root 模式下可自由开关 MITM / 系统 CA / SSL Pinning 绕过等选项，配置会实时保存；连接时 mihomo 直开 /dev/tun。TPROXY 透明代理（iptables）尚未实现，已禁用：不会写入 tproxy-port，也不执行任何 iptables 规则，流量一律走 /dev/tun。"
             else "当前为免 Root 模式，以上选项已置灰；切换到 Root 后会主动请求 Root 授权（Magisk / KernelSU 弹窗）。"
         )
 
@@ -128,7 +138,7 @@ fun RootModeScreen(
             )
         }
         Spacer(Modifier.height(6.dp))
-        InfoNote("诚实说明：SSL Pinning 严格的 App 仍需另行处理（如 frida / 定制模块），轻羽不承诺绕过所有 Pinning；系统 CA 自动挂载（/system/etc/security/cacerts 与 APEX Conscrypt）与 MITM 在 0.2.0 仅生成计划文本、不执行。")
+        InfoNote("诚实说明：TPROXY 透明代理（iptables）尚未实现，Root 模式当前一律走 /dev/tun；SSL Pinning 严格的 App 仍需另行处理（如 frida / 定制模块），轻羽不承诺绕过所有 Pinning；系统 CA 自动挂载（/system/etc/security/cacerts 与 APEX Conscrypt）与 MITM 仅生成计划文本、不执行。")
     }
 }
 

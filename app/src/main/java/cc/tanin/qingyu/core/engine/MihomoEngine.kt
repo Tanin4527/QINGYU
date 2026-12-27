@@ -149,7 +149,7 @@ class MihomoEngine(private val context: Context) : CoreEngine {
                 parts.add("热更内核 $label（${hotCoreBin.length() / (1024 * 1024)} MB）")
             }
             if (bundledBin.exists()) {
-                parts.add(String.format(Locale.US, "内置 %s（%.1f MB）", MihomoRuntime.BUNDLED_CORE_VERSION, bundledBin.length() / (1024.0 * 1024.0)))
+                parts.add(String.format(Locale.US, "内置构建资产 %s（%.1f MB）", MihomoRuntime.BUNDLED_CORE_VERSION, bundledBin.length() / (1024.0 * 1024.0)))
             }
             return if (parts.isEmpty()) "未找到 mihomo 内核（热更目录与 nativeLibraryDir 均为空）" else parts.joinToString(" + ")
         }
@@ -166,7 +166,7 @@ class MihomoEngine(private val context: Context) : CoreEngine {
             val ver = meta?.versionLabel?.takeIf { it.isNotBlank() }
             out.add((if (ver != null) "热更内核 $ver" else "热更内核") to hotCoreBin)
         }
-        if (bundledBin.exists()) out.add("内置内核 ${MihomoRuntime.BUNDLED_CORE_VERSION}" to bundledBin)
+        if (bundledBin.exists()) out.add("内置构建资产 ${MihomoRuntime.BUNDLED_CORE_VERSION}" to bundledBin)
         return out
     }
 
@@ -207,10 +207,20 @@ class MihomoEngine(private val context: Context) : CoreEngine {
             "ENGINE",
             "配置已写入 ${configFile.absolutePath}（${yaml.length} 字节）· 控制器 127.0.0.1:${MihomoRuntime.API_PORT}（Bearer 随机 secret 已持久化于 controller.secret）"
         )
+        // v0.3.2 预检透明度：明确写出 mihomo 实际加载的是哪份配置、有多少真实节点
+        val loadedAudit = RuntimeGuardrails.auditConfig(yaml)
+        val configSourceLabel = if (state.useCustomYaml) {
+            val profileName = state.customYamlName.ifBlank { "custom_config.yaml" }
+            val profileId = state.customYamlProfileId.ifBlank { "-" }
+            "自定义配置「$profileName」（档案 $profileId）"
+        } else {
+            "内置配置（按界面状态生成）"
+        }
+        DiagLog.add("ENGINE", "mihomo 实际将加载：$configSourceLabel · ${loadedAudit.summary}（proxy-providers ${loadedAudit.providerCount} 个）")
         if (root && state.rootOpts.tproxy) {
             DiagLog.add(
                 "ENGINE",
-                "Root TPROXY：已写入 tproxy-port ${MihomoRuntime.TPROXY_PORT}；本版本不执行 iptables TPROXY 规则（xt_TPROXY 不可用时回落直开 TUN），流量仍由 mihomo /dev/tun 接管"
+                "Root TPROXY 尚未实现：不写入 tproxy-port、不执行任何 iptables 规则；Root 模式流量一律由 mihomo 直开 /dev/tun 接管（直开 TUN）"
             )
         }
 
@@ -220,7 +230,7 @@ class MihomoEngine(private val context: Context) : CoreEngine {
             MihomoRuntime.setApi(null)
             return fail(
                 "未找到 mihomo 内核：热更目录（${hotCoreBin.absolutePath}）与内置 ${MihomoRuntime.BIN_NAME}（${bundledBin.absolutePath}）均不存在；" +
-                    "请确认安装的是含 arm64-v8a 内核的 0.3.1 安装包"
+                    "请确认安装的是含 arm64-v8a 内核的 0.3.2 安装包"
             )
         }
         var lastError = ""
@@ -362,11 +372,17 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         lastTrafficAt = 0L
         MihomoRuntime.setRunning(true)
         MihomoRuntime.setVersion(version)
-        MihomoRuntime.setStatus("$modeLabel · mihomo $version")
+        // v0.3.2 诚实版本显示：以二进制 /version 自报为准；与内置构建资产标签不一致时单独标注「构建资产」
+        val displayVersion = RuntimeGuardrails.versionDisplay(version, MihomoRuntime.BUNDLED_CORE_VERSION)
+        MihomoRuntime.setStatus("$modeLabel · mihomo $displayVersion")
         MihomoRuntime.setError("")
+        val tag = RuntimeGuardrails.cleanVersion(MihomoRuntime.BUNDLED_CORE_VERSION)
+        val versionNote = if (sourceLabel.contains("内置") && RuntimeGuardrails.cleanVersion(version) != tag) {
+            "（二进制 /version 自报 $version，内置构建资产标签为 ${MihomoRuntime.BUNDLED_CORE_VERSION}，以 /version 为准）"
+        } else ""
         DiagLog.add(
             "ENGINE",
-            "mihomo 内核已就绪：$version · $modeLabel · 来源 [$sourceLabel] · GET /version 校验通过（控制器 127.0.0.1:${MihomoRuntime.API_PORT}）"
+            "mihomo 内核已就绪：$version · $modeLabel · 来源 [$sourceLabel]$versionNote · GET /version 校验通过（控制器 127.0.0.1:${MihomoRuntime.API_PORT}）"
         )
         startStreaming(api)
         startWatch(api)
@@ -589,6 +605,10 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         sb.append("allow-lan: ${state.general.allowWifiAccess}\n")
         if (state.general.allowWifiAccess) sb.append("bind-address: \"*\"\n")
         if (state.runMode == RunMode.ROOT) {
+            val excludePkgs = LinkedHashSet<String>()
+            // 保留自定义 YAML 里原有的 exclude-package，并强制补入轻羽自身包名（防自断联）
+            excludePkgs.addAll(RuntimeGuardrails.extractTunExcludePackages(base))
+            excludePkgs.add(RuntimeGuardrails.SELF_PACKAGE)
             val hijack = state.general.hijackDns.split(Regex("[,\\n]+"))
                 .map { it.trim() }
                 .filter { it.isNotEmpty() }
@@ -609,7 +629,12 @@ class MihomoEngine(private val context: Context) : CoreEngine {
                 sb.append("  route-exclude-address:\n")
                 bypass.forEach { sb.append("    - ${YamlExporter.yamlStr(it)}\n") }
             }
-            if (state.rootOpts.tproxy) sb.append("tproxy-port: ${MihomoRuntime.TPROXY_PORT}\n")
+            // v0.3.2 防自断联：轻羽自身永远不进 TUN（否则节点不通时会把远程诊断 / 更新下载一起黑洞）
+            sb.append("  exclude-package:\n")
+            excludePkgs.forEach { sb.append("    - ${YamlExporter.yamlStr(it)}\n") }
+            if (state.rootOpts.tproxy) {
+                sb.append("  # TPROXY（iptables）尚未实现：不写入 tproxy-port，Root 流量一律由 /dev/tun 接管\n")
+            }
         } else {
             sb.append("# 免 Root：不启用 tun（官方 Android 二进制在非 Root 下无法读取 /data/system/packages.xml 构建 TUN 规则）；\n")
             sb.append("# 本机 HTTP/SOCKS5 混合代理监听 127.0.0.1:${MihomoRuntime.MIXED_PORT}（开启局域网共享时对外网卡可访问）。\n")
@@ -634,7 +659,14 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         if (tailscaleInjectable) {
             sb.append("# Tailscale MagicDNS（可选）：如需解析 tailnet 内域名，可在 dns.nameserver 中追加 ts://${TailscaleConfig.PROXY_NAME}（mihomo ts:// 上游）\n")
         }
-        return sb.toString()
+        // v0.3.2 运行时护栏（内置配置与自定义 YAML 档案都必经）：
+        // 1. tun.exclude-package 强制包含 cc.tanin.qingyu；2. rules 顶部置顶中继域名的 DIRECT 保底规则。
+        val guarded = RuntimeGuardrails.applyRuntimeGuardrails(sb.toString(), RuntimeGuardrails.SELF_PACKAGE, state.remoteRelayUrl)
+        DiagLog.add(
+            "ENGINE",
+            "防呆护栏已注入：tun.exclude-package 含 ${RuntimeGuardrails.SELF_PACKAGE}；保底直连规则置顶 ${RuntimeGuardrails.relayDirectRules(state.remoteRelayUrl).joinToString(" | ")}"
+        )
+        return guarded
     }
 
     /**

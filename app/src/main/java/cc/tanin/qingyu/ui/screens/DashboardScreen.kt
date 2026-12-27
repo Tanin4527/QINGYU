@@ -54,6 +54,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cc.tanin.qingyu.core.engine.MihomoConnections
 import cc.tanin.qingyu.core.engine.MihomoRuntime
+import cc.tanin.qingyu.core.engine.RuntimeGuardrails
 import cc.tanin.qingyu.core.engine.TrafficSnapshot
 import cc.tanin.qingyu.core.loon.YamlExporter
 import cc.tanin.qingyu.core.model.AppState
@@ -312,8 +313,9 @@ fun DashboardScreen(
         }
 
         Spacer(Modifier.height(10.dp))
+        val footerCore = RuntimeGuardrails.versionDisplay(engineVersion, MihomoRuntime.BUNDLED_CORE_VERSION)
         Text(
-            text = "当前版本 ${Defaults.APP_VERSION} · 内置 mihomo ${MihomoRuntime.BUNDLED_CORE_VERSION}（arm64-v8a）· " +
+            text = "当前版本 ${Defaults.APP_VERSION} · mihomo $footerCore（arm64-v8a）· " +
                 "Root 直开 TUN / 免 Root 本机混合端口 ${MihomoRuntime.MIXED_PORT}",
             color = c.text3,
             fontSize = 11.5.sp,
@@ -355,7 +357,12 @@ private fun HeroCard(
     val shape = HeroShape
     val isRoot = state.runMode == RunMode.ROOT
     val modeText = Defaults.modeLabels[state.mode] ?: state.mode
-    val versionText = if (engineVersion.isNotBlank()) "mihomo $engineVersion" else "mihomo 内核"
+    // v0.3.2：已运行时以二进制 /version 自报为准（与内置构建资产标签不同时标成「构建资产」）
+    val versionText = if (engineVersion.isNotBlank()) {
+        "mihomo ${RuntimeGuardrails.versionDisplay(engineVersion, MihomoRuntime.BUNDLED_CORE_VERSION)}"
+    } else {
+        "mihomo 内核（未运行）"
+    }
 
     Column(
         modifier = Modifier

@@ -234,6 +234,18 @@ class MihomoApiClient(
         )
     }
 
+    /** 读取运行中的 mihomo 实际加载的全部节点 / 策略组名称（GET /proxies 的所有 key）。v0.3.2 诚实测速用。 */
+    fun fetchProxyNames(): Result<Set<String>> = runCatching {
+        val request = authed("${base()}/proxies").get().build()
+        fastHttp.newCall(request).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) error("HTTP ${resp.code}")
+            val root = json.parseToJsonElement(body).jsonObject
+            val proxies = runCatching { root["proxies"]?.jsonObject }.getOrNull() ?: return@runCatching emptySet()
+            proxies.keys.toSet()
+        }
+    }
+
     // ------------------------------------------------------------ /proxies 当前选择
 
     /** 读取所有策略组 / 节点的当前选中项（GET /proxies → 每个对象里的 `now` 字段，如 {"节点选择":"自动优选"}）。 */

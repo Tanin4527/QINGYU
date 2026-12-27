@@ -63,6 +63,7 @@ import cc.tanin.qingyu.R
 import cc.tanin.qingyu.core.engine.CoreMeta
 import cc.tanin.qingyu.core.engine.CoreUpdater
 import cc.tanin.qingyu.core.engine.MihomoRuntime
+import cc.tanin.qingyu.core.engine.RuntimeGuardrails
 import cc.tanin.qingyu.core.icon.AppIconManager
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.Defaults
@@ -72,6 +73,7 @@ import cc.tanin.qingyu.ui.UpdateUiState
 import cc.tanin.qingyu.ui.components.GlassGroup
 import cc.tanin.qingyu.ui.components.InfoNote
 import cc.tanin.qingyu.ui.components.ModePill
+import cc.tanin.qingyu.ui.components.NotificationPermissionBanner
 import cc.tanin.qingyu.ui.components.QyTopBar
 import cc.tanin.qingyu.ui.components.SectionHeader
 import cc.tanin.qingyu.ui.components.SettingsGroupRow
@@ -151,6 +153,8 @@ fun SettingsScreen(
             onClick = { onOpenRoute("app_icon") },
         )
         Spacer(Modifier.height(12.dp))
+        // v0.3.2：未授予通知权限时顶部一键引导（远程 check_update 推更新需要它）
+        NotificationPermissionBanner(compact = true, modifier = Modifier.padding(bottom = 12.dp))
 
         // ------------------------------------------------------------ ① 核心与网络
         SectionHeader(title = "核心与网络")
@@ -355,7 +359,7 @@ fun SettingsScreen(
                 title = "内核管理（热更新）",
                 sub = if (coreMeta != null) {
                     "当前：热更内核 ${coreMeta!!.versionLabel} · ${if (coreMeta!!.channel == CoreUpdater.CHANNEL_ALPHA) "Alpha" else "Stable"} · SHA-256 ${coreMeta!!.sha256.take(10)}…"
-                } else "当前：内置 mihomo ${MihomoRuntime.BUNDLED_CORE_VERSION} · 检查并更新 Stable / Alpha 内核",
+                } else "当前：内置构建资产 ${MihomoRuntime.BUNDLED_CORE_VERSION} · 检查并更新 Stable / Alpha 内核",
                 icon = Icons.Rounded.Memory,
                 iconStart = BadgeIndigo.first,
                 iconEnd = BadgeIndigo.second,
@@ -374,7 +378,7 @@ fun SettingsScreen(
             )
         }
 
-        InfoNote("轻羽 ${Defaults.APP_VERSION} · 内置 MetaCubeX/mihomo ${MihomoRuntime.BUNDLED_CORE_VERSION} 真内核 · 免 Root 本机混合端口 ${MihomoRuntime.MIXED_PORT} / Root 直开 /dev/tun")
+        InfoNote("轻羽 ${Defaults.APP_VERSION} · 内置 MetaCubeX/mihomo 构建资产 ${MihomoRuntime.BUNDLED_CORE_VERSION} 真内核 · 免 Root 本机混合端口 ${MihomoRuntime.MIXED_PORT} / Root 直开 /dev/tun")
     }
 
 }
@@ -399,7 +403,8 @@ private fun SettingsHeroCard(
     val thumbShape = RoundedCornerShape(14.dp)
     val isRoot = state.runMode == RunMode.ROOT
     val remoteOnline = state.remoteEnabled && RemoteRuntime.isConfigured(state) && remoteState.online
-    val coreVersion = engineVersion.ifBlank { MihomoRuntime.BUNDLED_CORE_VERSION }
+    // v0.3.2：以二进制 GET /version 自报为准；未运行时才展示内置构建资产标签
+    val coreVersionText = RuntimeGuardrails.versionDisplay(engineVersion, MihomoRuntime.BUNDLED_CORE_VERSION)
 
     Column(
         modifier = Modifier
@@ -440,7 +445,7 @@ private fun SettingsHeroCard(
                 }
                 Spacer(Modifier.height(3.dp))
                 Text(
-                    text = "mihomo $coreVersion · 对齐 Loon 3.5.5",
+                    text = "mihomo $coreVersionText · 对齐 Loon 3.5.5",
                     color = c.text2,
                     fontSize = 12.5.sp,
                     maxLines = 1,

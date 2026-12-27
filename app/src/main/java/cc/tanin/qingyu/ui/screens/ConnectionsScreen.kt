@@ -61,9 +61,9 @@ fun ConnectionsScreen(
                     GlassRow(
                         title = "mihomo 内核",
                         sub = if (connected) {
-                            "运行中 · ${engineVersion.ifBlank { "版本未知" }} · 控制器 127.0.0.1:${MihomoRuntime.API_PORT}"
+                            "运行中 · mihomo ${cc.tanin.qingyu.core.engine.RuntimeGuardrails.versionDisplay(engineVersion, MihomoRuntime.BUNDLED_CORE_VERSION)} · 控制器 127.0.0.1:${MihomoRuntime.API_PORT}"
                         } else {
-                            "未运行 · 内置 ${MihomoRuntime.BUNDLED_CORE_VERSION}（arm64-v8a）"
+                            "未运行 · 内置构建资产 ${MihomoRuntime.BUNDLED_CORE_VERSION}（arm64-v8a）"
                         },
                         showDivider = true,
                     )

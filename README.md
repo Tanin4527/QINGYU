@@ -3,10 +3,10 @@
 「轻羽」原生安卓工程：与 `projects/qingyu/LOON-SPEC.md` 和 v0.8.1 原型（`projects/qingyu/prototype/index.html`）一一对齐，
 用 Kotlin + Jetpack Compose 实现 iOS 27 Liquid Glass 界面、5 个底部 Tab 与全屏子页，并通过 **GitHub Actions** 自动打出可安装的 `.apk`。
 
-> **诚实边界（v0.3.1）**
+> **诚实边界（v0.3.2）**
 > - 工程可以干净编译、安装、打开，界面上的节点 / 策略 / 规则 / 订阅 / DNS / Host Map / Root 双模式 / 深链均可交互并持久化到 DataStore。
 > - **已接入 MetaCubeX/mihomo（Clash.Meta）真内核**：CI 构建时下载官方 `v1.19.36` 的 android-arm64-v8 可执行文件，解压为 `jniLibs/arm64-v8a/libmihomo.so` 打进 APK；启动后以 `GET http://127.0.0.1:9090/version`（Bearer 随机 secret）验证内核真实在跑才显示「已连接」。
-> - **Root 模式**：`su -c` 以 root 运行 mihomo，`tun.enable: true`（`stack: mixed` · `auto-route` · `auto-detect-interface` · `dns-hijack any:53`）直开 `/dev/tun`，不占用系统 VPN 槽位；TPROXY 选项仅写入 `tproxy-port: 7893`，**不执行 iptables TPROXY 规则**（回落直开 TUN）。
+> - **Root 模式**：`su -c` 以 root 运行 mihomo，`tun.enable: true`（`stack: mixed` · `auto-route` · `auto-detect-interface` · `dns-hijack any:53`）直开 `/dev/tun`，不占用系统 VPN 槽位；**TPROXY 透明代理（iptables）尚未实现**——不再写入 `tproxy-port`、不执行任何 iptables 规则，Root 模式流量一律由 `/dev/tun` 接管（界面开关已禁用并标注「未实现」）。
 > - **免 Root 模式**：mihomo 以应用进程运行，提供本机 `mixed-port: 7890`（HTTP/SOCKS5）+ 本地控制器；`VpnService` 只建立无路由占位 TUN（`172.19.0.1/30`），**不接管系统流量**——官方 Android 二进制在非 Root 下无法读取 `/data/system/packages.xml` 构建 TUN 规则，全系统自动接管需要 Root 模式。
 > - MITM / 系统级 CA 挂载 / QuickJS 改包脚本 / Rewrite 仍**只保存配置不执行**；MCP 不启动监听端口。
 > - 演示数据全部是 `example.com` 占位，不含任何真实节点凭据；默认示例节点没有真实凭据，用示例配置点连接时 mihomo 会如实报错（诊断日志 / 弹窗展示真实错误），导入真实节点或订阅后才会真正转发。
@@ -21,6 +21,7 @@
 > - **v0.3.0 AI / MCP**：Loon 3.5.5 风格设置页（启用 / 接入 / 功能权限 / 敏感权限）；授权 Key 复制后 2 分钟自动清空剪贴板、有效期选择为占位、一键重置；云端中继地址 `[secret]/mcp`（复用自建中继，无需 Tailscale）；客户端示例自动填入真实 URL + Key。**本机 MCP 端口 2729 的监听服务仍为 Phase 2**（当前只保存授权与权限开关），敏感权限（抓包 / 脚本 / MITM 管理）同样仅记录授权。
 > - **v0.3.0 远程 `check_update`**：远程指令白名单新增 `check_update`（检查最新 Release，有新版发系统通知）。**中继侧还需在 `relay/index.js` 的 `COMMAND_TYPES` 加入 `check_update`**，否则中继会以 `invalid_command_type` 拒绝。
 > - **v0.3.1 激活配置自动同步真实策略组 / 规则到界面**：`ProfileUiSync`（纯 Kotlin）从当前生效配置档案的 mihomo / Clash YAML 原文解析真实 `proxy-groups:`（含 `use:` 订阅名补进成员、`filter`、`url/interval/tolerance/strategy`，支持块风格与流风格）与 `rules:`（类型 / 匹配内容 / 策略目标 / `no-resolve`，`MATCH` 归一化为 `FINAL`），在激活档案、导入并启用、全文编辑生效档案、删除后自动切换、冷启动时自动写入 `AppState.groups / AppState.rules / groupSelections`，日志记录 `已同步策略组 N 个 · 规则 M 条到界面`；mihomo 运行中还会读取 `/proxies` 的实时 `now` 选择项；切回内置配置时恢复内置默认策略组 / 规则且保留已保存档案。**边界**：同步只从 YAML → 界面（单向），在策略 / 规则页对策略组或规则的编辑不会回写进 `custom_config.yaml`（以档案原文为准；需要持久修改请用「全文编辑」）；策略组成员里的真实节点名直接显示（不额外同步 `proxies:` 到节点页）。
+> - **v0.3.2 五大防呆护栏**：运行时 YAML（内置与自定义档案统一）强制注入 `tun.exclude-package: cc.tanin.qingyu` 并把 `DOMAIN,qingyu-relay.tanin4527.workers.dev,DIRECT`（含用户自定义 relayUrl 主机）置顶到 `rules:`，杜绝「一开 TUN 就自断联」；启动前预检拦截 0 节点 / 0 providers、全示例占位节点（example.com / your-server / 空密码）与「只有 2 个节点而另有 32 节点的 Kitty」的档案，弹窗可一键切换到有节点的档案或仍然启动；诚实测速先查 `GET /proxies` 只对内核真实加载的节点发 `/delay`，0 命中时明确提示「当前内核加载的是「XXX」，不包含这 N 个节点」；Android 13+ 未授通知权限时软件更新页 / 设置页顶部一键引导，`check_update` 回执带 `notified:false` + `reason: notification_permission_denied`；TPROXY 诚实标注未实现。**边界**：预检只读配置文本（不验证节点连通性）；`tun.exclude-package` 与中继 DIRECT 规则只在重新启动内核后生效；节点列表来自订阅，不随配置档案自动切换。
 
 ---
 
@@ -36,7 +37,7 @@
 | Compose BOM | 2024.11.00（Material 3 + material-icons-extended） |
 | 仓库 | `projects/qingyu/android/` 整个目录作为 GitHub 仓库根目录 |
 
-`applicationId = "cc.tanin.qingyu"`，`versionName = "0.3.1"`，`versionCode = 9`（`minSdk 26 · targetSdk 35 · 仅 arm64-v8a`）。
+`applicationId = "cc.tanin.qingyu"`，`versionName = "0.3.2"`，`versionCode = 10`（`minSdk 26 · targetSdk 35 · 仅 arm64-v8a`）。
 
 ---
 
@@ -427,3 +428,25 @@ python3 tools/sanity_check.py   # 校验 XML / YAML / 括号配平 / 无硬编�
 - **单元测试 `ProfileUiSyncTest.kt`（6 例）**：真实 Clash YAML（Kitty 风格：块 + 流式 `proxy-groups` + 各类 `rules` 含 `no-resolve` / `REJECT` / `MATCH`）、Loon 转换 YAML（iKeLee.lcf 风格：20 个策略组含 `use:` / `filter:` / `strategy:` + 22 条规则 + `MATCH`）、顶层流式列表与引号 / 转义 / 行内注释、空配置与无关文本、内置默认模板（8 组 / 36 条规则）、真实 Loon `.conf` → `LoonConfConverter` 转换输出 → `ProfileUiSync` 端到端（6 组 / 4 条规则，与转换报告一致）。
 - **本地验证（沙箱临时 JDK 17 + Gradle 8.10.2 + Android SDK 35，验证后已清理 `/workspace/.toolchain`）**：`python3 tools/sanity_check.py` → exit 0（62 个 .kt/.kts）；`:app:compileDebugKotlin`、`:app:compileReleaseKotlin` 通过；`:app:testDebugUnitTest` **40/40** 通过；4 GB 沙箱内存下 D8/R8 打包由 CI 完成。
 - **如实说明 / 真机待验证**：同步为 YAML → 界面单向（在策略 / 规则页对策略组或规则的编辑不会回写 `custom_config.yaml`，以档案原文为准，持久修改请用「全文编辑」）；`proxies:` 不额外同步到节点页，策略组成员直接显示 YAML 里的真实节点名；`MATCH` 在界面统一显示为 `FINAL`；`use:` 订阅策略组的成员显示 provider 名称（仍需 mihomo 加载 provider 后才有真实节点可选）。真机待验证：升级 `0.3.1` 后激活 `iKeLee.lcf` 转换档案 / Kitty Clash 档案 → 策略页 20 组等真实数量、规则页 22 条 + Final 真实兜底、重启后仍保持、内核运行中切换成员 `PUT /proxies/{组名}` 生效并关闭旧连接、`/proxies` 实时选择回填。
+
+---
+
+## 16. v0.3.2 更新（五大防呆功能：防自断联 / 节点一致性 / 诚实测速 / 通知权限 / TPROXY 诚实提示）
+
+> 100% 保留 0.3.1 全部能力（同一把 `keystore/qingyu-debug.p12`，可直接覆盖升级）。起因：真机 `0.3.1` 开 Root `/dev/tun` 后，激活的是只有 2 个节点的 `iKeLee.lcf`，而界面节点列表是 `Kitty` 的 32 个节点 → 测速 `0/32` 秒败、TUN 把轻羽自身与 `qingyu-relay` 心跳一起黑洞（`08:45:14 timeout`）；`check_update` 已送达但 Android 13+ 未授通知权限导致 `notified:false`。
+
+- **新增 `core/engine/RuntimeGuardrails.kt`（纯 Kotlin，JVM 单测可测）**：
+  - `ensureTunExcludePackage`：向 `tun.exclude-package` 强制注入 `cc.tanin.qingyu`（没有 `tun:` 段 → 创建；没有 `exclude-package` → 段末追加；已有块级 / 流式 / 单值 → 保留其它包并去重）；`extractTunExcludePackages` 保留自定义 YAML 原有排除包。
+  - `prependRules` + `relayDirectRules`：把 `DOMAIN,qingyu-relay.tanin4527.workers.dev,DIRECT` 与用户自定义 `remoteRelayUrl` 主机（纯 IP 用 `IP-CIDR … no-resolve`）置顶到顶层 `rules:`（块 / 流 / 缺失都支持，已存在则去重）；`applyRuntimeGuardrails` 把两者串起来，**内置配置与自定义 YAML 档案统一经过**。
+  - `auditConfig`：统计真实 `proxies:` 条目（块 / 流 / 混合）、`proxy-providers:` 条目数，识别示例占位节点（`example.com` / `example.org` / `your-server` / 空密码 / 空 uuid / 端口 0 等）。
+  - `preflightDecision`：0 节点 + 0 providers → `empty` 必拦；全部为示例占位 → `placeholder`；节点极少（<=2）且另有真实节点更多的存档 → `few`；只有 providers 还没拿到节点且另有真实节点存档 → `providers_not_loaded`；其余放行。自动挑选真实节点最多的备选档案（如 Kitty 32 节点）用于一键切换。
+  - `versionDisplay`：以二进制 `/version` 自报为准，与内置构建资产标签不同时显示为 `v1.19.35（构建资产 v1.19.36）`。
+- **`MihomoEngine.kt`**：生成运行时 `config.yaml` 后无条件走 `applyRuntimeGuardrails`（Root `tun` 块直接带 `exclude-package`，并保留自定义 YAML 原有的 exclude 包）；**移除 `tproxy-port` 写入**，`rootOpts.tproxy` 只记录一条「TPROXY 尚未实现」日志；启动日志新增「mihomo 实际将加载：配置名 · N 个节点 + M 个订阅」；`/version` 与构建资产标签不一致时日志明确「以 /version 为准」；状态栏文案用 `versionDisplay`。
+- **启动前防呆预检（`QingyuViewModel.requestConnectPreflight` + `MainActivity` + `ConnectPreflightDialog`）**：点仪表盘电源键 / `qingyu://on` 不再直接拉起内核，先在 IO 线程审计当前配置并扫描所有已保存档案；命中拦截时弹窗显示「当前配置没有可用节点 / 只有示例节点 / 节点极少（2 个）」+ 一键「切换到「Kitty」并启动」（激活档案 + 同步策略组/规则 + 立即启动）或「仍然启动」；通过后经 `connectApproved` 回执由 Activity 发起 VPN 授权与启动。预检日志同时写出「mihomo 将加载「X」而节点页来自「Kitty」，两者不一致」的提醒。
+- **诚实测速护栏（`MihomoApiClient.fetchProxyNames` + `testAllLatency` / `testLatency`）**：内核运行中先 `GET /proxies` 拿真实加载的节点名，只对命中的节点并发请求 `/proxies/{name}/delay`；0 命中时不再静默 `0/32`，而是 toast + 「节点」页提示条 `当前内核加载的是「iKeLee.lcf」，不包含这 32 个节点；请先切换到「Kitty」档案或重新开启`（自动扫描哪个档案包含这些节点名）；部分命中时只测命中的并注明未测速数量；单节点测速不在内核中同样拦截。
+- **「节点」页顶部当前内核档案横幅**：`coreProfileInfo`（`CoreProfileInfo`）实时显示 `当前内核档案：Kitty（32 个节点）` 或 `下次启动加载：…`，示例占位 / 档案与节点列表不一致时变警告色并说明原因（运行中以内核 `/proxies` 实际加载为准）。
+- **通知权限引导 + `check_update` 透明**：`NotificationPermissionBanner`（Android 13+ 未授 `POST_NOTIFICATIONS` 或总开关关闭时显示「开启通知权限以接收推更新」，点按走 `ActivityResultContracts.RequestPermission`，被拒回落应用通知设置页）出现在「设置 → 软件更新」与设置主页顶部；`UpdateNotifier` 返回 `reason`（`notification_permission_denied` / `notifications_disabled` / `notify_disabled_by_command` / `notify_failed`），`/mcp` 的 `check_update` 回执带 `notified:false` + `reason`，`status` 回执里 `mihomoVersion` 只报 `/version` 实时值并另给 `mihomoVersionDisplay` / `bundledAssetTag`。
+- **TPROXY 诚实护栏**：`Defaults.rootOptMeta`、`RootModeScreen`、`MihomoEngine`、`QingyuViewModel.setRootOpt` 一致标注「iptables TPROXY 尚未实现，Root 模式当前走 /dev/tun」；Root 选项里的 TPROXY 开关禁用 + 「未实现」标签，点击直接 toast 说明，不会再伪装 TPROXY 生效。
+- **版本与校验**：`versionCode = 10` / `versionName = "0.3.2"` 同步到 `app/build.gradle.kts`、`Defaults.APP_VERSION`、`YamlExporter.VERSION_LABEL`、`SubscriptionFetcher.UA_QINGYU`、`MihomoEngine` 文案、Loon 转换 / 默认模板 / 资源解析器输出头、`tools/sanity_check.py`。
+- **单元测试 `GuardrailsTest.kt`（13 例）**：tun.exclude-package 缺失 / 已有去重 / 流式 / 段缺失；块级与流式 rules 置顶、去重、自定义 relay 主机与 IP 规则、缺失 rules 创建；空 / 占位 / 混合 / Kitty 32 节点审计、proxy-providers 与 providersOnly；预检 empty / placeholder / few / providers_not_loaded / 健康配置放行；版本显示；内置 YAML 与自定义 Kitty YAML 走完整护栏后仍可用且幂等。
+- **如实说明 / 真机待验证**：预检只做配置文本静态审计，不验证节点真实连通性；`tun.exclude-package` 与中继 DIRECT 规则需要重新启动内核才生效；节点列表来自订阅更新，不会随配置档案自动切换（横幅会如实标出不一致）；免 Root 模式不启用 mihomo TUN，`exclude-package` 仅写入配置备用。真机待验证：升级 `0.3.2` 后激活 iKeLee.lcf 点开启是否弹出预检弹窗、一键切 Kitty 启动后 `/mcp` 心跳不断、测速数量与当前内核一致、通知权限横幅一键授权后 `check_update` 弹出通知且 `notified:true`。

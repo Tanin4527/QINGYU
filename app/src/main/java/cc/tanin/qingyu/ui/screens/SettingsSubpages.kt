@@ -67,6 +67,7 @@ import cc.tanin.qingyu.ui.UpdateUiState
 import cc.tanin.qingyu.ui.components.EmptyState
 import cc.tanin.qingyu.ui.components.GlassGroup
 import cc.tanin.qingyu.ui.components.InfoNote
+import cc.tanin.qingyu.ui.components.NotificationPermissionBanner
 import cc.tanin.qingyu.ui.components.PillChip
 import cc.tanin.qingyu.ui.components.QyButton
 import cc.tanin.qingyu.ui.components.QyField
@@ -523,6 +524,9 @@ fun SoftwareUpdateScreen(
     ) {
         QyTopBar(title = "软件更新", onBack = onBack)
 
+        // v0.3.2：Android 13+ 未授予通知权限时，一键开启（否则远程 check_update 推更新无法弹通知）
+        NotificationPermissionBanner(modifier = Modifier.padding(bottom = 10.dp))
+
         GlassGroup {
             Column(modifier = Modifier.padding(16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -564,7 +568,7 @@ fun SoftwareUpdateScreen(
         }
 
         InfoNote("更新器通过 releases/latest 的 302 重定向读取最新 tag（绕开 GitHub API 403 限流）；下载完成后 Root 模式可静默安装（pm install -r），免 Root 调起系统安装器；授权「安装未知应用」被系统重启后也能恢复已下载的更新包。")
-        InfoNote("轻羽 ${Defaults.APP_VERSION} · 内置 MetaCubeX/mihomo ${MihomoRuntime.BUNDLED_CORE_VERSION} · 沿用同一把签名 keystore，可直接覆盖安装。")
+        InfoNote("轻羽 ${Defaults.APP_VERSION} · 内置 MetaCubeX/mihomo 构建资产 ${MihomoRuntime.BUNDLED_CORE_VERSION}（版本号以二进制 /version 自报为准）· 沿用同一把签名 keystore，可直接覆盖安装。")
     }
 
     when (val u = updateState) {

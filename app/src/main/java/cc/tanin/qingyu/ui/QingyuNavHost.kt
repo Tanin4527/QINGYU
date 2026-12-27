@@ -213,6 +213,8 @@ fun QingyuNavHost(
             }
             composable("nodes") {
                 val state by viewModel.state.collectAsState()
+                val coreProfileInfo by viewModel.coreProfileInfo.collectAsState()
+                val testNotice by viewModel.testNotice.collectAsState()
                 NodesScreen(
                     state = state,
                     onRefreshSubs = { viewModel.refreshSubscriptions() },
@@ -231,6 +233,9 @@ fun QingyuNavHost(
                     onDeleteNode = { viewModel.deleteNode(it) },
                     onTestLatency = { viewModel.testLatency(it) },
                     onTestAll = { viewModel.testAllLatency() },
+                    coreProfileInfo = coreProfileInfo,
+                    testNotice = testNotice,
+                    onDismissTestNotice = { viewModel.dismissTestNotice() },
                 )
             }
             composable("settings") {

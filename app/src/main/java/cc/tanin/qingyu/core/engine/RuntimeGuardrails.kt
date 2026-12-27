@@ -1,0 +1,800 @@
+package cc.tanin.qingyu.core.engine
+
+import java.util.Locale
+
+/**
+ * 轻羽 v0.3.2 · 运行期防呆护栏（纯 Kotlin，JVM 可单测，不依赖 android.*）。
+ *
+ * 负责 5 大防呆里与「配置文本 / 预检」相关的纯逻辑：
+ * 1. **防自断联**：生成运行时 YAML 时强制把自身包名 [SELF_PACKAGE] 注入 `tun.exclude-package`
+ *    （没有该列表就创建、已有就保留其他项并去重），并把中继域名的 `DIRECT` 保底规则置顶到 `rules:`，
+ *    保证轻羽自身与 `qingyu-relay` 心跳 / MCP 永远不经过代理节点、不被坏节点黑洞。
+ * 2. **配置预检**：统计配置里的真实 `proxies:` 条目与 `proxy-providers:` 条目，识别示例 / 占位节点
+ *    （`example.com` / `your-server` / 空密码 / 空 uuid 等），给出启动前拦截决策 [PreflightDecision]。
+ * 3. **诚实版本显示**：以二进制 `/version` 自报为准，与内置构建资产标签不一致时单独标注「构建资产」。
+ */
+data class ConfigAudit(
+    val proxyCount: Int = 0,
+    val providerCount: Int = 0,
+    val placeholderCount: Int = 0,
+    val proxyNames: List<String> = emptyList(),
+    val placeholderNames: List<String> = emptyList(),
+) {
+    /** 真实（非示例占位）节点数。 */
+    val realProxyCount: Int get() = (proxyCount - placeholderCount).coerceAtLeast(0)
+
+    /** 0 个节点且 0 个 proxy-providers：启动后必然没有任何可用出口。 */
+    val isEmpty: Boolean get() = proxyCount == 0 && providerCount == 0
+
+    /** 有节点但全部是示例 / 占位节点（example.com / your-server / 空密码 等）。 */
+    val placeholderOnly: Boolean get() = proxyCount > 0 && placeholderCount == proxyCount
+
+    /** 节点极少（<= 2 个）：大概率是示例或漏导入。 */
+    val suspiciouslyFew: Boolean get() = proxyCount in 1..2
+
+    /** 只有 proxy-providers，还没解析出真实节点。 */
+    val providersOnly: Boolean get() = proxyCount == 0 && providerCount > 0
+
+    val summary: String
+        get() = buildString {
+            append("$proxyCount 个节点")
+            if (providerCount > 0) append(" + $providerCount 个订阅")
+            if (placeholderOnly) append(" · 全部为示例占位")
+            else if (placeholderCount > 0) append(" · 含 $placeholderCount 个示例占位")
+        }
+}
+
+/** 预检时候选的一键切换档案。 */
+data class ProfileCandidate(
+    val id: String,
+    val name: String,
+    val audit: ConfigAudit,
+)
+
+/** 启动前防呆决策；null 表示无需拦截、可以直接启动。 */
+data class PreflightDecision(
+    /** empty | placeholder | few | providers_not_loaded */
+    val reason: String,
+    val title: String,
+    val message: String,
+    val activeName: String,
+    val activeAudit: ConfigAudit,
+    val alternativeId: String = "",
+    val alternativeName: String = "",
+    val alternativeProxyCount: Int = 0,
+)
+
+/** 「节点」页顶部「当前内核档案」横幅数据（v0.3.2）。 */
+data class CoreProfileInfo(
+    val name: String,
+    val isBuiltIn: Boolean,
+    val running: Boolean,
+    val audit: ConfigAudit,
+    val uiNodeCount: Int,
+    val matchedUiNodeCount: Int,
+    val listProfileName: String = "",
+) {
+    /** 界面节点列表里没有任何一个节点出现在内核即将 / 正在加载的配置里。 */
+    val listMismatch: Boolean get() = uiNodeCount > 0 && matchedUiNodeCount == 0
+
+    /** 一行紧凑摘要，例如：`当前内核档案：Kitty（32 个节点）`。 */
+    val bannerText: String
+        get() = buildString {
+            append(if (running) "当前内核档案：" else "下次启动加载：")
+            append(name)
+            append("（")
+            append(audit.summary)
+            append("）")
+            if (listMismatch) {
+                append(" · 与节点列表不一致（列表 $uiNodeCount 个")
+                if (listProfileName.isNotBlank()) append("，来自「$listProfileName」")
+                append("；当前档案匹配 $matchedUiNodeCount 个）")
+            }
+        }
+}
+
+object RuntimeGuardrails {
+
+    /** 轻羽自身包名：强制写入 tun.exclude-package，永远不进 TUN。 */
+    const val SELF_PACKAGE = "cc.tanin.qingyu"
+
+    /** 默认 Cloudflare 中继域名（qingyu-relay）：强制 DIRECT 保底，心跳 / MCP 永不被代理节点吞掉。 */
+    const val RELAY_HOST = "qingyu-relay.tanin4527.workers.dev"
+
+    private val placeholderHostTokens = listOf(
+        "example.com", "example.org", "example.net",
+        "your-server", "your_server", "placeholder", "replace-me", "replace_me",
+        "127.0.0.1", "localhost",
+    )
+    private val placeholderNameTokens = listOf("示例", "example", "demo")
+
+    // ============================================================ 保底规则 / 自身豁免
+
+    /** 需要强制直连的中继主机：默认 Cloudflare 中继 + 用户自己配置的 relayUrl 主机（不同时追加）。 */
+    fun relayHosts(configuredRelayUrl: String = ""): List<String> {
+        val out = LinkedHashSet<String>()
+        out.add(RELAY_HOST)
+        val host = hostOf(configuredRelayUrl)
+        if (host.isNotBlank()) out.add(host.lowercase(Locale.US))
+        return out.toList()
+    }
+
+    /** 从 relayUrl 里取主机名（支持带协议 / 端口 / 路径 / 用户信息；IPv6 字面量取括号内）。 */
+    fun hostOf(rawUrl: String): String {
+        var s = rawUrl.trim()
+        if (s.isEmpty()) return ""
+        val scheme = s.indexOf("://")
+        if (scheme >= 0) s = s.substring(scheme + 3)
+        s = s.substringBefore('/').substringBefore('?').substringBefore('#')
+        s = s.substringAfterLast('@')
+        if (s.startsWith("[")) {
+            val end = s.indexOf(']')
+            return if (end > 0) s.substring(1, end).trim().lowercase(Locale.US) else ""
+        }
+        if (s.count { it == ':' } == 1) s = s.substringBefore(':')
+        return s.trim().lowercase(Locale.US)
+    }
+
+    /** 置顶的保底直连规则：域名用 `DOMAIN,<host>,DIRECT`；纯 IP 中继用 `IP-CIDR`。 */
+    fun relayDirectRules(configuredRelayUrl: String = ""): List<String> =
+        relayHosts(configuredRelayUrl).map { host ->
+            when {
+                isIpv4(host) -> "IP-CIDR,$host/32,DIRECT,no-resolve"
+                host.contains(':') -> "IP-CIDR6,$host/128,DIRECT,no-resolve"
+                else -> "DOMAIN,$host,DIRECT"
+            }
+        }
+
+    private fun isIpv4(host: String): Boolean =
+        Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(host) &&
+            host.split('.').all { (it.toIntOrNull() ?: 256) in 0..255 }
+
+    /**
+     * 把 `DOMAIN,<relay>,DIRECT` 等保底规则置顶到顶层 `rules:` 列表（块风格 / 流风格 / 缺失都支持），
+     * 同样规则已存在时不重复添加；其余规则顺序与原文保持不变。
+     */
+    fun prependRules(yaml: String, rules: List<String>): String {
+        val wanted = rules.map { it.trim() }.filter { it.isNotEmpty() }
+        if (wanted.isEmpty()) return yaml
+        val text = normalize(yaml)
+        val lines = text.split('\n').toMutableList()
+        val keyIdx = findTopLevelKey(lines, "rules")
+        if (keyIdx < 0) {
+            val sb = StringBuilder(text.trimEnd('\n'))
+            if (sb.isNotEmpty()) sb.append("\n\n")
+            sb.append("# 轻羽防自断联：保底直连规则（远程诊断 / MCP 心跳永不经过代理节点）\n")
+            sb.append("rules:\n")
+            wanted.forEach { sb.append("  - ").append(it).append('\n') }
+            return sb.toString().trimEnd('\n')
+        }
+        val rest = lines[keyIdx].substringAfter(':', "").trim()
+        if (rest.startsWith("[")) {
+            // 顶层流式 rules: [a, b]（可跨多行）→ 改写为块级列表并置顶保底规则
+            val buf = StringBuilder(rest)
+            var j = keyIdx + 1
+            while (bracketBalance(buf.toString()) > 0 && j < lines.size) {
+                val t = stripComment(lines[j]).trim()
+                if (t.isNotEmpty()) buf.append(' ').append(t)
+                j++
+            }
+            val inner = stripOuter(buf.toString(), '[', ']')
+            val existing = splitTopLevel(inner, ',').map { unquoteScalar(it.trim()) }.filter { it.isNotEmpty() }
+            val merged = mergeRuleItems(wanted, existing)
+            val out = ArrayList<String>()
+            out.addAll(lines.subList(0, keyIdx))
+            out.add("rules:")
+            merged.forEach { out.add("  - $it") }
+            out.addAll(lines.subList(j.coerceAtMost(lines.size), lines.size))
+            return out.joinToString("\n")
+        }
+        if (rest.isNotEmpty()) {
+            // 非列表标量（如 rules: none）：按空规则重建，只留保底规则
+            val out = ArrayList<String>()
+            out.addAll(lines.subList(0, keyIdx))
+            out.add("rules:")
+            wanted.forEach { out.add("  - $it") }
+            out.addAll(lines.subList(keyIdx + 1, lines.size))
+            return out.joinToString("\n")
+        }
+        // 块级列表：保留原文，只把缺失的保底规则插到 rules: 之后、其它规则之前
+        val sectionEnd = findSectionEnd(lines, keyIdx)
+        val itemRegex = Regex("^([ \\t]*)-\\s+(.+)$")
+        val existing = ArrayList<String>()
+        var insertIndent = "  "
+        var firstItemSeen = false
+        for (k in keyIdx + 1 until sectionEnd) {
+            val m = itemRegex.find(stripComment(lines[k])) ?: continue
+            if (!firstItemSeen) {
+                insertIndent = m.groupValues[1]
+                firstItemSeen = true
+            }
+            existing.add(unquoteScalar(m.groupValues[2].trim()))
+        }
+        val existingNorm = existing.map { normalizeRule(it) }.toSet()
+        val toPrepend = wanted.filter { normalizeRule(it) !in existingNorm }
+        if (toPrepend.isEmpty()) return yaml
+        val out = ArrayList<String>()
+        out.addAll(lines.subList(0, keyIdx + 1))
+        toPrepend.forEach { out.add("$insertIndent- $it") }
+        out.addAll(lines.subList(keyIdx + 1, lines.size))
+        return out.joinToString("\n")
+    }
+
+    private fun mergeRuleItems(wanted: List<String>, existing: List<String>): List<String> {
+        val out = ArrayList<String>()
+        val seen = HashSet<String>()
+        for (r in wanted) {
+            val n = normalizeRule(r)
+            if (seen.add(n)) out.add(r.trim())
+        }
+        for (r in existing) {
+            val n = normalizeRule(r)
+            if (seen.add(n)) out.add(r.trim())
+        }
+        return out
+    }
+
+    private fun normalizeRule(rule: String): String =
+        rule.trim().trim('"', '\'').replace(Regex("\\s+"), "").lowercase(Locale.US)
+
+    /** 读取配置里已有的 `tun.exclude-package` 条目（去引号）。 */
+    fun extractTunExcludePackages(yaml: String): List<String> {
+        val lines = normalize(yaml).split('\n')
+        val keyIdx = findTopLevelKey(lines, "tun")
+        if (keyIdx < 0) return emptyList()
+        val end = findSectionEnd(lines, keyIdx)
+        return scanExcludePackage(lines, keyIdx + 1, end)?.items.orEmpty()
+    }
+
+    /**
+     * 确保顶层 `tun.exclude-package` 包含 [packageName]：
+     * - 没有 `tun:` 段 → 创建 `tun:\n  exclude-package:\n    - "包名"`；
+     * - `tun:` 段里没有 `exclude-package` → 在段末追加；
+     * - 已有流式 `[a, b]` / 块级列表 / 单值 → 保留其它项并去重，只补缺失的包名；
+     * - 已经包含且无重复 → 原样返回（不改动文本）。
+     */
+    fun ensureTunExcludePackage(yaml: String, packageName: String = SELF_PACKAGE): String {
+        val pkg = packageName.trim()
+        if (pkg.isEmpty()) return yaml
+        val text = normalize(yaml)
+        val lines = text.split('\n').toMutableList()
+        val keyIdx = findTopLevelKey(lines, "tun")
+        if (keyIdx < 0) {
+            val sb = StringBuilder(text.trimEnd('\n'))
+            if (sb.isNotEmpty()) sb.append("\n")
+            sb.append("# 轻羽防自断联：强制豁免轻羽自身（$pkg）走 TUN，防止自断联\n")
+            sb.append("tun:\n")
+            sb.append("  exclude-package:\n")
+            sb.append("    - \"$pkg\"\n")
+            return sb.toString()
+        }
+        val end = findSectionEnd(lines, keyIdx)
+        val scan = scanExcludePackage(lines, keyIdx + 1, end)
+        if (scan == null) {
+            val childIndent = detectChildIndent(lines, keyIdx + 1, end) ?: "  "
+            val insert = listOf(
+                "${childIndent}exclude-package:",
+                "$childIndent  - \"$pkg\"",
+            )
+            lines.addAll(end, insert)
+            return lines.joinToString("\n")
+        }
+        val deduped = scan.items.distinct()
+        val hasPkg = deduped.any { it == pkg }
+        if (hasPkg && deduped.size == scan.items.size) return yaml
+        val finalItems = if (hasPkg) deduped else deduped + pkg
+        // 统一重写为块级列表（保留原有条目顺序 + 去重 + 补入包名）
+        val rewritten = ArrayList<String>()
+        rewritten.add(scan.headerIndent + "exclude-package:")
+        finalItems.forEach { rewritten.add(scan.itemIndent + "- ${quoteYaml(it)}") }
+        lines.subList(scan.headerLine, scan.lastItemLine + 1).clear()
+        lines.addAll(scan.headerLine, rewritten)
+        return lines.joinToString("\n")
+    }
+
+    private data class ExcludeScan(
+        val headerLine: Int,
+        val headerIndent: String,
+        val headerRest: String,
+        val items: List<String>,
+        val itemIndent: String,
+        val lastItemLine: Int,
+        val flow: Boolean,
+    )
+
+    private fun scanExcludePackage(lines: List<String>, start: Int, end: Int): ExcludeScan? {
+        val headerRegex = Regex("^([ \\t]+)exclude-package\\s*:(.*)$")
+        for (i in start until end) {
+            val raw = stripComment(lines[i])
+            val m = headerRegex.find(raw) ?: continue
+            val indent = m.groupValues[1]
+            val rest = m.groupValues[2].trim()
+            if (rest.startsWith("[")) {
+                val inner = stripOuter(rest, '[', ']')
+                val items = splitTopLevel(inner, ',').map { unquoteScalar(it.trim()) }.filter { it.isNotEmpty() }
+                return ExcludeScan(i, indent, rest, items, indent + "  ", i, true)
+            }
+            if (rest.isNotEmpty()) {
+                return ExcludeScan(i, indent, rest, listOf(unquoteScalar(rest)), indent + "  ", i, false)
+            }
+            // 块级列表
+            val items = ArrayList<String>()
+            var itemIndent = ""
+            var j = i + 1
+            var lastItem = i
+            val itemRegex = Regex("^([ \\t]*)-\\s+(.+)$")
+            while (j < end) {
+                val nc = stripComment(lines[j])
+                if (nc.isBlank()) {
+                    j++
+                    continue
+                }
+                val mm = itemRegex.find(nc) ?: break
+                val ind = mm.groupValues[1]
+                if (itemIndent.isEmpty()) itemIndent = ind
+                if (ind.length < itemIndent.length) break
+                items.add(unquoteScalar(mm.groupValues[2].trim()))
+                lastItem = j
+                j++
+            }
+            return ExcludeScan(i, indent, "", items, itemIndent.ifEmpty { indent + "  " }, lastItem, false)
+        }
+        return null
+    }
+
+    /**
+     * 运行时 YAML 的最终护栏：强制自身豁免（tun.exclude-package）+ 置顶中继 DIRECT 规则。
+     * 内置配置与自定义 YAML 档案走同一套（都经过这里）。
+     */
+    fun applyRuntimeGuardrails(
+        yaml: String,
+        packageName: String = SELF_PACKAGE,
+        configuredRelayUrl: String = "",
+    ): String {
+        var out = ensureTunExcludePackage(yaml, packageName)
+        out = prependRules(out, relayDirectRules(configuredRelayUrl))
+        return out
+    }
+
+    // ============================================================ 配置预检
+
+    /** 统计一份 Clash / mihomo YAML 的真实节点数、proxy-providers 数与示例占位节点。 */
+    fun auditConfig(yaml: String): ConfigAudit {
+        val lines = normalize(yaml).split('\n')
+        val entries = parseProxyEntries(lines)
+        val placeholders = entries.filter { it.placeholder }
+        return ConfigAudit(
+            proxyCount = entries.size,
+            providerCount = countProxyProviders(lines),
+            placeholderCount = placeholders.size,
+            proxyNames = entries.map { it.name },
+            placeholderNames = placeholders.map { it.name },
+        )
+    }
+
+    /**
+     * 启动前预检决策：
+     * - 0 个节点且 0 个 proxy-providers → 必定拦截（reason=empty），有可用备选档案时附带一键切换；
+     * - 只有示例占位节点（proxyCount>0 且全部命中占位特征）→ 拦截（reason=placeholder）；
+     * - 节点极少（<=2）且另有真实节点更多的存档（如 Kitty）→ 拦截（reason=few）；
+     * - 只有 proxy-providers 还没拉取到节点，且另有真实节点存档 → 提醒（reason=providers_not_loaded）；
+     * - 其余（配置健康）→ 返回 null，直接放行。
+     */
+    fun preflightDecision(
+        activeName: String,
+        active: ConfigAudit,
+        alternatives: List<ProfileCandidate>,
+    ): PreflightDecision? {
+        val best = alternatives
+            .filter { it.audit.realProxyCount > active.realProxyCount && it.audit.realProxyCount > 0 }
+            .maxByOrNull { it.audit.realProxyCount }
+
+        val altLine = if (best != null) {
+            "已找到有真实节点的档案「${best.name}」（${best.audit.summary}），可一键切换后再启动。"
+        } else ""
+
+        if (active.isEmpty) {
+            return PreflightDecision(
+                reason = "empty",
+                title = "当前配置没有可用节点",
+                message = "「$activeName」里没有任何节点（proxies 0 个、proxy-providers 0 个）。\n" +
+                    "直接启动会让系统流量进入一个没有出口的 TUN，可能断网甚至远程诊断一起失联。\n" +
+                    altLine,
+                activeName = activeName,
+                activeAudit = active,
+                alternativeId = best?.id.orEmpty(),
+                alternativeName = best?.name.orEmpty(),
+                alternativeProxyCount = best?.audit?.proxyCount ?: 0,
+            )
+        }
+
+        val reason = when {
+            active.placeholderOnly -> "placeholder"
+            active.suspiciouslyFew && best != null -> "few"
+            active.providersOnly && best != null -> "providers_not_loaded"
+            else -> return null
+        }
+        val title = when (reason) {
+            "placeholder" -> "当前配置只有示例节点"
+            "few" -> "当前配置节点极少（${active.proxyCount} 个）"
+            "providers_not_loaded" -> "当前配置还没拉取到订阅节点"
+            else -> "启动前提醒"
+        }
+        val detail = when (reason) {
+            "placeholder" -> "「$activeName」的 ${active.proxyCount} 个节点看起来全是示例占位（example.com / your-server / 空密码等），启动后大概率没有可用出口。"
+            "few" -> "「$activeName」只有 ${active.proxyCount} 个节点，而其他档案里还有更多真实节点，可能是示例或漏导入。"
+            else -> "「$activeName」只有 proxy-providers（${active.providerCount} 个），还没解析出真实节点。"
+        }
+        return PreflightDecision(
+            reason = reason,
+            title = title,
+            message = "$detail\n$altLine",
+            activeName = activeName,
+            activeAudit = active,
+            alternativeId = best?.id.orEmpty(),
+            alternativeName = best?.name.orEmpty(),
+            alternativeProxyCount = best?.audit?.proxyCount ?: 0,
+        )
+    }
+
+    private data class ProxyEntry(val name: String, val server: String, val placeholder: Boolean)
+
+    private fun parseProxyEntries(lines: List<String>): List<ProxyEntry> {
+        val keyIdx = findTopLevelKey(lines, "proxies")
+        if (keyIdx < 0) return emptyList()
+        val rest = lines[keyIdx].substringAfter(':', "").trim()
+        if (rest.startsWith("[")) {
+            val buf = StringBuilder(rest)
+            var j = keyIdx + 1
+            while (bracketBalance(buf.toString()) > 0 && j < lines.size) {
+                val t = stripComment(lines[j]).trim()
+                if (t.isNotEmpty()) buf.append(' ').append(t)
+                j++
+            }
+            val inner = stripOuter(buf.toString(), '[', ']')
+            if (inner.isBlank()) return emptyList()
+            val out = ArrayList<ProxyEntry>()
+            for (part in splitTopLevel(inner, ',')) {
+                val item = part.trim()
+                if (item.isEmpty()) continue
+                val map = if (item.startsWith("{")) parseFlowMap(item) else parseBlockMap(listOf(item))
+                if (map != null) out.add(toEntry(map))
+            }
+            return out
+        }
+        if (rest.isNotEmpty()) return emptyList()
+        val end = findSectionEnd(lines, keyIdx)
+        val itemStart = Regex("^([ \\t]*)-[ \\t]*(.*)$")
+        val items = ArrayList<MutableList<Pair<Int, String>>>()
+        var baseIndent = -1
+        var cur: MutableList<Pair<Int, String>>? = null
+        for (i in keyIdx + 1 until end) {
+            val raw = stripComment(lines[i])
+            if (raw.isBlank()) continue
+            val ind = leadingIndent(raw)
+            val m = itemStart.find(raw)
+            if (m != null && (baseIndent < 0 || ind == baseIndent)) {
+                if (baseIndent < 0) baseIndent = ind
+                cur = ArrayList()
+                items.add(cur)
+                val afterDash = m.groupValues[2].trim()
+                val extra = leadingIndent(m.groupValues[2])
+                cur.add((ind + 1 + extra) to afterDash)
+            } else if (cur != null && ind > baseIndent) {
+                cur.add(ind to raw.trim())
+            }
+        }
+        val out = ArrayList<ProxyEntry>()
+        for (itemLines in items) {
+            if (itemLines.isEmpty()) continue
+            val firstText = itemLines.first().second
+            val map = if (firstText.startsWith("{")) {
+                val joined = itemLines.joinToString(" ") { it.second }
+                parseFlowMap(joined)
+            } else {
+                parseBlockMap(itemLines.map { it.second })
+            }
+            if (map != null) out.add(toEntry(map))
+        }
+        return out
+    }
+
+    private fun toEntry(map: Map<String, String>): ProxyEntry {
+        val name = map["name"].orEmpty()
+        val server = map["server"].orEmpty()
+        return ProxyEntry(name, server, looksPlaceholder(map))
+    }
+
+    private fun looksPlaceholder(map: Map<String, String>): Boolean {
+        val name = map["name"].orEmpty().lowercase(Locale.US)
+        val server = map["server"].orEmpty().trim().lowercase(Locale.US)
+        if (server.isEmpty()) return true
+        if (server == "0.0.0.0") return true
+        if (placeholderHostTokens.any { server.contains(it) }) return true
+        if (placeholderNameTokens.any { name.contains(it) }) return true
+        if (map.containsKey("password") && map["password"].orEmpty().isBlank()) return true
+        if (map.containsKey("uuid") && map["uuid"].orEmpty().isBlank()) return true
+        if (map["port"].orEmpty().trim() == "0") return true
+        return false
+    }
+
+    private fun parseFlowMap(raw: String): Map<String, String>? {
+        val body = stripOuter(raw.trim(), '{', '}').trim()
+        if (body.isEmpty()) return null
+        val out = HashMap<String, String>()
+        for (part in splitTopLevel(body, ',')) {
+            val kv = splitKeyValue(part.trim()) ?: continue
+            val key = unquoteScalar(kv.first).trim().lowercase(Locale.US)
+            val value = kv.second.trim()
+            out[key] = if (value.startsWith("{") || value.startsWith("[")) value else unquoteScalar(value)
+        }
+        return out
+    }
+
+    private fun parseBlockMap(lines: List<String>): Map<String, String>? {
+        val out = HashMap<String, String>()
+        for (raw in lines) {
+            val text = stripComment(raw).trim()
+            if (text.isEmpty() || text.startsWith("-") || text.startsWith("{")) continue
+            val kv = splitKeyValue(text) ?: continue
+            val key = unquoteScalar(kv.first).trim().lowercase(Locale.US)
+            val value = kv.second.trim()
+            out[key] = if (value.startsWith("{") || value.startsWith("[")) value else unquoteScalar(value)
+        }
+        return if (out.isEmpty()) null else out
+    }
+
+    private fun countProxyProviders(lines: List<String>): Int {
+        val keyIdx = findTopLevelKey(lines, "proxy-providers")
+        if (keyIdx < 0) return 0
+        val rest = lines[keyIdx].substringAfter(':', "").trim()
+        if (rest.startsWith("[")) return 0
+        if (rest.startsWith("{")) {
+            val inner = stripOuter(rest, '{', '}')
+            return splitTopLevel(inner, ',').count { it.trim().isNotEmpty() }
+        }
+        if (rest.isNotEmpty()) return 0
+        val end = findSectionEnd(lines, keyIdx)
+        var childIndent = -1
+        var count = 0
+        for (i in keyIdx + 1 until end) {
+            val raw = stripComment(lines[i])
+            if (raw.isBlank()) continue
+            val ind = leadingIndent(raw)
+            if (ind == 0) continue
+            if (childIndent < 0) childIndent = ind
+            if (ind == childIndent) {
+                val t = raw.trim()
+                if (t.startsWith("-")) continue
+                if (splitKeyValue(t) != null) count++
+            }
+        }
+        return count
+    }
+
+    // ============================================================ 版本显示
+
+    fun cleanVersion(v: String): String = v.trim().trimStart('v', 'V').trim()
+
+    /**
+     * mihomo 版本显示：以二进制 `GET /version` 自报为准；与内置构建资产标签不一致时，
+     * 把资产标签单独标成「构建资产」。
+     * - live=v1.19.35, tag=v1.19.36 → `v1.19.35（构建资产 v1.19.36）`
+     * - live=v1.19.36, tag=v1.19.36 → `v1.19.36`
+     * - live 为空（内核未运行）→ `构建资产 v1.19.36`
+     */
+    fun versionDisplay(liveVersion: String, bundledAssetTag: String): String {
+        val live = liveVersion.trim()
+        val tag = bundledAssetTag.trim()
+        if (live.isEmpty()) return if (tag.isEmpty()) "内核未运行" else "构建资产 $tag"
+        if (tag.isEmpty() || cleanVersion(live) == cleanVersion(tag)) return live
+        return "$live（构建资产 $tag）"
+    }
+
+    // ============================================================ YAML 小工具
+
+    private fun normalize(raw: String): String =
+        raw.trimStart('\uFEFF').replace("\r\n", "\n").replace('\r', '\n')
+
+    private fun findTopLevelKey(lines: List<String>, key: String): Int {
+        val regex = Regex("^([A-Za-z0-9_-]+)\\s*:")
+        for (i in lines.indices) {
+            val m = regex.find(lines[i]) ?: continue
+            if (m.groupValues[1] == key) return i
+        }
+        return -1
+    }
+
+    /** 顶层段结束行号（下一个 0 缩进的非注释、非数列项行）。 */
+    private fun findSectionEnd(lines: List<String>, keyIdx: Int): Int {
+        var i = keyIdx + 1
+        while (i < lines.size) {
+            val line = lines[i]
+            if (line.isBlank()) {
+                i++
+                continue
+            }
+            val first = line[0]
+            if (first == ' ' || first == '\t' || first == '#') {
+                i++
+                continue
+            }
+            if (line == "-" || line.startsWith("- ")) {
+                i++
+                continue
+            }
+            break
+        }
+        return i
+    }
+
+    private fun detectChildIndent(lines: List<String>, start: Int, end: Int): String? {
+        for (i in start until end) {
+            val raw = stripComment(lines[i])
+            if (raw.isBlank() || raw.startsWith("#")) continue
+            val ind = leadingIndent(raw)
+            if (ind > 0) return raw.substring(0, ind)
+        }
+        return null
+    }
+
+    private fun quoteYaml(s: String): String = "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+    private fun leadingIndent(s: String): Int {
+        var n = 0
+        while (n < s.length && (s[n] == ' ' || s[n] == '\t')) n++
+        return n
+    }
+
+    private fun stripComment(line: String): String {
+        var quote: Char? = null
+        var i = 0
+        while (i < line.length) {
+            val ch = line[i]
+            if (quote != null) {
+                if (quote == '"' && ch == '\\') {
+                    i += 2
+                    continue
+                }
+                if (ch == quote) quote = null
+                i++
+                continue
+            }
+            if (ch == '"' || ch == '\'') {
+                quote = ch
+            } else if (ch == '#' && (i == 0 || line[i - 1].isWhitespace())) {
+                return line.substring(0, i)
+            }
+            i++
+        }
+        return line
+    }
+
+    private fun splitKeyValue(text: String): Pair<String, String>? {
+        var quote: Char? = null
+        var depth = 0
+        var i = 0
+        while (i < text.length) {
+            val ch = text[i]
+            if (quote != null) {
+                if (quote == '"' && ch == '\\') {
+                    i += 2
+                    continue
+                }
+                if (ch == quote) quote = null
+                i++
+                continue
+            }
+            when (ch) {
+                '"', '\'' -> quote = ch
+                '[', '{', '(' -> depth++
+                ']', '}', ')' -> depth = (depth - 1).coerceAtLeast(0)
+                ':' -> if (depth == 0) {
+                    val k = text.substring(0, i).trim()
+                    if (k.isEmpty()) return null
+                    return k to text.substring(i + 1).trim()
+                }
+            }
+            i++
+        }
+        return null
+    }
+
+    private fun splitTopLevel(text: String, sep: Char): List<String> {
+        val out = ArrayList<String>()
+        val sb = StringBuilder()
+        var depth = 0
+        var quote: Char? = null
+        var i = 0
+        while (i < text.length) {
+            val ch = text[i]
+            if (quote != null) {
+                sb.append(ch)
+                if (quote == '"' && ch == '\\' && i + 1 < text.length) {
+                    sb.append(text[i + 1])
+                    i += 2
+                    continue
+                }
+                if (ch == quote) {
+                    if (quote == '\'' && i + 1 < text.length && text[i + 1] == '\'') {
+                        sb.append('\'')
+                        i += 2
+                        continue
+                    }
+                    quote = null
+                }
+                i++
+                continue
+            }
+            when (ch) {
+                '"', '\'' -> {
+                    quote = ch
+                    sb.append(ch)
+                }
+                '[', '{', '(' -> {
+                    depth++
+                    sb.append(ch)
+                }
+                ']', '}', ')' -> {
+                    depth = (depth - 1).coerceAtLeast(0)
+                    sb.append(ch)
+                }
+                sep -> if (depth == 0) {
+                    out.add(sb.toString())
+                    sb.setLength(0)
+                } else {
+                    sb.append(ch)
+                }
+                else -> sb.append(ch)
+            }
+            i++
+        }
+        if (sb.isNotEmpty()) out.add(sb.toString())
+        return out
+    }
+
+    private fun unquoteScalar(raw: String): String {
+        val s = raw.trim()
+        if (s.length >= 2 && s.startsWith("\"") && s.endsWith("\"")) {
+            return s.substring(1, s.length - 1)
+                .replace("\\\"", "\"")
+                .replace("\\\\", "\\")
+        }
+        if (s.length >= 2 && s.startsWith("'") && s.endsWith("'")) {
+            return s.substring(1, s.length - 1).replace("''", "'")
+        }
+        return s
+    }
+
+    private fun stripOuter(text: String, open: Char, close: Char): String {
+        var s = text.trim()
+        if (s.startsWith(open.toString())) s = s.substring(1)
+        if (s.endsWith(close.toString())) s = s.substring(0, s.length - 1)
+        return s
+    }
+
+    private fun bracketBalance(text: String): Int {
+        var depth = 0
+        var quote: Char? = null
+        var i = 0
+        while (i < text.length) {
+            val ch = text[i]
+            if (quote != null) {
+                if (quote == '"' && ch == '\\') {
+                    i += 2
+                    continue
+                }
+                if (ch == quote) quote = null
+                i++
+                continue
+            }
+            when (ch) {
+                '"', '\'' -> quote = ch
+                '[', '{' -> depth++
+                ']', '}' -> depth--
+            }
+            i++
+        }
+        return depth
+    }
+}

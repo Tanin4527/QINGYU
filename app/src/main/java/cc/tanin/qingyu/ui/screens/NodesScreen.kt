@@ -14,10 +14,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -40,6 +42,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import cc.tanin.qingyu.core.engine.CoreProfileInfo
 import cc.tanin.qingyu.core.loon.YamlExporter
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.Defaults
@@ -86,6 +89,9 @@ fun NodesScreen(
     onDeleteNode: (String) -> Unit,
     onTestLatency: (String) -> Unit,
     onTestAll: () -> Unit,
+    coreProfileInfo: CoreProfileInfo? = null,
+    testNotice: String? = null,
+    onDismissTestNotice: () -> Unit = {},
 ) {
     val c = LocalQyColors.current
     var search by remember { mutableStateOf("") }
@@ -133,6 +139,18 @@ fun NodesScreen(
                     TopActionButton(text = "+ 订阅", onClick = { showAddSub = true }, primary = true)
                 },
             )
+        }
+
+        // v0.3.2：当前内核实际加载（或下次启动将加载）的配置档案横幅 + 诚实测速拦截提示
+        if (coreProfileInfo != null) {
+            item(key = "core_profile_banner", contentType = "header") {
+                CoreProfileBanner(info = coreProfileInfo)
+            }
+        }
+        if (!testNotice.isNullOrBlank()) {
+            item(key = "test_notice_card", contentType = "header") {
+                TestNoticeCard(text = testNotice.orEmpty(), onDismiss = onDismissTestNotice)
+            }
         }
 
         // 快速入口：节点筛选 / 链式代理
@@ -399,6 +417,89 @@ fun NodesScreen(
             onToggleFilter = onToggleFilter,
             onToggleChain = onToggleChain,
             onDismiss = { showChains = false },
+        )
+    }
+}
+
+@Composable
+private fun CoreProfileBanner(info: CoreProfileInfo) {
+    val c = LocalQyColors.current
+    val danger = info.listMismatch || info.audit.isEmpty || info.audit.placeholderOnly
+    val shape = RoundedCornerShape(16.dp)
+    val bg = if (danger) c.warnSoft else c.accentSoft
+    val fg = if (danger) c.warn else c.accent
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 10.dp)
+            .clip(shape)
+            .background(bg)
+            .border(0.5.dp, fg.copy(alpha = 0.35f), shape)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(fg),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = info.bannerText,
+                color = c.text,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                lineHeight = 17.sp,
+            )
+        }
+        if (danger) {
+            Spacer(Modifier.height(3.dp))
+            Text(
+                text = when {
+                    info.audit.isEmpty -> "当前档案没有任何节点，开启前会被防呆拦截；请先导入配置或切换到有节点的档案"
+                    info.audit.placeholderOnly -> "全部是示例占位节点（example.com / your-server 等），不能真正上网"
+                    else -> "节点列表与内核实际加载的档案不一致：测速只对内核里真实存在的节点生效"
+                },
+                color = c.text2,
+                fontSize = 11.5.sp,
+                lineHeight = 16.sp,
+            )
+        }
+    }
+}
+
+@Composable
+private fun TestNoticeCard(text: String, onDismiss: () -> Unit) {
+    val c = LocalQyColors.current
+    val shape = RoundedCornerShape(16.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 10.dp)
+            .clip(shape)
+            .background(c.warnSoft)
+            .border(0.5.dp, c.warn.copy(alpha = 0.4f), shape)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = text,
+            color = c.text,
+            fontSize = 12.sp,
+            lineHeight = 17.sp,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = "知道了",
+            color = c.warn,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .clickable { onDismiss() }
+                .padding(horizontal = 6.dp, vertical = 4.dp),
         )
     }
 }

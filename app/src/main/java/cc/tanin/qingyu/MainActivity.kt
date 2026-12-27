@@ -15,6 +15,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -25,6 +26,7 @@ import cc.tanin.qingyu.core.model.RunMode
 import cc.tanin.qingyu.core.vpn.QingyuVpnService
 import cc.tanin.qingyu.ui.QingyuNavHost
 import cc.tanin.qingyu.ui.QingyuViewModel
+import cc.tanin.qingyu.ui.components.ConnectPreflightDialog
 import cc.tanin.qingyu.ui.theme.QingyuTheme
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -62,6 +64,7 @@ class MainActivity : ComponentActivity() {
                 toastMessage = toastMessage,
                 onToastConsumed = onToastConsumed,
                 onToggleConnect = onToggleConnect,
+                onConnectApproved = { proceedVpnConnect() },
             )
         }
         handleDeepLink(intent)
@@ -78,12 +81,18 @@ class MainActivity : ComponentActivity() {
             viewModel.setConnected(false)
             QingyuVpnService.stop(this)
         } else {
-            val prepare = VpnService.prepare(this)
-            if (prepare != null) {
-                vpnConsentLauncher.launch(prepare)
-            } else {
-                connectNow()
-            }
+            // v0.3.2：先跑启动前防呆预检；通过后由 connectApproved 回调用 proceedVpnConnect() 发起授权与启动
+            viewModel.requestConnectPreflight()
+        }
+    }
+
+    /** 预检通过（或用户选择「仍然启动」/ 一键切换后）：发起系统 VPN 授权并启动内核。 */
+    private fun proceedVpnConnect() {
+        val prepare = VpnService.prepare(this)
+        if (prepare != null) {
+            vpnConsentLauncher.launch(prepare)
+        } else {
+            connectNow()
         }
     }
 
@@ -169,11 +178,17 @@ private fun QingyuRoot(
     toastMessage: String?,
     onToastConsumed: () -> Unit,
     onToggleConnect: () -> Unit,
+    onConnectApproved: () -> Unit,
 ) {
     val theme by remember {
         viewModel.state.map { it.theme }.distinctUntilChanged()
     }.collectAsState(initial = viewModel.state.value.theme)
     val context = LocalContext.current
+    val preflight by viewModel.preflight.collectAsState()
+
+    LaunchedEffect(viewModel) {
+        viewModel.connectApproved.collect { onConnectApproved() }
+    }
 
     DisposableEffect(viewModel, context) {
         val receiver = object : BroadcastReceiver() {
@@ -203,5 +218,14 @@ private fun QingyuRoot(
             onToastConsumed = onToastConsumed,
             onToggleConnect = onToggleConnect,
         )
+        // v0.3.2：启动前防呆弹窗（挂在根组合，任何入口触发连接都会经过）
+        preflight?.let { decision ->
+            ConnectPreflightDialog(
+                decision = decision,
+                onSwitchAndConnect = { id -> viewModel.preflightSwitchAndConnect(id) },
+                onProceedAnyway = { viewModel.preflightProceedAnyway() },
+                onDismiss = { viewModel.dismissPreflight() },
+            )
+        }
     }
 }
