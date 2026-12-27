@@ -1,6 +1,8 @@
 #!/system/bin/sh
-# QINGYU_DAEMON_VER=0.3.4-hardened
-# v0.3.4 加固：curl --connect-timeout 8 --max-time 15 / wget -T 15，请求写临时文件 + 硬超时 20s 杀死客户端，
+# QINGYU_DAEMON_VER=0.3.5-ipv4-fallback
+# v0.3.5 加固：curl 优先 -4（仅 IPv4，绕开电信 IPv6 DNS 污染把 workers.dev 污染成 Facebook 黑洞 IPv6）；
+# 失败且本机 mihomo 混合端口 127.0.0.1:7890 在监听时，自动改走本机代理（curl -x）重试一次。
+# v0.3.4 加固：curl --connect-timeout / --max-time 硬超时 / wget -T 15，请求写临时文件 + 硬超时 20s 杀死客户端，
 # 绝不让一次断网 / 切网 / 锁屏把主循环挂死；连续失败 3s 快速重试，恢复后记录中断时长。
 # 轻羽 · 远程诊断常驻守护（Layer 2 · Magisk / KernelSU service.d 开机自启）
 # 由轻羽 App「AI / MCP 远程连接 → 安装开机常驻守护」写入 /data/adb/service.d/99-qingyu-remote.sh（chmod 755）。
@@ -36,6 +38,8 @@ ACTION_STOP_VPN="cc.tanin.qingyu.action.STOP_VPN"
 RELAY_URL=""
 DEVICE_TOKEN=""
 WGET_CMD=""
+PROXY_HOST="127.0.0.1"
+PROXY_PORT="7890"
 
 PATH="/system/bin:/system/xbin:/vendor/bin:/data/adb/magisk:/data/adb/ksu/bin:$PATH"
 export PATH
@@ -108,10 +112,11 @@ run_with_timeout() {
 
 http_post() {
   # $1 = path（如 /v1/device/heartbeat）  $2 = JSON body → 标准输出为响应体
-  # v0.3.4：
-  # - curl 带 --connect-timeout 8 --max-time 15；busybox / toybox wget 带 -T 15 -t 1；
-  # - 响应写入 $RESP_TMP 文件（不走命令替换管道，避免被杀死的子进程占着管道把主循环挂死）；
-  # - 直接后台启动客户端进程（不套子 shell），硬超时 20s 后 kill 的就是客户端本体。
+  # v0.3.5：
+  # - curl 优先 `-4`（仅 IPv4，--connect-timeout 6 --max-time 12），绕开电信 IPv6 DNS 污染；
+  # - `-4` 失败（退出码非 0 或响应为空）且本机 127.0.0.1:7890 在监听 → 改走本机代理（-x 127.0.0.1:7890）重试一次；
+  # - 响应写 $RESP_TMP 文件 + 硬超时杀死客户端本体，绝不挂死主循环；
+  # - wget 回退保持 -T 15 -t 1。
   _path="$1"
   _body="$2"
   _url="${RELAY_URL}${_path}"
@@ -119,13 +124,19 @@ http_post() {
   : > "$RESP_TMP" 2>/dev/null || RESP_TMP="/data/local/tmp/qingyu-http-$$.tmp"
   : > "$RESP_TMP" 2>/dev/null || true
   if [ "$WGET_CMD" = "curl" ]; then
-    curl -sS --connect-timeout 8 --max-time 15 -X POST \
-      -H "Authorization: Bearer $DEVICE_TOKEN" \
-      -H "Content-Type: application/json" \
-      -H "Accept: application/json" \
-      -H "User-Agent: QingYu-RootDaemon" \
-      --data "$_body" "$_url" > "$RESP_TMP" 2>/dev/null &
-    _hp=$!
+    curl_post ipv4 "$_url" "$_body"
+    _rc=$?
+    if [ "$_rc" != "0" ] || [ ! -s "$RESP_TMP" ]; then
+      if local_proxy_listening; then
+        log "IPv4 直连失败（rc=$_rc），本机代理 ${PROXY_HOST}:${PROXY_PORT} 在监听，改走本机代理重试"
+        : > "$RESP_TMP" 2>/dev/null || true
+        curl_post proxy "$_url" "$_body"
+        _rc=$?
+        if [ "$_rc" = "0" ] && [ -s "$RESP_TMP" ]; then
+          log "已通过本机代理 ${PROXY_HOST}:${PROXY_PORT} 恢复心跳"
+        fi
+      fi
+    fi
   else
     $WGET_CMD -q -T 15 -t 1 -O "$RESP_TMP" \
       --header "Authorization: Bearer $DEVICE_TOKEN" \
@@ -133,27 +144,76 @@ http_post() {
       --header "Accept: application/json" \
       --post-data "$_body" "$_url" 2>/dev/null &
     _hp=$!
-  fi
-  _n=0
-  _rc=124
-  while [ "$_n" -lt 20 ]; do
-    if ! kill -0 "$_hp" 2>/dev/null; then
-      wait "$_hp" 2>/dev/null
-      _rc=$?
-      break
-    fi
-    sleep 1 2>/dev/null || true
-    _n=$((_n + 1))
-  done
-  if [ "$_rc" = "124" ] && kill -0 "$_hp" 2>/dev/null; then
-    kill "$_hp" 2>/dev/null || true
-    sleep 1 2>/dev/null || true
-    kill -9 "$_hp" 2>/dev/null || true
-    wait "$_hp" 2>/dev/null || true
+    wait_http_proc "$_hp" 20
+    _rc=$?
   fi
   cat "$RESP_TMP" 2>/dev/null
   rm -f "$RESP_TMP" 2>/dev/null
   return $_rc
+}
+
+local_proxy_listening() {
+  # v0.3.5：检测本机 mihomo 混合端口 127.0.0.1:7890 是否在监听。
+  # /proc/net/tcp 中 127.0.0.1:7890 = 0100007F:1ED2，状态 0A = LISTEN。
+  if [ -r /proc/net/tcp ] && grep -qi '0100007F:1ED2 00000000:0000 0A' /proc/net/tcp 2>/dev/null; then
+    return 0
+  fi
+  if command -v ss >/dev/null 2>&1 && ss -ltn 2>/dev/null | grep -q '127.0.0.1:7890'; then
+    return 0
+  fi
+  return 1
+}
+
+wait_http_proc() {
+  # wait_http_proc <pid> <max_seconds>：等客户端进程结束；超时 kill（TERM → KILL），返回其退出码（超时=124）
+  _wp="$1"
+  _wsec="$2"
+  _wn=0
+  _wrc=124
+  while [ "$_wn" -lt "$_wsec" ]; do
+    if ! kill -0 "$_wp" 2>/dev/null; then
+      wait "$_wp" 2>/dev/null
+      _wrc=$?
+      break
+    fi
+    sleep 1 2>/dev/null || true
+    _wn=$((_wn + 1))
+  done
+  if [ "$_wrc" = "124" ] && kill -0 "$_wp" 2>/dev/null; then
+    kill "$_wp" 2>/dev/null || true
+    sleep 1 2>/dev/null || true
+    kill -9 "$_wp" 2>/dev/null || true
+    wait "$_wp" 2>/dev/null || true
+  fi
+  return "$_wrc"
+}
+
+curl_post() {
+  # curl_post <ipv4|proxy> <url> <body>：后台 curl 写 $RESP_TMP，返回 curl 退出码（硬超时=124）
+  _cmode="$1"
+  _curl_url="$2"
+  _curl_body="$3"
+  if [ "$_cmode" = "proxy" ]; then
+    curl -sS -x "http://${PROXY_HOST}:${PROXY_PORT}" --connect-timeout 4 --max-time 10 -X POST \
+      -H "Authorization: Bearer $DEVICE_TOKEN" \
+      -H "Content-Type: application/json" \
+      -H "Accept: application/json" \
+      -H "User-Agent: QingYu-RootDaemon" \
+      --data "$_curl_body" "$_curl_url" > "$RESP_TMP" 2>/dev/null &
+    _cp=$!
+    wait_http_proc "$_cp" 12
+    return $?
+  fi
+  # v0.3.5：默认 -4（仅 IPv4），绕开电信 IPv6 DNS 污染（workers.dev → Facebook 黑洞 IPv6）
+  curl -4 -sS --connect-timeout 6 --max-time 12 -X POST \
+    -H "Authorization: Bearer $DEVICE_TOKEN" \
+    -H "Content-Type: application/json" \
+    -H "Accept: application/json" \
+    -H "User-Agent: QingYu-RootDaemon" \
+    --data "$_curl_body" "$_curl_url" > "$RESP_TMP" 2>/dev/null &
+  _cp=$!
+  wait_http_proc "$_cp" 14
+  return $?
 }
 
 mihomo_pid() {
@@ -342,7 +402,7 @@ main_loop() {
   mkdir -p "$BASE" 2>/dev/null || true
   echo "$$" > "$PID_FILE"
   trap 'rm -f "$PID_FILE"; log "守护收到终止信号，已退出 pid=$$"; exit 0' TERM INT HUP
-  log "守护启动 pid=$$ ver=0.3.4-hardened"
+  log "守护启动 pid=$$ ver=0.3.5-ipv4-fallback"
   _fails=0
   _last_ok=$(date +%s 2>/dev/null)
   _env_warn=0

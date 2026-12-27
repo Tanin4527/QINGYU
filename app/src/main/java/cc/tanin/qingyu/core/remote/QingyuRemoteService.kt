@@ -24,6 +24,10 @@ import cc.tanin.qingyu.R
 import cc.tanin.qingyu.core.engine.DiagLog
 import cc.tanin.qingyu.core.engine.MihomoRuntime
 import cc.tanin.qingyu.core.model.AppState
+import cc.tanin.qingyu.core.net.RelayDns
+import cc.tanin.qingyu.core.net.RouteChannel
+import cc.tanin.qingyu.core.net.Routed
+import cc.tanin.qingyu.core.net.SmartHttp
 import cc.tanin.qingyu.core.model.Defaults
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -59,8 +63,10 @@ import java.util.concurrent.TimeUnit
  * - `START_STICKY` 前台服务：低优先级静默通知渠道 `qingyu_remote`（独立于 VPN 通知 1001，本服务 1002）；
  * - 心跳循环：在线 ~10 秒一次；失败按 3s → 5s → 15s → 30s 指数退避（封顶 30s）；
  * - [ConnectivityManager.NetworkCallback] 监听网络变化：Wi-Fi ↔ 蜂窝切换时立刻唤醒心跳（不等退避计时）；
- * - 直连 OkHttp：`Proxy.NO_PROXY`，**绝不经过 `127.0.0.1:7890` 本机代理**——即使代理节点全挂或 mihomo
- *   内核崩溃，Mimo 依然能通过自建中继读到手机诊断并下发白名单指令；
+ * - v0.3.5 双通道智能心跳：直连优先（OkHttp `Proxy.NO_PROXY` + [RelayDns.SafeDns]：过滤 `2a03:2880:*` / `face:b00c`
+ *   等污染地址、IPv4 优先、系统 DNS 没有干净 IPv4 时自动 DoH 回退）；直连异常（疑似 DNS 污染 / IPv6 超时）
+ *   且本机 mihomo 混合端口 `127.0.0.1:7890` 可达时，自动改走本机 HTTP 代理完成心跳（mihomo 用干净 DNS 解析），
+ *   日志记「直连异常（疑似 DNS 污染/IPv6 超时），已自动切换本机代理通道恢复心跳」；直连恢复后自动切回；
  * - 心跳：`POST <relayUrl>/v1/device/heartbeat`（`Authorization: Bearer <remoteDeviceToken>`），上传
  *   [RemoteSnapshot] 脱敏快照；解析返回的 `commands` 白名单指令（[RemoteCommandExecutor]）并逐条
  *   `POST <relayUrl>/v1/device/ack` 回执；
@@ -121,15 +127,26 @@ class QingyuRemoteService : Service() {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
-    /** 直连客户端：Proxy.NO_PROXY，绕开系统代理与 127.0.0.1:7890 混合端口。 */
-    private val http: OkHttpClient = OkHttpClient.Builder()
+    /** 直连客户端：Proxy.NO_PROXY + 安全 DNS（过滤污染地址、IPv4 优先、DoH 回退）。 */
+    private val directClient: OkHttpClient = OkHttpClient.Builder()
         .proxy(Proxy.NO_PROXY)
+        .dns(RelayDns.SafeDns.INSTANCE)
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(12, TimeUnit.SECONDS)
         .writeTimeout(8, TimeUnit.SECONDS)
         .callTimeout(20, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
+
+    /** v0.3.5 双通道执行器：直连（安全 DNS）优先 → 直连异常且本机代理 127.0.0.1:7890 可达时自动切本机代理。 */
+    private val relayHttp = SmartHttp(
+        directClient = directClient,
+        proxyPortProvider = { MihomoRuntime.MIXED_PORT },
+    )
+
+    /** 最近一次成功心跳 / 回执所走的通道（用于只在切换时记日志，避免每 10 秒刷屏）。 */
+    @Volatile
+    private var lastRelayRoute: RouteChannel? = null
 
     private val store by lazy { (application as QingyuApp).configStore }
     private val executor by lazy { RemoteCommandExecutor(applicationContext) }
@@ -189,7 +206,7 @@ class QingyuRemoteService : Service() {
 
     private suspend fun heartbeatLoop() {
         var backoffIndex = 0
-        DiagLog.add("REMOTE", "远程诊断服务已启动（直连 OkHttp · Proxy.NO_PROXY，不经过 127.0.0.1:7890）")
+        DiagLog.add("REMOTE", "远程诊断服务已启动（直连优先：安全 DNS · IPv4 优先 · DoH 回退；直连异常且本机 127.0.0.1:${MihomoRuntime.MIXED_PORT} 可达时自动切本机代理）")
         try {
             while (scope.isActive) {
                 val state = runCatching { store.state.first() }.getOrNull()
@@ -241,12 +258,9 @@ class QingyuRemoteService : Service() {
             .header("User-Agent", "QingYu/${Defaults.APP_VERSION} (Android Remote)")
             .post(payload.toString().toRequestBody(jsonMedia))
             .build()
-        var code = 0
-        var body = ""
-        http.newCall(request).execute().use { resp ->
-            code = resp.code
-            body = resp.body?.string().orEmpty()
-        }
+        val routed = executeRelay(request)
+        val code = routed.value.first
+        val body = routed.value.second
         val attemptAt = System.currentTimeMillis()
         if (code !in 200..299) {
             val msg = "心跳失败：HTTP $code${if (body.isNotBlank()) " · ${RemoteSanitizer.redactText(body).take(160)}" else ""}"
@@ -269,7 +283,7 @@ class QingyuRemoteService : Service() {
                 lastError = "",
             )
         }
-        if (!was) DiagLog.add("REMOTE", "远程连接已在线（心跳成功 · 中继 host=${runCatching { java.net.URI(base).host }.getOrNull() ?: "?"}）")
+        if (!was) DiagLog.add("REMOTE", "远程连接已在线（心跳成功 · 通道=${routed.channel.label} · 中继 host=${runCatching { java.net.URI(base).host }.getOrNull() ?: "?"}）")
 
         val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
         val commands: List<JsonElement> = root?.get("commands")?.let { el ->
@@ -330,13 +344,12 @@ class QingyuRemoteService : Service() {
         var lastErr = ""
         repeat(2) { attempt ->
             val ok = runCatching {
-                http.newCall(request).execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        true
-                    } else {
-                        lastErr = "HTTP ${resp.code}"
-                        false
-                    }
+                val code = executeRelay(request).value.first
+                if (code in 200..299) {
+                    true
+                } else {
+                    lastErr = "HTTP $code"
+                    false
                 }
             }.getOrElse { e ->
                 lastErr = e.message ?: "网络错误"
@@ -346,6 +359,27 @@ class QingyuRemoteService : Service() {
             if (attempt == 0) delay(1000)
         }
         DiagLog.add("REMOTE", "回执上报失败（${ack.id.take(12)}）：$lastErr")
+    }
+
+    /**
+     * v0.3.5：执行一次中继请求（心跳 / 回执）——直连（安全 DNS · IPv4 优先 · DoH 回退）优先，
+     * 直连抛 IOException（DNS 污染 / IPv6 超时 / 连接失败）且本机代理可达时自动切 127.0.0.1:7890 重试。
+     * 只在通道发生切换时写一条诊断日志。
+     */
+    private fun executeRelay(request: Request): Routed<Pair<Int, String>> {
+        val routed = relayHttp.execute(preferProxy = false) { client, _ ->
+            client.newCall(request).execute().use { resp ->
+                resp.code to resp.body?.string().orEmpty()
+            }
+        }
+        val previous = lastRelayRoute
+        if (routed.channel == RouteChannel.LOCAL_PROXY && previous != RouteChannel.LOCAL_PROXY) {
+            DiagLog.add("REMOTE", "直连异常（疑似 DNS 污染/IPv6 超时），已自动切换本机代理通道恢复心跳")
+        } else if (routed.channel == RouteChannel.DIRECT && previous == RouteChannel.LOCAL_PROXY) {
+            DiagLog.add("REMOTE", "直连通道已恢复（安全 DNS · IPv4 优先 · DoH 回退）")
+        }
+        lastRelayRoute = routed.channel
+        return routed
     }
 
     // ------------------------------------------------------------ 网络变化监听

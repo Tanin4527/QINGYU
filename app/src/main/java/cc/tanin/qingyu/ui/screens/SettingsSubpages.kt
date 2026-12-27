@@ -608,7 +608,7 @@ fun SoftwareUpdateScreen(
             )
         }
 
-        InfoNote("更新器通过 releases/latest 的 302 重定向读取最新 tag（绕开 GitHub API 403 限流）；下载完成后 Root 模式可静默安装（pm install -r），免 Root 调起系统安装器；授权「安装未知应用」被系统重启后也能恢复已下载的更新包。")
+        InfoNote("更新器通过 releases/latest 的 302 重定向读取最新 tag（绕开 GitHub API 403 限流）；v0.3.5 起检查更新与下载自动走双通道：mihomo 在跑时优先通过本机代理 127.0.0.1:7890 下载，直连则走安全 DNS（过滤污染地址 / IPv4 优先 / DoH 回退）；下载超时 60 秒、断点续传最多重试 3 次。下载完成后 Root 模式可静默安装（pm install -r），免 Root 调起系统安装器；授权「安装未知应用」被系统重启后也能恢复已下载的更新包。")
         InfoNote("轻羽 ${Defaults.APP_VERSION} · 内置 MetaCubeX/mihomo 构建资产 ${MihomoRuntime.BUNDLED_CORE_VERSION}（版本号以二进制 /version 自报为准）· 沿用同一把签名 keystore，可直接覆盖安装。")
     }
 
@@ -687,6 +687,13 @@ private fun UpdateDialog(
                     }
                     is UpdateUiState.Downloading -> {
                         val progress = state.progress
+                        // v0.3.5：明确标出当前下载通道（本机代理 / 直连），方便确认是否走了 127.0.0.1:7890
+                        Text(
+                            text = state.statusText.ifBlank { "正在下载" },
+                            color = c.text2,
+                            fontSize = 12.5.sp,
+                        )
+                        Spacer(Modifier.height(4.dp))
                         Text(
                             text = if (state.total > 0L) {
                                 "正在下载 ${(progress * 100).toInt()}% · ${formatBytes(state.downloaded)} / ${formatBytes(state.total)}"

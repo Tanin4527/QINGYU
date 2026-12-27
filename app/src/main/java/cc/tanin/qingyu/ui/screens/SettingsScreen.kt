@@ -517,7 +517,7 @@ internal fun updateSubtitle(state: UpdateUiState): String = when (state) {
     is UpdateUiState.Checking -> "检查中…"
     is UpdateUiState.UpToDate -> "已是最新版本"
     is UpdateUiState.Available -> "发现新版 ${cc.tanin.qingyu.core.net.UpdateManager.versionLabel(state.release.tag_name)}"
-    is UpdateUiState.Downloading -> "下载中 ${(state.progress * 100).toInt()}%"
+    is UpdateUiState.Downloading -> if (state.statusText.isNotBlank()) "${state.statusText} ${(state.progress * 100).toInt()}%" else "下载中 ${(state.progress * 100).toInt()}%"
     is UpdateUiState.ReadyToInstall -> "更新包已就绪，点一下安装"
     is UpdateUiState.InstallingRoot -> "Root 静默安装中…"
     is UpdateUiState.Error -> "检查失败：${state.message}"

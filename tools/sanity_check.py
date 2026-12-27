@@ -374,8 +374,8 @@ else:
 app_gradle = (ROOT / "app/build.gradle.kts").read_text(encoding="utf-8")
 for needle in [
     'applicationId = "cc.tanin.qingyu"',
-    'versionName = "0.3.4"',
-    "versionCode = 12",
+    'versionName = "0.3.5"',
+    "versionCode = 13",
     "compileSdk = 35",
     "minSdk = 26",
     "targetSdk = 35",
@@ -400,9 +400,9 @@ for needle in ["cc.tanin.qingyu.core.model.**", "cc.tanin.qingyu.core.net.**", "
 
 # 版本号一致性（gradle / Defaults.APP_VERSION / YamlExporter / SubscriptionFetcher UA）
 ver_files = {
-    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.3.4"',
-    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.3.4"',
-    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.3.4 (Android)",
+    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.3.5"',
+    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.3.5"',
+    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.3.5 (Android)",
 }
 for rel_path, needle in ver_files.items():
     p = ROOT / rel_path
@@ -1179,8 +1179,8 @@ else:
 if "relay · 链式代理" not in (ROOT / "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt").read_text(encoding="utf-8"):
     errors.append("Defaults.kt 缺少（v0.3.1 策略组类型）：relay · 链式代理")
 
-if '请确认安装的是含 arm64-v8a 内核的 0.3.4 安装包' not in engine_text:
-    errors.append("MihomoEngine.kt 缺少（v0.3.1 版本文案）：0.3.4 安装包")
+if '请确认安装的是含 arm64-v8a 内核的 0.3.5 安装包' not in engine_text:
+    errors.append("MihomoEngine.kt 缺少（v0.3.1 版本文案）：0.3.5 安装包")
 
 # ---------------------------------------------------------------- v0.3.2 五大防呆功能
 rg_file = engine_dir / "RuntimeGuardrails.kt"
@@ -1432,7 +1432,7 @@ for needle in ["onDismissNotice", "notice = testNotice.orEmpty()", "CoreProfileB
 
 daemon_text = daemon_sh.read_text(encoding="utf-8") if daemon_sh.exists() else ""
 for needle in [
-    "QINGYU_DAEMON_VER=0.3.4-hardened", "--connect-timeout 8 --max-time 15", "-T 15", "RESP_TMP",
+    "QINGYU_DAEMON_VER=0.3.5-ipv4-fallback", "--connect-timeout 6 --max-time 12", "-T 15", "RESP_TMP",
     "run_with_timeout", "心跳恢复", "心跳失败 rc=$_rc", "_nap=3",
 ]:
     if needle not in daemon_text:
@@ -1457,6 +1457,89 @@ else:
     ]:
         if needle not in mt:
             errors.append(f"SubscriptionMergerTest.kt 缺少：{needle}")
+
+# ---------------------------------------------------------------- v0.3.5 根治电信 IPv6 DNS 污染 + 心跳 / 更新自动走本机代理
+relay_dns = ROOT / "app/src/main/java/cc/tanin/qingyu/core/net/RelayDns.kt"
+if not relay_dns.exists():
+    errors.append("缺少 core/net/RelayDns.kt（v0.3.5 安全 DNS / 污染过滤 / DoH 回退）")
+else:
+    rd_text = relay_dns.read_text(encoding="utf-8")
+    for needle in [
+        "object RelayDns", "fun isPoisonedIp", "2a03:2880", "face", "b00c",
+        "fun filterAndOrderHosts", "fun filterAndOrderAddresses", "class SafeDns", ": Dns",
+        "https://223.5.5.5/dns-query", "https://1.1.1.1/dns-query", "https://dns.alidns.com/resolve",
+        "buildDnsWireQuery", "parseDnsWireResponse", "parseDohJsonResponse", "POISONED_IPV4", "DOH_JSON_ENDPOINTS",
+    ]:
+        if needle not in rd_text:
+            errors.append(f"RelayDns.kt 缺少：{needle}")
+
+smart_http = ROOT / "app/src/main/java/cc/tanin/qingyu/core/net/SmartHttp.kt"
+if not smart_http.exists():
+    errors.append("缺少 core/net/SmartHttp.kt（v0.3.5 双通道智能 HTTP：直连安全 DNS ↔ 本机代理 127.0.0.1:7890）")
+else:
+    sh_text = smart_http.read_text(encoding="utf-8")
+    for needle in [
+        "enum class RouteChannel", "object LocalProxy", "object RoutePlanner", "fun plan(",
+        "class SmartHttp", "Proxy.Type.HTTP", "LOCAL_PROXY", "DIRECT", "fun isListening",
+        "onFallbackLog", "onAttempt", "IOException",
+    ]:
+        if needle not in sh_text:
+            errors.append(f"SmartHttp.kt 缺少：{needle}")
+
+svc_text = (remote_dir / "QingyuRemoteService.kt").read_text(encoding="utf-8")
+for needle in [
+    "RelayDns.SafeDns.INSTANCE", "SmartHttp(", "MihomoRuntime.MIXED_PORT", "RouteChannel.LOCAL_PROXY",
+    "直连异常（疑似 DNS 污染/IPv6 超时），已自动切换本机代理通道恢复心跳", "直连通道已恢复", "executeRelay",
+]:
+    if needle not in svc_text:
+        errors.append(f"QingyuRemoteService.kt 缺少（v0.3.5 双通道心跳）：{needle}")
+if "绝不经过 `127.0.0.1:7890`" in svc_text:
+    errors.append("QingyuRemoteService.kt 仍声明「绝不经过 127.0.0.1:7890」（v0.3.5 应直连异常自动切本机代理）")
+
+for needle in [
+    "RelayDns.SafeDns.INSTANCE", "SmartHttp(", "MihomoRuntime.MIXED_PORT",
+    "readTimeout(60, TimeUnit.SECONDS)", "connectTimeout(15, TimeUnit.SECONDS)", "callTimeout(5, TimeUnit.MINUTES)",
+    "正在通过本机代理下载", "正在直连下载", "fun versionFromAssetName", "Range", "maxAttempts = 3",
+    "downloadAttempt", "onStatus", "DownloadHttpError", "正在通过本机代理下载 $label…", "正在直连下载 $label…",
+]:
+    if needle not in um_text:
+        errors.append(f"UpdateManager.kt 缺少（v0.3.5 代理优先 + 断点续传）：{needle}")
+
+for needle in ["curl -4", "-x \"http://${PROXY_HOST}:${PROXY_PORT}\"", "local_proxy_listening", "0100007F:1ED2", "curl_post ipv4", "curl_post proxy", "wait_http_proc", "--connect-timeout 6 --max-time 12"]:
+    if needle not in daemon_text:
+        errors.append(f"qingyu_remote_daemon.sh 缺少（v0.3.5 IPv4 优先 + 本机代理兜底）：{needle}")
+if "curl -sS --connect-timeout 8 --max-time 15" in daemon_text:
+    errors.append("qingyu_remote_daemon.sh 仍使用 0.3.4 的 curl（无 -4 / 无代理兜底）")
+
+if "# QINGYU_DAEMON_VER=0.3.5-ipv4-fallback" not in rda_text:
+    errors.append("RootDaemonInstaller.kt 缺少 v0.3.5 守护版本标记 0.3.5-ipv4-fallback")
+
+for needle in ["statusText", "正在下载"]:
+    if needle not in subpages_now:
+        errors.append(f"SettingsSubpages.kt 缺少（v0.3.5 下载通道文案）：{needle}")
+for needle in ["statusText", "onStatus = { statusText ->"]:
+    if needle not in vm_text:
+        errors.append(f"QingyuViewModel.kt 缺少（v0.3.5 下载通道状态）：{needle}")
+if "自动切本机代理 127.0.0.1:7890" not in rc_text:
+    errors.append("RemoteControlScreen.kt 缺少（v0.3.5 心跳双通道说明）")
+
+relay_dns_test = ROOT / "app/src/test/java/cc/tanin/qingyu/RelayDnsTest.kt"
+if not relay_dns_test.exists():
+    errors.append("缺少 RelayDnsTest.kt（v0.3.5 单元测试）")
+else:
+    rt = relay_dns_test.read_text(encoding="utf-8")
+    for needle in [
+        "isPoisonedIpFlagsFacebookIpv6AndCleanCloudflareIp",
+        "2a03:2880:f131:83:face:b00c:0:25de",
+        "104.21.10.20",
+        "ipv4EntriesAreOrderedAheadOfIpv6AndPoisonedStripped",
+        "safeDnsFallsBackToDohWhenSystemDnsReturnsPoisonedIpv6",
+        "routePlannerOrdersChannelsByPreferenceAndReachability",
+        "smartHttpDirectFailureFallsBackToLocalProxyChannel",
+        "localProxyProbeDetectsListeningLoopbackSocket",
+    ]:
+        if needle not in rt:
+            errors.append(f"RelayDnsTest.kt 缺少：{needle}")
 
 # ---------------------------------------------------------------- 汇总
 if warnings:

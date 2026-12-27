@@ -9,6 +9,7 @@ import android.os.SystemClock
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import cc.tanin.qingyu.core.engine.DiagLog
+import cc.tanin.qingyu.core.engine.MihomoRuntime
 import cc.tanin.qingyu.core.model.Defaults
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -18,7 +19,9 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.Proxy
 import java.net.SocketTimeoutException
 import java.net.URLDecoder
 import java.net.UnknownHostException
@@ -34,7 +37,12 @@ import java.util.concurrent.TimeUnit
  * - [savePendingUpdate] / [findPendingDownloadedUpdate] / [clearPendingUpdate]：把「已下载待安装」的元数据
  *   （`cacheDir/updates/pending.json`：tag / assetName / expectedSize 等）落盘，进程被系统回收（如授权「安装未知应用」）后重启仍可恢复安装；
  * - [installViaSystem]：免 Root，调起系统安装器（Android 8+ 需「安装未知应用」授权，未授权时跳到系统设置页）；
- * - [installViaRoot]：已获 Root 时执行 `su -c pm install -r "<apkPath>"`（60 秒超时，如实返回退出码与输出）。
+ * - [installViaRoot]：已获 Root 时执行 `su -c pm install -r "<apkPath>"`（60 秒超时，如实返回退出码与输出）；
+ * - **v0.3.5 双通道智能传输**：检查更新 / APK 下载都经 [SmartHttp]——
+ *   本机 mihomo 混合端口 `127.0.0.1:7890` 可达时优先走本机代理（`Proxy(Type.HTTP, …)`，由 mihomo 用干净 DNS 解析），
+ *   失败自动回落直连；直连（`Proxy.NO_PROXY` + [RelayDns.SafeDns]：过滤污染地址 / IPv4 优先 / DoH 回退）失败且本机代理可达时自动改用代理；
+ *   下载 `readTimeout = 60s`、`connectTimeout = 15s`、`callTimeout = 5 分钟`，中断后自动重试并支持 `.part` 断点续传（Range）；
+ *   UI / 日志明确显示「正在通过本机代理下载 v0.3.5…」或「正在直连下载 v0.3.5…」。
  */
 
 @Serializable
@@ -95,21 +103,44 @@ object UpdateManager {
         val message: String,
     )
 
-    private val client: OkHttpClient by lazy {
+    /** 直连下载客户端（v0.3.5）：Proxy.NO_PROXY + 安全 DNS（IPv4 优先 / 过滤污染 / DoH 回退），readTimeout 60s、callTimeout 5 分钟。 */
+    private val directDownloadClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .callTimeout(60, TimeUnit.SECONDS)
+            .proxy(Proxy.NO_PROXY)
+            .dns(RelayDns.SafeDns.INSTANCE)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(5, TimeUnit.MINUTES)
+            .retryOnConnectionFailure(true)
             .build()
     }
 
-    /** 可选步骤（HEAD 探测大小 / api.github.com 增强）用的短超时客户端：卡住也不拖慢检查更新。 */
-    private val quickClient: OkHttpClient by lazy {
-        client.newBuilder()
+    /** 检查更新（releases/latest 302 / HEAD / api.github.com 增强）用的短超时直连客户端：卡住也不拖慢检查。 */
+    private val directQuickClient: OkHttpClient by lazy {
+        directDownloadClient.newBuilder()
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(8, TimeUnit.SECONDS)
             .callTimeout(10, TimeUnit.SECONDS)
             .build()
+    }
+
+    /** v0.3.5：下载双通道——本机 mihomo 7890 可达时优先走本机代理（失败回落直连），否则直连优先。 */
+    private val downloadHttp: SmartHttp by lazy {
+        SmartHttp(
+            directClient = directDownloadClient,
+            proxyPortProvider = { MihomoRuntime.MIXED_PORT },
+            onFallbackLog = { msg -> DiagLog.add("UPDATE", msg) },
+        )
+    }
+
+    /** 检查更新双通道（短超时版本）。 */
+    private val quickHttp: SmartHttp by lazy {
+        SmartHttp(
+            directClient = directQuickClient,
+            proxyPortProvider = { MihomoRuntime.MIXED_PORT },
+            onFallbackLog = { msg -> DiagLog.add("UPDATE", msg) },
+        )
     }
 
     private val json = Json {
@@ -208,28 +239,30 @@ object UpdateManager {
 
     /** 主路径：不跟随重定向的 GET `releases/latest` → 从 Location 取最新 tag → 拼出 Release。 */
     private fun fetchLatestByRedirect(currentVersion: String): GithubRelease {
-        val noRedirectClient = client.newBuilder()
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .build()
         val request = Request.Builder()
             .url(RELEASES_LATEST_PAGE_URL)
             .header("Accept", "text/html")
             .header("User-Agent", "QingYu/$currentVersion (Android)")
             .build()
-        val tag = noRedirectClient.newCall(request).execute().use { resp ->
-            val location = resp.header("Location").orEmpty()
-            val fromLocation = extractTagFromReleaseUrl(location)
-            when {
-                fromLocation != null -> fromLocation
-                resp.code == 404 -> error("仓库里还没有已发布的 Release")
-                resp.isRedirect -> error("仓库里还没有已发布的 Release")
-                resp.code == 403 || resp.code == 429 ->
-                    error("GitHub 访问受限（HTTP ${resp.code}），请稍后再试")
-                !resp.isSuccessful -> error("检查更新失败：HTTP ${resp.code}")
-                else -> error("检查更新失败：未找到最新版本号")
+        val tag = quickHttp.execute(preferProxy = true) { baseClient, _ ->
+            val noRedirectClient = baseClient.newBuilder()
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .build()
+            noRedirectClient.newCall(request).execute().use { resp ->
+                val location = resp.header("Location").orEmpty()
+                val fromLocation = extractTagFromReleaseUrl(location)
+                when {
+                    fromLocation != null -> fromLocation
+                    resp.code == 404 -> error("仓库里还没有已发布的 Release")
+                    resp.isRedirect -> error("仓库里还没有已发布的 Release")
+                    resp.code == 403 || resp.code == 429 ->
+                        error("GitHub 访问受限（HTTP ${resp.code}），请稍后再试")
+                    !resp.isSuccessful -> error("检查更新失败：HTTP ${resp.code}")
+                    else -> error("检查更新失败：未找到最新版本号")
+                }
             }
-        }
+        }.value
         return buildReleaseFromRedirect(tag, currentVersion)
     }
 
@@ -274,10 +307,12 @@ object UpdateManager {
             .header("Accept", "application/octet-stream")
             .header("User-Agent", "QingYu/$currentVersion (Android)")
             .build()
-        quickClient.newCall(request).execute().use { resp ->
-            if (!resp.isSuccessful) return@use 0L
-            resp.header("Content-Length")?.toLongOrNull() ?: 0L
-        }
+        quickHttp.execute(preferProxy = true) { client, _ ->
+            client.newCall(request).execute().use { resp ->
+                if (!resp.isSuccessful) return@use 0L
+                resp.header("Content-Length")?.toLongOrNull() ?: 0L
+            }
+        }.value
     }.getOrDefault(0L)
 
     /** 可选增强：api.github.com 的最新 Release（200 才用；403/429 会抛错，由调用方 runCatching 静默吞掉）。 */
@@ -287,19 +322,21 @@ object UpdateManager {
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", "QingYu/$currentVersion (Android)")
             .build()
-        quickClient.newCall(request).execute().use { resp ->
-            val body = resp.body?.string().orEmpty()
-            when {
-                resp.code == 404 -> error("仓库里还没有已发布的 Release")
-                resp.code == 403 || resp.code == 429 ->
-                    error("GitHub API 访问受限（HTTP ${resp.code}），请稍后再试")
-                !resp.isSuccessful -> error("检查更新失败：HTTP ${resp.code}")
+        return quickHttp.execute(preferProxy = true) { client, _ ->
+            client.newCall(request).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                when {
+                    resp.code == 404 -> error("仓库里还没有已发布的 Release")
+                    resp.code == 403 || resp.code == 429 ->
+                        error("GitHub API 访问受限（HTTP ${resp.code}），请稍后再试")
+                    !resp.isSuccessful -> error("检查更新失败：HTTP ${resp.code}")
+                }
+                val release = json.decodeFromString(GithubRelease.serializer(), body)
+                if (release.tag_name.isBlank()) error("Release 数据缺少版本号")
+                if (pickApkAsset(release.assets) == null) error("${versionLabel(release.tag_name)} 没有提供可下载的 APK")
+                release
             }
-            val release = json.decodeFromString(GithubRelease.serializer(), body)
-            if (release.tag_name.isBlank()) error("Release 数据缺少版本号")
-            if (pickApkAsset(release.assets) == null) error("${versionLabel(release.tag_name)} 没有提供可下载的 APK")
-            return release
-        }
+        }.value
     }
 
     private fun friendlyCheckError(e: Throwable): String {
@@ -410,68 +447,150 @@ object UpdateManager {
 
     // ------------------------------------------------------------ 下载
 
+    /** 下载返回非 2xx 时抛出（只有 408 / 429 / 5xx 才值得重试，4xx 直接失败）。 */
+    private class DownloadHttpError(val code: Int, message: String) : Exception(message)
+
     /**
-     * 流式下载 APK 到 `cacheDir/updates/<assetName>`。
-     * 先写入 `<assetName>.part`，全部写完再重命名覆盖正式文件，避免半截包被拿去安装。
+     * v0.3.5：流式下载 APK 到 `cacheDir/updates/<assetName>`。
+     *
+     * - 本机 mihomo 混合端口 `127.0.0.1:7890` 可达时**优先走本机代理**（`正在通过本机代理下载 v0.3.5…`），
+     *   失败自动回落直连（`正在直连下载 v0.3.5…`）；本机代理不可达时直连优先（安全 DNS · IPv4 优先 · DoH 回退），
+     *   直连失败且代理可达时自动切代理；
+     * - `readTimeout = 60s` / `connectTimeout = 15s` / `callTimeout = 5 分钟`，单次超时 / EOF / 不完整不再直接失败：
+     *   自动重试最多 3 次，并支持 `.part` 断点续传（已有字节用 `Range: bytes=N-`，服务器忽略 Range 就从 0 重写）；
+     * - 先写入 `<assetName>.part`，全部写完且字节数对齐（asset.size / Content-Length）才原子重命名覆盖正式文件。
      */
     suspend fun downloadApk(
         context: Context,
         asset: GithubAsset,
+        versionLabel: String = "",
+        onStatus: (statusText: String) -> Unit = {},
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
     ): Result<File> = withContext(Dispatchers.IO) {
         val safeName = sanitizeFileName(asset.name)
         val dir = File(context.cacheDir, "updates")
         val target = File(dir, safeName)
         val tmp = File(dir, "$safeName.part")
+        val label = versionLabel.trim().ifBlank { versionFromAssetName(asset.name) }
+        fun statusFor(route: RouteChannel): String =
+            if (route == RouteChannel.LOCAL_PROXY) "正在通过本机代理下载 $label…" else "正在直连下载 $label…"
+
         runCatching {
             dir.mkdirs()
             if (tmp.exists()) tmp.delete()
-            val request = Request.Builder()
-                .url(asset.browser_download_url)
-                .header("Accept", "application/octet-stream")
-                .header("User-Agent", "QingYu/${Defaults.APP_VERSION} (Android)")
-                .build()
-            client.newCall(request).execute().use { resp ->
-                if (!resp.isSuccessful) error("下载失败：HTTP ${resp.code}")
-                val body = resp.body ?: error("下载失败：响应为空")
-                val contentLength = body.contentLength()
-                val total = if (contentLength > 0L) contentLength else asset.size
-                var downloaded = 0L
-                var lastTick = 0L
-                body.byteStream().use { input ->
-                    FileOutputStream(tmp).use { output ->
-                        val buffer = ByteArray(16 * 1024)
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read < 0) break
-                            output.write(buffer, 0, read)
-                            downloaded += read
-                            val now = SystemClock.uptimeMillis()
-                            if (now - lastTick >= 120L) {
-                                lastTick = now
-                                onProgress(downloaded, total)
-                            }
-                        }
-                        output.flush()
+            var lastError: Exception? = null
+            val maxAttempts = 3
+            for (attempt in 1..maxAttempts) {
+                if (attempt > 1) runCatching { Thread.sleep(700L * (attempt - 1)) }
+                try {
+                    val routed = downloadHttp.execute(
+                        preferProxy = true,
+                        onAttempt = { route -> onStatus(statusFor(route)) },
+                    ) { client, _ ->
+                        downloadAttempt(client, asset, tmp, onProgress)
                     }
-                }
-                onProgress(downloaded, total)
-                if (downloaded <= 0L) error("下载失败：文件为空")
-                if (total > 0L && downloaded != total) {
-                    error("下载不完整（$downloaded / $total 字节），请重试")
+                    val expected = if (asset.size > 0L) asset.size else routed.value
+                    if (expected > 0L && tmp.length() != expected) {
+                        error("下载不完整（${tmp.length()} / $expected 字节），请重试")
+                    }
+                    if (!tmp.isFile || tmp.length() <= 0L) error("下载失败：无法写入更新包")
+                    if (target.exists()) target.delete()
+                    if (!tmp.renameTo(target)) {
+                        tmp.copyTo(target, overwrite = true)
+                        tmp.delete()
+                    }
+                    if (!target.exists() || target.length() <= 0L) error("下载失败：无法写入更新包")
+                    DiagLog.add("UPDATE", "下载完成（通道=${routed.channel.label}）：${target.name}（${target.length()} 字节）")
+                    return@runCatching target
+                } catch (e: DownloadHttpError) {
+                    if (e.code in intArrayOf(408, 429, 500, 502, 503, 504)) {
+                        lastError = e
+                        DiagLog.add("UPDATE", "下载暂时失败（HTTP ${e.code}），第 $attempt/$maxAttempts 次，稍后重试…")
+                    } else {
+                        throw e
+                    }
+                } catch (e: IOException) {
+                    lastError = e
+                    DiagLog.add("UPDATE", "下载中断（${e.message ?: e.javaClass.simpleName}），第 $attempt/$maxAttempts 次，重试并尝试续传…")
+                } catch (e: IllegalStateException) {
+                    lastError = e
+                    DiagLog.add("UPDATE", "下载未完成（${e.message ?: "未知原因"}），第 $attempt/$maxAttempts 次，重试…")
                 }
             }
-            if (target.exists()) target.delete()
-            if (!tmp.renameTo(target)) {
-                tmp.copyTo(target, overwrite = true)
-                tmp.delete()
-            }
-            if (!target.exists() || target.length() <= 0L) error("下载失败：无法写入更新包")
-            target
+            throw lastError ?: IllegalStateException("下载失败：未知网络错误")
         }.recoverCatching { e ->
             runCatching { if (tmp.exists()) tmp.delete() }
             throw IllegalStateException(friendlyDownloadError(e))
         }
+    }
+
+    /**
+     * 单次下载尝试（支持 .part 断点续传）：已有字节用 `Range: bytes=N-`；
+     * 服务器返回 206 就追加，返回 200（忽略 Range）就截断重写。返回 .part 最终字节数。
+     */
+    private fun downloadAttempt(
+        client: OkHttpClient,
+        asset: GithubAsset,
+        tmp: File,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
+    ): Long {
+        val existing = if (tmp.isFile) tmp.length() else 0L
+        val builder = Request.Builder()
+            .url(asset.browser_download_url)
+            .header("Accept", "application/octet-stream")
+            .header("User-Agent", "QingYu/${Defaults.APP_VERSION} (Android)")
+        if (existing > 0L) builder.header("Range", "bytes=$existing-")
+        client.newCall(builder.build()).execute().use { resp ->
+            if (resp.code == 416 && existing > 0L) {
+                val totalFromRange = resp.header("Content-Range").orEmpty().substringAfterLast('/', "").toLongOrNull() ?: 0L
+                if ((asset.size > 0L && existing == asset.size) || (totalFromRange > 0L && existing == totalFromRange)) {
+                    onProgress(existing, existing)
+                    return existing
+                }
+                tmp.delete()
+                error("下载失败：断点续传位置无效（HTTP 416）")
+            }
+            if (!resp.isSuccessful) throw DownloadHttpError(resp.code, "下载失败：HTTP ${resp.code}")
+            val body = resp.body ?: error("下载失败：响应为空")
+            val append = existing > 0L && resp.code == 206
+            val contentLength = body.contentLength()
+            val total = when {
+                append && contentLength > 0L -> existing + contentLength
+                contentLength > 0L -> contentLength
+                else -> asset.size
+            }
+            var downloaded = if (append) existing else 0L
+            var lastTick = 0L
+            body.byteStream().use { input ->
+                FileOutputStream(tmp, append).use { output ->
+                    val buffer = ByteArray(16 * 1024)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        output.write(buffer, 0, read)
+                        downloaded += read
+                        val now = SystemClock.uptimeMillis()
+                        if (now - lastTick >= 120L) {
+                            lastTick = now
+                            onProgress(downloaded, total)
+                        }
+                    }
+                    output.flush()
+                }
+            }
+            onProgress(downloaded, total)
+            if (downloaded <= 0L) error("下载失败：文件为空")
+            if (total > 0L && downloaded != total) {
+                error("下载不完整（$downloaded / $total 字节），请重试")
+            }
+            return downloaded
+        }
+    }
+
+    /** 从资产文件名推导版本标签：`qingyu-release-0.3.5.apk` → `v0.3.5`；推不出就用「新版本」。 */
+    fun versionFromAssetName(name: String): String {
+        val m = Regex("([0-9]+(?:\\.[0-9]+)+)").find(name) ?: return "新版本"
+        return "v${m.groupValues[1]}"
     }
 
     private fun friendlyDownloadError(e: Throwable): String {

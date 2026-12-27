@@ -3,7 +3,7 @@
 「轻羽」原生安卓工程：与 `projects/qingyu/LOON-SPEC.md` 和 v0.8.1 原型（`projects/qingyu/prototype/index.html`）一一对齐，
 用 Kotlin + Jetpack Compose 实现 iOS 27 Liquid Glass 界面、5 个底部 Tab 与全屏子页，并通过 **GitHub Actions** 自动打出可安装的 `.apk`。
 
-> **诚实边界（v0.3.4）**
+> **诚实边界（v0.3.5）**
 > - 工程可以干净编译、安装、打开，界面上的节点 / 策略 / 规则 / 订阅 / DNS / Host Map / Root 双模式 / 深链均可交互并持久化到 DataStore。
 > - **已接入 MetaCubeX/mihomo（Clash.Meta）真内核**：CI 构建时下载官方 `v1.19.36` 的 android-arm64-v8 可执行文件，解压为 `jniLibs/arm64-v8a/libmihomo.so` 打进 APK；启动后以 `GET http://127.0.0.1:9090/version`（Bearer 随机 secret）验证内核真实在跑才显示「已连接」。
 > - **Root 模式**：`su -c` 以 root 运行 mihomo，`tun.enable: true`（`stack: mixed` · `auto-route` · `auto-detect-interface` · `dns-hijack any:53`）直开 `/dev/tun`，不占用系统 VPN 槽位；**TPROXY 透明代理（iptables）尚未实现**——不再写入 `tproxy-port`、不执行任何 iptables 规则，Root 模式流量一律由 `/dev/tun` 接管（界面开关已禁用并标注「未实现」）。
@@ -37,7 +37,7 @@
 | Compose BOM | 2024.11.00（Material 3 + material-icons-extended） |
 | 仓库 | `projects/qingyu/android/` 整个目录作为 GitHub 仓库根目录 |
 
-`applicationId = "cc.tanin.qingyu"`，`versionName = "0.3.4"`，`versionCode = 12`（`minSdk 26 · targetSdk 35 · 仅 arm64-v8a`）。
+`applicationId = "cc.tanin.qingyu"`，`versionName = "0.3.5"`，`versionCode = 13`（`minSdk 26 · targetSdk 35 · 仅 arm64-v8a`）。
 
 ---
 
@@ -481,3 +481,17 @@ python3 tools/sanity_check.py   # 校验 XML / YAML / 括号配平 / 无硬编�
 - **Root 远程守护心跳加固（`res/raw/qingyu_remote_daemon.sh`）**：`curl --connect-timeout 8 --max-time 15` / busybox·toybox `wget -T 15 -t 1`；响应写临时文件 + 硬超时 20 秒直接 kill 客户端本体（不再用命令替换管道，避免被杀掉的子进程占着管道把守护挂死）；`dumpsys` 用 `timeout 8` 包住；`remote.env` 临时读不到不再退出；心跳失败 3 秒快速重试、恢复后日志记录中断时长。App 启动检测到手机上的旧版守护会自动静默升级并重启（`RootDaemonInstaller.upgradeIfOutdated`，脚本带 `# QINGYU_DAEMON_VER=0.3.4-hardened` 标记）。
 - **版本与校验**：`versionCode = 12` / `versionName = "0.3.4"` 同步到 `app/build.gradle.kts`、`Defaults.APP_VERSION`、`YamlExporter.VERSION_LABEL`、`SubscriptionFetcher.UA_QINGYU`、`MihomoEngine` 文案、Loon 转换 / 默认模板 / 资源解析器输出头、`tools/sanity_check.py`（新增 v0.3.4 全套断言）；新增 `SubscriptionMergerTest.kt`（假节点识别、GB 不当英国、Base64 订阅过滤假节点、provider 模板放行、配置壳 + 订阅池合体与幂等、诚实测速提示不自相矛盾）。
 - **如实说明 / 真机待验证**：合体只在**配置壳**上触发（含 `proxy-providers` 或本地 1–2 个节点）；若 `iKeLee.lcf` 的筛选策略组本身没有 `use:` 列表，Kitty 节点仍会作为真实 `proxies` 存在于内核中，但未必被某个分流策略组引用；订阅节点来自上一次「更新订阅」的解析结果（`state.nodes`），合体不额外联网，订阅源则由 mihomo 启动后自行拉取；Root 守护 0.3.4 需 App 升级后首次打开（Root 模式下）自动升级生效，未授予 Root 授权时不会弹窗打扰。
+
+---
+
+## 19. v0.3.5 更新（根治电信 IPv6 DNS 污染 + 心跳 / 更新自动走本机代理）
+
+> 100% 保留 0.3.4 全部能力（同一把 `keystore/qingyu-debug.p12`，可直接覆盖升级）。现象（真机拍照证据）：Root `/dev/tun` 模式下 `tun.exclude-package` 豁免了 `cc.tanin.qingyu` 自身，App 的 OkHttp 直连因此走系统 DNS；中国电信把 `qingyu-relay.tanin4527.workers.dev` 污染成 Facebook 黑洞 IPv6 `2a03:2880:f131:83:face:b00c:0:25de`，`RemoteRelayClient`（`Proxy.NO_PROXY`）心跳 100% 超时，`UpdateManager` 下载 GitHub APK 也在 10–20 秒内断掉。
+
+- **新增 `core/net/RelayDns.kt`（纯 JVM 可单测）**：`isPoisonedIp()` 识别 `2a03:2880:*`、`face:b00c` hextet、回环 / 链路本地 / 已知欺骗 IPv4（`104.21.10.20` 这类 Cloudflare IPv4 不误判）；`filterAndOrderHosts / filterAndOrderAddresses` 过滤污染地址并把 **IPv4 排在 IPv6 前面**；`SafeDns : okhttp3.Dns` 在系统 DNS 没有干净 IPv4（被污染 / 超时 / 只有 IPv6）时自动回退 **DoH**（`https://223.5.5.5/dns-query`、`https://1.1.1.1/dns-query` 标准 wire-format，以及 `https://dns.alidns.com/resolve` / `https://1.1.1.1/dns-query` JSON API）。
+- **新增 `core/net/SmartHttp.kt` + `LocalProxy` + `RoutePlanner`（纯 JVM 可单测）**：探测本机 mihomo 混合端口 `127.0.0.1:7890` 是否在监听；`SmartHttp.execute()` 按 `RoutePlanner.plan()` 依次尝试通道——直连抛 `IOException`（DNS 污染 / IPv6 超时 / 连接失败）时自动切换备用通道（HTTP 非 2xx 不切换），每次尝试前回调 `onAttempt(通道)` 供日志 / UI 显示。
+- **远程心跳双通道（`QingyuRemoteService.kt`）**：直连客户端改为 `Proxy.NO_PROXY` + `RelayDns.SafeDns.INSTANCE`（过滤污染 · IPv4 优先 · DoH 回退）；直连异常且 `127.0.0.1:7890` 可达时自动改用本机 HTTP 代理完成心跳 / 指令回执（域名交给 mihomo 用干净 DNS 解析，且中继域名本来就有置顶 `DIRECT` 规则，不会绕圈），日志记 `直连异常（疑似 DNS 污染/IPv6 超时），已自动切换本机代理通道恢复心跳`，直连恢复后记 `直连通道已恢复（安全 DNS · IPv4 优先 · DoH 回退）`（只在通道切换时记一次，不刷屏）。
+- **应用内更新双通道 + 断源续传（`UpdateManager.kt`）**：检查更新（`releases/latest` 302 / HEAD / api.github.com 增强）与 APK 下载统一走 `SmartHttp`——本机 mihomo 7890 可达时**优先走本机代理**（失败回落直连），否则直连优先（安全 DNS），直连失败且代理可达时自动切代理。下载 `connectTimeout = 15s` / `readTimeout = 60s` / `callTimeout = 5 分钟`，超时 / EOF / 不完整自动重试最多 3 次并支持 `.part` 断点续传（`Range: bytes=N-`，服务器忽略 Range 就截断重写）；`UpdateUiState.Downloading.statusText` 与日志 / 弹窗明确显示 **`正在通过本机代理下载 v0.3.5…`** 或 **`正在直连下载 v0.3.5…`**。
+- **Root 守护脚本（`res/raw/qingyu_remote_daemon.sh`）**：版本标记 `# QINGYU_DAEMON_VER=0.3.5-ipv4-fallback`；`http_post` 的 `curl` 优先 `-4 --connect-timeout 6 --max-time 12`（仅 IPv4）；失败且本机 `127.0.0.1:7890` 在监听（`local_proxy_listening` 读 `/proc/net/tcp` 的 `0100007F:1ED2 ... 0A` 或 `ss -ltn`）时，改走本机代理 `-x` 重试一次并记日志；`RootDaemonInstaller.SCRIPT_VERSION_MARK` 同步为 `0.3.5-ipv4-fallback`，App 启动自动静默升级旧守护。
+- **版本与校验**：`versionCode = 13` / `versionName = "0.3.5"` 同步到 `app/build.gradle.kts`、`Defaults.APP_VERSION`、`YamlExporter.VERSION_LABEL`、`SubscriptionFetcher.UA_QINGYU`、`MihomoEngine` 文案、Loon 转换 / 默认模板 / 资源解析器输出头、`tools/sanity_check.py`（新增 v0.3.5 全套断言）；新增 `RelayDnsTest.kt`（11 例：污染 IP 识别、IPv4 优先排序、SafeDns DoH 回退、DoH wire/JSON 解析、路由顺序、LocalProxy 探测、SmartHttp 直连失败自动切本机代理实测、下载版本号文案）。
+- **如实说明 / 真机待验证**：DoH 回退与代理切换在本地 JVM 单测 + 本地 HTTP 服务实测通过（`SmartHttp` 直连失败→本机代理 200；守护 `http_post` 直连成功 / 直连失败→7890 代理成功 / 无代理失败三路）；真机需升级 0.3.5 后观察：① 电信 Wi-Fi 下远程心跳日志不再长时间超时，出现在线或「已自动切换本机代理通道恢复心跳」；② 软件更新页下载显示「正在通过本机代理下载 v0.3.5…」并完成；③ `/data/adb/qingyu/remote-daemon.log` 出现 `ver=0.3.5-ipv4-fallback`。

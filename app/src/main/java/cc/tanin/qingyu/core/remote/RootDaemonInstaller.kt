@@ -29,8 +29,8 @@ object RootDaemonInstaller {
     const val LOG_FILE = "/data/adb/qingyu/remote-daemon.log"
     const val PKG = "cc.tanin.qingyu"
 
-    /** v0.3.4：内嵌守护脚本版本标记（与 res/raw/qingyu_remote_daemon.sh 第二行一致）；旧版脚本自动静默升级。 */
-    const val SCRIPT_VERSION_MARK = "# QINGYU_DAEMON_VER=0.3.4-hardened"
+    /** v0.3.5：内嵌守护脚本版本标记（与 res/raw/qingyu_remote_daemon.sh 第二行一致）；旧版脚本自动静默升级。 */
+    const val SCRIPT_VERSION_MARK = "# QINGYU_DAEMON_VER=0.3.5-ipv4-fallback"
 
     data class DaemonStatus(
         val rootOk: Boolean = false,
@@ -109,8 +109,8 @@ object RootDaemonInstaller {
     }
 
     /**
-     * v0.3.4：已装守护但脚本不是新版（无硬超时，切网/锁屏后心跳可能长时间静默）时，静默重装并重启守护。
-     * 返回 true = 确实升级了。su 不可用时静默返回 false（不打扰用户，也不弹授权框死等）。
+     * v0.3.5：已装守护但脚本不是新版（旧版没有 IPv4 优先 + 本机代理 7890 兜底，电信 IPv6 DNS 污染下心跳超时）时，
+     * 静默重装并重启守护。返回 true = 确实升级了。su 不可用时静默返回 false（不打扰用户，也不弹授权框死等）。
      */
     fun upgradeIfOutdated(context: Context, relayUrl: String, deviceToken: String): Boolean {
         val probe = buildString {

@@ -1084,7 +1084,7 @@ object UniversalResourceParser {
      */
     fun toMihomoYaml(resource: ParsedResource, defaultTarget: String = "DIRECT", groupName: String? = "PROXY"): String {
         val out = ArrayList<String>()
-        out.add("# 轻羽 v0.3.4 · 万能资源解析器转换结果（${resource.kind.label}${if (resource.sourceName.isNotBlank()) " · ${resource.sourceName}" else ""}）")
+        out.add("# 轻羽 v0.3.5 · 万能资源解析器转换结果（${resource.kind.label}${if (resource.sourceName.isNotBlank()) " · ${resource.sourceName}" else ""}）")
         compatLines(resource).forEach { line ->
             out.add("# [${line.status.label}] ${line.title} ${line.count}${if (line.detail.isNotBlank()) " · ${line.detail}" else ""}")
         }

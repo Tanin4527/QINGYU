@@ -99,6 +99,8 @@ sealed interface UpdateUiState {
         val release: GithubRelease,
         val downloaded: Long = 0L,
         val total: Long = 0L,
+        /** v0.3.5：当前通道文案，如「正在通过本机代理下载 v0.3.5…」/「正在直连下载 v0.3.5…」 */
+        val statusText: String = "",
     ) : UpdateUiState {
         val progress: Float
             get() = if (total > 0L) (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
@@ -323,13 +325,14 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             if (loaded != null && loaded.remoteEnabled && RemoteRuntime.isConfigured(loaded)) {
                 RemoteController.apply(qingyuApp, loaded)
                 // v0.3.4：已安装过 Root 守护但脚本还是旧版（心跳无硬超时）→ 自动静默升级并重启守护
+                // v0.3.5：旧版脚本（0.3.4 及以前）自动升级到 0.3.5-ipv4-fallback（curl -4 优先 + 本机代理 7890 兜底）
                 if (loaded.remoteDaemonInstalled && loaded.runMode == RunMode.ROOT) {
                     viewModelScope.launch(Dispatchers.IO) {
                         val upgraded = runCatching {
                             RootDaemonInstaller.upgradeIfOutdated(qingyuApp, loaded.remoteRelayUrl, loaded.remoteDeviceToken)
                         }.getOrDefault(false)
                         if (upgraded) {
-                            DiagLog.add("REMOTE", "已自动升级 Root 守护脚本到 v0.3.4（加固心跳超时与断网恢复）")
+                            DiagLog.add("REMOTE", "已自动升级 Root 守护脚本到 v0.3.5（IPv4 优先 + 本机代理 7890 兜底心跳）")
                         }
                     }
                 }
@@ -2363,12 +2366,24 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         updateJob?.cancel()
         updateJob = viewModelScope.launch {
             val app = getApplication<Application>()
-            val result = UpdateManager.downloadApk(app, asset) { downloaded, total ->
-                val state = _updateState.value
-                if (state is UpdateUiState.Downloading) {
-                    _updateState.value = state.copy(downloaded = downloaded, total = if (total > 0L) total else asset.size)
-                }
-            }
+            val result = UpdateManager.downloadApk(
+                context = app,
+                asset = asset,
+                versionLabel = UpdateManager.versionLabel(release.tag_name),
+                onStatus = { statusText ->
+                    val state = _updateState.value
+                    if (state is UpdateUiState.Downloading) {
+                        _updateState.value = state.copy(statusText = statusText)
+                        if (state.statusText != statusText) addLog("UPDATE", statusText)
+                    }
+                },
+                onProgress = { downloaded, total ->
+                    val state = _updateState.value
+                    if (state is UpdateUiState.Downloading) {
+                        _updateState.value = state.copy(downloaded = downloaded, total = if (total > 0L) total else asset.size)
+                    }
+                },
+            )
             result.onSuccess { file ->
                 // 先落盘待安装元数据，再进入 ReadyToInstall：即使随后跳系统授权页被系统杀进程，重启也能继续安装
                 UpdateManager.savePendingUpdate(app, release, asset, file)

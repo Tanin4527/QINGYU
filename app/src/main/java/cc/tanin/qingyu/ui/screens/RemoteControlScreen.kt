@@ -113,7 +113,7 @@ fun RemoteControlScreen(
         GlassGroup {
             GlassRow(
                 title = "启用远程连接",
-                sub = "前台服务每 ~10 秒直连中继心跳（Proxy.NO_PROXY，不经过 127.0.0.1:7890）",
+                sub = "前台服务每 ~10 秒心跳中继：直连优先（安全 DNS · IPv4 优先 · DoH 回退），直连异常自动切本机代理 127.0.0.1:7890",
                 trailing = {
                     QySwitch(
                         checked = state.remoteEnabled,
