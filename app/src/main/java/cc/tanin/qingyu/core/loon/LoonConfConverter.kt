@@ -15,7 +15,7 @@ import java.util.Locale
  *
  * 覆盖的 Loon 区块：
  * `[General]`（含 `wifi-access-socket5-port` 旧拼写）、`[Proxy]`（Shadowsocks / ShadowsocksR / VMess / VLESS /
- * Trojan / Hysteria2 / HTTP / HTTPS / SOCKS5 / OpenSnell(Snell) / WireGuard 尽力而为）、`[Remote Proxy]`
+ * Trojan / Hysteria / Hysteria2 / AnyTLS / HTTP / HTTPS / SOCKS5 / OpenSnell(Snell) / WireGuard 尽力而为）、`[Remote Proxy]`
  * → `proxy-providers`、`[Remote Filter]` → 带 `use:` + `filter:` 的 select 策略组、`[Proxy Group]`
  * （select / url-test / fallback / load-balance，ssid 近似为 select）、`[Rule]`、`[Remote Rule]` → `rule-providers` +
  * `RULE-SET`、`[Host]` → `hosts` + `dns.nameserver-policy`。
@@ -1473,7 +1473,43 @@ object LoonConfConverter {
                 if (!appendTransport(out, p, name, "trojan", warnings)) return null
             }
 
-            "hysteria2", "hy2", "hysteria" -> {
+            "hysteria" -> {
+                val auth = g("auth-str", "auth").ifBlank { pos.getOrNull(2)?.trim().orEmpty() }
+                if (auth.isBlank()) {
+                    warn("[Proxy] Hysteria 节点「$name」缺少 auth-str，已跳过")
+                    return null
+                }
+                out.add("    type: hysteria")
+                out.add("    server: ${yq(server)}")
+                out.add("    port: $port")
+                out.add("    auth-str: ${yq(auth)}")
+                val up = g("upload-bandwidth", "up")
+                if (up.isNotBlank()) out.add("    up: ${yq(formatBandwidth(up))}")
+                val down = g("download-bandwidth", "down")
+                if (down.isNotBlank()) out.add("    down: ${yq(formatBandwidth(down))}")
+                val protocol = g("protocol")
+                if (protocol.isNotBlank()) {
+                    out.add("    protocol: ${if (protocol.all { it.isLetterOrDigit() || it == '-' || it == '_' }) protocol else yq(protocol)}")
+                }
+                val obfs = g("obfs")
+                if (obfs.isNotBlank()) {
+                    out.add("    obfs: ${if (obfs.all { it.isLetterOrDigit() || it == '-' || it == '_' }) obfs else yq(obfs)}")
+                }
+                val obfsPassword = g("obfs-password")
+                if (obfsPassword.isNotBlank()) out.add("    obfs-password: ${yq(obfsPassword)}")
+                val ports = g("server-ports", "mport", "ports")
+                if (ports.isNotBlank()) out.add("    ports: ${yq(ports)}")
+                g("hop-interval").let { if (it.isNotBlank()) out.add("    hop-interval: ${yq(it)}") }
+                val sni = g("sni", "tls-name", "servername")
+                if (sni.isNotBlank()) out.add("    sni: ${yq(sni)}")
+                if (gb("skip-cert-verify") == true) out.add("    skip-cert-verify: true")
+                addAlpn()
+                val certSha = g("tls-cert-sha256")
+                if (certSha.isNotBlank()) out.add("    fingerprint: ${yq(certSha)}")
+                if (gb("udp") == false) out.add("    udp: false")
+            }
+
+            "hysteria2", "hy2" -> {
                 val password = pos.getOrNull(2)?.trim().orEmpty().ifBlank { g("password", "auth") }
                 if (password.isBlank()) {
                     warn("[Proxy] Hysteria2 节点「$name」缺少密码，已跳过")
@@ -1523,18 +1559,23 @@ object LoonConfConverter {
                 if (gb("skip-cert-verify") == true) out.add("    skip-cert-verify: true")
                 if (gb("udp") == false) out.add("    udp: false")
                 addAlpn()
-                val realityKey = g("public-key", "reality-public-key")
-                if (realityKey.isNotBlank() || g("short-id").isNotBlank()) {
-                    out.add("    reality-opts:")
-                    out.add("      public-key: ${yq(realityKey)}")
-                    val sid = g("short-id")
-                    if (sid.isNotBlank()) out.add("      short-id: ${yq(sid)}")
-                    addFingerprint(forceChrome = true)
-                } else {
-                    addFingerprint()
+                if (g("public-key", "reality-public-key").isNotBlank() || g("short-id").isNotBlank()) {
+                    warn("[Proxy] AnyTLS 节点「$name」的 reality 参数已忽略：mihomo 不支持 AnyTLS+Reality（请改用 VLESS/VMess/Trojan 或 ECH）")
                 }
-                val ignored = listOf("idle-session-timeout", "max-stream-count").filter { p.containsKey(it) }
-                if (ignored.isNotEmpty()) warn("[Proxy] AnyTLS 节点「$name」的 ${ignored.joinToString("、")} 在 mihomo 中无对应，已忽略")
+                addFingerprint()
+                for (key in listOf("idle-session-check-interval", "idle-session-timeout", "min-idle-session")) {
+                    val value = p[key]?.trim().orEmpty()
+                    if (value.isBlank()) continue
+                    val seconds = value.toIntOrNull()
+                    if (seconds != null) {
+                        out.add("    $key: $seconds")
+                    } else {
+                        warn("[Proxy] AnyTLS 节点「$name」的 $key=$value 不是整数，已忽略")
+                    }
+                }
+                if (p.containsKey("max-stream-count")) {
+                    warn("[Proxy] AnyTLS 节点「$name」的 max-stream-count 在 mihomo 中无对应，已忽略")
+                }
             }
 
             "opensnell", "snell" -> {
@@ -1649,7 +1690,7 @@ object LoonConfConverter {
         return out.joinToString("\n")
     }
 
-    /** 传输层（transport=ws / grpc / h2）。返回 false 表示节点应被跳过。 */
+    /** 传输层（transport=ws / grpc / h2 / xhttp）。返回 false 表示节点应被跳过。 */
     private fun appendTransport(
         out: MutableList<String>,
         p: Map<String, String>,
@@ -1689,8 +1730,22 @@ object LoonConfConverter {
                 if (path.isNotBlank()) out.add("      path: ${yq(path)}")
             }
             "xhttp" -> {
-                warnings.add("[Proxy] 节点「$name」使用 transport=xhttp，mihomo 1.19.36 兼容性不确定，已跳过该节点（可改用 ws/grpc 或手动转换）")
-                return false
+                out.add("    network: xhttp")
+                out.add("    xhttp-opts:")
+                out.add("      path: ${yq(path.ifBlank { "/" })}")
+                if (host.isNotBlank()) out.add("      host: ${yq(host)}")
+                val mode = p["xhttp-mode"]?.trim()?.lowercase(Locale.US).orEmpty()
+                if (mode.isNotBlank()) {
+                    if (mode in setOf("auto", "stream-one", "stream-up", "packet-up")) {
+                        out.add("      mode: $mode")
+                    } else {
+                        warnings.add("[Proxy] 节点「$name」的 xhttp-mode=$mode 无法识别，已忽略该 mode")
+                    }
+                }
+                val advanced = p.keys.filter { it.startsWith("xhttp-") && it != "xhttp-mode" }
+                if (advanced.isNotEmpty()) {
+                    warnings.add("[Proxy] 节点「$name」的 xhttp 高级参数（${advanced.joinToString("、")}）未全部映射，已忽略")
+                }
             }
             else -> {
                 warnings.add("[Proxy] 节点「$name」使用未知传输方式 transport=$transport，已跳过该节点")
@@ -2150,11 +2205,12 @@ object LoonConfConverter {
         "flow", "public-key", "reality-public-key", "short-id", "servername", "obfs-name", "obfs-host",
         "obfs-uri", "obfs", "obfs-password", "udp-over-tcp", "shadow-tls-password", "shadow-tls-sni",
         "shadow-tls-version", "udp-port", "salamander-password", "server-ports", "mport", "ports",
-        "hop-interval", "download-bandwidth", "upload-bandwidth", "up", "protocol", "protocol-param",
+        "hop-interval", "download-bandwidth", "upload-bandwidth", "up", "down", "auth-str", "protocol", "protocol-param",
         "obfs-param", "psk", "version", "always-use-connect", "grpc-service-name", "grpc-mode", "xhttp-mode",
         "xhttp-download-server", "xhttp-download-port", "xhttp-download-alpn", "xhttp-download-path",
         "xhttp-download-host", "xhttp-download-over-tls", "xhttp-download-sni",
-        "xhttp-download-skip-cert-verify", "tls-cert-sha256", "tls-pubkey-sha256", "idle-session-timeout",
+        "xhttp-download-skip-cert-verify", "tls-cert-sha256", "tls-pubkey-sha256",
+        "idle-session-check-interval", "idle-session-timeout", "min-idle-session",
         "max-stream-count", "reuse", "mtu", "keepalive", "peers", "interface-ip", "interface-ipv6",
         "private-key", "dns", "dnsv6", "traffic-pattern", "script-path", "vmess-aead", "flexible-sni",
         "password", "auth", "username", "encrypt-method", "cipher", "block-quic",

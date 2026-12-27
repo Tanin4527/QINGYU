@@ -480,6 +480,77 @@ class LoonConfConverterTest {
     }
 
     @Test
+    fun hysteriaV1IsSplitFromHysteria2() {
+        val conf = """
+            [Proxy]
+            Hy1 = Hysteria, hy1.example.com, 443, my-auth, up=30 Mbps, down=100 Mbps, protocol=udp, obfs=xplus, obfs-password=pw, sni=hy1.example.com, skip-cert-verify=true, alpn=h3
+            Hy2 = Hysteria2, hy2.example.com, 443, "example-pass", sni=hy2.example.com, salamander-password=obfs
+            Hy2Alias = hy2, alias.example.com, 8443, "example-pass", sni=alias.example.com
+        """.trimIndent()
+        val res = LoonConfConverter.convert(conf)
+        assertEquals(3, res.report.convertedProxies)
+        val proxies = section(res.yaml, "proxies")
+        val hy1Block = proxies.substringAfter("- name: \"Hy1\"").substringBefore("- name: \"Hy2\"")
+        assertTrue(hy1Block.contains("type: hysteria"))
+        assertFalse(hy1Block.contains("type: hysteria2"))
+        assertTrue(hy1Block.contains("auth-str: \"my-auth\""))
+        assertTrue(hy1Block.contains("up: \"30 Mbps\""))
+        assertTrue(hy1Block.contains("down: \"100 Mbps\""))
+        assertTrue(hy1Block.contains("protocol: udp"))
+        assertTrue(hy1Block.contains("obfs: xplus"))
+        assertTrue(hy1Block.contains("obfs-password: \"pw\""))
+        assertTrue(hy1Block.contains("sni: \"hy1.example.com\""))
+        assertTrue(hy1Block.contains("skip-cert-verify: true"))
+        val hy2Block = proxies.substringAfter("- name: \"Hy2\"").substringBefore("- name: \"Hy2Alias\"")
+        assertTrue(hy2Block.contains("type: hysteria2"))
+        assertTrue(hy2Block.contains("password: \"example-pass\""))
+        val aliasBlock = proxies.substringAfter("- name: \"Hy2Alias\"")
+        assertTrue(aliasBlock.contains("type: hysteria2"))
+        assertTrue(LoonConfConverter.sanityCheck(res.yaml).isEmpty())
+    }
+
+    @Test
+    fun anyTlsDropsRealityAndMapsIdleParameters() {
+        val conf = """
+            [Proxy]
+            Any = AnyTLS, any.example.com, 443, "example-pass", sni=any.example.com, public-key=example-pubkey, short-id=0123abcd, idle-session-check-interval=30, idle-session-timeout=60, min-idle-session=2, max-stream-count=10
+        """.trimIndent()
+        val res = LoonConfConverter.convert(conf)
+        assertEquals(1, res.report.convertedProxies)
+        val proxies = section(res.yaml, "proxies")
+        assertTrue(proxies.contains("type: anytls"))
+        assertFalse(proxies.contains("reality-opts:"))
+        assertTrue(proxies.contains("idle-session-check-interval: 30"))
+        assertTrue(proxies.contains("idle-session-timeout: 60"))
+        assertTrue(proxies.contains("min-idle-session: 2"))
+        val w = res.report.warnings.joinToString("\n")
+        assertTrue(w.contains("不支持 AnyTLS+Reality"))
+        assertFalse(w.contains("idle-session-timeout 在 mihomo 中无对应"))
+        assertTrue(w.contains("max-stream-count 在 mihomo 中无对应"))
+        assertTrue(LoonConfConverter.sanityCheck(res.yaml).isEmpty())
+    }
+
+    @Test
+    fun xhttpTransportIsConvertedInsteadOfSkipped() {
+        val conf = """
+            [Proxy]
+            Xhttp = VLESS, x.example.com, 443, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", transport=xhttp, path=/xhttp, host=cdn.example.com, xhttp-mode=packet-up, over-tls=true, sni=x.example.com, public-key=example-pubkey, short-id=0123abcd
+        """.trimIndent()
+        val res = LoonConfConverter.convert(conf)
+        assertEquals(1, res.report.convertedProxies)
+        val proxies = section(res.yaml, "proxies")
+        assertTrue(proxies.contains("type: vless"))
+        assertTrue(proxies.contains("reality-opts:")) // VLESS Reality 回归：仍保留
+        assertTrue(proxies.contains("network: xhttp"))
+        assertTrue(proxies.contains("xhttp-opts:"))
+        assertTrue(proxies.contains("path: \"/xhttp\""))
+        assertTrue(proxies.contains("host: \"cdn.example.com\""))
+        assertTrue(proxies.contains("mode: packet-up"))
+        assertFalse(res.report.warnings.any { it.contains("xhttp") && it.contains("已跳过") })
+        assertTrue(LoonConfConverter.sanityCheck(res.yaml).isEmpty())
+    }
+
+    @Test
     fun defaultTemplateIsValidAndReadyToRun() {
         val yaml = DefaultTemplate.YAML
         assertFalse(LoonConfConverter.isLoonConf(yaml))
