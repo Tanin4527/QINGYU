@@ -374,8 +374,8 @@ else:
 app_gradle = (ROOT / "app/build.gradle.kts").read_text(encoding="utf-8")
 for needle in [
     'applicationId = "cc.tanin.qingyu"',
-    'versionName = "0.3.5"',
-    "versionCode = 13",
+    'versionName = "0.3.6"',
+    "versionCode = 14",
     "compileSdk = 35",
     "minSdk = 26",
     "targetSdk = 35",
@@ -400,9 +400,9 @@ for needle in ["cc.tanin.qingyu.core.model.**", "cc.tanin.qingyu.core.net.**", "
 
 # 版本号一致性（gradle / Defaults.APP_VERSION / YamlExporter / SubscriptionFetcher UA）
 ver_files = {
-    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.3.5"',
-    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.3.5"',
-    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.3.5 (Android)",
+    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.3.6"',
+    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.3.6"',
+    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.3.6 (Android)",
 }
 for rel_path, needle in ver_files.items():
     p = ROOT / rel_path
@@ -1179,7 +1179,7 @@ else:
 if "relay · 链式代理" not in (ROOT / "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt").read_text(encoding="utf-8"):
     errors.append("Defaults.kt 缺少（v0.3.1 策略组类型）：relay · 链式代理")
 
-if '请确认安装的是含 arm64-v8a 内核的 0.3.5 安装包' not in engine_text:
+if '请确认安装的是含 arm64-v8a 内核的 0.3.6 安装包' not in engine_text:
     errors.append("MihomoEngine.kt 缺少（v0.3.1 版本文案）：0.3.5 安装包")
 
 # ---------------------------------------------------------------- v0.3.2 五大防呆功能
@@ -1497,9 +1497,9 @@ if "绝不经过 `127.0.0.1:7890`" in svc_text:
     errors.append("QingyuRemoteService.kt 仍声明「绝不经过 127.0.0.1:7890」（v0.3.5 应直连异常自动切本机代理）")
 
 for needle in [
-    "RelayDns.SafeDns.INSTANCE", "SmartHttp(", "MihomoRuntime.MIXED_PORT",
-    "readTimeout(60, TimeUnit.SECONDS)", "connectTimeout(15, TimeUnit.SECONDS)", "callTimeout(5, TimeUnit.MINUTES)",
-    "正在通过本机代理下载", "正在直连下载", "fun versionFromAssetName", "Range", "maxAttempts = 3",
+    "RelayDns.SafeDns.INSTANCE", "MihomoRuntime.MIXED_PORT",
+    "readTimeout(60, TimeUnit.SECONDS)", "connectTimeout(15, TimeUnit.SECONDS)", "callTimeout(0, TimeUnit.MILLISECONDS)",
+    "正在通过本机代理下载", "正在直连下载", "fun versionFromAssetName", "Range", "val maxAttempts = MAX_ATTEMPTS",
     "downloadAttempt", "onStatus", "DownloadHttpError", "正在通过本机代理下载 $label…", "正在直连下载 $label…",
 ]:
     if needle not in um_text:
@@ -1540,6 +1540,93 @@ else:
     ]:
         if needle not in rt:
             errors.append(f"RelayDnsTest.kt 缺少：{needle}")
+
+# ---------------------------------------------------------------- v0.3.6 更新下载通道（自动 / 本机代理 / 5 大镜像 + 自定义 + 测速 / 直连 + 实时速度）
+update_channels = ROOT / "app/src/main/java/cc/tanin/qingyu/core/net/UpdateChannels.kt"
+if not update_channels.exists():
+    errors.append("缺少 core/net/UpdateChannels.kt（v0.3.6 更新下载通道 / 镜像 / 测速 / 速度格式化）")
+else:
+    uc_text = update_channels.read_text(encoding="utf-8")
+    for needle in [
+        "data class MirrorNode", "object UpdateMirrors", "AUTO_ID", "CUSTOM_ID", "fun builtinById",
+        "fun normalizePrefix", "fun mirrorUrl", "fun customMirror", "fun enabledMirrors", "fun orderMirrors",
+        "https://gh-proxy.org/", "https://gh-proxy.com/", "https://hk.gh-proxy.com/", "https://cdn.gh-proxy.com/", "https://ghproxy.net/",
+        "enum class UpdateRouteKind", "data class UpdateRoute", "object UpdateRoutePlanner",
+        "fun mirrorRoutes", "fun plan(", "fun emptyPlanMessage", "object SpeedFormat", "fun format(",
+        "class SpeedMeter", "fun onProgress(", "data class MirrorProbeResult", "302 → 正常", "不可用",
+        "fun orderProbeResults", "fun mirrorOrderFromProbe",
+    ]:
+        if needle not in uc_text:
+            errors.append(f"UpdateChannels.kt 缺少（v0.3.6）：{needle}")
+
+models_text = (ROOT / "app/src/main/java/cc/tanin/qingyu/core/model/Models.kt").read_text(encoding="utf-8")
+for needle in [
+    "enum class UpdateChannel", "AUTO(", "PROXY(", "MIRROR(", "DIRECT(",
+    "val updateChannel: UpdateChannel = UpdateChannel.AUTO", 'val selectedMirrorId: String = "auto"',
+    'val customMirrorUrl: String = ""',
+]:
+    if needle not in models_text:
+        errors.append(f"Models.kt 缺少（v0.3.6 更新下载偏好）：{needle}")
+
+store_text = (ROOT / "app/src/main/java/cc/tanin/qingyu/core/data/ConfigStore.kt").read_text(encoding="utf-8")
+for needle in ["coerceInputValues = true", "UpdateChannel", "selectedMirrorId", "customMirrorUrl", "UpdateMirrors"]:
+    if needle not in store_text:
+        errors.append(f"ConfigStore.kt 缺少（v0.3.6 下载偏好持久化兜底）：{needle}")
+
+for needle in [
+    "data class UpdateDownloadConfig", "fun fromState(", "UpdateRoutePlanner.plan(", "fun probeMirrors",
+    "fun probeMirror", "PROBE_TARGET_URL", "PROBE_RANGE", "bytes=0-65535", "MAX_ATTEMPTS = 3",
+    "callTimeout(0, TimeUnit.MILLISECONDS)", "正在通过镜像", "保留 .part", "跨通道",
+    "config: UpdateDownloadConfig = UpdateDownloadConfig()", "onSpeed: (bytesPerSecond: Long) -> Unit",
+    "SpeedMeter", "UpdateRoutePlanner.plan(", "正在通过镜像 ${route.mirror?.name.orEmpty()", "followRedirects(true)",
+    "extractTagFromHtml", "UpdateMirrors.mirrorUrl(", "proxyDownloadClients", "GET / Range 0-0".split(" / ")[0],
+]:
+    if needle not in um_text:
+        errors.append(f"UpdateManager.kt 缺少（v0.3.6 通道 / 测速 / 速度）：{needle}")
+
+notifier_text = (ROOT / "app/src/main/java/cc/tanin/qingyu/core/net/UpdateNotifier.kt").read_text(encoding="utf-8")
+for needle in ["QingyuApp", "UpdateDownloadConfig.fromState", "fetchLatestRelease(current, config)"]:
+    if needle not in notifier_text:
+        errors.append(f"UpdateNotifier.kt 缺少（v0.3.6 check_update 遵守下载通道）：{needle}")
+
+for needle in [
+    "下载通道", "镜像节点", "测速", "SegmentedToggle", "自定义镜像", "onProbeMirrors", "onSetUpdateChannel",
+    "onSelectMirror", "onSetCustomMirrorUrl", "镜自动择优选".replace("镜", "") if False else "自动择优",
+    "本机代理 127.0.0.1:", "SpeedFormat.format(state.speedBps)", "baseStatus.trimEnd", "· $speedLabel",
+    "channelHintText", "MirrorProbeState",
+]:
+    if needle not in subpages_now:
+        errors.append(f"SettingsSubpages.kt 缺少（v0.3.6 下载通道 UI）：{needle}")
+
+for needle in [
+    "MirrorProbeState", "setUpdateChannel", "setSelectedMirror", "setCustomMirrorUrl", "probeUpdateMirrors",
+    "updateDownloadConfig", "onSpeed = { bytesPerSecond ->", "speedBps", "mirrorOrderFromProbe",
+    "UpdateManager.probeMirrors(", "UpdateManager.fetchLatestRelease(current, config)",
+]:
+    if needle not in vm_text:
+        errors.append(f"QingyuViewModel.kt 缺少（v0.3.6 下载通道 / 测速）：{needle}")
+
+nav_text = (ROOT / "app/src/main/java/cc/tanin/qingyu/ui/QingyuNavHost.kt").read_text(encoding="utf-8")
+for needle in ["mirrorProbe = mirrorProbe", "onSetUpdateChannel", "onSelectMirror", "onSetCustomMirrorUrl", "onProbeMirrors"]:
+    if needle not in nav_text:
+        errors.append(f"QingyuNavHost.kt 缺少（v0.3.6 软件更新页回调）：{needle}")
+
+update_test = ROOT / "app/src/test/java/cc/tanin/qingyu/UpdateChannelsTest.kt"
+if not update_test.exists():
+    errors.append("缺少 UpdateChannelsTest.kt（v0.3.6 单元测试）")
+else:
+    ut = update_test.read_text(encoding="utf-8")
+    for needle in [
+        "mirrorUrlBuilderNormalizesTrailingSlashWithoutDoubleSlashAndPreservesGithubUrl",
+        "invalidCustomMirrorUrlIsRejected", "builtinMirrorsAreTheFiveVerifiedNodes",
+        "routePlanHonorsAllFourChannelsWithProxyReachableTrueAndFalse",
+        "mirrorSelectionSpecificAutoAndCustomAreRespected",
+        "speedFormatterOutputsKbpsAndMbps",
+        "speedMeterComputesWindowedBytesPerSecondAndHandlesRewrite",
+        "probeResultLabelsCoverLatencyUnavailableAndRedirect",
+    ]:
+        if needle not in ut:
+            errors.append(f"UpdateChannelsTest.kt 缺少：{needle}")
 
 # ---------------------------------------------------------------- 汇总
 if warnings:

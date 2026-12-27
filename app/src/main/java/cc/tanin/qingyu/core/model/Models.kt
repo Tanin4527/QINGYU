@@ -28,6 +28,35 @@ enum class RunMode(val storageKey: String) {
     }
 }
 
+/**
+ * v0.3.6：更新下载通道（持久化到 AppState.updateChannel）。
+ * - [AUTO] 自动（推荐）：本机代理 → 镜像加速 → 直连；
+ * - [PROXY] 本机代理：只走 127.0.0.1:7890；
+ * - [MIRROR] 镜像加速：只走 GitHub 镜像节点（5 大内置镜像 + 可选自定义镜像）；
+ * - [DIRECT] 直连：只直连 GitHub（安全 DNS）。
+ */
+@Serializable
+enum class UpdateChannel(val storageKey: String, val label: String) {
+    @SerialName("auto")
+    AUTO("auto", "自动"),
+
+    @SerialName("proxy")
+    PROXY("proxy", "本机代理"),
+
+    @SerialName("mirror")
+    MIRROR("mirror", "镜像加速"),
+
+    @SerialName("direct")
+    DIRECT("direct", "直连");
+
+    companion object {
+        val OPTIONS: List<UpdateChannel> = listOf(AUTO, PROXY, MIRROR, DIRECT)
+
+        fun fromKey(key: String?): UpdateChannel =
+            OPTIONS.firstOrNull { it.storageKey == key?.trim()?.lowercase() } ?: AUTO
+    }
+}
+
 @Immutable
 @Serializable
 data class RootOptions(
@@ -426,6 +455,13 @@ data class AppState(
     val theme: String = "auto",
     /** 启动时静默检查 GitHub Releases 更新（默认开，旧 JSON 缺失时回落为 true） */
     val autoCheckUpdate: Boolean = true,
+    // ---- v0.3.6 更新下载通道（软件更新页「下载通道」）----
+    /** 下载通道：自动（推荐）/ 本机代理 / 镜像加速 / 直连，默认 AUTO */
+    val updateChannel: UpdateChannel = UpdateChannel.AUTO,
+    /** 镜像节点："auto"（自动择优）| 5 个内置镜像 id | "custom"（自定义） */
+    val selectedMirrorId: String = "auto",
+    /** 可选的自定义镜像前缀 URL（如 https://my-mirror.example.com/），默认空 */
+    val customMirrorUrl: String = "",
     /** line | bar */
     val chartType: String = "line",
     /** v0.3.3：全局触感震动反馈开关（默认开；关闭后电源键 / 策略切换 / 规则长按 / Tab 切换 / 下拉刷新 / 日志复制全部静默） */

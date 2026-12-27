@@ -3,7 +3,7 @@ package cc.tanin.qingyu.core.loon
 import java.util.Locale
 
 /**
- * Loon `.conf` → mihomo / Clash.Meta YAML 转换器（轻羽 v0.3.5）。
+ * Loon `.conf` → mihomo / Clash.Meta YAML 转换器（轻羽 v0.3.6）。
  *
  * 设计目标（「要完美转噢 / 一定要能用」）：
  * - **零静默丢弃**：每个区块都会被转换或写入 [ConversionReport.warnings]，界面「配置管理与导入」完整展示；
@@ -982,7 +982,7 @@ object LoonConfConverter {
         val sb = StringBuilder()
         val srcLabel = sourceName.trim().ifBlank { "粘贴文本" }.replace('\n', ' ')
         val reportPreviewCounts = "节点 ${proxyBlocks.size} · 订阅 ${providerBlocks.size} · 筛选 ${filterGroupBlocks.size} · 策略组 ${convertedGroups} · 规则 ${allRuleLines.size} · 远程规则集 ${ruleProviderBlocks.size} · Hosts ${hostsMap.size}"
-        sb.appendLine("# 轻羽 v0.3.5 · Loon .conf → mihomo 自动转换")
+        sb.appendLine("# 轻羽 v0.3.6 · Loon .conf → mihomo 自动转换")
         sb.appendLine("# 来源：$srcLabel")
         sb.appendLine("# 转换统计：$reportPreviewCounts")
         sb.appendLine("# 转换提醒：${warnings.size} 条（完整列表见 轻羽 → 配置管理与导入）")

@@ -416,9 +416,11 @@ fun QingyuNavHost(
             composable("software_update") {
                 val state by viewModel.state.collectAsState()
                 val updateState by viewModel.updateState.collectAsState()
+                val mirrorProbe by viewModel.mirrorProbe.collectAsState()
                 SoftwareUpdateScreen(
                     state = state,
                     updateState = updateState,
+                    mirrorProbe = mirrorProbe,
                     onBack = { navController.popBackStack() },
                     onCheckUpdate = { viewModel.checkForUpdates(manual = true) },
                     onToggleAutoCheck = { viewModel.setAutoCheckUpdate(it) },
@@ -426,6 +428,10 @@ fun QingyuNavHost(
                     onInstallUpdate = { viaRoot -> viewModel.installUpdate(viaRoot) },
                     onDismissUpdate = { viewModel.dismissUpdate() },
                     onDiscardUpdate = { viewModel.discardUpdate() },
+                    onSetUpdateChannel = { viewModel.setUpdateChannel(it) },
+                    onSelectMirror = { viewModel.setSelectedMirror(it) },
+                    onSetCustomMirrorUrl = { viewModel.setCustomMirrorUrl(it) },
+                    onProbeMirrors = { viewModel.probeUpdateMirrors() },
                 )
             }
             composable("data_reset") {

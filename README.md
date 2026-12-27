@@ -3,7 +3,7 @@
 「轻羽」原生安卓工程：与 `projects/qingyu/LOON-SPEC.md` 和 v0.8.1 原型（`projects/qingyu/prototype/index.html`）一一对齐，
 用 Kotlin + Jetpack Compose 实现 iOS 27 Liquid Glass 界面、5 个底部 Tab 与全屏子页，并通过 **GitHub Actions** 自动打出可安装的 `.apk`。
 
-> **诚实边界（v0.3.5）**
+> **诚实边界（v0.3.6）**
 > - 工程可以干净编译、安装、打开，界面上的节点 / 策略 / 规则 / 订阅 / DNS / Host Map / Root 双模式 / 深链均可交互并持久化到 DataStore。
 > - **已接入 MetaCubeX/mihomo（Clash.Meta）真内核**：CI 构建时下载官方 `v1.19.36` 的 android-arm64-v8 可执行文件，解压为 `jniLibs/arm64-v8a/libmihomo.so` 打进 APK；启动后以 `GET http://127.0.0.1:9090/version`（Bearer 随机 secret）验证内核真实在跑才显示「已连接」。
 > - **Root 模式**：`su -c` 以 root 运行 mihomo，`tun.enable: true`（`stack: mixed` · `auto-route` · `auto-detect-interface` · `dns-hijack any:53`）直开 `/dev/tun`，不占用系统 VPN 槽位；**TPROXY 透明代理（iptables）尚未实现**——不再写入 `tproxy-port`、不执行任何 iptables 规则，Root 模式流量一律由 `/dev/tun` 接管（界面开关已禁用并标注「未实现」）。
@@ -37,7 +37,7 @@
 | Compose BOM | 2024.11.00（Material 3 + material-icons-extended） |
 | 仓库 | `projects/qingyu/android/` 整个目录作为 GitHub 仓库根目录 |
 
-`applicationId = "cc.tanin.qingyu"`，`versionName = "0.3.5"`，`versionCode = 13`（`minSdk 26 · targetSdk 35 · 仅 arm64-v8a`）。
+`applicationId = "cc.tanin.qingyu"`，`versionName = "0.3.6"`，`versionCode = 14`（`minSdk 26 · targetSdk 35 · 仅 arm64-v8a`）。
 
 ---
 
@@ -495,3 +495,22 @@ python3 tools/sanity_check.py   # 校验 XML / YAML / 括号配平 / 无硬编�
 - **Root 守护脚本（`res/raw/qingyu_remote_daemon.sh`）**：版本标记 `# QINGYU_DAEMON_VER=0.3.5-ipv4-fallback`；`http_post` 的 `curl` 优先 `-4 --connect-timeout 6 --max-time 12`（仅 IPv4）；失败且本机 `127.0.0.1:7890` 在监听（`local_proxy_listening` 读 `/proc/net/tcp` 的 `0100007F:1ED2 ... 0A` 或 `ss -ltn`）时，改走本机代理 `-x` 重试一次并记日志；`RootDaemonInstaller.SCRIPT_VERSION_MARK` 同步为 `0.3.5-ipv4-fallback`，App 启动自动静默升级旧守护。
 - **版本与校验**：`versionCode = 13` / `versionName = "0.3.5"` 同步到 `app/build.gradle.kts`、`Defaults.APP_VERSION`、`YamlExporter.VERSION_LABEL`、`SubscriptionFetcher.UA_QINGYU`、`MihomoEngine` 文案、Loon 转换 / 默认模板 / 资源解析器输出头、`tools/sanity_check.py`（新增 v0.3.5 全套断言）；新增 `RelayDnsTest.kt`（11 例：污染 IP 识别、IPv4 优先排序、SafeDns DoH 回退、DoH wire/JSON 解析、路由顺序、LocalProxy 探测、SmartHttp 直连失败自动切本机代理实测、下载版本号文案）。
 - **如实说明 / 真机待验证**：DoH 回退与代理切换在本地 JVM 单测 + 本地 HTTP 服务实测通过（`SmartHttp` 直连失败→本机代理 200；守护 `http_post` 直连成功 / 直连失败→7890 代理成功 / 无代理失败三路）；真机需升级 0.3.5 后观察：① 电信 Wi-Fi 下远程心跳日志不再长时间超时，出现在线或「已自动切换本机代理通道恢复心跳」；② 软件更新页下载显示「正在通过本机代理下载 v0.3.5…」并完成；③ `/data/adb/qingyu/remote-daemon.log` 出现 `ver=0.3.5-ipv4-fallback`。
+
+## 20. v0.3.6 更新（更新下载通道：自动 / 本机代理 / 5 大镜像 + 自定义 + 测速 / 直连 + 实时速度）
+
+> 100% 保留 0.3.5 全部能力（同一把 `keystore/qingyu-debug.p12`，可直接覆盖升级）。
+
+- **用户可选下载通道（`Models.kt` · `AppState` 持久化）**：新增 `updateChannel: UpdateChannel`（`AUTO` 自动（推荐）/ `PROXY` 本机代理 / `MIRROR` 镜像加速 / `DIRECT` 直连，默认 `AUTO`）、`selectedMirrorId`（默认 `"auto"`，或 5 个内置镜像 id，或 `"custom"`）、`customMirrorUrl`（默认空）；`ConfigStore` 加载时做枚举 / 未知镜像兜底（`coerceInputValues`）。
+- **新增 `core/net/UpdateChannels.kt`（纯 JVM 可单测）**：
+  - `UpdateMirrors`：5 个实测可用的 GitHub 镜像 `https://gh-proxy.org/`、`https://gh-proxy.com/`、`https://hk.gh-proxy.com/`、`https://cdn.gh-proxy.com/`、`https://ghproxy.net/` + 1 个可选自定义镜像前缀；`normalizePrefix` 规范化尾斜杠 / 多余斜杠 / 补 `https://`，拒绝非 http(s)、空格、查询串、锚点、用户信息；`mirrorUrl` = `前缀 + 原 GitHub URL`（原 URL 的 `https://` 原样保留、不出现双斜杠）；
+  - `UpdateRoutePlanner`：按通道规划尝试顺序——`AUTO` 本机代理可达 → 本机代理 → 镜像（测速顺序 / 默认顺序）→ 直连，代理未监听 → 镜像 → 直连；`PROXY` 只走 `127.0.0.1:7890`（未监听返回空 + 明确提示）；`MIRROR` 只走镜像（选中具体镜像只用它 / `auto` 尝试全部 / `custom` 只用自定义）；`DIRECT` 只直连；
+  - `SpeedFormat`（`KB/s` / `MB/s`）、`SpeedMeter`（500ms 滑动窗口估算实时速度，服务端重写时自动重置）、`MirrorProbeResult`（`120 ms` / `不可用` / `40 ms · 302 → 正常`）与测速排序 / 自动择优顺序。
+- **`UpdateManager.kt` 执行**：
+  - `UpdateDownloadConfig`（通道 + 镜像选择 + 自定义地址 + 测速顺序）传入 `downloadApk` / `fetchLatestRelease`；下载按规划路线逐条尝试，状态文案实时显示来源（`正在通过镜像 gh-proxy.org 下载 v0.3.6…` / `正在通过本机代理下载…` / `正在直连下载…`），`onSpeed` 回传实时速度，弹窗显示如 `正在通过镜像 gh-proxy.org 下载 v0.3.6 · 4.2 MB/s`；
+  - **无总时长上限**：下载客户端 `callTimeout = 0`，`connectTimeout = 15s` / `readTimeout = 60s` 只用于发现完全卡死的连接；单条通道最多重试 3 次；
+  - **跨通道 / 跨镜像 `.part` 断点续传**：一条镜像 / 通道中途失败后**保留 `.part`**，下一条通道用 `Range: bytes=N-` 续传；服务器返回 `200`（忽略 Range）才从 0 重写；完成后按 `asset.size` 精确校验才原子重命名，大小不符删除 `.part` 并切换下一条通道；
+  - `probeMirrors()`：并发探测 5 大镜像 + 自定义镜像（`镜像前缀 + 仓库 README 原始文件`、`Range: bytes=0-65535`、6 秒超时、跟随重定向），返回真实延迟 / 状态码；
+  - `check_update`（`UpdateNotifier`）与 `fetchLatestRelease()` 同样遵守 `updateChannel`。
+- **设置 → 软件更新 页「下载通道」分组（`SettingsSubpages.kt`）**：`SegmentedToggle` 选择 `自动 / 本机代理 / 镜像加速 / 直连`，下方提示当前通道策略与本机代理 `127.0.0.1:7890` 在线 / 未运行状态；选中 `自动` 或 `镜像加速` 时显示「镜像节点」列表（`自动择优` + 5 大内置镜像 + 自定义镜像输入框与有效性校验），右上角 `测速` 按钮并发探测并显示真实延迟；`QingyuNavHost` / `QingyuViewModel` 接入 `setUpdateChannel / setSelectedMirror / setCustomMirrorUrl / probeUpdateMirrors`。
+- **版本与校验**：`versionCode = 14` / `versionName = "0.3.6"` 同步到 `app/build.gradle.kts`、`Defaults.APP_VERSION`、`YamlExporter.VERSION_LABEL`、`SubscriptionFetcher.UA_QINGYU`、`MihomoEngine` 文案、Loon 转换 / 默认模板 / 资源解析器输出头、`tools/sanity_check.py`（新增 v0.3.6 全套断言）；新增 `UpdateChannelsTest.kt`（9 例：镜像 URL 构造 / 非法自定义地址拒绝 / 5 大镜像清单 / 四通道 × 代理可达不可达路由 / 镜像选择与自定义 / 速度格式化 / 窗口测速与重写 / 测速文案与排序）。
+- **如实说明 / 真机待验证**：本地 JVM 单测覆盖镜像 URL 构造与四通道路由规划；沙箱内 curl 实测 5 大镜像对 `镜像前缀 + https://github.com/Tanin4527/QINGYU/raw/main/README.md`（Range 0-65535）均返回 200/206（hk / cdn 经 302 重定向正常）。真机需升级 0.3.6 后观察：① 软件更新页切到「镜像加速」点「测速」能显示 5 个镜像延迟；② 选「镜像加速 / gh-proxy.org」下载时显示 `正在通过镜像 gh-proxy.org 下载 v0.3.6… · x MB/s` 并跑完；③ 中途断网 / 超时后重试能凭 `.part` 续传；④「本机代理」通道在 mihomo 未运行时给出明确提示。

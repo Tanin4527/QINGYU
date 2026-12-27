@@ -10,6 +10,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import cc.tanin.qingyu.MainActivity
+import cc.tanin.qingyu.QingyuApp
 import cc.tanin.qingyu.R
 import cc.tanin.qingyu.core.engine.DiagLog
 import cc.tanin.qingyu.core.model.Defaults
@@ -42,10 +43,12 @@ object UpdateNotifier {
         val reason: String = "",
     )
 
-    /** 检查最新 Release；有新版时按需发通知。 */
+    /** 检查最新 Release；有新版时按需发通知。v0.3.6：遵守 App 里保存的更新下载通道（自动 / 本机代理 / 镜像加速 / 直连）。 */
     suspend fun checkAndNotify(context: Context, notify: Boolean = true): CheckResult {
         val current = Defaults.APP_VERSION
-        return UpdateManager.fetchLatestRelease(current).fold(
+        val state = (context.applicationContext as? QingyuApp)?.latestState
+        val config = state?.let { UpdateDownloadConfig.fromState(it) } ?: UpdateDownloadConfig()
+        return UpdateManager.fetchLatestRelease(current, config).fold(
             onSuccess = { release ->
                 val newer = UpdateManager.isNewerVersion(release.tag_name, current)
                 val label = UpdateManager.versionLabel(release.tag_name)

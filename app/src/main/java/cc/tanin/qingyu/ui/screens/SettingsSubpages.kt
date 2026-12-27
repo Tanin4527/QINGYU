@@ -15,10 +15,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -44,6 +46,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,8 +67,14 @@ import cc.tanin.qingyu.core.model.Defaults
 import cc.tanin.qingyu.core.model.RunMode
 import cc.tanin.qingyu.core.model.SsidRule
 import cc.tanin.qingyu.core.model.SsidTrigger
+import cc.tanin.qingyu.core.model.UpdateChannel
 import cc.tanin.qingyu.core.net.GithubRelease
+import cc.tanin.qingyu.core.net.LocalProxy
+import cc.tanin.qingyu.core.net.MirrorProbeResult
+import cc.tanin.qingyu.core.net.SpeedFormat
 import cc.tanin.qingyu.core.net.UpdateManager
+import cc.tanin.qingyu.core.net.UpdateMirrors
+import cc.tanin.qingyu.ui.MirrorProbeState
 import cc.tanin.qingyu.ui.UpdateUiState
 import cc.tanin.qingyu.ui.components.EmptyState
 import cc.tanin.qingyu.ui.components.GlassGroup
@@ -78,12 +87,15 @@ import cc.tanin.qingyu.ui.components.QyProgress
 import cc.tanin.qingyu.ui.components.QySwitch
 import cc.tanin.qingyu.ui.components.QyTopBar
 import cc.tanin.qingyu.ui.components.SectionHeader
+import cc.tanin.qingyu.ui.components.SegmentedToggle
 import cc.tanin.qingyu.ui.components.SettingsGroupRow
 import cc.tanin.qingyu.ui.components.StatusPill
 import cc.tanin.qingyu.ui.components.Tag
 import cc.tanin.qingyu.ui.components.glassGroupItem
 import cc.tanin.qingyu.ui.components.rememberQyHaptics
 import cc.tanin.qingyu.ui.theme.LocalQyColors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 private val SubBadgeBlue = Color(0xFF5AC8FA) to Color(0xFF0A84FF)
@@ -544,6 +556,7 @@ private fun WifiAddSsidDialog(onDismiss: () -> Unit, onConfirm: (String, String)
 fun SoftwareUpdateScreen(
     state: AppState,
     updateState: UpdateUiState,
+    mirrorProbe: MirrorProbeState,
     onBack: () -> Unit,
     onCheckUpdate: () -> Unit,
     onToggleAutoCheck: (Boolean) -> Unit,
@@ -551,9 +564,22 @@ fun SoftwareUpdateScreen(
     onInstallUpdate: (Boolean) -> Unit,
     onDismissUpdate: () -> Unit,
     onDiscardUpdate: () -> Unit,
+    onSetUpdateChannel: (UpdateChannel) -> Unit = {},
+    onSelectMirror: (String) -> Unit = {},
+    onSetCustomMirrorUrl: (String) -> Unit = {},
+    onProbeMirrors: () -> Unit = {},
 ) {
     val c = LocalQyColors.current
+    val haptics = rememberQyHaptics()
     val busy = updateState is UpdateUiState.Checking || updateState is UpdateUiState.Downloading || updateState is UpdateUiState.InstallingRoot
+    // v0.3.6：本机代理 127.0.0.1:7890 是否在线（IO 线程探测，不阻塞主线程）
+    var proxyOnline by remember { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(state.updateChannel, mirrorProbe.probing) {
+        proxyOnline = withContext(Dispatchers.IO) { LocalProxy.isListening() }
+    }
+    val customNormalized = remember(state.customMirrorUrl) { UpdateMirrors.normalizePrefix(state.customMirrorUrl) }
+    val customMirror = remember(state.customMirrorUrl) { UpdateMirrors.customMirror(state.customMirrorUrl) }
+    val showMirrors = state.updateChannel == UpdateChannel.AUTO || state.updateChannel == UpdateChannel.MIRROR
 
     Column(
         modifier = Modifier
@@ -595,6 +621,130 @@ fun SoftwareUpdateScreen(
             }
         }
 
+        // ---- v0.3.6：下载通道（自动 / 本机代理 / 镜像加速 / 直连）----
+        SectionHeader(title = "下载通道")
+        GlassGroup {
+            Column(modifier = Modifier.padding(14.dp)) {
+                SegmentedToggle(
+                    options = UpdateChannel.OPTIONS.map { it.label },
+                    selectedIndex = UpdateChannel.OPTIONS.indexOf(state.updateChannel).coerceAtLeast(0),
+                    onSelect = { idx ->
+                        haptics.tick()
+                        onSetUpdateChannel(UpdateChannel.OPTIONS[idx])
+                    },
+                )
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = channelHintText(state.updateChannel, proxyOnline),
+                    color = c.text2,
+                    fontSize = 12.5.sp,
+                    lineHeight = 18.sp,
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .background(
+                                when (proxyOnline) {
+                                    true -> c.ok
+                                    false -> c.bad
+                                    null -> c.text3
+                                },
+                                CircleShape,
+                            ),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "本机代理 127.0.0.1:${MihomoRuntime.MIXED_PORT} · " + when (proxyOnline) {
+                            true -> "在线"
+                            false -> "未运行"
+                            null -> "检测中…"
+                        },
+                        color = c.text3,
+                        fontSize = 12.sp,
+                    )
+                }
+            }
+        }
+
+        if (showMirrors) {
+            SectionHeader(
+                title = if (mirrorProbe.probing) "镜像节点 · 测速中…" else "镜像节点",
+                actionText = if (mirrorProbe.probing) null else "测速",
+                onAction = if (mirrorProbe.probing) null else ({ haptics.tick(); onProbeMirrors() }),
+            )
+            GlassGroup {
+                MirrorRow(
+                    title = "自动择优",
+                    sub = "按测速结果从快到慢依次尝试全部镜像（未测速时按默认顺序）",
+                    selected = state.selectedMirrorId == UpdateMirrors.AUTO_ID ||
+                        (state.selectedMirrorId != UpdateMirrors.CUSTOM_ID && UpdateMirrors.builtinById(state.selectedMirrorId) == null),
+                    probe = null,
+                    showDivider = true,
+                    onClick = { haptics.tick(); onSelectMirror(UpdateMirrors.AUTO_ID) },
+                )
+                UpdateMirrors.BUILTIN.forEach { mirror ->
+                    MirrorRow(
+                        title = mirror.name,
+                        sub = mirror.prefix,
+                        selected = state.selectedMirrorId == mirror.id,
+                        probe = mirrorProbe.resultFor(mirror.id),
+                        showDivider = true,
+                        onClick = { haptics.tick(); onSelectMirror(mirror.id) },
+                    )
+                }
+                // 自定义镜像（可选）：1 个自定义镜像前缀 URL + 验证提示 + 测速结果
+                Column(modifier = Modifier.padding(horizontal = 15.dp, vertical = 12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "自定义镜像",
+                                color = if (state.selectedMirrorId == UpdateMirrors.CUSTOM_ID) c.accent else c.text,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = when {
+                                    state.customMirrorUrl.isBlank() -> "可选：填写 1 个自定义镜像前缀，如 https://my-mirror.example.com/"
+                                    customMirror != null -> "✓ 已生效：${customMirror.name}（$customNormalized）"
+                                    else -> "地址无效：需以 http(s):// 开头，不含空格与查询参数"
+                                },
+                                color = when {
+                                    state.customMirrorUrl.isBlank() -> c.text2
+                                    customMirror != null -> c.ok
+                                    else -> c.bad
+                                },
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp,
+                            )
+                        }
+                        mirrorProbe.resultFor(UpdateMirrors.CUSTOM_ID)?.let { probe ->
+                            Spacer(Modifier.width(6.dp))
+                            ProbeBadge(probe)
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        PillChip(
+                            text = if (state.selectedMirrorId == UpdateMirrors.CUSTOM_ID) "已选用" else "选用",
+                            selected = state.selectedMirrorId == UpdateMirrors.CUSTOM_ID,
+                            onClick = {
+                                haptics.tick()
+                                onSelectMirror(UpdateMirrors.CUSTOM_ID)
+                            },
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    QyField(
+                        value = state.customMirrorUrl,
+                        onValueChange = onSetCustomMirrorUrl,
+                        label = "自定义镜像前缀 URL（可选）",
+                        placeholder = "https://my-mirror.example.com/",
+                    )
+                }
+            }
+            InfoNote("镜像只改写 GitHub 地址（镜像前缀 + 原 GitHub URL）。点「测速」会并发请求全部镜像的 Range 0-65535 字节（6 秒超时、跟随重定向），显示真实延迟；302 重定向会标出「302 → 正常」。「自动择优」会按测速结果从快到慢依次尝试。")
+        }
+
         Spacer(Modifier.height(10.dp))
         GlassGroup {
             SettingsGroupRow(
@@ -608,7 +758,8 @@ fun SoftwareUpdateScreen(
             )
         }
 
-        InfoNote("更新器通过 releases/latest 的 302 重定向读取最新 tag（绕开 GitHub API 403 限流）；v0.3.5 起检查更新与下载自动走双通道：mihomo 在跑时优先通过本机代理 127.0.0.1:7890 下载，直连则走安全 DNS（过滤污染地址 / IPv4 优先 / DoH 回退）；下载超时 60 秒、断点续传最多重试 3 次。下载完成后 Root 模式可静默安装（pm install -r），免 Root 调起系统安装器；授权「安装未知应用」被系统重启后也能恢复已下载的更新包。")
+        InfoNote("v0.3.6 起可选下载通道：自动（本机代理 → 镜像加速 → 直连）/ 本机代理（仅 127.0.0.1:7890）/ 镜像加速（5 大镜像 + 自定义镜像）/ 直连（安全 DNS）；检查更新与下载都遵守所选通道，一条通道失败自动切下一条。下载没有总时长上限（callTimeout = 0），只要数据还在到达就会跑完；connectTimeout 15s / readTimeout 60s 只用于发现完全卡死的连接；单条通道最多重试 3 次，切换通道时保留 .part 并用 Range 断点续传，完成前按 asset.size 精确校验。")
+        InfoNote("更新器通过 releases/latest 的 302 重定向读取最新 tag（绕开 GitHub API 403 限流）；下载完成后 Root 模式可静默安装（pm install -r），免 Root 调起系统安装器；授权「安装未知应用」被系统重启后也能恢复已下载的更新包。")
         InfoNote("轻羽 ${Defaults.APP_VERSION} · 内置 MetaCubeX/mihomo 构建资产 ${MihomoRuntime.BUNDLED_CORE_VERSION}（版本号以二进制 /version 自报为准）· 沿用同一把签名 keystore，可直接覆盖安装。")
     }
 
@@ -629,6 +780,66 @@ fun SoftwareUpdateScreen(
         )
         else -> Unit
     }
+}
+
+/** v0.3.6：当前下载通道的说明文案（按本机代理在线状态变化）。 */
+private fun channelHintText(channel: UpdateChannel, proxyOnline: Boolean?): String = when (channel) {
+    UpdateChannel.AUTO -> "自动顺序：本机代理 → 镜像加速 → 直连" + when (proxyOnline) {
+        true -> "（本机代理在线，将优先走 127.0.0.1:${MihomoRuntime.MIXED_PORT}）"
+        false -> "（本机代理未运行，将依次尝试镜像与直连）"
+        null -> ""
+    }
+    UpdateChannel.PROXY -> "仅通过本机代理 127.0.0.1:${MihomoRuntime.MIXED_PORT} 下载；内核未运行时会明确提示，不会切到其它通道"
+    UpdateChannel.MIRROR -> "仅通过 GitHub 镜像节点下载（5 大内置镜像 + 可选自定义镜像）"
+    UpdateChannel.DIRECT -> "仅直连 GitHub（安全 DNS · IPv4 优先 · DoH 回退）"
+}
+
+@Composable
+private fun MirrorRow(
+    title: String,
+    sub: String,
+    selected: Boolean,
+    probe: MirrorProbeResult?,
+    showDivider: Boolean,
+    onClick: () -> Unit,
+) {
+    val c = LocalQyColors.current
+    SettingsGroupRow(
+        title = title,
+        sub = sub,
+        titleColor = if (selected) c.accent else c.text,
+        showDivider = showDivider,
+        onClick = onClick,
+        trailing = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (probe != null) {
+                    ProbeBadge(probe)
+                }
+                if (selected) {
+                    Spacer(Modifier.width(6.dp))
+                    Icon(
+                        imageVector = Icons.Rounded.Check,
+                        contentDescription = "已选",
+                        tint = c.accent,
+                        modifier = Modifier
+                            .width(20.dp)
+                            .height(20.dp),
+                    )
+                }
+            }
+        },
+    )
+}
+
+@Composable
+private fun ProbeBadge(probe: MirrorProbeResult) {
+    val kind = when {
+        !probe.reachable -> "bad"
+        probe.latencyMs < 200L -> "ok"
+        probe.latencyMs < 800L -> "warn"
+        else -> "bad"
+    }
+    Tag(text = probe.label, kind = kind)
 }
 
 private fun updateStatusLabel(state: UpdateUiState): String = when (state) {
@@ -687,18 +898,25 @@ private fun UpdateDialog(
                     }
                     is UpdateUiState.Downloading -> {
                         val progress = state.progress
-                        // v0.3.5：明确标出当前下载通道（本机代理 / 直连），方便确认是否走了 127.0.0.1:7890
+                        // v0.3.6：显示当前来源（本机代理 / 镜像 xxx / 直连）+ 实时速度（如「· 4.2 MB/s」）
+                        val speedLabel = SpeedFormat.format(state.speedBps)
+                        val baseStatus = state.statusText.ifBlank { "正在下载" }
                         Text(
-                            text = state.statusText.ifBlank { "正在下载" },
+                            text = if (speedLabel.isNotBlank()) {
+                                "${baseStatus.trimEnd('…')} · $speedLabel"
+                            } else baseStatus,
                             color = c.text2,
                             fontSize = 12.5.sp,
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            text = if (state.total > 0L) {
-                                "正在下载 ${(progress * 100).toInt()}% · ${formatBytes(state.downloaded)} / ${formatBytes(state.total)}"
-                            } else {
-                                "正在下载 · ${formatBytes(state.downloaded)}"
+                            text = buildString {
+                                if (state.total > 0L) {
+                                    append("正在下载 ${(progress * 100).toInt()}% · ${formatBytes(state.downloaded)} / ${formatBytes(state.total)}")
+                                } else {
+                                    append("正在下载 · ${formatBytes(state.downloaded)}")
+                                }
+                                if (speedLabel.isNotBlank()) append(" · $speedLabel")
                             },
                             color = c.text,
                             fontSize = 13.5.sp,

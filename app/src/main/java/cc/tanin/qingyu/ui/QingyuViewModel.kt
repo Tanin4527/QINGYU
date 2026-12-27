@@ -45,12 +45,18 @@ import cc.tanin.qingyu.core.model.SsidRule
 import cc.tanin.qingyu.core.model.SsidTrigger
 import cc.tanin.qingyu.core.model.SubItem
 import cc.tanin.qingyu.core.model.TailscaleConfig
+import cc.tanin.qingyu.core.model.UpdateChannel
 import cc.tanin.qingyu.core.parser.ParsedResource
 import cc.tanin.qingyu.core.parser.ResourceKind
 import cc.tanin.qingyu.core.parser.UniversalResourceParser
 import cc.tanin.qingyu.core.net.GithubRelease
+import cc.tanin.qingyu.core.net.MirrorProbeResult
 import cc.tanin.qingyu.core.net.SubscriptionFetcher
+import cc.tanin.qingyu.core.net.UpdateDownloadConfig
 import cc.tanin.qingyu.core.net.UpdateManager
+import cc.tanin.qingyu.core.net.UpdateMirrors
+import cc.tanin.qingyu.core.net.mirrorOrderFromProbe
+import cc.tanin.qingyu.core.net.orderProbeResults
 import cc.tanin.qingyu.core.remote.QingyuRemoteService
 import cc.tanin.qingyu.core.remote.RemoteController
 import cc.tanin.qingyu.core.remote.RemoteRuntime
@@ -99,8 +105,10 @@ sealed interface UpdateUiState {
         val release: GithubRelease,
         val downloaded: Long = 0L,
         val total: Long = 0L,
-        /** v0.3.5：当前通道文案，如「正在通过本机代理下载 v0.3.5…」/「正在直连下载 v0.3.5…」 */
+        /** v0.3.6：当前来源文案，如「正在通过镜像 gh-proxy.org 下载 v0.3.6…」/「正在通过本机代理下载…」/「正在直连下载…」 */
         val statusText: String = "",
+        /** v0.3.6：实时下载速度（字节/秒，0 表示还在起量） */
+        val speedBps: Long = 0L,
     ) : UpdateUiState {
         val progress: Float
             get() = if (total > 0L) (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
@@ -114,6 +122,14 @@ sealed interface UpdateUiState {
 
     /** 检查 / 下载 / 安装失败 */
     data class Error(val message: String) : UpdateUiState
+}
+
+/** v0.3.6：镜像测速 UI 状态（软件更新页「镜像节点 → 测速」）。 */
+data class MirrorProbeState(
+    val probing: Boolean = false,
+    val results: List<MirrorProbeResult> = emptyList(),
+) {
+    fun resultFor(mirrorId: String): MirrorProbeResult? = results.firstOrNull { it.mirror.id == mirrorId }
 }
 
 /** id → 显示名映射（节点与策略组）。列表逐项查表用，避免每次重组都线性扫描 nodes/groups。 */
@@ -256,6 +272,10 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _updateState = MutableStateFlow<UpdateUiState>(UpdateUiState.Idle)
     val updateState: StateFlow<UpdateUiState> = _updateState.asStateFlow()
+
+    /** v0.3.6：镜像测速状态（5 大内置镜像 + 自定义镜像的延迟 / 可用性）。 */
+    private val _mirrorProbe = MutableStateFlow(MirrorProbeState())
+    val mirrorProbe: StateFlow<MirrorProbeState> = _mirrorProbe.asStateFlow()
 
     /** v0.3.0：独立内核热更新状态与已安装热更内核元数据。 */
     private val _coreState = MutableStateFlow<CoreUiState>(CoreUiState.Idle)
@@ -2302,6 +2322,73 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         addLog("UPDATE", "启动时自动检查更新 → ${if (enabled) "开" else "关"}")
     }
 
+    // ------------------------------------------------------------ 更新下载通道（v0.3.6）
+
+    /** 当前下载通道配置（含最近一次镜像测速得到的自动择优顺序）。 */
+    private fun updateDownloadConfig(): UpdateDownloadConfig {
+        val mirrorOrder = mirrorOrderFromProbe(_mirrorProbe.value.results)
+        return UpdateDownloadConfig.fromState(_state.value, mirrorOrder)
+    }
+
+    /** 切换下载通道：自动 / 本机代理 / 镜像加速 / 直连。 */
+    fun setUpdateChannel(channel: UpdateChannel) {
+        if (_state.value.updateChannel == channel) return
+        mutate { it.copy(updateChannel = channel) }
+        addLog("UPDATE", "更新下载通道 → ${channel.label}（${defaultChannelHint(channel)}）")
+    }
+
+    /** 选择镜像节点：auto（自动择优）/ 5 大内置镜像 id / custom（自定义镜像）。 */
+    fun setSelectedMirror(mirrorId: String) {
+        val id = mirrorId.trim().ifBlank { UpdateMirrors.AUTO_ID }
+        if (_state.value.selectedMirrorId == id) return
+        mutate { it.copy(selectedMirrorId = id) }
+        val label = when (id) {
+            UpdateMirrors.AUTO_ID -> "自动择优"
+            UpdateMirrors.CUSTOM_ID -> "自定义镜像（${_state.value.customMirrorUrl.ifBlank { "未填地址" }}）"
+            else -> UpdateMirrors.builtinById(id)?.name ?: id
+        }
+        addLog("UPDATE", "镜像节点 → $label")
+    }
+
+    /** 自定义镜像前缀 URL（如 https://my-mirror.example.com/）；输入原样保存，使用时统一规范化。 */
+    fun setCustomMirrorUrl(url: String) {
+        if (_state.value.customMirrorUrl == url) return
+        mutate { it.copy(customMirrorUrl = url) }
+    }
+
+    /** 并发测速 5 大内置镜像 + 自定义镜像（Range 0-65535、6 秒超时、跟随重定向）。 */
+    fun probeUpdateMirrors() {
+        if (_mirrorProbe.value.probing) return
+        _mirrorProbe.value = MirrorProbeState(probing = true, results = _mirrorProbe.value.results)
+        addLog("UPDATE", "开始镜像测速：5 大内置镜像" + if (UpdateMirrors.customMirror(_state.value.customMirrorUrl) != null) " + 自定义镜像" else "")
+        viewModelScope.launch {
+            val customUrl = _state.value.customMirrorUrl
+            val results = runCatching { UpdateManager.probeMirrors(customUrl) }
+                .map { orderProbeResults(it) }
+                .getOrElse { e ->
+                    addLog("UPDATE", "镜像测速失败：${e.message ?: "未知错误"}")
+                    _mirrorProbe.value = MirrorProbeState(probing = false, results = _mirrorProbe.value.results)
+                    showToast("镜像测速失败：${e.message ?: "未知错误"}")
+                    return@launch
+                }
+            _mirrorProbe.value = MirrorProbeState(probing = false, results = results)
+            addLog("UPDATE", "镜像测速完成：" + results.joinToString(" · ") { "${it.mirror.name} ${it.label}" })
+            val fastest = results.firstOrNull { it.reachable }
+            if (fastest != null) {
+                showToast("测速完成 · 最快 ${fastest.mirror.name}（${fastest.label}）")
+            } else {
+                showToast("测速完成 · 全部镜像不可用")
+            }
+        }
+    }
+
+    private fun defaultChannelHint(channel: UpdateChannel): String = when (channel) {
+        UpdateChannel.AUTO -> "本机代理 → 镜像加速 → 直连"
+        UpdateChannel.PROXY -> "仅 127.0.0.1:${MihomoRuntime.MIXED_PORT}"
+        UpdateChannel.MIRROR -> "仅 GitHub 镜像"
+        UpdateChannel.DIRECT -> "仅直连 GitHub（安全 DNS）"
+    }
+
     /** 检查 GitHub Releases 最新版本。manual=false 为启动静默检查（失败只写日志，不弹错误）。 */
     fun checkForUpdates(manual: Boolean) {
         val cur = _updateState.value
@@ -2323,10 +2410,11 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         val current = Defaults.APP_VERSION
+        val config = updateDownloadConfig()
         _updateState.value = UpdateUiState.Checking
-        if (manual) addLog("UPDATE", "手动检查更新（当前 v$current）")
+        if (manual) addLog("UPDATE", "手动检查更新（当前 v$current · 通道 ${config.channel.label}）")
         viewModelScope.launch {
-            UpdateManager.fetchLatestRelease(current).onSuccess { release ->
+            UpdateManager.fetchLatestRelease(current, config).onSuccess { release ->
                 if (UpdateManager.isNewerVersion(release.tag_name, current)) {
                     _updateState.value = UpdateUiState.Available(release)
                     addLog("UPDATE", "发现新版本 ${release.tag_name}（当前 v$current）")
@@ -2362,7 +2450,8 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         _updateState.value = UpdateUiState.Downloading(release, 0L, asset.size)
-        addLog("UPDATE", "开始下载 ${release.tag_name}：${asset.name}（${asset.size} 字节）")
+        val config = updateDownloadConfig()
+        addLog("UPDATE", "开始下载 ${release.tag_name}：${asset.name}（${asset.size} 字节）· 通道 ${config.channel.label}")
         updateJob?.cancel()
         updateJob = viewModelScope.launch {
             val app = getApplication<Application>()
@@ -2370,10 +2459,11 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 context = app,
                 asset = asset,
                 versionLabel = UpdateManager.versionLabel(release.tag_name),
+                config = config,
                 onStatus = { statusText ->
                     val state = _updateState.value
                     if (state is UpdateUiState.Downloading) {
-                        _updateState.value = state.copy(statusText = statusText)
+                        _updateState.value = state.copy(statusText = statusText, speedBps = 0L)
                         if (state.statusText != statusText) addLog("UPDATE", statusText)
                     }
                 },
@@ -2381,6 +2471,12 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                     val state = _updateState.value
                     if (state is UpdateUiState.Downloading) {
                         _updateState.value = state.copy(downloaded = downloaded, total = if (total > 0L) total else asset.size)
+                    }
+                },
+                onSpeed = { bytesPerSecond ->
+                    val state = _updateState.value
+                    if (state is UpdateUiState.Downloading) {
+                        _updateState.value = state.copy(speedBps = bytesPerSecond)
                     }
                 },
             )

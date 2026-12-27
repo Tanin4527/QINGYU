@@ -9,6 +9,8 @@ import androidx.datastore.preferences.preferencesDataStore
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.Defaults
 import cc.tanin.qingyu.core.model.RunMode
+import cc.tanin.qingyu.core.model.UpdateChannel
+import cc.tanin.qingyu.core.net.UpdateMirrors
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.decodeFromString
@@ -32,6 +34,8 @@ class ConfigStore(context: Context) {
         ignoreUnknownKeys = true
         encodeDefaults = true
         prettyPrint = false
+        // v0.3.6：旧数据里若出现未知枚举值（如更新通道），按默认值回落而不是整份配置解码失败
+        coerceInputValues = true
     }
     private val stateKey = stringPreferencesKey("app_state_v1")
 
@@ -75,6 +79,17 @@ class ConfigStore(context: Context) {
         if (s.dns.mode !in setOf("fake-ip", "redir-host")) s = s.copy(dns = s.dns.copy(mode = "fake-ip"))
         if (s.general.ipMode !in Defaults.ipModes) s = s.copy(general = s.general.copy(ipMode = "dual"))
         if (s.general.ipv6Vif !in Defaults.ipv6Vifs) s = s.copy(general = s.general.copy(ipv6Vif = "auto"))
+        // v0.3.6：更新下载通道 / 镜像选择兜底（未知镜像 id 回落自动择优；自定义地址去首尾空白）
+        if (s.updateChannel !in UpdateChannel.OPTIONS) s = s.copy(updateChannel = UpdateChannel.AUTO)
+        val mirrorId = s.selectedMirrorId.trim().ifBlank { UpdateMirrors.AUTO_ID }
+        val mirrorKnown = mirrorId == UpdateMirrors.AUTO_ID ||
+            mirrorId == UpdateMirrors.CUSTOM_ID ||
+            UpdateMirrors.builtinById(mirrorId) != null
+        val normalizedMirrorId = if (mirrorKnown) mirrorId else UpdateMirrors.AUTO_ID
+        val normalizedCustomUrl = s.customMirrorUrl.trim()
+        if (normalizedMirrorId != s.selectedMirrorId || normalizedCustomUrl != s.customMirrorUrl) {
+            s = s.copy(selectedMirrorId = normalizedMirrorId, customMirrorUrl = normalizedCustomUrl)
+        }
 
         val nodeIds = s.nodes.map { it.id }.toSet()
         // 内置策略节点必须存在（DIRECT / REJECT*）
