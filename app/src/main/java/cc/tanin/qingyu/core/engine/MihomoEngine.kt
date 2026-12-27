@@ -174,38 +174,38 @@ class MihomoEngine(private val context: Context) : CoreEngine {
 
     @Synchronized
     override fun start(state: AppState, tunFd: Int?): Boolean {
-        if (active || appProcess != null || rootProcess != null) stopInternal()
+        // S-03：先写候选配置并对候选内核跑 mihomo -t 预检，预检通过前绝不停旧隧道，
+        // 也不覆盖旧隧道正在使用的 config.yaml / 控制器 API / 版本状态。
+        val wasActive = active || appProcess != null || rootProcess != null
         val root = state.runMode == RunMode.ROOT
         val modeLabel = if (root) "Root · 直开 /dev/tun" else "免 Root · 本机混合端口 ${MihomoRuntime.MIXED_PORT}"
         val dir = workDir
         if (!dir.exists() && !dir.mkdirs()) {
-            return fail("无法创建内核工作目录：${dir.absolutePath}")
+            return failBeforeStop("无法创建内核工作目录：${dir.absolutePath}", wasActive)
         }
 
         val secret = ensureSecret()
         val api = MihomoApiClient("http://${MihomoRuntime.API_HOST}:${MihomoRuntime.API_PORT}") { secret }
-        MihomoRuntime.setApi(api)
-        MihomoRuntime.setVersion("")
 
         val configFile = File(dir, CONFIG_NAME)
+        val candidateFile = File(dir, CANDIDATE_NAME)
         val yaml = buildRuntimeYaml(state, secret)
         val written = runCatching {
-            val tmp = File(dir, "$CONFIG_NAME.tmp")
+            val tmp = File(dir, "$CANDIDATE_NAME.tmp")
             tmp.writeText(yaml)
-            if (configFile.exists()) configFile.delete()
-            if (!tmp.renameTo(configFile)) {
-                tmp.copyTo(configFile, overwrite = true)
+            if (candidateFile.exists()) candidateFile.delete()
+            if (!tmp.renameTo(candidateFile)) {
+                tmp.copyTo(candidateFile, overwrite = true)
                 tmp.delete()
             }
         }
         if (written.isFailure) {
             val err = written.exceptionOrNull()?.message ?: "未知错误"
-            MihomoRuntime.setApi(null)
-            return fail("写入 mihomo 配置失败：$err")
+            return failBeforeStop("写入 mihomo 候选配置失败：$err", wasActive)
         }
         DiagLog.add(
             "ENGINE",
-            "配置已写入 ${configFile.absolutePath}（${yaml.length} 字节）· 控制器 127.0.0.1:${MihomoRuntime.API_PORT}（Bearer 随机 secret 已持久化于 controller.secret）"
+            "候选配置已写入 ${candidateFile.absolutePath}（${yaml.length} 字节）· 控制器 127.0.0.1:${MihomoRuntime.API_PORT}（Bearer 随机 secret 已持久化于 controller.secret）· 预检通过前不覆盖 ${configFile.name}"
         )
         // v0.3.2 预检透明度：明确写出 mihomo 实际加载的是哪份配置、有多少真实节点
         val loadedAudit = RuntimeGuardrails.auditConfig(yaml)
@@ -227,14 +227,64 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         // v0.3.0：优先热更内核，缺失 / 校验失败 / 启动失败时自动回落到 APK 内置 libmihomo.so
         val candidates = candidateBinaries()
         if (candidates.isEmpty()) {
-            MihomoRuntime.setApi(null)
-            return fail(
+            return failBeforeStop(
                 "未找到 mihomo 内核：热更目录（${hotCoreBin.absolutePath}）与内置 ${MihomoRuntime.BIN_NAME}（${bundledBin.absolutePath}）均不存在；" +
-                    "请确认安装的是含 arm64-v8a 内核的 0.3.6 安装包"
+                    "请确认安装的是含 arm64-v8a 内核的 0.3.6 安装包",
+                wasActive,
             )
         }
+
+        // S-03：逐个候选内核对候选配置跑 mihomo -t。全部失败时直接返回，
+        // 不调用 stopInternal()，旧隧道与旧 config.yaml 保持原样；
+        // 至少一个通过后才停旧隧道，并只从预检通过的内核里启动。
+        val prechecked = ArrayList<Pair<String, File>>()
+        val precheckErrors = ArrayList<String>()
+        for ((label, bin) in candidates) {
+            if (!bin.exists()) {
+                precheckErrors.add("[$label] 内核文件不存在：${bin.absolutePath}")
+                continue
+            }
+            if (!bin.canExecute()) runCatching { bin.setExecutable(true, false) }
+            if (!bin.canExecute()) {
+                precheckErrors.add("[$label] 内核文件不可执行：${bin.absolutePath}")
+                continue
+            }
+            val result = runConfigPrecheck(bin, dir, candidateFile, root)
+            if (result.ok) {
+                prechecked.add(label to bin)
+                DiagLog.add("ENGINE", "mihomo -t 预检通过：[$label] ${candidateFile.name}")
+            } else {
+                precheckErrors.add("[$label] ${result.error}")
+                DiagLog.add("ENGINE", "mihomo -t 预检失败：[$label] ${result.error}")
+            }
+        }
+        if (prechecked.isEmpty()) {
+            val keepNote = if (wasActive) "旧隧道保持运行，未停止" else "未启动内核"
+            return failBeforeStop(
+                "mihomo -t 预检失败，$keepNote：${precheckErrors.joinToString("；")}",
+                wasActive,
+            )
+        }
+
+        if (wasActive) stopInternal()
+        val promoted = runCatching {
+            if (configFile.exists()) configFile.delete()
+            if (!candidateFile.renameTo(configFile)) {
+                candidateFile.copyTo(configFile, overwrite = true)
+                candidateFile.delete()
+            }
+        }
+        if (promoted.isFailure) {
+            val err = promoted.exceptionOrNull()?.message ?: "未知错误"
+            MihomoRuntime.setApi(null)
+            return fail("候选配置预检已通过，但写入正式配置失败：$err")
+        }
+        DiagLog.add("ENGINE", "候选配置已转正为 ${configFile.absolutePath}，开始启动预检通过的内核")
+        MihomoRuntime.setApi(api)
+        MihomoRuntime.setVersion("")
+
         var lastError = ""
-        for ((idx, candidate) in candidates.withIndex()) {
+        for ((idx, candidate) in prechecked.withIndex()) {
             val (label, bin) = candidate
             DiagLog.add("ENGINE", "启动 mihomo（$modeLabel）：[$label] ${bin.absolutePath}")
             if (!bin.exists()) {
@@ -262,12 +312,12 @@ class MihomoEngine(private val context: Context) : CoreEngine {
                 lastError = MihomoRuntime.lastError.value.ifBlank { "mihomo 内核未就绪（$label）" }
                 stopInternal(keepError = true)
             }
-            if (idx < candidates.lastIndex) {
+            if (idx < prechecked.lastIndex) {
                 DiagLog.add("ENGINE", "[$label] 启动失败，自动回落到下一个内核：$lastError")
             }
         }
         MihomoRuntime.setApi(null)
-        return fail(lastError.ifBlank { "mihomo 内核未就绪（热更内核与内置内核均启动失败）" })
+        return fail(lastError.ifBlank { "mihomo 内核未就绪（预检通过的内核均启动失败）" })
     }
 
     @Synchronized
@@ -336,6 +386,67 @@ class MihomoEngine(private val context: Context) : CoreEngine {
     }
 
     private fun shQuote(raw: String): String = "'" + raw.replace("'", "'\\''") + "'"
+
+    private data class PrecheckResult(val ok: Boolean, val error: String = "")
+
+    /**
+     * S-03：用候选内核对候选配置跑 `mihomo -t -d <workdir> -f <candidate>`。
+     *
+     * Root 模式经 `su -c` 以 root 身份预检（与正式启动同身份，避免 TUN 相关校验在
+     * 应用身份下误报）；免 Root 直接以应用进程预检。失败时原样带回 mihomo 输出。
+     */
+    private fun runConfigPrecheck(bin: File, dir: File, candidateFile: File, root: Boolean): PrecheckResult {
+        val command = if (root) {
+            listOf(
+                "su", "-c",
+                "${shQuote(bin.absolutePath)} -t -d ${shQuote(dir.absolutePath)} -f ${shQuote(candidateFile.absolutePath)}",
+            )
+        } else {
+            listOf(bin.absolutePath, "-t", "-d", dir.absolutePath, "-f", candidateFile.absolutePath)
+        }
+        return try {
+            val process = ProcessBuilder(command)
+                .directory(dir)
+                .redirectErrorStream(true)
+                .start()
+            val output = StringBuilder()
+            val reader = Thread(Runnable {
+                runCatching {
+                    process.inputStream.bufferedReader().useLines { lines ->
+                        lines.forEach { line ->
+                            synchronized(output) {
+                                if (output.length < PRECHECK_OUTPUT_LIMIT) output.appendLine(line)
+                            }
+                        }
+                    }
+                }
+            }, "qingyu-mihomo-precheck")
+            reader.isDaemon = true
+            reader.start()
+            val timeoutMs = if (root) ROOT_PRECHECK_TIMEOUT_MS else PRECHECK_TIMEOUT_MS
+            val finished = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+            if (!finished) {
+                runCatching { process.destroy() }
+                if (!runCatching { process.waitFor(1, TimeUnit.SECONDS) }.getOrDefault(false)) {
+                    runCatching { process.destroyForcibly() }
+                }
+                runCatching { reader.join(500) }
+                val text = synchronized(output) { output.toString() }.trim()
+                val suffix = if (text.isBlank()) "" else "：$text"
+                return PrecheckResult(false, "mihomo -t 预检超时（${timeoutMs / 1000} 秒）$suffix")
+            }
+            runCatching { reader.join(1000) }
+            val text = synchronized(output) { output.toString() }.trim()
+            val code = process.exitValue()
+            if (code == 0) {
+                PrecheckResult(true)
+            } else {
+                PrecheckResult(false, text.ifBlank { "mihomo -t 退出码 $code" })
+            }
+        } catch (e: Exception) {
+            PrecheckResult(false, "无法执行 mihomo -t 预检：${e.message ?: e.javaClass.simpleName}（${bin.absolutePath}）")
+        }
+    }
 
     // ------------------------------------------------------------ 启动校验（/version）
 
@@ -527,6 +638,17 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         return false
     }
 
+    /**
+     * 预检通过前（尚未停旧隧道）的失败：只记录错误，不把仍在运行的旧隧道
+     * 误标为未运行，也不清掉它的控制器 API。
+     */
+    private fun failBeforeStop(message: String, wasActive: Boolean): Boolean {
+        DiagLog.add("ENGINE", "启动失败：$message")
+        if (!wasActive) MihomoRuntime.setRunning(false)
+        MihomoRuntime.setError(message)
+        return false
+    }
+
     // ------------------------------------------------------------ 配置注入
 
     private fun ensureSecret(): String {
@@ -547,7 +669,8 @@ class MihomoEngine(private val context: Context) : CoreEngine {
      * 生成运行时配置：
      * - 若 `state.useCustomYaml == true` 且 `filesDir/mihomo/custom_config.yaml` 存在非空，
      *   则以导入的 Clash / Mihomo / Loon 转换后的 YAML 为基础配置（否则回落 [YamlExporter.buildYaml]）；
-     * - 无论来源为何，都去掉我们自己管理的顶层段（tun / 端口 / 控制器 / allow-lan / sniffer），
+     * - 无论来源为何，都去掉我们自己管理的顶层段（tun / 端口 / 控制器 / allow-lan / sniffer /
+     *   listeners / external-ui* / tunnels / authentication / lan-* / profile 等，见 [stripManagedTopLevelKeys]），
      *   再按当前运行模式与「通用参数 → 高级路由与嗅探」注入实际生效的运行时配置：
      *   控制器 + 随机 secret + 混合端口 + Root tun + sniffer（SNI 辅助规则匹配）+ 可选 geox-url。
      */
@@ -723,39 +846,76 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         }
     }
 
-    private fun stripManagedTopLevel(yaml: String, extraManaged: Set<String> = emptySet()): String {
-        val managed = setOf(
-            "tun", "external-controller", "secret", "mixed-port", "allow-lan", "bind-address", "tproxy-port",
-            "port", "socks-port", "redir-port", "external-controller-tls", "external-controller-unix", "external-controller-pipe",
-            "sniffer",
-        ) + extraManaged
-        val out = ArrayList<String>()
-        var skipping = false
-        val topKey = Regex("^([A-Za-z0-9_-]+):")
-        for (line in yaml.split('\n')) {
-            val m = topKey.find(line)
-            if (m != null) {
-                val key = m.groupValues[1]
-                skipping = key in managed
-                if (skipping) continue
-            } else if (skipping) {
-                if (line.isBlank() || line.startsWith(" ") || line.startsWith("\t") || line.startsWith("#")) {
-                    continue
-                }
-                skipping = false
-            }
-            out.add(line)
-        }
-        return out.joinToString("\n")
-    }
+    /** 旧入口名保留为委托：纯逻辑已抽到同文件顶层 [stripManagedTopLevelKeys] 以便单测。 */
+    private fun stripManagedTopLevel(yaml: String, extraManaged: Set<String> = emptySet()): String =
+        stripManagedTopLevelKeys(yaml, extraManaged)
 
     companion object {
         const val WORK_DIR = "mihomo"
         const val CONFIG_NAME = "config.yaml"
+        const val CANDIDATE_NAME = "config.yaml.candidate"
         const val SECRET_NAME = "controller.secret"
         const val PID_NAME = "mihomo.pid"
         const val LOG_NAME = "mihomo.log"
         const val SU_LOG_NAME = "su.log"
         const val RUN_SCRIPT_NAME = "run.sh"
+        private const val PRECHECK_TIMEOUT_MS = 10_000L
+        private const val ROOT_PRECHECK_TIMEOUT_MS = 15_000L
+        private const val PRECHECK_OUTPUT_LIMIT = 12_000
     }
+}
+
+/**
+ * S-03：剥离基础 YAML 里由轻羽运行时统一管理的顶层键，返回剥离后的 YAML。
+ *
+ * 托管集合除原有的 tun / 端口 / 控制器 / allow-lan / sniffer 外，扩容覆盖
+ * listeners、external-doh-server、external-ui、external-ui-url、external-ui-name、
+ * tunnels、authentication、skip-auth-prefixes、lan-allowed-ips、lan-disallowed-ips、
+ * interface-name、routing-mark、experimental、profile；[extraManaged] 再叠加
+ * 调用方按状态决定的键（如 geox-url、global-client-fingerprint）。
+ *
+ * 只按顶层键名精确匹配：external-controller-cors、hosts、proxies、dns、rules
+ * 等用户配置一律保留，嵌套的同名键也不受影响。被剥掉的键（去重、按出现顺序）
+ * 写进 [DiagLog]，方便诊断页核对自定义 YAML 到底被托管了什么。
+ */
+internal fun stripManagedTopLevelKeys(yaml: String, extraManaged: Set<String> = emptySet()): String {
+    val managed = setOf(
+        "tun", "external-controller", "secret", "mixed-port", "allow-lan", "bind-address", "tproxy-port",
+        "port", "socks-port", "redir-port", "external-controller-tls", "external-controller-unix", "external-controller-pipe",
+        "sniffer",
+        "listeners", "external-doh-server", "external-ui", "external-ui-url", "external-ui-name",
+        "tunnels", "authentication", "skip-auth-prefixes", "lan-allowed-ips", "lan-disallowed-ips",
+        "interface-name", "routing-mark", "experimental", "profile",
+    ) + extraManaged
+    val out = ArrayList<String>()
+    val stripped = LinkedHashSet<String>()
+    var skipping = false
+    val topKey = Regex("""^["']?([A-Za-z0-9_-]+)["']?\s*:""")
+    for (line in yaml.split('\n')) {
+        val m = topKey.find(line)
+        if (m != null) {
+            val key = m.groupValues[1]
+            skipping = key in managed
+            if (skipping) {
+                stripped.add(key)
+                continue
+            }
+        } else if (skipping) {
+            // 顶层映射里非键行都是上一键的值（缩进块、顶格列表项、流式集合续行等），
+            // 直到下一个顶层键或文档分隔符为止都属于被剥段落。
+            if (line.trim() == "---" || line.trim() == "...") {
+                skipping = false
+            } else {
+                continue
+            }
+        }
+        out.add(line)
+    }
+    if (stripped.isNotEmpty()) {
+        DiagLog.add(
+            "ENGINE",
+            "基础 YAML 托管顶层键已剥离：${stripped.joinToString("、")}（由轻羽运行时统一注入/管理）",
+        )
+    }
+    return out.joinToString("\n")
 }
