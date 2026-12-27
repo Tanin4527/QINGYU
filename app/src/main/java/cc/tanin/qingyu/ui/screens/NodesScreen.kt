@@ -687,7 +687,7 @@ private fun NodeRow(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            LatencyBadge(ms = node.ms, onClick = {
+            LatencyBadge(ms = node.ms, rejected = node.policy.startsWith("REJECT"), onClick = {
                 haptics.confirm()
                 onTest()
             })
