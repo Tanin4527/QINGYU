@@ -14,7 +14,8 @@ import kotlin.math.abs
 /**
  * 节点分享链接解析（v0.8.1 原型 `parseShareUri()` 的 Kotlin 移植）。
  *
- * 支持：ss:// · vmess:// · vless:// · trojan:// · hysteria2:// / hy2://
+ * 支持：ss:// · ssr:// · vmess:// · vless:// · trojan:// · hysteria2:// / hy2:// ·
+ * tuic:// · socks5:// / socks:// · http:// / https://
  * 全部在本机内存完成，不发出任何网络请求。
  */
 object UriParser {
@@ -45,6 +46,21 @@ object UriParser {
         val udp: Boolean = true,
         /** 非空表示该节点类型 / 字段暂不支持导出为 mihomo 节点（解析器会放进 skippedProxies）。 */
         val unsupportedReason: String = "",
+        // ---- P-01：URI 解析层先完整保留，NodeItem 暂无对应字段的不要在这里丢弃 ----
+        /** uTLS 指纹 profile（分享链接 `fp`）；无 fp 时与 NodeItem 默认值一致。 */
+        val tlsProfile: String = "default",
+        /** Shadowsocks SIP002 plugin 名称，例如 `obfs-local` / `v2ray-plugin`。 */
+        val plugin: String = "",
+        /** Shadowsocks plugin 的分号参数串（不含 plugin 名称本身）。 */
+        val pluginOpts: String = "",
+        /** SOCKS5 / HTTP 代理用户名。 */
+        val username: String = "",
+        val tuicCongestion: String = "",
+        val tuicUdpRelayMode: String = "",
+        val tuicReduceRtt: Boolean = false,
+        val tuicDisableSni: Boolean = false,
+        /** 原始查询串（不含 `?` 与 `#name`），便于上层调试 / 后续字段落地。 */
+        val rawQuery: String = "",
     )
 
     data class ParseResult(
@@ -69,7 +85,10 @@ object UriParser {
                 "vmess" -> parseVmess(raw, m.value.length)
                 "hysteria2", "hy2" -> parseHysteria2(raw, m.value.length)
                 "ss" -> parseShadowsocks(raw, m.value.length)
+                "ssr" -> parseShadowsocksR(raw, m.value.length)
                 "vless", "trojan" -> parseStandard(raw, m.value.length, scheme)
+                "tuic" -> parseTuic(raw, m.value.length)
+                "socks5", "socks", "http", "https" -> parseProxy(raw, m.value.length, scheme)
                 else -> ParseResult(false, error = "暂不支持 $scheme:// 格式", raw = raw)
             }
         } catch (t: Throwable) {
@@ -153,6 +172,7 @@ object UriParser {
             password = safeDecode(userInfo),
             obfsPassword = q["obfs-password"] ?: "",
             tls = true,
+            rawQuery = qpart,
         )
         return ParseResult(true, node = node, raw = raw)
     }
@@ -167,9 +187,24 @@ object UriParser {
             name = safeDecode(body.substring(hi + 1)).trim()
             body = body.substring(0, hi)
         }
+        // SIP002：`?plugin=obfs-local;obfs=http;obfs-host=…` 必须在 Base64 解码前切出并保留，
+        // 不能再把 `?` 之后整段丢弃。
+        var qpart = ""
         val qi = body.indexOf('?')
-        if (qi >= 0) body = body.substring(0, qi)
+        if (qi >= 0) {
+            qpart = body.substring(qi + 1)
+            body = body.substring(0, qi)
+        }
         body = body.trimEnd('/')
+        val q = parseQuery(qpart)
+        val pluginValue = queryValue(q, "plugin").trim()
+        val pluginSemi = pluginValue.indexOf(';')
+        val plugin = if (pluginSemi >= 0) pluginValue.substring(0, pluginSemi).trim() else pluginValue
+        val pluginOptsFromPlugin =
+            if (pluginSemi >= 0) pluginValue.substring(pluginSemi + 1).trim() else ""
+        val pluginOpts = pluginOptsFromPlugin.ifBlank {
+            queryValue(q, "plugin_opts", "plugin-opts", "pluginOpts").trim()
+        }
 
         var userInfo = ""
         var hostport: String
@@ -200,6 +235,9 @@ object UriParser {
             host = "${hp.first}:${hp.second}",
             password = password,
             cipher = cipher,
+            plugin = plugin,
+            pluginOpts = pluginOpts,
+            rawQuery = qpart,
         )
         return ParseResult(true, node = node, raw = raw)
     }
@@ -228,6 +266,9 @@ object UriParser {
         if (name.isEmpty()) name = hp.first
         val q = parseQuery(qpart)
         val security = (q["security"] ?: "").lowercase()
+        // v2rayN 的 gRPC 分享链接常用 serviceName 而不是 path；path 非空时仍以 path 为准。
+        val wsPath = q["path"]?.takeIf { it.isNotBlank() }
+            ?: queryValue(q, "serviceName", "servicename", "grpc-service-name")
         val node = ParsedUriNode(
             name = name,
             code = guessCode(name),
@@ -241,14 +282,207 @@ object UriParser {
             uuid = if (scheme == "vless") userInfo else "",
             password = if (scheme == "trojan") userInfo else "",
             transport = q["type"] ?: "tcp",
-            wsPath = q["path"] ?: "",
+            wsPath = wsPath,
             wsHost = q["host"] ?: "",
             flow = q["flow"] ?: "",
             realityPublicKey = q["pbk"] ?: "",
             realityShortId = q["sid"] ?: "",
             tls = security == "tls" || security == "reality" || scheme == "trojan",
+            skipCert = skipCertFromQuery(q),
+            tlsProfile = queryValue(q, "fp").trim().ifBlank { "default" },
+            rawQuery = qpart,
         )
         return ParseResult(true, node = node, raw = raw)
+    }
+
+    // ------------------------------------------------------------------- tuic
+
+    private fun parseTuic(raw: String, schemeLen: Int): ParseResult {
+        val parts = splitNameAndQuery(raw.substring(schemeLen))
+        val body = parts.body.trimEnd('/')
+        val at = body.lastIndexOf('@')
+        val userInfo = if (at >= 0) body.substring(0, at) else ""
+        val hp = splitHostPort(if (at >= 0) body.substring(at + 1) else body)
+        if (!isUsableHost(hp.first)) return ParseResult(false, error = "tuic 缺少服务器地址", raw = raw)
+
+        // `uuid:password@host` 与只有 `password@host` 两种写法都要保留；
+        // 密码本身可含冒号，所以只切第一个冒号。
+        val colon = userInfo.indexOf(':')
+        val uuid = if (colon >= 0) safeDecode(userInfo.substring(0, colon)) else ""
+        val password = safeDecode(if (colon >= 0) userInfo.substring(colon + 1) else userInfo)
+        val q = parseQuery(parts.query)
+        val name = parts.name.ifBlank { "${hp.first}:${hp.second}" }
+        val node = ParsedUriNode(
+            name = name,
+            code = guessCode(name),
+            proto = "TUIC",
+            host = "${hp.first}:${hp.second}",
+            sni = queryValue(q, "sni", "peer"),
+            alpn = queryValue(q, "alpn"),
+            uuid = uuid,
+            password = password,
+            tls = true,
+            skipCert = skipCertFromQuery(q),
+            tlsProfile = queryValue(q, "fp").trim().ifBlank { "default" },
+            tuicCongestion = queryValue(q, "congestion_control", "congestion-control", "congestion"),
+            tuicUdpRelayMode = queryValue(q, "udp_relay_mode", "udp-relay-mode"),
+            tuicReduceRtt = truthyQueryValue(q, "reduce_rtt", "reduce-rtt"),
+            tuicDisableSni = truthyQueryValue(q, "disable_sni", "disable-sni"),
+            rawQuery = parts.query,
+        )
+        return ParseResult(true, node = node, raw = raw)
+    }
+
+    // ------------------------------------------------------- socks5/http proxy
+
+    private fun parseProxy(raw: String, schemeLen: Int, scheme: String): ParseResult {
+        val parts = splitNameAndQuery(raw.substring(schemeLen))
+        val body = parts.body.trimEnd('/')
+        val at = body.lastIndexOf('@')
+        val userInfo = if (at >= 0) body.substring(0, at) else ""
+        val defaultPort = if (scheme == "socks5" || scheme == "socks") 1080 else 8080
+        val hp = splitHostPortWithDefault(
+            if (at >= 0) body.substring(at + 1) else body,
+            defaultPort,
+        )
+        if (!isUsableHost(hp.first)) {
+            return ParseResult(false, error = "$scheme 缺少服务器地址", raw = raw)
+        }
+
+        // 有冒号拆 username/password；无冒号整段是 username。密码可含冒号，只切第一个。
+        val colon = userInfo.indexOf(':')
+        val username = safeDecode(if (colon >= 0) userInfo.substring(0, colon) else userInfo)
+        val password = if (colon >= 0) safeDecode(userInfo.substring(colon + 1)) else ""
+        val name = parts.name.ifBlank { "${hp.first}:${hp.second}" }
+        val node = ParsedUriNode(
+            name = name,
+            code = guessCode(name),
+            proto = if (scheme == "socks5" || scheme == "socks") "SOCKS5" else "HTTP",
+            host = "${hp.first}:${hp.second}",
+            password = password,
+            tls = scheme == "https",
+            username = username,
+            rawQuery = parts.query,
+        )
+        return ParseResult(true, node = node, raw = raw)
+    }
+
+    // ------------------------------------------------------------ shadowsocksr
+
+    private fun parseShadowsocksR(raw: String, schemeLen: Int): ParseResult {
+        var body = raw.substring(schemeLen).trim()
+        var fragmentName = ""
+        val hi = body.indexOf('#')
+        if (hi >= 0) {
+            fragmentName = safeDecode(body.substring(hi + 1)).trim()
+            body = body.substring(0, hi)
+        }
+        val decoded = decodeBase64(body.trimEnd('/'))
+            ?: return ParseResult(false, error = "ssr 内容不是有效的 Base64", raw = raw)
+
+        val queryStart = decoded.indexOf('?')
+        val mainPart = (if (queryStart >= 0) decoded.substring(0, queryStart) else decoded)
+            .trimEnd('/')
+        val qpart = if (queryStart >= 0) decoded.substring(queryStart + 1) else ""
+        // host:port:protocol:method:obfs:base64(password)
+        // 从尾部取固定 5 段，剩余部分拼回 host，兼容未加括号的 IPv6 host。
+        val fields = mainPart.split(':')
+        if (fields.size < 6) {
+            return ParseResult(false, error = "ssr 内容格式不正确", raw = raw)
+        }
+        val host = fields.dropLast(5).joinToString(":").trim()
+        val port = fields[fields.size - 5].toIntOrNull()
+        val method = fields[fields.size - 3].trim()
+        val password = decodeBase64(fields.last())
+            ?: return ParseResult(false, error = "ssr 密码不是有效的 Base64", raw = raw)
+        if (!isUsableHost(host) || port == null || method.isEmpty()) {
+            return ParseResult(false, error = "ssr 内容格式不正确", raw = raw)
+        }
+
+        val q = parseQuery(qpart)
+        val remarksRaw = queryValue(q, "remarks")
+        val remarks = if (remarksRaw.isBlank()) "" else decodeBase64(remarksRaw).orEmpty()
+        val name = remarks.ifBlank { fragmentName }.ifBlank { host }
+        val node = ParsedUriNode(
+            name = name,
+            code = guessCode(name),
+            proto = "ShadowsocksR",
+            host = "$host:$port",
+            password = password,
+            cipher = method,
+            // mihomo 没有 SSR 出站；明确标记不支持，避免上层写出半残 YAML。
+            unsupportedReason = "SSR 暂不支持导出为 mihomo 节点",
+            rawQuery = qpart,
+        )
+        return ParseResult(true, node = node, raw = raw)
+    }
+
+    private data class NameQueryParts(
+        val body: String,
+        val name: String,
+        val query: String,
+    )
+
+    private fun splitNameAndQuery(input: String): NameQueryParts {
+        var body = input
+        var name = ""
+        val hi = body.indexOf('#')
+        if (hi >= 0) {
+            name = safeDecode(body.substring(hi + 1)).trim()
+            body = body.substring(0, hi)
+        }
+        var query = ""
+        val qi = body.indexOf('?')
+        if (qi >= 0) {
+            query = body.substring(qi + 1)
+            body = body.substring(0, qi)
+        }
+        return NameQueryParts(body = body, name = name, query = query)
+    }
+
+    private fun queryValue(q: Map<String, String>, vararg keys: String): String {
+        for (key in keys) {
+            q[key]?.let { return it }
+            val match = q.entries.firstOrNull { it.key.equals(key, ignoreCase = true) }
+            if (match != null) return match.value
+        }
+        return ""
+    }
+
+    private fun truthy(value: String): Boolean =
+        value.trim().lowercase(Locale.US) in setOf("1", "true", "yes", "on")
+
+    private fun truthyQueryValue(q: Map<String, String>, vararg keys: String): Boolean =
+        truthy(queryValue(q, *keys))
+
+    private fun skipCertFromQuery(q: Map<String, String>): Boolean = truthyQueryValue(
+        q,
+        "allowInsecure",
+        "allow_insecure",
+        "insecure",
+        "skip-cert-verify",
+        "skipCertVerify",
+    )
+
+    private fun isUsableHost(host: String): Boolean =
+        host.isNotBlank() && host.none { it.isWhitespace() }
+
+    private fun splitHostPortWithDefault(hp: String, defaultPort: Int): Pair<String, Int> {
+        val s = hp.trimEnd('/').trim()
+        if (s.startsWith("[")) {
+            val end = s.indexOf(']')
+            if (end > 0) {
+                val host = s.substring(1, end)
+                val rest = s.substring(end + 1).removePrefix(":")
+                return host to (rest.toIntOrNull() ?: defaultPort)
+            }
+        }
+        val ix = s.lastIndexOf(':')
+        if (ix > 0) {
+            val port = s.substring(ix + 1).toIntOrNull()
+            if (port != null) return s.substring(0, ix) to port
+        }
+        return s to defaultPort
     }
 
     // ------------------------------------------------------------------ utils
@@ -266,6 +500,7 @@ object UriParser {
         mport = p.mport,
         hopInterval = p.hopInterval,
         pinSHA256 = p.pinSHA256,
+        tlsProfile = p.tlsProfile.ifBlank { "default" },
         uuid = p.uuid,
         password = p.password,
         cipher = p.cipher,
