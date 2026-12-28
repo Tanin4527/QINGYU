@@ -69,8 +69,11 @@ object RelayDns {
     /**
      * v0.3.10：运营商 / GFW 假 IPv4 前缀（把 `*.workers.dev` 等域名污染成 Twitter/X、Facebook 的 IP 段）。
      * 典型现场：`qingyu-relay.tanin4527.workers.dev` 被解析成 `199.59.148.247`（Twitter/X 段）。
+     * DNS-48：日版 S20 直连 `*.workers.dev` 还会被污染成 Dropbox 网段 `108.160.165.212`（108.160.165.0/24）导致超时，
+     * 一并拉黑该 /24，命中后由 SafeDns 过滤并回退 DoH。
      */
     val POISONED_IPV4_PREFIXES = listOf(
+        "108.160.165.",
         "199.59.148.",
         "199.59.149.",
         "199.59.150.",

@@ -145,6 +145,35 @@ class RelayDnsTest {
         assertFalse(RelayDns.isPoisonedIp("140.82.112.3"))
     }
 
+    @Test fun isPoisonedIpFlagsDropboxPoisonedSegment108160165() {
+        // DNS-48 回归：日版 S20 直连 *.workers.dev 被运营商污染为 Dropbox 网段 108.160.165.212 导致 5s 超时
+        assertTrue(RelayDns.isPoisonedIp("108.160.165.212"))
+        // 整个 108.160.165.0/24 都拉黑（含网段边界）
+        assertTrue(RelayDns.isPoisonedIp("108.160.165.0"))
+        assertTrue(RelayDns.isPoisonedIp("108.160.165.255"))
+        // 相邻网段不误判
+        assertFalse(RelayDns.isPoisonedIp("108.160.164.212"))
+        assertFalse(RelayDns.isPoisonedIp("108.160.166.212"))
+        // 过滤层同样剔除该污染地址
+        assertEquals(
+            listOf("104.21.51.58"),
+            RelayDns.filterAndOrderHosts(listOf("108.160.165.212", "104.21.51.58")),
+        )
+    }
+
+    @Test fun safeDnsFallsBackToDohWhenSystemDnsReturns108160165Poison() {
+        // 系统 DNS 只返回污染地址 108.160.165.212 时无可用 IPv4，必须触发 DoH 回退拿干净结果
+        val dns = RelayDns.SafeDns(
+            systemLookup = { listOf(InetAddress.getByName("108.160.165.212")) },
+            dohA = { listOf("104.21.51.58") },
+            dohAAAA = { emptyList() },
+        )
+        val out = dns.lookup("api.github.com")
+        assertEquals(1, out.size)
+        assertEquals("104.21.51.58", out[0].hostAddress)
+        assertTrue(out[0] is Inet4Address)
+    }
+
     @Test fun isDohFirstHostMatchesWorkersDevOnly() {
         assertTrue(RelayDns.isDohFirstHost("qingyu-relay.tanin4527.workers.dev"))
         assertTrue(RelayDns.isDohFirstHost("QINGYU-RELAY.TANIN4527.WORKERS.DEV"))
