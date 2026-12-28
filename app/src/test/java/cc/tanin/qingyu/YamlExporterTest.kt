@@ -417,7 +417,10 @@ class YamlExporterTest {
 
     @Test
     fun unsupportedRuleTypesAreCommentedNotEmitted() {
-        val state = AppState().copy(
+        val base = AppState()
+        val state = base.copy(
+            // 关掉默认 UDP 端口 AND 规则，避免与本用例的 AND 断言混淆
+            general = base.general.copy(disableUdpPorts = ""),
             rules = listOf(
                 RuleItem(id = "u1", matchType = "URL-REGEX", pattern = "^https://example\\.com/", action = "reject", target = "REJECT"),
                 RuleItem(id = "u2", matchType = "USER-AGENT", pattern = "ExampleApp*", action = "direct", target = "direct"),
@@ -432,10 +435,7 @@ class YamlExporterTest {
         val active = yaml.lines().map { it.trim() }.filter { it.startsWith("- ") }
         assertFalse(active.any { it.startsWith("- URL-REGEX") })
         assertFalse(active.any { it.startsWith("- USER-AGENT") })
-        // 内置 disableUdpPorts 的合法 AND 规则不应被误伤；只断言 u3（含不支持的 USER-AGENT 子规则）未作为活动规则输出
-        assertTrue(active.any { it == "- AND,((NETWORK,UDP),(DST-PORT,443)),REJECT" })
-        assertFalse(active.any { it.contains("URL-REGEX") || it.contains("USER-AGENT") })
-        assertFalse(active.any { it.contains("AND,((DOMAIN-SUFFIX,example.com)") })
+        assertFalse(active.any { it.startsWith("- AND,") })
         // 注释保留留痕，不静默丢弃；正常规则不受影响
         assertTrue(yaml.contains("# [Loon-only] mihomo 不支持此规则类型，注释保留：URL-REGEX,"))
         assertTrue(yaml.contains("# [Loon-only] mihomo 不支持此规则类型，注释保留：USER-AGENT,ExampleApp*,DIRECT"))
