@@ -159,7 +159,7 @@ class LoonConfConverterTest {
         assertEquals(1, report.convertedRuleProviders)     // CN_List enabled=false 跳过
         assertEquals(4, report.convertedHosts)             // fixed/multi/alias/198.51.100.10
         assertEquals(2, report.convertedDnsPolicies)       // dns.example.com / doh.example.com
-        assertEquals(16, report.convertedRules)            // 14 本地 + 1 RULE-SET + 1 MATCH
+        assertEquals(15, report.convertedRules)            // 13 本地（URL-REGEX 已跳过）+ 1 RULE-SET + 1 MATCH
         assertTrue(report.warnings.isNotEmpty())
 
         // ---------- 基础格式 ----------
@@ -216,9 +216,9 @@ class LoonConfConverterTest {
         assertTrue(groups.contains("filter: '^(?!.*过期)'"))              // 负向先行保留
         assertTrue(groups.contains("- name: \"NoProxy\""))
         val noProxyBlock = groups.substringAfter("- name: \"NoProxy\"").substringBefore("- name:")
-        // MERGE-16：无可用订阅时保留 filter 意图，不再写死 proxies: ["DIRECT"]
+        // CFG-23：无可用订阅时保留 filter 意图，同时补 proxies: ["DIRECT"] 占位防零成员组
         assertTrue(noProxyBlock.contains("filter: '(?i)JP'"))
-        assertFalse(noProxyBlock.contains("DIRECT"))
+        assertTrue(noProxyBlock.contains("proxies: [\"DIRECT\"]"))
 
         // 策略组
         val proxyBlock = groups.substringAfter("- name: \"PROXY\"").substringBefore("- name: \"Auto\"")
@@ -252,7 +252,7 @@ class LoonConfConverterTest {
         assertTrue(rules.contains("  - \"NETWORK,UDP,PROXY\""))                       // PROTOCOL,UDP → NETWORK,UDP
         assertTrue(rules.contains("  - \"AND,((NETWORK,UDP),(DST-PORT,443)),REJECT\""))
         assertTrue(rules.contains("  - \"NOT,((DOMAIN-SUFFIX,example.org)),DIRECT\""))
-        assertTrue(rules.contains("  - \"URL-REGEX,^http://example\\\\.com,PROXY\""))
+        assertFalse(rules.contains("URL-REGEX"))                              // CFG-23：mihomo 不支持，已跳过
         assertTrue(rules.contains("  - \"RULE-SET,Example,PROXY\""))
         assertTrue(rules.trimEnd().endsWith("  - \"MATCH,PROXY\""))
         assertFalse(rules.contains("USER-AGENT"))
@@ -276,6 +276,8 @@ class LoonConfConverterTest {
         assertTrue(dns.contains("\"119.29.29.29\""))
         assertTrue(dns.contains("\"223.5.5.5\""))
         assertTrue(dns.contains("\"https://dns.alidns.com/dns-query\""))
+        assertTrue(dns.contains("\"https://dns.google/dns-query\""))          // CFG-23：h3:// 降级 https://
+        assertFalse(dns.contains("h3://"))
         assertTrue(dns.contains("enhanced-mode: fake-ip"))
         assertTrue(dns.contains("\"*.apple.com\""))
         assertTrue(dns.contains("nameserver-policy:"))
@@ -303,6 +305,9 @@ class LoonConfConverterTest {
         assertTrue(w.contains("ssid 类型"))
         assertTrue(w.contains(">=443"))
         assertTrue(w.contains("USER-AGENT"))
+        assertTrue(w.contains("URL-REGEX"))
+        assertTrue(w.contains("h3://"))
+        assertTrue(w.contains("降级为 https://"))
         assertTrue(w.contains("PROTOCOL,HTTP"))
         assertTrue(w.contains("max-timeout"))
         assertTrue(w.contains("wifi-access-socket5-port"))
@@ -372,9 +377,9 @@ class LoonConfConverterTest {
 
     @Test
     fun remoteFilterWithoutSubscriptionKeepsFilterIntentForNineGroups() {
-        // MERGE-16：无订阅 URL 导入 iKeLee.lcf 模板时，9 个地区/全球筛选组引用的订阅不存在，
-        // 旧版写死 proxies: ["DIRECT"] 并丢掉 filter:，导致真机 9 组只有 DIRECT。
-        // 现在必须保留 filter: 意图、不写 DIRECT，后续合入订阅时自动补挂 use: [provider]。
+        // CFG-23：无订阅 URL 导入 iKeLee.lcf 模板时，9 个地区/全球筛选组引用的订阅不存在。
+        // 必须同时保留 filter: 意图并补 proxies: ["DIRECT"] 占位——只有 filter: 是零成员组，
+        // mihomo 校验报 "use or proxies missing"；合入订阅时自动补挂 use: [provider]。
         val conf = """
             [Proxy]
             A = Shadowsocks, a.example.com, 443, aes-128-gcm, "example-pass"
@@ -400,13 +405,14 @@ class LoonConfConverterTest {
         for (key in listOf("香港", "台湾", "日本", "韩国", "新加坡", "美国", "德国", "游戏")) {
             assertTrue("应保留 filter: (?i)$key", groups.contains("filter: '(?i)$key'"))
         }
-        // NodeSelect 全球组保留全选 filter 意图
+        // NodeSelect 全球组保留全选 filter 意图 + DIRECT 占位
         val globalBlock = groups.substringAfter("- name: \"全球节点\"").substringBefore("- name:")
         assertTrue(globalBlock.contains("filter: '.*'"))
-        // 9 个筛选组（策略组之前）不得出现写死的 DIRECT / proxies
+        assertTrue(globalBlock.contains("proxies: [\"DIRECT\"]"))
+        // 9 个筛选组（策略组之前）每组都同时含 filter: 与 proxies: ["DIRECT"]
         val filterPart = groups.substringBefore("- name: \"策略\"")
-        assertFalse(filterPart.contains("DIRECT"))
-        assertFalse(filterPart.contains("proxies:"))
+        assertEquals(9, Regex("proxies: \\[\"DIRECT\"\\]").findAll(filterPart).count())
+        assertEquals(9, Regex("filter:").findAll(filterPart).count())
         assertTrue(res.report.warnings.any { it.contains("保留 filter") })
         assertTrue(LoonConfConverter.sanityCheck(res.yaml).isEmpty())
     }
@@ -591,6 +597,106 @@ class LoonConfConverterTest {
         assertTrue(proxies.contains("mode: packet-up"))
         assertFalse(res.report.warnings.any { it.contains("xhttp") && it.contains("已跳过") })
         assertTrue(LoonConfConverter.sanityCheck(res.yaml).isEmpty())
+    }
+
+    @Test
+    fun multiPortRulesAreSplitAndUnsupportedRuleTypesSkipped() {
+        // CFG-23：DEST-PORT,80,443,PROXY 多端口拆分；URL-REGEX 跳过；doh3 h3:// 降级。
+        val conf = """
+            [General]
+            doh3-server = h3://dns.example.com/dns-query
+            [Proxy]
+            A = Shadowsocks, a.example.com, 443, aes-128-gcm, "example-pass"
+            [Proxy Group]
+            PROXY = select, A, DIRECT
+            [Rule]
+            DEST-PORT,80,443,PROXY
+            SRC-PORT,1000-1002,8443,DIRECT
+            DEST-PORT,99999,PROXY
+            AND,((NETWORK,UDP),(DEST-PORT,80,443)),REJECT
+            URL-REGEX,^http://example\.com,PROXY
+            FINAL,PROXY
+        """.trimIndent()
+        val res = LoonConfConverter.convert(conf)
+        val rules = section(res.yaml, "rules")
+        assertTrue(rules.contains("  - \"DST-PORT,80,PROXY\""))
+        assertTrue(rules.contains("  - \"DST-PORT,443,PROXY\""))
+        assertFalse(rules.contains("DST-PORT,80,443"))
+        assertTrue(rules.contains("  - \"SRC-PORT,1000-1002,DIRECT\""))
+        assertTrue(rules.contains("  - \"SRC-PORT,8443,DIRECT\""))
+        assertFalse(rules.contains("99999"))
+        assertTrue(rules.contains("  - \"AND,((NETWORK,UDP),(OR,((DST-PORT,80),(DST-PORT,443)))),REJECT\""))
+        assertFalse(rules.contains("URL-REGEX"))
+        val dns = section(res.yaml, "dns")
+        assertTrue(dns.contains("\"https://dns.example.com/dns-query\""))
+        assertFalse(dns.contains("h3://"))
+        val w = res.report.warnings.joinToString("\n")
+        assertTrue(w.contains("多端口 80,443 已拆分"))
+        assertTrue(w.contains("URL-REGEX"))
+        assertTrue(w.contains("降级为 https://"))
+        assertTrue(LoonConfConverter.sanityCheck(res.yaml).isEmpty())
+    }
+
+    @Test
+    fun sanityCheckDetectsZeroMemberGroups() {
+        // CFG-23：只有 filter: / 空 proxies / 空 use 都是零成员组，必须被检出。
+        val bad = """
+            proxy-groups:
+              - name: "FilterOnly"
+                type: select
+                filter: '(?i)HK'
+              - name: "EmptyProxies"
+                type: select
+                proxies: []
+              - name: "EmptyUse"
+                type: select
+                use: []
+                filter: '.*'
+            rules:
+              - "MATCH,DIRECT"
+        """.trimIndent()
+        val issues = LoonConfConverter.sanityCheck(bad)
+        assertEquals(3, issues.count { it.contains("零成员组") })
+        assertTrue(issues.any { it.contains("FilterOnly") })
+        assertTrue(issues.any { it.contains("EmptyProxies") })
+        assertTrue(issues.any { it.contains("EmptyUse") })
+
+        val good = """
+            proxy-groups:
+              - name: "WithDirect"
+                type: select
+                filter: '(?i)HK'
+                proxies: ["DIRECT"]
+              - name: "WithUse"
+                type: select
+                use:
+                  - "Subs"
+                filter: '.*'
+              - name: "WithProxiesList"
+                type: select
+                proxies:
+                  - "DIRECT"
+              - name: "IncludeAll"
+                type: select
+                include-all: true
+            rules:
+              - "MATCH,DIRECT"
+        """.trimIndent()
+        assertTrue(LoonConfConverter.sanityCheck(good).isEmpty())
+
+        // h3:// 与 URL-REGEX 残留同样被检出（注释行不误报）
+        val illegal = """
+            dns:
+              nameserver:
+                - "h3://dns.example.com/dns-query"
+            # 提醒：h3:// 已降级、URL-REGEX 已跳过
+            rules:
+              - "URL-REGEX,^http://example.com,DIRECT"
+              - "MATCH,DIRECT"
+        """.trimIndent()
+        val illegalIssues = LoonConfConverter.sanityCheck(illegal)
+        assertEquals(1, illegalIssues.count { it.contains("h3://") })
+        assertEquals(1, illegalIssues.count { it.contains("URL-REGEX") })
     }
 
     @Test

@@ -118,7 +118,15 @@ object LoonConfConverter {
             if (rawValue.isNullOrBlank()) return
             for (tok in splitCsv(rawValue)) {
                 val s = tok.value.trim()
-                if (s.isNotEmpty()) nameservers.add(s)
+                if (s.isEmpty()) continue
+                if (s.startsWith("h3://", ignoreCase = true)) {
+                    // CFG-23：mihomo nameserver 不接受 h3://（doh3-server），原样写入会让
+                    // 配置校验失败；降级为同主机的 https:// DoH 并明确告警。
+                    nameservers.add("https://" + s.substring(5))
+                    warn("[General] doh3-server 的 h3:// 地址 mihomo 不支持，已降级为 https:// DoH 写入 nameserver")
+                } else {
+                    nameservers.add(s)
+                }
             }
         }
         addDnsList(general["dns-server"])
@@ -431,12 +439,16 @@ object LoonConfConverter {
                 sb.appendLine("    use: [${validProviders.joinToString(", ") { yq(it) }}]")
                 if (regex.isNotBlank()) sb.appendLine("    filter: ${ysq(regex)}")
             } else {
-                // MERGE-16：无可用订阅（如无订阅 URL 导入 iKeLee.lcf 模板）时绝不写死
+                // MERGE-16：无可用订阅（如无订阅 URL 导入 iKeLee.lcf 模板）时绝不能只写死
                 // proxies: [\"DIRECT\"] 并丢掉 filter —— 那会让 9 个地区/全球筛选组永久退化为只有
                 // DIRECT。保留 filter: 意图（NodeSelect 无关键词则用 .* 表示全选），后续
                 // SubscriptionMerger 合入订阅时会自动补挂 use: [provider] + 原有 filter:。
                 sb.appendLine("    filter: ${ysq(regex.ifBlank { ".*" })}")
-                warn("[Remote Filter] 筛选「${fd.name}」暂无可用订阅，已保留 filter 筛选意图（未写死 DIRECT）；合入订阅后将自动补挂订阅源")
+                // CFG-23（修正 MERGE-16 回归）：只有 filter: 的组是零成员组，mihomo 校验
+                // 直接报 "use or proxies missing" 无法加载；必须同时补 DIRECT 占位，
+                // 合入订阅补挂 use: 后再由 SubscriptionMerger 处理占位成员。
+                sb.appendLine("    proxies: [\"DIRECT\"]")
+                warn("[Remote Filter] 筛选「${fd.name}」暂无可用订阅，已保留 filter 筛选意图并补 proxies: [\"DIRECT\"] 占位防零成员组；合入订阅后将自动补挂订阅源")
             }
             filterGroupBlocks.add(sb.toString().trimEnd('\n'))
         }
@@ -683,7 +695,12 @@ object LoonConfConverter {
         }
         fun addDnsPolicy(key: String, servers: List<String>) {
             if (key.isBlank() || servers.isEmpty()) return
-            val cleaned = servers.map { it.trim() }.filter { it.isNotEmpty() }
+            val cleaned = servers.map { it.trim() }.filter { it.isNotEmpty() }.map { server ->
+                if (server.startsWith("h3://", ignoreCase = true)) {
+                    warn("[Host] DNS 分流「$key」的 h3:// 地址 mihomo 不支持，已降级为 https:// DoH")
+                    "https://" + server.substring(5)
+                } else server
+            }
             if (cleaned.isEmpty()) return
             if (dnsPolicies.containsKey(key)) warn("[Host] 重复的 DNS 分流键「$key」：后一条覆盖前一条")
             dnsPolicies[key] = cleaned
@@ -862,6 +879,54 @@ object LoonConfConverter {
                 }
                 continue
             }
+            if (type == "URL-REGEX") {
+                // CFG-23：mihomo 无 URL-REGEX 规则类型，原样输出会让配置校验失败；
+                // 在解析策略列前整条跳过并告警（正则本身可能含逗号，不能按普通三列解析）。
+                warn("$ctx：URL-REGEX 规则在 mihomo 中不支持，已跳过该规则")
+                continue
+            }
+            if (type == "DEST-PORT" || type == "SRC-PORT") {
+                // CFG-23：Loon 允许多端口 DEST-PORT,80,443,PROXY；若按普通三列解析，
+                // 443 会被误当策略列。末列非端口表达式时为策略，其余列均为端口，
+                // 逐个拆成独立 DST-PORT/SRC-PORT 规则（引号内 "80,443" 同样拆分）。
+                val outType = if (type == "DEST-PORT") "DST-PORT" else "SRC-PORT"
+                var portNoResolve = false
+                val body = tokens.drop(1).map { it.value.trim() }.filter { it.isNotEmpty() }.filter { tok ->
+                    if (tok.equals("no-resolve", true)) {
+                        portNoResolve = true
+                        false
+                    } else true
+                }
+                if (body.isEmpty()) {
+                    warn("$ctx：缺少匹配内容，已跳过")
+                    continue
+                }
+                val portTokens: List<String>
+                val portTargetRaw: String
+                when {
+                    body.size >= 2 && body.dropLast(1).all { isPortExpr(it) } && !isPortExpr(body.last()) -> {
+                        portTokens = body.dropLast(1)
+                        portTargetRaw = body.last()
+                    }
+                    body.all { isPortExpr(it) } -> {
+                        portTokens = body
+                        portTargetRaw = "PROXY"
+                        warn("$ctx：缺少策略列，已按 PROXY 处理")
+                    }
+                    else -> {
+                        warn("$ctx：端口表达式「${body.joinToString(",")}」mihomo 不支持（仅支持单端口或 a-b 区间），已跳过")
+                        continue
+                    }
+                }
+                val ports = portTokens.flatMap { it.split(',').map { p -> p.trim() }.filter { p -> p.isNotEmpty() } }
+                val portTarget = resolver.resolve(portTargetRaw, ctx)
+                val portSuffix = if (portNoResolve) ",no-resolve" else ""
+                for (port in ports) localRules.add("$outType,$port,$portTarget$portSuffix")
+                if (ports.size > 1) {
+                    warn("$ctx：多端口 ${ports.joinToString(",")} 已拆分为 ${ports.size} 条 $outType 规则")
+                }
+                continue
+            }
             val payload = tokens.getOrNull(1)?.value?.trim().orEmpty()
             if (payload.isEmpty()) {
                 warn("$ctx：缺少匹配内容，已跳过")
@@ -884,14 +949,6 @@ object LoonConfConverter {
                 "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-WILDCARD",
                 "IP-CIDR", "IP-CIDR6", "GEOIP", "IP-ASN" -> {
                     localRules.add("$type,$payload,$target$suffix")
-                }
-                "DEST-PORT" -> {
-                    if (!isPortExpr(payload)) { warn("$ctx：端口表达式「$payload」mihomo 不支持（仅支持单端口或 a-b 区间），已跳过"); continue }
-                    localRules.add("DST-PORT,$payload,$target$suffix")
-                }
-                "SRC-PORT" -> {
-                    if (!isPortExpr(payload)) { warn("$ctx：端口表达式「$payload」mihomo 不支持（仅支持单端口或 a-b 区间），已跳过"); continue }
-                    localRules.add("SRC-PORT,$payload,$target$suffix")
                 }
                 "PROTOCOL" -> {
                     when (payload.uppercase(Locale.US)) {
@@ -922,7 +979,6 @@ object LoonConfConverter {
                     }
                     localRules.add("PROCESS-NAME,$payload,$target$suffix")
                 }
-                "URL-REGEX" -> localRules.add("URL-REGEX,$payload,$target")
                 "USER-AGENT" -> warn("$ctx：USER-AGENT 规则在 mihomo 中无直接对应（需 sniffer + 规则组合），已跳过该规则")
                 "SUB-RULE" -> warn("$ctx：SUB-RULE 在 Loon 与 mihomo 语义不同，已跳过该规则")
                 else -> warn("$ctx：不支持的规则类型，已跳过（原文：${clean.take(80)}）")
@@ -1123,7 +1179,8 @@ object LoonConfConverter {
 
     /**
      * 轻量、无依赖的生成结果校验：
-     * 1) 不允许策略组内出现空的 `proxies: []`（除非同一组带非空 `use:`）；
+     * 1) 策略组不得为零成员：既无非空 `use:`、也无非空 `proxies:`（含只有 `filter:` 的筛选组）即报错；
+     *    另检 mihomo 不支持的 `h3://` 地址与 `URL-REGEX` 规则残留；
      * 2) rules 最后一条必须是 `MATCH,...` 兜底；
      * 3) YAML 不得含 BOM 或 CRLF；
      * 4) 节点 / 策略组 / 订阅名称必须被引号包裹（我们一律 `yq()` 双引号输出，这里复核可疑值）。
@@ -1136,53 +1193,71 @@ object LoonConfConverter {
         val lines = yaml.split('\n')
         var section = ""
         var groupStart = -1
-        var groupProxiesEmpty = false
-        var groupProxiesLine = -1
+        var groupHasProxies = false
         var groupHasUse = false
-        var pendingProxiesList = false
+        var groupHasIncludeAll = false
+        var pendingListField = ""
         var groupName = ""
         var lastRule = ""
         fun flushGroup() {
-            if (groupStart >= 0 && groupProxiesEmpty && !groupHasUse) {
-                issues.add("第 ${groupProxiesLine + 1} 行：策略组「$groupName」的 proxies 为空且没有 use")
+            // CFG-23：既无 use、也无 proxies（且无 include-all* 自动纳入）的组是零成员组，
+            // mihomo 校验报 "use or proxies missing"；只有 filter: 的筛选组也属于此类。
+            if (groupStart >= 0 && !groupHasProxies && !groupHasUse && !groupHasIncludeAll) {
+                issues.add("第 ${groupStart + 1} 行：策略组「$groupName」既无 use 也无 proxies（零成员组，mihomo 无法加载）")
             }
             groupStart = -1
-            groupProxiesEmpty = false
-            groupProxiesLine = -1
+            groupHasProxies = false
             groupHasUse = false
-            pendingProxiesList = false
+            groupHasIncludeAll = false
+            pendingListField = ""
             groupName = ""
         }
         for ((i, line) in lines.withIndex()) {
-            if (line.isNotEmpty() && !line.startsWith(" ") && !line.startsWith("#")) {
+            val trimmed = line.trim()
+            if (trimmed.startsWith("#")) continue
+            if (line.isNotEmpty() && !line.startsWith(" ") && !line.startsWith("\t")) {
                 flushGroup()
-                val key = line.substringBefore(':')
-                section = key
+                section = line.substringBefore(':')
                 continue
             }
+            if (trimmed.contains("h3://", ignoreCase = true)) {
+                issues.add("第 ${i + 1} 行：含 mihomo 不支持的 h3:// 地址（应降级为 https://）")
+            }
             if (section == "proxy-groups") {
-                val t = line.trim()
-                if (t.startsWith("- name:")) {
-                    flushGroup()
-                    groupStart = i
-                    groupName = t.removePrefix("- name:").trim().trim('"')
-                } else if (t.startsWith("proxies:")) {
-                    groupProxiesLine = i
-                    pendingProxiesList = false
-                    val rest = t.removePrefix("proxies:").trim()
-                    if (rest == "[]") groupProxiesEmpty = true
-                    else if (rest.isEmpty()) pendingProxiesList = true
-                    else groupProxiesEmpty = false
-                } else if (pendingProxiesList && t.startsWith("-")) {
-                    groupProxiesEmpty = false
-                    pendingProxiesList = false
-                } else if (t.startsWith("use:")) {
-                    val rest = t.removePrefix("use:").trim()
-                    if (rest.isNotEmpty() && rest != "[]") groupHasUse = true
+                val t = trimmed
+                when {
+                    t.startsWith("- name:") -> {
+                        flushGroup()
+                        groupStart = i
+                        groupName = t.removePrefix("- name:").trim().trim('"', '\'')
+                    }
+                    t.startsWith("proxies:") || t.startsWith("use:") -> {
+                        val field = t.substringBefore(':')
+                        val rest = t.substringAfter(':').trim()
+                        pendingListField = if (rest.isEmpty()) field else ""
+                        if (rest.isNotEmpty() && rest != "[]") {
+                            if (field == "proxies") groupHasProxies = true else groupHasUse = true
+                        }
+                    }
+                    pendingListField.isNotEmpty() && t.startsWith("-") -> {
+                        if (pendingListField == "proxies") groupHasProxies = true else groupHasUse = true
+                        pendingListField = ""
+                    }
+                    t.startsWith("include-all:") || t.startsWith("include-all-proxies:") ||
+                        t.startsWith("include-all-providers:") -> {
+                        if (t.substringAfter(':').trim().equals("true", ignoreCase = true)) {
+                            groupHasIncludeAll = true
+                        }
+                        pendingListField = ""
+                    }
+                    t.contains(':') -> pendingListField = ""
                 }
             }
             if (section == "rules" && line.startsWith("  - ")) {
-                lastRule = line.removePrefix("  - ").trim().trim('"')
+                lastRule = line.removePrefix("  - ").trim().trim('"', '\'')
+                if (lastRule.startsWith("URL-REGEX,") || lastRule.contains("(URL-REGEX,")) {
+                    issues.add("第 ${i + 1} 行：含 mihomo 不支持的 URL-REGEX 规则")
+                }
             }
         }
         flushGroup()
@@ -1793,19 +1868,22 @@ object LoonConfConverter {
                 return null
             }
             when (st) {
-                "DEST-PORT" -> {
-                    if (!isPortExpr(sv)) {
-                        warnings.add("$ctx：子规则 DEST-PORT,$sv 的端口表达式 mihomo 不支持，已跳过整条规则")
+                "DEST-PORT", "SRC-PORT" -> {
+                    // CFG-23：子规则同样允许多端口 (DEST-PORT,80,443)，展开为嵌套 OR，
+                    // 不能只取第一个端口静默丢掉其余端口。
+                    val outType = if (st == "DEST-PORT") "DST-PORT" else "SRC-PORT"
+                    val portToks = subToks.drop(1).map { it.trim() }.filter { it.isNotEmpty() }
+                    if (portToks.isEmpty() || !portToks.all { isPortExpr(it) }) {
+                        warnings.add("$ctx：子规则 $st,${portToks.joinToString(",")} 的端口表达式 mihomo 不支持，已跳过整条规则")
                         return null
                     }
-                    parts.add("(DST-PORT,$sv)")
-                }
-                "SRC-PORT" -> {
-                    if (!isPortExpr(sv)) {
-                        warnings.add("$ctx：子规则 SRC-PORT,$sv 的端口表达式 mihomo 不支持，已跳过整条规则")
-                        return null
+                    val ports = portToks.flatMap { it.split(',').map { p -> p.trim() }.filter { p -> p.isNotEmpty() } }
+                    if (ports.size == 1) {
+                        parts.add("($outType,${ports[0]})")
+                    } else {
+                        parts.add("(OR,(${ports.joinToString(",") { "($outType,$it)" }}))")
+                        warnings.add("$ctx：子规则 $st 多端口 ${ports.joinToString(",")} 已展开为嵌套 OR 的 $outType")
                     }
-                    parts.add("(SRC-PORT,$sv)")
                 }
                 "PROTOCOL" -> {
                     when (sv.uppercase(Locale.US)) {
@@ -1836,12 +1914,12 @@ object LoonConfConverter {
                     }
                     parts.add("(" + nested.substring(0, cut) + "," + nested.substring(cut + 1) + ")")
                 }
-                "USER-AGENT" -> {
-                    warnings.add("$ctx：逻辑子规则中的 USER-AGENT 在 mihomo 中无对应，已跳过整条规则")
+                "USER-AGENT", "URL-REGEX" -> {
+                    warnings.add("$ctx：逻辑子规则中的 $st 在 mihomo 中无对应，已跳过整条规则")
                     return null
                 }
                 "PROCESS-NAME", "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-WILDCARD",
-                "IP-CIDR", "IP-CIDR6", "GEOIP", "IP-ASN", "URL-REGEX" -> parts.add("($st,$sv)")
+                "IP-CIDR", "IP-CIDR6", "GEOIP", "IP-ASN" -> parts.add("($st,$sv)")
                 else -> {
                     warnings.add("$ctx：逻辑子规则类型 $st 不受支持，已跳过整条规则")
                     return null
@@ -2129,7 +2207,12 @@ object LoonConfConverter {
         val t = s.trim()
         if (t.isEmpty()) return false
         if (t.contains('<') || t.contains('>') || t.contains('=')) return false
-        return Regex("^\\d{1,5}(-\\d{1,5})?(,\\d{1,5}(-\\d{1,5})?)*$").matches(t)
+        // 单端口 / a-b 区间 / 逗号分隔的多端口组合，且每端必须在 1..65535、区间不倒置
+        return t.split(',').all { part ->
+            val bits = part.trim().split('-')
+            bits.size in 1..2 && bits.all { (it.toIntOrNull() ?: 0) in 1..65535 } &&
+                (bits.size == 1 || bits[0].toInt() <= bits[1].toInt())
+        }
     }
 
     private fun parseServerList(rawValue: String): List<String> {
