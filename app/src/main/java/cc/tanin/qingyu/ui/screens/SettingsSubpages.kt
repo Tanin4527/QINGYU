@@ -58,6 +58,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -262,8 +263,14 @@ fun NetworkSwitchesScreen(
     state: AppState,
     onBack: () -> Unit,
     onToggleOption: (String) -> Unit,
+    // SEC-42：局域网共享鉴权（开关 / 账号 / 密码）回写 GeneralConfig。
+    // 带默认值保持既有调用兼容；调用方接线见 PR「需要维护者跟进」。
+    onSetWifiAuth: (enabled: Boolean, user: String, pass: String) -> Unit = { _, _, _ -> },
 ) {
     val c = LocalQyColors.current
+    var wifiAuthEnabled by remember { mutableStateOf(state.general.wifiAuthEnabled) }
+    var wifiAuthUser by remember { mutableStateOf(state.general.wifiAuthUser) }
+    var wifiAuthPass by remember { mutableStateOf(state.general.wifiAuthPass) }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -283,6 +290,55 @@ fun NetworkSwitchesScreen(
                 iconEnd = SubBadgeGreen.second,
                 trailing = { QySwitch(checked = state.general.allowWifiAccess, onCheckedChange = { onToggleOption("lan") }) },
             )
+            if (state.general.allowWifiAccess) {
+                SettingsGroupRow(
+                    title = "局域网代理鉴权",
+                    sub = when {
+                        wifiAuthEnabled && wifiAuthUser.isNotBlank() && wifiAuthPass.isNotBlank() ->
+                            "已开启 · 同 Wi-Fi 设备需输入账号密码才能使用本机代理"
+                        wifiAuthEnabled ->
+                            "已开启但账号或密码为空 · 未生效，同 Wi-Fi 设备仍可直接使用本机代理"
+                        else ->
+                            "未开启 · 同 Wi-Fi 设备可直接使用本机代理，无需账号密码"
+                    },
+                    icon = Icons.Rounded.Lan,
+                    iconStart = SubBadgeOrange.first,
+                    iconEnd = SubBadgeOrange.second,
+                    trailing = {
+                        QySwitch(
+                            checked = wifiAuthEnabled,
+                            onCheckedChange = { enabled ->
+                                wifiAuthEnabled = enabled
+                                onSetWifiAuth(enabled, wifiAuthUser, wifiAuthPass)
+                            },
+                        )
+                    },
+                )
+                if (wifiAuthEnabled) {
+                    Column(modifier = Modifier.padding(horizontal = 15.dp, vertical = 10.dp)) {
+                        QyField(
+                            value = wifiAuthUser,
+                            onValueChange = { user ->
+                                wifiAuthUser = user
+                                onSetWifiAuth(wifiAuthEnabled, user, wifiAuthPass)
+                            },
+                            label = "鉴权账号（不能含冒号）",
+                            placeholder = "qingyu",
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        QyField(
+                            value = wifiAuthPass,
+                            onValueChange = { pass ->
+                                wifiAuthPass = pass
+                                onSetWifiAuth(wifiAuthEnabled, wifiAuthUser, pass)
+                            },
+                            label = "鉴权密码",
+                            placeholder = "设置一个只有你知道的密码",
+                            visualTransformation = PasswordVisualTransformation(),
+                        )
+                    }
+                }
+            }
             SettingsGroupRow(
                 title = "IPv6 路由",
                 sub = "接管 IPv6 流量，防止 IPv6 绕过代理泄漏",
@@ -301,7 +357,16 @@ fun NetworkSwitchesScreen(
                 trailing = { QySwitch(checked = state.options["bypass_lan"] ?: false, onCheckedChange = { onToggleOption("bypass_lan") }) },
             )
         }
-        InfoNote("局域网共享会把本机混合端口 127.0.0.1:${MihomoRuntime.MIXED_PORT} 对外开放给同 Wi-Fi 设备；绕过私有地址会把内网网段写入 bypass-tun（Root 模式同时写入 tun.route-exclude-address）。修改后在仪表盘重新连接内核生效。")
+        InfoNote(
+            when {
+                !state.general.allowWifiAccess ->
+                    "局域网共享未开启：本机混合端口 127.0.0.1:${MihomoRuntime.MIXED_PORT} 只对本机开放。开启后同 Wi-Fi 设备可走本机代理；绕过私有地址会把内网网段写入 bypass-tun（Root 模式同时写入 tun.route-exclude-address）。修改后在仪表盘重新连接内核生效。"
+                wifiAuthEnabled && wifiAuthUser.isNotBlank() && wifiAuthPass.isNotBlank() ->
+                    "安全提示：局域网共享已开启且鉴权已设置，同 Wi-Fi 设备需输入账号密码才能使用本机代理（端口 ${MihomoRuntime.MIXED_PORT}）。密码只保存在本机配置里，不会写进日志；请勿与重要账号共用同一密码。修改后在仪表盘重新连接内核生效。"
+                else ->
+                    "⚠ 安全风险：局域网共享已开启但未开启鉴权（或账号密码未填齐），同一 Wi-Fi 下的任何设备都可直接使用本机代理（端口 ${MihomoRuntime.MIXED_PORT}），无需账号密码。在公共 / 合租 Wi-Fi 下尤其危险，建议开启上方「局域网代理鉴权」并设置密码，或关闭局域网共享。修改后在仪表盘重新连接内核生效。"
+            },
+        )
     }
 }
 

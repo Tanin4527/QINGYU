@@ -403,6 +403,12 @@ data class GeneralConfig(
     val testTimeout: Int = 5,
     val switchNodeAfterFailure: Int = 3,
     val allowWifiAccess: Boolean = false,
+    /** SEC-42：局域网共享鉴权开关；开启且账号密码齐备时运行时注入 mihomo `authentication:`。带默认值保旧存档兼容。 */
+    val wifiAuthEnabled: Boolean = false,
+    /** SEC-42：局域网共享鉴权账号（默认 qingyu；不得含冒号，冒号是 user:pass 分隔符）。 */
+    val wifiAuthUser: String = "qingyu",
+    /** SEC-42：局域网共享鉴权密码；默认空 = 未设置，此时不注入 authentication。仅存本机配置，绝不写日志。 */
+    val wifiAuthPass: String = "",
     val wifiHttpPort: Int = 7222,
     val wifiSocks5Port: Int = 7221,
     val disableUdpPorts: String = "443,80",

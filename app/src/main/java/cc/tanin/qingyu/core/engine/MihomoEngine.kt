@@ -3,6 +3,7 @@ package cc.tanin.qingyu.core.engine
 import android.content.Context
 import cc.tanin.qingyu.core.loon.YamlExporter
 import cc.tanin.qingyu.core.model.AppState
+import cc.tanin.qingyu.core.model.GeneralConfig
 import cc.tanin.qingyu.core.model.RunMode
 import cc.tanin.qingyu.core.model.TailscaleConfig
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -752,6 +753,20 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         if (gfp.isNotEmpty()) sb.append("global-client-fingerprint: $gfp\n")
         sb.append("allow-lan: ${state.general.allowWifiAccess}\n")
         if (state.general.allowWifiAccess) sb.append("bind-address: \"*\"\n")
+        // SEC-42：局域网共享鉴权——自定义 YAML 的 authentication 已被托管剥离，
+        // 这里按设置重新注入；日志只记开关状态，绝不记账号密码。
+        val lanAuthLines = lanAuthenticationYamlLines(state.general)
+        lanAuthLines.forEach { sb.append(it).append('\n') }
+        if (state.general.allowWifiAccess) {
+            DiagLog.add(
+                "ENGINE",
+                when {
+                    lanAuthLines.isNotEmpty() -> "局域网共享已开启且已注入 authentication 鉴权（账号密码不写日志）"
+                    state.general.wifiAuthEnabled -> "局域网共享已开启但鉴权账号或密码为空，未注入 authentication：同 Wi-Fi 设备可直接使用本机代理"
+                    else -> "局域网共享已开启且未开启鉴权：同 Wi-Fi 设备可直接使用本机代理"
+                },
+            )
+        }
         if (state.runMode == RunMode.ROOT) {
             val excludePkgs = LinkedHashSet<String>()
             // 保留自定义 YAML 里原有的 exclude-package，并强制补入轻羽自身包名（防自断联）
@@ -852,6 +867,23 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         private const val ROOT_PRECHECK_TIMEOUT_MS = 15_000L
         private const val PRECHECK_OUTPUT_LIMIT = 12_000
     }
+}
+
+/**
+ * SEC-42：局域网共享（allow-lan）鉴权的运行时 YAML 行（纯函数，可单测）。
+ *
+ * 仅当 allowWifiAccess && wifiAuthEnabled 且账号、密码均非空白时才注入
+ * `authentication: ["user:pass"]`（经 [YamlExporter.yamlStr] 转义，密码含引号 / 反斜杠也安全）；
+ * 任一条件不满足返回空列表——关闭鉴权或账号密码不完整都不输出 authentication，
+ * 保持原有无鉴权行为（风险由设置页文案与 DiagLog 提示）。
+ * 账号首尾空白会被去掉（冒号是 user:pass 分隔符，账号不得含冒号，设置页已提示）。
+ */
+internal fun lanAuthenticationYamlLines(general: GeneralConfig): List<String> {
+    if (!general.allowWifiAccess || !general.wifiAuthEnabled) return emptyList()
+    val user = general.wifiAuthUser.trim()
+    val pass = general.wifiAuthPass.trim()
+    if (user.isBlank() || pass.isBlank()) return emptyList()
+    return listOf("authentication: [${YamlExporter.yamlStr("$user:$pass")}]")
 }
 
 /**
