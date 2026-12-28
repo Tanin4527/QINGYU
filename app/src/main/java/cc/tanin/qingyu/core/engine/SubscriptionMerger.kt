@@ -561,7 +561,7 @@ object SubscriptionMerger {
                         val proxiesIndent = pm.groupValues[1]
                         val rest = pm.groupValues[2].trim()
                         var members: List<String> = emptyList()
-                        var lastMemberIdx = proxiesIdx
+                        var lastMemberIdx: Int = proxiesIdx
                         when {
                             rest.startsWith("[") -> {
                                 var closeIdx = proxiesIdx
