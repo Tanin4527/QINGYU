@@ -333,6 +333,54 @@ object SubscriptionMerger {
      * - `proxy-groups:` 行尾带注释、name/use 键带引号、组与键的缩进层级不一；
      * - `use:` 的块级列表、行内数组（可跨行）、单值写法；已包含 provider 时不重复添加。
      */
+    /**
+     * MERGE-16 退化筛选组识别：真机已存配置里，iKeLee.lcf 的 9 个地区/全球筛选组
+     * （香港/台湾/日本/韩国/新国/美国/德国/游戏/全球）在无订阅导入时被写死成
+     * `proxies: ["DIRECT"]` 且丢了 use:/filter:。按组名映射回对应的 filter 正则，
+     * 合入订阅时补挂 use: [provider] + filter: 并清掉写死的 DIRECT。
+     * 「策略」「全局」等普通 select 组不在映射内，绝不误伤；返回 null 表示不是退化筛选组。
+     */
+    private fun degradedFilterFor(groupName: String): String? {
+        val name = groupName.trim()
+        if (name.isEmpty()) return null
+        // 普通策略组豁免：即使退化成只有 DIRECT 也不补挂
+        val exempt = listOf("策略", "全局", "兜底", "直连", "广告", "漏网", "PROXY", "Final", "FINAL", "DIRECT", "REJECT")
+        if (exempt.any { name.contains(it, ignoreCase = true) }) return null
+        val table: List<Pair<List<String>, String>> = listOf(
+            listOf("全球", "全选", "Global", "Worldwide") to ".*",
+            listOf("游戏", "Game", "Gaming") to "(?i)(游戏|Game|Gaming)",
+            listOf("香港", "Hong Kong", "HongKong") to "(?i)(香港|HK|Hong ?Kong)",
+            listOf("台湾", "台灣", "Taiwan") to "(?i)(台湾|台灣|TW|Taiwan)",
+            listOf("日本", "Japan") to "(?i)(日本|JP|Japan|东京|大阪)",
+            listOf("韩国", "韓國", "Korea") to "(?i)(韩国|韓國|KR|Korea|首尔)",
+            listOf("新加坡", "新国", "Singapore") to "(?i)(新加坡|新国|SG|Singapore)",
+            listOf("美国", "美國", "United States") to "(?i)(美国|美國|US|USA|United States|洛杉矶|纽约|硅谷)",
+            listOf("德国", "德國", "Germany") to "(?i)(德国|德國|DE|Germany|法兰克福)",
+            listOf("英国", "英國", "United Kingdom") to "(?i)(英国|英國|UK|GB|United Kingdom|伦敦)",
+            listOf("法国", "法國", "France") to "(?i)(法国|法國|FR|France|巴黎)",
+            listOf("加拿大", "Canada") to "(?i)(加拿大|CA|Canada)",
+            listOf("澳大利亚", "澳洲", "Australia") to "(?i)(澳大利亚|澳洲|AU|Australia|悉尼)",
+            listOf("印度", "India") to "(?i)(印度|IN|India|孟买)",
+            listOf("泰国", "泰國", "Thailand") to "(?i)(泰国|泰國|TH|Thailand|曼谷)",
+            listOf("越南", "Vietnam") to "(?i)(越南|VN|Vietnam)",
+            listOf("菲律宾", "Philippines") to "(?i)(菲律宾|PH|Philippines)",
+            listOf("马来西亚", "Malaysia") to "(?i)(马来西亚|MY|Malaysia|吉隆坡)",
+            listOf("印度尼西亚", "印尼", "Indonesia") to "(?i)(印度尼西亚|印尼|ID|Indonesia|雅加达)",
+            listOf("俄罗斯", "俄羅斯", "Russia") to "(?i)(俄罗斯|俄羅斯|RU|Russia|莫斯科)",
+            listOf("土耳其", "Turkey") to "(?i)(土耳其|TR|Turkey|伊斯坦布尔)",
+            listOf("巴西", "Brazil") to "(?i)(巴西|BR|Brazil)",
+            listOf("荷兰", "Netherlands") to "(?i)(荷兰|NL|Netherlands|阿姆斯特丹)",
+            listOf("瑞士", "Switzerland") to "(?i)(瑞士|CH|Switzerland)",
+            listOf("意大利", "Italy") to "(?i)(意大利|IT|Italy)",
+            listOf("西班牙", "Spain") to "(?i)(西班牙|ES|Spain)",
+            listOf("新西兰", "New Zealand") to "(?i)(新西兰|NZ|New Zealand)",
+        )
+        for ((tokens, filter) in table) {
+            if (tokens.any { name.contains(it, ignoreCase = true) }) return filter
+        }
+        return null
+    }
+
     internal fun attachProviderToUseGroups(lines: List<String>, providerKey: String): AttachResult {
         if (providerKey.isBlank()) return AttachResult(lines, 0)
         val sectionRegex = Regex("^proxy-groups\\s*:(.*)$")
@@ -413,6 +461,24 @@ object SubscriptionMerger {
                         }
                         attachedNow = out[start] != line
                     }
+                } else {
+                    // MERGE-16 退化流式组：- {name: "香港节点", type: select, proxies: ["DIRECT"]}
+                    // 无 use/filter 且只有 DIRECT 的地区/全球组，补 use + 对应 filter 并清掉 DIRECT。
+                    val degradedFilter = degradedFilterFor(groupName)
+                    val proxiesList = Regex("\"?proxies\"?\\s*:\\s*\\[([^\\]]*)\\]").find(line)
+                    val members = proxiesList?.groupValues?.get(1)
+                        ?.split(',')?.map { it.trim().trim('"', '\'') }?.filter { it.isNotEmpty() }
+                        ?: emptyList()
+                    if (degradedFilter != null && proxiesList != null &&
+                        members.size == 1 && members[0].equals("DIRECT", ignoreCase = true)
+                    ) {
+                        isFilterGroup = true
+                        out[start] = line.replaceRange(
+                            proxiesList.range,
+                            "use: [$providerKey], filter: \"$degradedFilter\"",
+                        )
+                        attachedNow = out[start] != line
+                    }
                 }
             } else {
                 val useIdx = (start until end).firstOrNull { useRegex.matches(out[it]) }
@@ -483,6 +549,65 @@ object SubscriptionMerger {
                     val filterIndent = filterRegex.find(out[filterIdx])!!.groupValues[1]
                     out.add(filterIdx + 1, "${filterIndent}use: [$providerKey]")
                     attachedNow = true
+                } else {
+                    // MERGE-16 退化组：只有 name/type/proxies: ["DIRECT"]、既无 use 也无 filter 的
+                    // 地区/全球/游戏筛选组（真机已存配置形态）。补 use + 对应 filter 并清掉写死的
+                    // DIRECT；普通 select 组（策略/全局等）不在映射内，不误伤也不静默跳过真筛选组。
+                    val degradedFilter = degradedFilterFor(groupName)
+                    val proxiesRegex = Regex("^(\\s*)\"?proxies\"?\\s*:(.*)$")
+                    val proxiesIdx = (start until end).firstOrNull { proxiesRegex.matches(out[it]) }
+                    if (degradedFilter != null && proxiesIdx != null) {
+                        val pm = proxiesRegex.find(out[proxiesIdx])!!
+                        val proxiesIndent = pm.groupValues[1]
+                        val rest = pm.groupValues[2].trim()
+                        var members: List<String> = emptyList()
+                        var lastMemberIdx = proxiesIdx
+                        when {
+                            rest.startsWith("[") -> {
+                                var closeIdx = proxiesIdx
+                                while (closeIdx < end && !out[closeIdx].contains(']')) closeIdx++
+                                if (closeIdx < end) {
+                                    val joined = (proxiesIdx..closeIdx).joinToString(" ") { out[it] }
+                                    members = joined.substringAfter('[').substringBefore(']')
+                                        .split(',').map { it.trim().trim('"', '\'') }
+                                        .filter { it.isNotEmpty() }
+                                    lastMemberIdx = closeIdx
+                                } else {
+                                    members = emptyList()
+                                }
+                            }
+                            rest.isNotEmpty() && !rest.startsWith("#") -> {
+                                members = listOf(rest.substringBefore(" #").trim().trim('"', '\''))
+                            }
+                            else -> {
+                                // 块级列表：proxies:\n  - "DIRECT"
+                                val items = ArrayList<String>()
+                                var k = proxiesIdx + 1
+                                while (k < end) {
+                                    val t = out[k].trim()
+                                    if (t.isEmpty() || t.startsWith("#")) {
+                                        k++
+                                        continue
+                                    }
+                                    if (t != "-" && !t.startsWith("- ")) break
+                                    items.add(
+                                        t.removePrefix("-").trim()
+                                            .substringBefore(" #").trim().trim('"', '\'')
+                                    )
+                                    lastMemberIdx = k
+                                    k++
+                                }
+                                members = items
+                            }
+                        }
+                        if (members.size == 1 && members[0].equals("DIRECT", ignoreCase = true)) {
+                            isFilterGroup = true
+                            for (d in lastMemberIdx downTo proxiesIdx + 1) out.removeAt(d)
+                            out[proxiesIdx] = "${proxiesIndent}use: [$providerKey]"
+                            out.add(proxiesIdx + 1, "${proxiesIndent}filter: \"$degradedFilter\"")
+                            attachedNow = true
+                        }
+                    }
                 }
             }
 

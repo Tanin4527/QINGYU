@@ -390,6 +390,117 @@ class SubscriptionMergerTest {
         assertTrue(again.unattachedGroupNames.isEmpty())
     }
 
+    @Test fun mergeRescuesNineDegradedDirectOnlyGroups() {
+        // MERGE-16 rework：真机已存配置的退化形态——9 个地区/全球筛选组只有
+        // name/type/proxies: ["DIRECT"]，既无 use: 也无 filter:（无订阅导入时被写死）。
+        // 合入订阅时必须补挂 use: [provider] + 对应 filter: 并清掉 DIRECT；
+        // 普通 select 组「策略」「全局」即使只有 DIRECT 也不得误挂。
+        val shell = """
+            mixed-port: 7890
+            mode: rule
+            proxies:
+              - name: "HK#1"
+                type: trojan
+                server: hk1.example.net
+                port: 443
+                password: "pw1"
+              - {name: "JP#1", type: ss, server: jp1.example.net, port: 8388, cipher: aes-128-gcm, password: "pw2"}
+            proxy-providers:
+              ikelee_1:
+                type: http
+                url: "https://sub.example.invalid/1"
+                path: ./providers/ikelee_1.yaml
+            proxy-groups:
+              - name: "香港节点"
+                type: select
+                proxies: ["DIRECT"]
+              - name: "台湾节点"
+                type: select
+                proxies:
+                  - "DIRECT"
+              - {name: "日本节点", type: select, proxies: ["DIRECT"]}
+              - name: "韩国节点"
+                type: select
+                proxies: [DIRECT]
+              - name: "新国节点"
+                type: select
+                proxies: ["DIRECT"]
+              - name: "美国节点"
+                type: select
+                proxies: ["DIRECT"]
+              - name: "德国节点"
+                type: select
+                proxies: ["DIRECT"]
+              - name: "游戏节点"
+                type: select
+                proxies: ["DIRECT"]
+              - name: "全球节点"
+                type: select
+                proxies: ["DIRECT"]
+              - name: "策略"
+                type: select
+                proxies: ["DIRECT"]
+              - name: "全局"
+                type: select
+                proxies: ["DIRECT"]
+              - name: "PROXY"
+                type: select
+                proxies: ["香港节点", "DIRECT"]
+            rules:
+              - MATCH,策略
+        """.trimIndent() + "\n"
+        val res = SubscriptionMerger.merge(
+            shellYaml = shell,
+            profileName = "iKeLee.lcf",
+            subName = "Kitty",
+            subUrl = "https://sub.example.invalid/kitty",
+            subNodes = kittyNodes(6),
+        )
+        assertTrue(res.merged)
+        assertTrue(res.providerAttached)
+        val expectedGroups = listOf(
+            "香港节点", "台湾节点", "日本节点", "韩国节点", "新国节点",
+            "美国节点", "德国节点", "游戏节点", "全球节点",
+        )
+        assertEquals(9, res.groupsUpdated)
+        assertEquals(expectedGroups, res.attachedGroupNames)
+        assertTrue(res.unattachedGroupNames.isEmpty())
+        assertTrue(res.logLine.contains("9 个筛选策略组"))
+        for (name in expectedGroups) {
+            assertTrue("日志应包含组名：$name", res.logLine.contains(name))
+        }
+        // 9 组全部补上 use + 对应 filter
+        val mergedLines = res.yaml.split('\n')
+        assertEquals(9, mergedLines.count { it.contains("use: [qingyu-sub-kitty]") })
+        assertTrue(res.yaml.contains("filter: \"(?i)(香港|HK|Hong ?Kong)\""))
+        assertTrue(res.yaml.contains("filter: \"(?i)(台湾|台灣|TW|Taiwan)\""))
+        assertTrue(res.yaml.contains("filter: \"(?i)(日本|JP|Japan|东京|大阪)\""))
+        assertTrue(res.yaml.contains("filter: \"(?i)(韩国|韓國|KR|Korea|首尔)\""))
+        assertTrue(res.yaml.contains("filter: \"(?i)(新加坡|新国|SG|Singapore)\""))
+        assertTrue(res.yaml.contains("filter: \"(?i)(美国|美國|US|USA|United States|洛杉矶|纽约|硅谷)\""))
+        assertTrue(res.yaml.contains("filter: \"(?i)(德国|德國|DE|Germany|法兰克福)\""))
+        assertTrue(res.yaml.contains("filter: \"(?i)(游戏|Game|Gaming)\""))
+        assertTrue(res.yaml.contains("filter: \".*\""))
+        // 写死的 DIRECT 已清掉：只剩普通组 策略/全局/PROXY 的 3 处
+        assertEquals(3, mergedLines.count { it.contains("DIRECT") })
+        // 普通 select 组不误挂
+        val strategyBlock = res.yaml.substringAfter("- name: \"策略\"").substringBefore("- name:")
+        assertFalse(strategyBlock.contains("qingyu-sub-kitty"))
+        assertTrue(strategyBlock.contains("DIRECT"))
+        val globalBlock = res.yaml.substringAfter("- name: \"全局\"").substringBefore("- name:")
+        assertFalse(globalBlock.contains("qingyu-sub-kitty"))
+        assertTrue(globalBlock.contains("DIRECT"))
+
+        // 幂等：再合体一次不重复挂，退化组不再被重复处理
+        val again = SubscriptionMerger.merge(
+            res.yaml, "iKeLee.lcf", "Kitty", "https://sub.example.invalid/kitty", kittyNodes(6),
+        )
+        assertEquals(0, again.groupsUpdated)
+        assertTrue(again.attachedGroupNames.isEmpty())
+        assertTrue(again.unattachedGroupNames.isEmpty())
+        assertEquals(9, again.yaml.split('\n').count { it.contains("use: [qingyu-sub-kitty]") })
+    }
+
     // ============================================================ fixtures
 
     /** 类似 iKeLee.lcf 转换后的配置壳：2 个本地节点 + N 个 proxy-providers + 9 个 use:+filter: 过滤组 + 11 个普通策略组 + 22 条规则。 */
