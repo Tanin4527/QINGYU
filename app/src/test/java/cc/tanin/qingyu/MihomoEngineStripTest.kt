@@ -317,7 +317,14 @@ class MihomoEngineStripTest {
                 wifiAuthPass = "example-pass",
             ),
         )
-        assertEquals(listOf("authentication: [\"qingyu:example-pass\"]"), lines)
+        // SEC-44：authentication 同步注入 skip-auth-prefixes 放行回环，避免本机 SmartHttp / Root 守护吃 407
+        assertEquals(
+            listOf(
+                "authentication: [\"qingyu:example-pass\"]",
+                "skip-auth-prefixes: [\"127.0.0.1/8\", \"::1/128\"]",
+            ),
+            lines,
+        )
         // 密码含引号 / 反斜杠时走 yamlStr 转义，不破坏 YAML 结构
         val escaped = lanAuthenticationYamlLines(
             GeneralConfig(
@@ -327,7 +334,13 @@ class MihomoEngineStripTest {
                 wifiAuthPass = "a\"b\\c",
             ),
         )
-        assertEquals(listOf("authentication: [\"qingyu:a\\\"b\\\\c\"]"), escaped)
+        assertEquals(
+            listOf(
+                "authentication: [\"qingyu:a\\\"b\\\\c\"]",
+                "skip-auth-prefixes: [\"127.0.0.1/8\", \"::1/128\"]",
+            ),
+            escaped,
+        )
     }
 
     @Test
@@ -360,6 +373,23 @@ class MihomoEngineStripTest {
         assertFalse(legacy.wifiAuthEnabled)
         assertEquals("qingyu", legacy.wifiAuthUser)
         assertEquals("", legacy.wifiAuthPass)
+    }
+
+    @Test
+    fun lanAuthUserWithColonIsRejectedWithoutLoggingPassword() {
+        // SEC-44：冒号是 user:pass 分隔符，账号 trim 后含冒号时拒绝注入，警告日志不含密码
+        val lines = lanAuthenticationYamlLines(
+            GeneralConfig(
+                allowWifiAccess = true,
+                wifiAuthEnabled = true,
+                wifiAuthUser = " qing:yu ",
+                wifiAuthPass = "example-pass",
+            ),
+        )
+        assertTrue(lines.isEmpty())
+        val log = DiagLog.lines.value.joinToString("\n")
+        assertTrue(log.contains("账号含冒号"))
+        assertFalse(log.contains("example-pass"))
     }
 
     @Test
