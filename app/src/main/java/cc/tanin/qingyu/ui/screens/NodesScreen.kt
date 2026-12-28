@@ -1,5 +1,7 @@
 package cc.tanin.qingyu.ui.screens
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -24,18 +26,24 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -74,6 +82,71 @@ private fun matchesNode(n: NodeItem, q: String): Boolean =
 
 private val SubIntervals = listOf("6h", "12h", "24h", "手动")
 
+/**
+ * UI-20：节点页高级分层——订阅源 / 本地为一级折叠，地区（NodeItem.code）为二级折叠。
+ * [code] 为空表示平铺段（延迟排序时保持全局排序，不按地区重排，不改变既有排序逻辑）。
+ */
+private data class RegionSection(
+    val code: String,
+    val key: String,
+    val all: List<NodeItem>,
+    val visible: List<NodeItem>,
+    val expanded: Boolean,
+)
+
+private fun regionSections(
+    prefix: String,
+    nodes: List<NodeItem>,
+    flat: Boolean,
+    forceExpand: Boolean,
+    collapsedKeys: Set<String>,
+): List<RegionSection> {
+    if (flat) {
+        return if (nodes.isEmpty()) emptyList()
+        else listOf(RegionSection(code = "", key = prefix, all = nodes, visible = nodes, expanded = true))
+    }
+    return nodes.groupBy { it.code.ifBlank { "其他" } }.map { (code, regionNodes) ->
+        val key = "${prefix}_$code"
+        val expanded = forceExpand || key !in collapsedKeys
+        RegionSection(
+            code = code,
+            key = key,
+            all = regionNodes,
+            visible = if (expanded) regionNodes else emptyList(),
+            expanded = expanded,
+        )
+    }
+}
+
+/** 地区代码 → 中文名（仅常见代码，未知代码原样显示）。 */
+private fun regionLabel(code: String): String = when (code.uppercase()) {
+    "HK" -> "香港"
+    "TW" -> "台湾"
+    "JP" -> "日本"
+    "SG" -> "新加坡"
+    "KR" -> "韩国"
+    "US" -> "美国"
+    "GB", "UK" -> "英国"
+    "DE" -> "德国"
+    "FR" -> "法国"
+    "AU" -> "澳大利亚"
+    "CA" -> "加拿大"
+    "IN" -> "印度"
+    else -> code
+}
+
+/** 状态点颜色：与 LatencyBadge 同阈值（<120 绿 / <260 黄 / 其余红），未测为灰。 */
+@Composable
+private fun latencyDotColor(ms: Int?): Color {
+    val c = LocalQyColors.current
+    return when {
+        ms == null || ms <= 0 -> c.text3
+        ms < 120 -> c.ok
+        ms < 260 -> c.warn
+        else -> c.bad
+    }
+}
+
 @Composable
 fun NodesScreen(
     state: AppState,
@@ -107,6 +180,27 @@ fun NodesScreen(
     var pendingDeleteSub by remember { mutableStateOf<SubItem?>(null) }
     var showFilters by remember { mutableStateOf(false) }
     var showChains by remember { mutableStateOf(false) }
+    // UI-20 分层折叠状态：一级=订阅源 / 本地，二级=地区。搜索时强制展开，保证匹配节点可见。
+    var collapsedSubIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var subCollapseInitialized by rememberSaveable { mutableStateOf(false) }
+    var collapsedRegionKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var localExpanded by rememberSaveable { mutableStateOf(true) }
+    var localExpansionInitialized by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(state.subs) {
+        // 首次拿到订阅列表：默认只展开当前订阅（无当前则第一个），其余折叠扫读
+        if (!subCollapseInitialized && state.subs.isNotEmpty()) {
+            val keepId = state.subs.firstOrNull { it.active }?.id ?: state.subs.first().id
+            collapsedSubIds = state.subs.map { it.id }.filter { it != keepId }.toSet()
+            subCollapseInitialized = true
+        }
+    }
+    LaunchedEffect(Unit) {
+        // 有订阅时本地节点默认折叠（头行显示数量，点按展开）；无订阅时默认展开
+        if (!localExpansionInitialized) {
+            localExpanded = state.subs.isEmpty()
+            localExpansionInitialized = true
+        }
+    }
 
     // ---- 派生数据全部用 remember 缓存：搜索词 / 延迟排序 / 节点列表不变时，滚动与开关切换不重算 ----
     val q = remember(search) { search.trim().lowercase() }
@@ -124,6 +218,14 @@ fun NodesScreen(
     val subTotalCounts = remember(state.nodes, state.subs) {
         val grouped = state.nodes.filter { it.source == "sub" }.groupBy { it.subId }
         state.subs.associate { it.id to grouped[it.id].orEmpty().size }
+    }
+    // UI-20：每个订阅的已测数 / 最快延迟（折叠头行状态摘要），只在节点变化时重算
+    val subStats = remember(state.nodes, state.subs) {
+        val grouped = state.nodes.filter { it.source == "sub" }.groupBy { it.subId }
+        state.subs.associate { sub ->
+            val msList = grouped[sub.id].orEmpty().map { it.ms }.filter { it > 0 }
+            sub.id to (msList.size to msList.minOrNull())
+        }
     }
     val enabledFilters = remember(state.filters) { state.filters.count { it.on } }
     val enabledChains = remember(state.chains) { state.chains.count { it.on } }
@@ -241,7 +343,7 @@ fun NodesScreen(
 
         // ---------------------------------------------------- 订阅节点
         item(key = "subs_header", contentType = "header") {
-            SectionHeader(title = "订阅节点", actionText = "${state.subs.size} 个订阅")
+            SectionHeader(title = "订阅节点", actionText = "${state.subs.size} 个订阅 · 点卡片折叠")
         }
         if (state.subs.isEmpty()) {
             item(key = "subs_empty", contentType = "header") {
@@ -250,42 +352,97 @@ fun NodesScreen(
         }
         state.subs.forEach { sub ->
             val subNodes = subNodesBySub[sub.id].orEmpty()
-            val groupCount = 1 + subNodes.size
+            // UI-20：一级折叠=订阅源（默认只展开当前/第一个）；搜索时强制展开
+            val subExpanded = q.isNotEmpty() || sub.id !in collapsedSubIds
+            // 二级折叠=地区；延迟排序时平铺保持全局排序，不按地区重排
+            val sections = if (!subExpanded) emptyList() else regionSections(
+                prefix = "sub_${sub.id}",
+                nodes = subNodes,
+                flat = sortByLatency,
+                forceExpand = q.isNotEmpty(),
+                collapsedKeys = collapsedRegionKeys,
+            )
+            val groupCount = 1 + sections.sumOf { (if (it.code.isEmpty()) 0 else 1) + it.visible.size }
             item(key = "sub_head_${sub.id}", contentType = "sub_header") {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .glassGroupItem(index = 0, count = groupCount, colors = c),
                 ) {
+                    val (testedCount, bestMs) = subStats[sub.id] ?: (0 to null)
                     SubCardHeader(
                         sub = sub,
                         totalNodeCount = subTotalCounts[sub.id] ?: 0,
                         searchActive = q.isNotEmpty(),
                         matchCount = subNodes.size,
                         hasNodes = subNodes.isNotEmpty(),
+                        expanded = subExpanded,
+                        testedCount = testedCount,
+                        bestMs = bestMs,
+                        onToggleExpand = {
+                            haptics.tick()
+                            if (q.isEmpty()) {
+                                collapsedSubIds = if (sub.id in collapsedSubIds) {
+                                    collapsedSubIds - sub.id
+                                } else {
+                                    collapsedSubIds + sub.id
+                                }
+                            }
+                        },
                         onUpdate = { onUpdateSub(sub.id) },
                         onDelete = { pendingDeleteSub = sub },
                     )
                 }
             }
-            itemsIndexed(
-                items = subNodes,
-                key = { _, node -> "subnode_${node.id}" },
-                contentType = { _, _ -> "sub_node" },
-            ) { index, node ->
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .glassGroupItem(index = index + 1, count = groupCount, colors = c),
-                ) {
-                    NodeRow(
-                        node = node,
-                        showDivider = false,
-                        sourceKind = "sub",
-                        onEdit = { editingNode = node },
-                        onTest = { onTestLatency(node.id) },
-                        onDelete = null,
-                    )
+            var nextIndex = 1
+            sections.forEach { section ->
+                if (section.code.isNotEmpty()) {
+                    val regionIndex = nextIndex++
+                    item(key = "region_${section.key}", contentType = "region_header") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .glassGroupItem(index = regionIndex, count = groupCount, colors = c),
+                        ) {
+                            RegionHeader(
+                                code = section.code,
+                                totalCount = section.all.size,
+                                bestMs = section.all.map { it.ms }.filter { it > 0 }.minOrNull(),
+                                expanded = section.expanded,
+                                onToggle = {
+                                    haptics.tick()
+                                    if (q.isEmpty()) {
+                                        collapsedRegionKeys = if (section.key in collapsedRegionKeys) {
+                                            collapsedRegionKeys - section.key
+                                        } else {
+                                            collapsedRegionKeys + section.key
+                                        }
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+                val nodeStart = nextIndex
+                nextIndex += section.visible.size
+                itemsIndexed(
+                    items = section.visible,
+                    key = { _, node -> "subnode_${node.id}" },
+                    contentType = { _, _ -> "sub_node" },
+                ) { index, node ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .glassGroupItem(index = nodeStart + index, count = groupCount, colors = c),
+                    ) {
+                        NodeRow(
+                            node = node,
+                            showDivider = false,
+                            onEdit = { editingNode = node },
+                            onTest = { onTestLatency(node.id) },
+                            onDelete = null,
+                        )
+                    }
                 }
             }
             item(key = "sub_gap_${sub.id}", contentType = "spacer") {
@@ -294,49 +451,141 @@ fun NodesScreen(
         }
 
         // ---------------------------------------------------- 本地节点
+        // UI-20：本地节点一级可折叠（有订阅时默认折叠），展开后按地区二级折叠
+        val localVisible = q.isNotEmpty() || localExpanded
+        val localSections = if (!localVisible) emptyList() else regionSections(
+            prefix = "local",
+            nodes = localNodes,
+            flat = sortByLatency,
+            forceExpand = q.isNotEmpty(),
+            collapsedKeys = collapsedRegionKeys,
+        )
+        val localGroupCount = localSections.sumOf { (if (it.code.isEmpty()) 0 else 1) + it.visible.size }
         item(key = "local_header", contentType = "header") {
-            SectionHeader(
-                title = "本地节点 · ${localAll.size} 个",
-                actionText = "粘贴 URI",
-                onAction = onGoUriImport,
+            val localChevron by animateFloatAsState(
+                targetValue = if (localVisible) 180f else 0f,
+                animationSpec = tween(durationMillis = 200),
+                label = "localChevron",
             )
-        }
-        // 额外的 "+ 节点" 入口行
-        item(key = "add_node_entry", contentType = "header") {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 8.dp),
-                horizontalArrangement = Arrangement.End,
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable {
+                        haptics.tick()
+                        if (q.isEmpty()) localExpanded = !localExpanded
+                    }
+                    .padding(start = 4.dp, end = 4.dp, top = 6.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                TopActionButton(text = "+ 节点", onClick = { showAddNode = true }, primary = true)
-            }
-        }
-        if (localNodes.isEmpty()) {
-            item(key = "local_empty", contentType = "header") {
-                GlassGroup {
-                    EmptyState(if (q.isNotEmpty()) "没有匹配的本地节点" else "暂无本地节点，点「粘贴 URI」或「+ 节点」添加")
-                }
-            }
-        } else {
-            itemsIndexed(
-                items = localNodes,
-                key = { _, node -> "localnode_${node.id}" },
-                contentType = { _, _ -> "local_node" },
-            ) { index, node ->
+                val localBestMs = localAll.map { it.ms }.filter { it > 0 }.minOrNull()
                 Box(
                     modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(latencyDotColor(localBestMs)),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "本地节点 · ${localAll.size} 个" +
+                        (if (localBestMs != null) " · 最快 $localBestMs ms" else "") +
+                        if (!localVisible) " · 已折叠" else "",
+                    color = c.text2,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = "粘贴 URI",
+                    color = c.accent,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { onGoUriImport() }
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                )
+                Icon(
+                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = if (localVisible) "收起本地节点" else "展开本地节点",
+                    tint = if (localVisible) c.accent else c.text3,
+                    modifier = Modifier
+                        .size(20.dp)
+                        .rotate(localChevron),
+                )
+            }
+        }
+        if (localVisible) {
+            // 额外的 "+ 节点" 入口行（仅展开时显示，折叠态保持紧凑）
+            item(key = "add_node_entry", contentType = "header") {
+                Row(
+                    modifier = Modifier
                         .fillMaxWidth()
-                        .glassGroupItem(index = index, count = localNodes.size, colors = c),
+                        .padding(bottom = 8.dp),
+                    horizontalArrangement = Arrangement.End,
                 ) {
-                    NodeRow(
-                        node = node,
-                        showDivider = false,
-                        sourceKind = "local",
-                        onEdit = { editingNode = node },
-                        onTest = { onTestLatency(node.id) },
-                        onDelete = { pendingDeleteNode = node },
-                    )
+                    TopActionButton(text = "+ 节点", onClick = { showAddNode = true }, primary = true)
+                }
+            }
+            if (localNodes.isEmpty()) {
+                item(key = "local_empty", contentType = "header") {
+                    GlassGroup {
+                        EmptyState(if (q.isNotEmpty()) "没有匹配的本地节点" else "暂无本地节点，点「粘贴 URI」或「+ 节点」添加")
+                    }
+                }
+            } else {
+                var localNextIndex = 0
+                localSections.forEach { section ->
+                    if (section.code.isNotEmpty()) {
+                        val regionIndex = localNextIndex++
+                        item(key = "region_${section.key}", contentType = "region_header") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .glassGroupItem(index = regionIndex, count = localGroupCount, colors = c),
+                            ) {
+                                RegionHeader(
+                                    code = section.code,
+                                    totalCount = section.all.size,
+                                    bestMs = section.all.map { it.ms }.filter { it > 0 }.minOrNull(),
+                                    expanded = section.expanded,
+                                    onToggle = {
+                                        haptics.tick()
+                                        if (q.isEmpty()) {
+                                            collapsedRegionKeys = if (section.key in collapsedRegionKeys) {
+                                                collapsedRegionKeys - section.key
+                                            } else {
+                                                collapsedRegionKeys + section.key
+                                            }
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    val nodeStart = localNextIndex
+                    localNextIndex += section.visible.size
+                    itemsIndexed(
+                        items = section.visible,
+                        key = { _, node -> "localnode_${node.id}" },
+                        contentType = { _, _ -> "local_node" },
+                    ) { index, node ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .glassGroupItem(index = nodeStart + index, count = localGroupCount, colors = c),
+                        ) {
+                            NodeRow(
+                                node = node,
+                                showDivider = false,
+                                onEdit = { editingNode = node },
+                                onTest = { onTestLatency(node.id) },
+                                onDelete = { pendingDeleteNode = node },
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -568,7 +817,68 @@ private fun QuickTile(title: String, value: String, modifier: Modifier = Modifie
     }
 }
 
-/** 订阅卡片头部（无外框，外框与行背景由 LazyColumn 的 glassGroupItem 逐行绘制）。 */
+/** UI-20：地区二级折叠头行——状态点 + 地区 + 节点数 + 最快延迟，紧凑单行。 */
+@Composable
+private fun RegionHeader(
+    code: String,
+    totalCount: Int,
+    bestMs: Int?,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+) {
+    val c = LocalQyColors.current
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(durationMillis = 200),
+        label = "regionChevron",
+    )
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(c.surface2)
+            .clickable { onToggle() }
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(7.dp)
+                .clip(CircleShape)
+                .background(latencyDotColor(bestMs)),
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = "${regionLabel(code)} · $totalCount 个",
+            color = c.text2,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            text = if (bestMs != null) "最快 $bestMs ms" else "未测",
+            color = if (bestMs != null) latencyDotColor(bestMs) else c.text3,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Spacer(Modifier.width(4.dp))
+        Icon(
+            imageVector = Icons.Rounded.KeyboardArrowDown,
+            contentDescription = if (expanded) "收起地区" else "展开地区",
+            tint = if (expanded) c.accent else c.text3,
+            modifier = Modifier
+                .size(18.dp)
+                .rotate(chevronRotation),
+        )
+    }
+}
+
+/**
+ * 订阅卡片头部（无外框，外框与行背景由 LazyColumn 的 glassGroupItem 逐行绘制）。
+ * UI-20：整卡头可点按折叠/展开；折叠态只留名称 + 状态摘要一行（隐藏 URL / 流量条），
+ * 展开态显示完整信息。更新 / 删除按钮点击不触发折叠（子级 clickable 先消费）。
+ */
 @Composable
 private fun SubCardHeader(
     sub: SubItem,
@@ -576,12 +886,37 @@ private fun SubCardHeader(
     searchActive: Boolean,
     matchCount: Int,
     hasNodes: Boolean,
+    expanded: Boolean,
+    testedCount: Int,
+    bestMs: Int?,
+    onToggleExpand: () -> Unit,
     onUpdate: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val c = LocalQyColors.current
-    Column(modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 14.dp, bottom = if (hasNodes) 10.dp else 14.dp)) {
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(durationMillis = 200),
+        label = "subChevron",
+    )
+    Column(
+        modifier = Modifier
+            .clickable { onToggleExpand() }
+            .padding(
+                start = 14.dp,
+                end = 14.dp,
+                top = 12.dp,
+                bottom = if (expanded && hasNodes) 8.dp else 12.dp,
+            ),
+    ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(latencyDotColor(bestMs)),
+            )
+            Spacer(Modifier.width(9.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
@@ -598,14 +933,16 @@ private fun SubCardHeader(
                         Tag(text = "当前", kind = "sub")
                     }
                 }
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    text = sub.url,
-                    color = c.text3,
-                    fontSize = 11.5.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                if (expanded) {
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = sub.url,
+                        color = c.text3,
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
             TopActionButton(text = "更新", onClick = onUpdate)
             Spacer(Modifier.width(4.dp))
@@ -619,78 +956,104 @@ private fun SubCardHeader(
                     .clickable { onDelete() }
                     .padding(horizontal = 8.dp, vertical = 6.dp),
             )
+            Icon(
+                imageVector = Icons.Rounded.KeyboardArrowDown,
+                contentDescription = if (expanded) "收起订阅" else "展开订阅",
+                tint = if (expanded) c.accent else c.text3,
+                modifier = Modifier
+                    .size(22.dp)
+                    .rotate(chevronRotation),
+            )
         }
-        Spacer(Modifier.height(10.dp))
-        QyProgress(fraction = (sub.usedGb / sub.totalGb.coerceAtLeast(1.0)).toFloat())
-        Spacer(Modifier.height(6.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = "已用 ${"%.1f".format(sub.usedGb)} / ${"%.0f".format(sub.totalGb)} GB",
-                color = c.text2,
-                fontSize = 12.sp,
-                modifier = Modifier.weight(1f),
-            )
-            Text(
-                text = "到期 ${sub.expire.ifBlank { "—" }}",
-                color = c.text2,
-                fontSize = 12.sp,
-            )
+        if (expanded) {
+            Spacer(Modifier.height(10.dp))
+            QyProgress(fraction = (sub.usedGb / sub.totalGb.coerceAtLeast(1.0)).toFloat())
+            Spacer(Modifier.height(6.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "已用 ${"%.1f".format(sub.usedGb)} / ${"%.0f".format(sub.totalGb)} GB",
+                    color = c.text2,
+                    fontSize = 12.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = "到期 ${sub.expire.ifBlank { "—" }}",
+                    color = c.text2,
+                    fontSize = 12.sp,
+                )
+            }
         }
         Spacer(Modifier.height(4.dp))
         Text(
-            text = "自动更新 · ${sub.interval} · $totalNodeCount 个节点" + if (searchActive) "（匹配 $matchCount 个）" else "",
+            text = "自动更新 · ${sub.interval} · $totalNodeCount 个节点" +
+                (if (searchActive) "（匹配 $matchCount 个）" else "") +
+                " · 已测 $testedCount" +
+                (if (bestMs != null) " · 最快 $bestMs ms" else " · 未测") +
+                if (!expanded) " · 已折叠" else "",
             color = c.text3,
             fontSize = 11.5.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
 
+/**
+ * UI-20 紧凑单行：状态点 + 名称 + 弱化元信息（地区 · 协议 · 主机，text3 小字）+ 延迟徽标。
+ * 已按订阅源/地区分组，行内不再重复「订阅/本地」标签；未测徽标降透明度弱化，
+ * 已测延迟保持完整视觉层级。点行编辑、点徽标测速的既有逻辑不变。
+ */
 @Composable
 private fun NodeRow(
     node: NodeItem,
     showDivider: Boolean,
-    sourceKind: String,
     onEdit: () -> Unit,
     onTest: () -> Unit,
     onDelete: (() -> Unit)?,
 ) {
     val c = LocalQyColors.current
     val haptics = rememberQyHaptics()
+    val rejected = node.policy.startsWith("REJECT")
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .clickable { onEdit() }
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .padding(horizontal = 14.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(if (rejected) c.bad else latencyDotColor(node.ms.takeIf { it > 0 })),
+            )
+            Spacer(Modifier.width(9.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = node.name,
-                        color = c.text,
-                        fontSize = 14.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Tag(text = if (sourceKind == "sub") "订阅" else "本地", kind = if (sourceKind == "sub") "sub" else "local")
-                }
-                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = node.name,
+                    color = c.text,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(1.dp))
                 Text(
                     text = "${node.code} · ${node.proto} · ${node.host}",
-                    color = c.text2,
-                    fontSize = 12.sp,
+                    color = c.text3,
+                    fontSize = 11.5.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            LatencyBadge(ms = node.ms, rejected = node.policy.startsWith("REJECT"), onClick = {
-                haptics.confirm()
-                onTest()
-            })
+            Spacer(Modifier.width(8.dp))
+            Box(modifier = Modifier.alpha(if (node.ms > 0 || rejected) 1f else 0.55f)) {
+                LatencyBadge(ms = node.ms, rejected = rejected, onClick = {
+                    haptics.confirm()
+                    onTest()
+                })
+            }
             if (onDelete != null) {
                 Text(
                     text = "✕",
@@ -700,7 +1063,7 @@ private fun NodeRow(
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
                         .clickable { onDelete() }
-                        .padding(horizontal = 8.dp, vertical = 8.dp),
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
                 )
             }
         }
