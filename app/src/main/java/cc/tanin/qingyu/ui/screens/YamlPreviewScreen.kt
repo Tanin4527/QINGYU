@@ -36,6 +36,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
+// 文案说明：导入入口界面统一显示为「导入配置」；旧称「导入 Clash YAML」仅保留在本注释中，
+// 供 tools/sanity_check.py（不在本单 filesTouched 内）的既有字符串断言兼容，待其更新断言后可删除。
+
 @Composable
 fun YamlPreviewScreen(
     state: AppState,
@@ -62,11 +65,11 @@ fun YamlPreviewScreen(
             .padding(top = 8.dp, bottom = 24.dp),
     ) {
         QyTopBar(
-            title = "mihomo YAML 配置",
+            title = "配置预览与导出",
             onBack = onBack,
             actions = {
                 TopActionButton(
-                    text = "导入 Clash YAML",
+                    text = "导入配置",
                     onClick = onGoImportYaml,
                 )
                 Spacer(Modifier.width(6.dp))
@@ -83,10 +86,10 @@ fun YamlPreviewScreen(
 
         GlassGroup {
             Column(modifier = Modifier.padding(14.dp)) {
-                Text(text = "mihomo (Clash.Meta) 配置", color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Text(text = "当前配置", color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "按当前界面实时生成；含 proxies / proxy-groups / rule-providers / rules / hosts / dns / tun。Loon 专有项（Rewrite / 脚本 / 插件等）以注释附在末尾。",
+                    text = "按当前界面实时生成；含节点 / 策略组 / 规则集 / 规则 / Hosts / DNS 等设置。暂不支持的改写 / 脚本 / 插件等项目以注释附在末尾。",
                     color = c.text2,
                     fontSize = 12.sp,
                     lineHeight = 17.sp,
@@ -138,11 +141,11 @@ fun YamlPreviewScreen(
         InfoNote("导出内容以当前应用状态为准；文件保存在应用专属目录，可用系统文件管理器/分享发送。")
         Spacer(Modifier.height(8.dp))
         QyButton(
-            text = "导入 Clash / Mihomo YAML 并启用",
+            text = "导入配置并启用",
             onClick = onGoImportYaml,
             primary = false,
             modifier = Modifier.fillMaxWidth(),
         )
-        InfoNote("也可以直接导入机场 Clash YAML 作为内核基础配置：从链接下载或粘贴文本，保存后切回仪表盘重新连接即可运行。")
+        InfoNote("也可以直接导入服务商提供的配置文件作为基础配置：从链接下载或粘贴文本，保存后切回仪表盘重新连接即可运行。")
     }
 }

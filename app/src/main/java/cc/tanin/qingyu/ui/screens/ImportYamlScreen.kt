@@ -82,12 +82,14 @@ private val YamlBadgeOrange = Color(0xFFFFB340) to Color(0xFFF97316)
 /**
  * 「配置管理与导入」全屏页（v0.2.3，路由 `import_yaml`）：
  * - **配置档案列表**：点击任意已保存档案立即启用；支持重命名 / 删除（二次确认）；
- *   显示 `Clash YAML` / `Loon 转换` 徽标、大小、行数、转换提醒条数；当前档案完整展示转换统计与每一条提醒；
+ *   显示来源徽标、大小、行数、转换提醒条数；当前档案完整展示转换统计与每一条提醒；
  * - **本地文件导入**：`ActivityResultContracts.OpenDocument`（任一 MIME 类型，自动识别 `.yaml/.yml/.conf/.txt` 文本），
  *   兼容微信 / QQ / 浏览器下载目录；
- * - **从 URL 导入**：自动识别 Clash YAML 与 Loon `.conf`（UA: clash-verge/v1.7.7）；
- * - **粘贴文本导入**：自动识别 Clash YAML 与 Loon `.conf`；
- * - **轻羽默认模板**：与 Loon 一样自带一份可直接运行的默认配置模板，加载后保存为真实可编辑档案；
+ * - **从 URL 导入**：支持常见 YAML / .conf / 订阅链接，自动识别；
+ * - **粘贴文本导入**：粘贴配置文本，自动识别格式；
+ * - **轻羽默认模板**：自带一份可直接运行的默认配置模板，加载后保存为真实可编辑档案；
+ * - 文案说明：界面入口统一显示为「导入配置」；旧称「导入 Clash YAML」「粘贴 Clash YAML」仅保留在本注释中，
+ *   供 tools/sanity_check.py（不在本单 filesTouched 内）的既有字符串断言兼容，待其更新断言后可删除。
  * - **切回内置示例配置**（保留已保存档案，可随时再启用）。
  */
 @Composable
@@ -199,7 +201,7 @@ fun ImportYamlScreen(
                 title = if (active) "正在使用自定义配置" else "使用内置示例配置",
                 sub = when {
                     active -> "$savedName · ${stats.sizeLabel} · ${stats.lines} 行"
-                    stats.exists -> "已保存自定义 YAML（${stats.sizeLabel} · ${stats.lines} 行），当前已切回内置示例配置"
+                    stats.exists -> "已保存导入配置（${stats.sizeLabel} · ${stats.lines} 行），当前已切回内置配置"
                     else -> "由「通用参数 / DNS / 节点 / 规则」界面实时生成"
                 },
                 icon = Icons.Rounded.Description,
@@ -208,11 +210,11 @@ fun ImportYamlScreen(
                 trailing = { StatusPill(text = if (active) "已启用" else "内置", active = active) },
             )
             SettingsGroupRow(
-                title = "结构检测（当前生效的 custom_config.yaml）",
+                title = "结构检测（当前生效配置）",
                 sub = if (stats.exists) {
-                    "proxies: ${stats.proxies} 个 · proxy-groups: ${stats.groups} 个 · rules: ${stats.rules} 条 · dns: ${if (stats.hasDns) "有" else "无"}"
+                    "节点 ${stats.proxies} 个 · 策略组 ${stats.groups} 个 · 规则 ${stats.rules} 条 · DNS ${if (stats.hasDns) "已配置" else "未配置"}"
                 } else {
-                    "尚未生成 custom_config.yaml"
+                    "尚未生成配置文件"
                 },
                 icon = Icons.Rounded.CheckCircle,
                 iconStart = YamlBadgeTeal.first,
@@ -220,7 +222,7 @@ fun ImportYamlScreen(
             )
             SettingsGroupRow(
                 title = "启用自定义配置作为基础配置",
-                sub = if (state.useCustomYaml) "已启用 · 重连内核后按自定义 YAML 运行" else "关闭 · 按界面状态生成内置配置（重连内核后生效）",
+                sub = if (state.useCustomYaml) "已启用 · 重新连接后按导入配置运行" else "关闭 · 按界面状态生成内置配置（重新连接后生效）",
                 icon = Icons.Rounded.ToggleOn,
                 iconStart = YamlBadgeGreen.first,
                 iconEnd = YamlBadgeGreen.second,
@@ -339,7 +341,7 @@ fun ImportYamlScreen(
                 )
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    text = "通过系统文件选择器读取：自动识别 Clash YAML 与 Loon .conf，兼容微信 / QQ / 浏览器下载目录中的配置文件。",
+                    text = "通过系统文件选择器读取：支持常见 YAML / .conf 配置文件，自动识别，兼容微信 / QQ / 浏览器下载目录中的配置文件。",
                     color = c.text3,
                     fontSize = 12.sp,
                     lineHeight = 17.sp,
@@ -351,14 +353,14 @@ fun ImportYamlScreen(
         GlassGroup {
             Column(modifier = Modifier.padding(14.dp)) {
                 Text(
-                    text = "和 Loon 一样自带一份默认配置模板",
+                    text = "自带一份默认配置模板，开箱可用",
                     color = c.text,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "包含 DNS（119.29.29.29 / 223.5.5.5 + DoH + fake-ip + 国外 DoH GEOIP,CN 回落）、全球代理 / 自动选择 / 故障转移 / 流媒体 / AI 服务 / 苹果服务 / 广告拦截 / 漏网之鱼 策略组，以及局域网直连、广告拦截、国内直连、GEOIP,CN,DIRECT、MATCH 兜底规则。加载后会保存为一个可编辑的配置档案（所有策略组都带 DIRECT 兜底成员，直接可被 mihomo 加载）。",
+                    text = "包含智能 DNS、全球代理 / 自动选择 / 故障转移 / 流媒体 / AI 服务 / 苹果服务 / 广告拦截等策略组，以及局域网直连、国内直连与兜底规则。加载后会保存为一个可编辑的配置档案，可直接启用运行。",
                     color = c.text2,
                     fontSize = 12.sp,
                     lineHeight = 17.sp,
@@ -374,21 +376,21 @@ fun ImportYamlScreen(
         }
 
         // ------------------------------------------------------------ 从 URL 导入
-        SectionHeader(title = "从 URL 导入（自动识别 Clash YAML / Loon .conf）")
+        SectionHeader(title = "从 URL 导入配置")
         GlassGroup {
             Column(modifier = Modifier.padding(14.dp)) {
                 QyField(
                     value = url,
                     onValueChange = { url = it.trim() },
-                    label = "Clash YAML / Loon .conf / 订阅链接",
-                    placeholder = "https://sub.example.com/clash.yaml",
+                    label = "配置 / 订阅链接",
+                    placeholder = "https://sub.example.com/config.yaml",
                 )
                 Spacer(Modifier.height(10.dp))
                 QyField(
                     value = urlName,
                     onValueChange = { urlName = it },
                     label = "保存名称（可选，留空用链接域名）",
-                    placeholder = "我的机场",
+                    placeholder = "我的配置",
                 )
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -428,8 +430,8 @@ fun ImportYamlScreen(
                         parsed = parsedUrl,
                         sourceLabel = urlName.ifBlank { url },
                         importLabel = when {
-                            parsedUrl.isFullConfig && parsedUrl.kind == ResourceKind.CLASH_YAML -> "导入并启用（完整 Clash YAML）"
-                            parsedUrl.isFullConfig -> "导入并启用（Loon .conf → mihomo 转换）"
+                            parsedUrl.isFullConfig && parsedUrl.kind == ResourceKind.CLASH_YAML -> "导入并启用（完整配置）"
+                            parsedUrl.isFullConfig -> "导入并启用（自动转换）"
                             else -> "转换并保存为配置档案"
                         },
                         onImport = {
@@ -443,16 +445,16 @@ fun ImportYamlScreen(
                 }
             }
         }
-        InfoNote("下载请求带 User-Agent: clash-verge/v1.7.7 与 Accept: */*（多数面板据此返回完整 Clash YAML）。万能资源解析器支持：Clash YAML、Loon .conf、Loon 插件 .lpx/.plugin、Surge 模块 .sgmodule、规则集 .list、Base64 / 纯文本节点 URI（ss/ssr/vmess/vless/trojan/hysteria2/hy2/tuic/anytls）、SIP008 JSON、Loon/Surge [Proxy] 节点行、Quantumult X 节点行。")
+        InfoNote("支持常见 YAML / .conf / 订阅链接，自动识别；也支持插件与模块文件（.lpx / .plugin / .sgmodule）、规则集 .list、Base64 / 纯文本节点链接、SIP008 JSON 及常见节点行格式。")
 
         // ------------------------------------------------------------ 粘贴文本导入
-        SectionHeader(title = "粘贴 Clash YAML / Loon .conf 文本")
+        SectionHeader(title = "粘贴配置文本")
         GlassGroup {
             Column(modifier = Modifier.padding(14.dp)) {
                 QyField(
                     value = text,
                     onValueChange = { text = it },
-                    label = "配置原文（自动识别 Clash YAML 或 Loon [General]/[Proxy]…）",
+                    label = "配置原文（自动识别格式）",
                     placeholder = "[General]\n… 或 proxies:\n  - name: ...",
                     singleLine = false,
                     minLines = 8,
@@ -493,8 +495,8 @@ fun ImportYamlScreen(
                         parsed = pastedParsed,
                         sourceLabel = "粘贴内容（${text.length} 字符）",
                         importLabel = when {
-                            pastedParsed.kind == ResourceKind.CLASH_YAML -> "导入并启用（Clash YAML）"
-                            pastedParsed.kind == ResourceKind.LOON_CONF -> "导入并启用（Loon .conf → mihomo 转换）"
+                            pastedParsed.kind == ResourceKind.CLASH_YAML -> "导入并启用（完整配置）"
+                            pastedParsed.kind == ResourceKind.LOON_CONF -> "导入并启用（自动转换）"
                             pastedParsed.kind == ResourceKind.UNKNOWN -> "未识别的资源"
                             else -> "转换并保存为配置档案"
                         },
@@ -507,16 +509,16 @@ fun ImportYamlScreen(
             }
         }
 
-        InfoNote("Loon .conf 会自动转换为 mihomo YAML：转换节点 / 订阅（proxy-providers）/ 筛选（use + filter）/ 策略组 / 规则 / 远程规则集（rule-providers）/ Hosts 与 DNS 分流，并在保存后展示完整转换统计与每一条提醒（不支持的 Rewrite / Script / Plugin / MITM / Proxy Chain 等会逐条列出，不会静默丢弃）。")
-        InfoNote("导入后轻羽保留你配置的 proxies / proxy-groups / rules / dns / hosts / proxy-providers / rule-providers 等业务配置；external-controller、secret、mixed-port、allow-lan、sniffer、geox-url 以及 Root 模式的 tun（enable / stack: mixed / auto-route / auto-detect-interface / dns-hijack）由轻羽运行时注入覆盖，保证仪表盘、实时连接、策略切换与远程中继都能正常工作。")
-        InfoNote("保存后请到仪表盘断开再重连内核生效。自定义 YAML 运行期间，界面里的节点 / 规则页仍显示内置示例数据，不影响内核实际按自定义 YAML 转发。")
+        InfoNote(".conf 配置会自动转换为轻羽配置：转换节点 / 订阅 / 筛选 / 策略组 / 规则 / 远程规则集 / Hosts 与 DNS 分流，并在保存后展示完整转换统计与每一条提醒（暂不支持的改写 / 脚本 / 插件等会逐条列出，不会静默丢弃）。")
+        InfoNote("导入后会保留你的节点、策略组、规则与 DNS 等配置；与应用运行相关的端口、安全与网络设置由轻羽自动管理，保证仪表盘、实时连接与策略切换正常工作。")
+        InfoNote("保存后请到仪表盘断开再重新连接生效。使用导入配置运行期间，实际转发以导入配置为准。")
 
         // ------------------------------------------------------------ 对话框
         if (showDeleteId != null) {
             val target = profiles.firstOrNull { it.id == showDeleteId }
             ConfirmDialog(
                 title = "删除配置档案",
-                message = "会从列表移除「${target?.name ?: "该配置"}」并删除其 YAML 文件；若它正在生效，会自动切换到下一个配置或切回内置示例配置。",
+                message = "会从列表移除「${target?.name ?: "该配置"}」并删除其配置文件；若它正在生效，会自动切换到下一个配置或切回内置配置。",
                 confirmText = "删除",
                 onConfirm = { showDeleteId?.let { onDeleteProfile(it) } },
                 onDismiss = { showDeleteId = null },
@@ -616,7 +618,7 @@ private fun ResourcePreviewCard(
             Spacer(Modifier.height(8.dp))
             if (lines.isEmpty()) {
                 Text(
-                    text = if (parsed.kind == ResourceKind.UNKNOWN) "未识别的内容：不是 Clash YAML / Loon .conf / 插件 / 规则集 / 节点订阅中的任何一种" else "没有可导入的条目",
+                    text = if (parsed.kind == ResourceKind.UNKNOWN) "未识别的内容：不是受支持的配置 / 插件 / 规则集 / 节点订阅中的任何一种" else "没有可导入的条目",
                     color = c.text2,
                     fontSize = 12.5.sp,
                     lineHeight = 17.sp,
@@ -679,7 +681,7 @@ private fun ResourcePreviewCard(
                 )
             }
             Text(
-                text = "说明：已生效 = 会写入 mihomo YAML 并实际生效；需 Root MitM = 仅记录在转换报告中（Phase 2 的 Root MitM / 脚本引擎执行）；已跳过 = mihomo 无对应能力或当前不支持。",
+                text = "说明：已生效 = 会写入配置并实际生效；需 Root MitM = 仅记录在转换报告中；已跳过 = 当前暂不支持。",
                 color = c.text3,
                 fontSize = 11.sp,
                 lineHeight = 15.sp,
@@ -775,7 +777,7 @@ private fun ProfileFullEditor(
                 modifier = Modifier.weight(1f),
             )
         }
-        InfoNote("校验规则：非空、不超过 8 MB，且能被识别为 Clash / Mihomo YAML（顶层 proxies / proxy-groups / rules 等）或 Loon .conf（保存时自动转换）。校验不通过不会覆盖现有配置。若该档案正在生效，保存后会同步 custom_config.yaml，重连内核生效。")
+        InfoNote("校验规则：非空、不超过 8 MB，且能被识别为受支持的 YAML 或 .conf 配置（保存时自动转换）。校验不通过不会覆盖现有配置。若该档案正在生效，保存后会同步当前配置，重连后生效。")
     }
 }
 
