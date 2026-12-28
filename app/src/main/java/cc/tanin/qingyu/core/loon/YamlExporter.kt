@@ -39,12 +39,38 @@ object YamlExporter {
         return v.equals("system", ignoreCase = true) || v.equals("system://", ignoreCase = true)
     }
 
-    /** 丢弃空值与 "system"；其余原样保留（用于 nameserver / DoH / fallback 等列表）。 */
+    /**
+     * 丢弃空值与 "system"；其余原样保留（用于 nameserver / DoH / fallback 等列表）。
+     * CFG-22：mihomo 不认 `h3://` scheme（真实 -t 报 unsupport scheme），DoH3 端点
+     * 安全降级为同 host/path 的 `https://`（DoH over HTTP/2），而不是整条丢弃。
+     */
     fun sanitizeDnsServer(raw: String): String? {
         val v = raw.trim().trim('"', '\'')
         if (v.isEmpty() || isSystemDnsServer(v)) return null
+        if (v.startsWith("h3://", ignoreCase = true)) {
+            return "https://" + v.substring(5)
+        }
         return raw.trim()
     }
+
+    /** 原始值是否为会被 [sanitizeDnsServer] 降级的 DoH3（h3://）端点。 */
+    fun isH3DnsServer(raw: String): Boolean =
+        raw.trim().trim('"', '\'').startsWith("h3://", ignoreCase = true)
+
+    /**
+     * CFG-22：Loon 规则类型 → mihomo 规则类型。mihomo 只认 `DST-PORT`，
+     * 写 `DEST-PORT` 会让真实 mihomo -t 直接报 unsupported rule type；
+     * 顶层规则与 AND/OR/NOT 子规则都必须经此映射（含旧持久化数据里的 DEST-PORT）。
+     */
+    fun mihomoRuleType(raw: String): String =
+        when (val t = raw.trim().uppercase(Locale.US)) {
+            "DEST-PORT" -> "DST-PORT"
+            else -> t
+        }
+
+    /** mihomo 不支持、导出时只能注释保留的 Loon 规则类型（CFG-22）。 */
+    fun isUnsupportedMihomoRuleType(raw: String): Boolean =
+        raw.trim().uppercase(Locale.US) in setOf("URL-REGEX", "USER-AGENT", "PROTOCOL")
 
     /**
      * fake-ip-filter 默认清单（S-02）：系统连通性 / captive portal / NTP / STUN / 局域网 /
@@ -330,8 +356,14 @@ object YamlExporter {
         // -------------------------------------------------------------- dns
         val dns = state.dns
         val dnsList = ArrayList<String>()
+        // CFG-22：h3:// 降级记录，写进导出 YAML 注释留痕（不静默改用户配置语义）。
+        val dnsDowngradeNotes = ArrayList<String>()
         fun addDns(raw: String) {
             val clean = sanitizeDnsServer(raw) ?: return
+            if (isH3DnsServer(raw)) {
+                val note = "# DNS 降级：DoH3 端点已改写为 https（mihomo 不支持 h3 scheme）：$clean"
+                if (note !in dnsDowngradeNotes) dnsDowngradeNotes.add(note)
+            }
             if (clean !in dnsList) dnsList.add(clean)
         }
         dns.dnsServer.forEach { addDns(it) }
@@ -362,8 +394,13 @@ object YamlExporter {
             val m = policyRegex.find(line)
             if (m != null) {
                 val key = m.groupValues[1].trim('"', '\'').trim()
-                // v0.3.8：按域名分流 DNS 写成 system 时同样替换为显式安全 DNS
+                // v0.3.8：按域名分流 DNS 写成 system 时同样替换为显式安全 DNS；
+                // CFG-22：h3:// 同样经 sanitizeDnsServer 降级为 https:// 并留痕。
                 val server = sanitizeDnsServer(m.groupValues[2]) ?: DEFAULT_NAMESERVERS.first()
+                if (isH3DnsServer(m.groupValues[2])) {
+                    val note = "# DNS 降级：nameserver-policy 的 DoH3 端点已改写为 https（mihomo 不支持 h3 scheme）：$key → $server"
+                    if (note !in dnsDowngradeNotes) dnsDowngradeNotes.add(note)
+                }
                 policyPairs.add(key to server)
             } else {
                 policySkipped.add(line)
@@ -377,6 +414,7 @@ object YamlExporter {
             push("# 未识别的「按域名分流 DNS」行（需手工整理）：")
             policySkipped.forEach { l -> push("#   $l") }
         }
+        dnsDowngradeNotes.forEach { push(it) }
         if (dns.fallback) {
             // fallback 用境外 DoH（显式 IP 端点），fallback-filter 按 GeoIP 过滤被污染结果。
             push("  fallback:")
@@ -483,22 +521,39 @@ object YamlExporter {
         val ruleLines = ArrayList<String>()
         state.rules.filter { it.on && it.matchType != "FINAL" }.forEach { r ->
             val tgt = yamlRuleTarget(state, r)
-            if (r.matchType in Defaults.logicTypes) {
-                val subs = r.subRules.joinToString(",") { "(${it.type},${it.pattern})" }
-                ruleLines.add("  - ${r.matchType},($subs),$tgt")
+            // CFG-22：DEST-PORT → DST-PORT（顶层与逻辑子规则一致），
+            // URL-REGEX / USER-AGENT / PROTOCOL 是 mihomo 不支持的类型，
+            // 原样写出会让 mihomo -t 报 unsupported rule type，改为注释保留并留痕，
+            // 绝不静默丢弃、也不删子规则改写逻辑语义。
+            val type = mihomoRuleType(r.matchType)
+            if (type in Defaults.logicTypes) {
+                val subs = r.subRules.joinToString(",") { "(${mihomoRuleType(it.type)},${it.pattern})" }
+                val line = "  - $type,($subs),$tgt"
+                val hasUnsupportedSub = r.subRules.any { sub ->
+                    isUnsupportedMihomoRuleType(sub.type) ||
+                        ((mihomoRuleType(sub.type) == "SRC-PORT" || mihomoRuleType(sub.type) == "DST-PORT") &&
+                            Regex("[<>=]").containsMatchIn(sub.pattern))
+                }
+                ruleLines.add(
+                    if (hasUnsupportedSub) {
+                        "  # [Loon-only] 含 mihomo 不支持的子规则，整条注释保留：${line.trim().removePrefix("- ")}"
+                    } else {
+                        line
+                    }
+                )
                 return@forEach
             }
             val raw = r.pattern.trim()
-            if (r.matchType == "URL-REGEX" || r.matchType == "USER-AGENT") {
-                ruleLines.add("  - ${r.matchType},$raw,$tgt")
+            if (isUnsupportedMihomoRuleType(type)) {
+                ruleLines.add("  # [Loon-only] mihomo 不支持此规则类型，注释保留：$type,$raw,$tgt")
                 return@forEach
             }
             val pats = raw.split(Regex("[,，]+")).map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty { listOf("") }
             pats.forEach { pat ->
-                val unsupported = r.matchType == "PROTOCOL" ||
-                    ((r.matchType == "SRC-PORT" || r.matchType == "DEST-PORT") && Regex("[<>=]").containsMatchIn(pat))
-                val noRes = if (r.noResolve && r.matchType in setOf("IP-CIDR", "IP-CIDR6", "GEOIP", "IP-ASN")) ",no-resolve" else ""
-                val line = "  - ${r.matchType},$pat,$tgt$noRes"
+                val unsupported = (type == "SRC-PORT" || type == "DST-PORT") &&
+                    Regex("[<>=]").containsMatchIn(pat)
+                val noRes = if (r.noResolve && type in setOf("IP-CIDR", "IP-CIDR6", "GEOIP", "IP-ASN")) ",no-resolve" else ""
+                val line = "  - $type,$pat,$tgt$noRes"
                 ruleLines.add(if (unsupported) "  # [Loon-only] ${line.trim().removePrefix("- ")}" else line)
             }
         }
