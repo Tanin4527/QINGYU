@@ -1584,6 +1584,22 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         showToast("已保存通用参数")
     }
 
+    /**
+     * SEC-42：局域网代理鉴权（开关 / 账号 / 密码）回写 [GeneralConfig]。
+     * 账号密码输入框逐字触发，这里只持久化不弹 toast、不写日志（密码绝不落日志）。
+     */
+    fun setWifiAuth(enabled: Boolean, user: String, pass: String) {
+        mutate { s ->
+            s.copy(
+                general = s.general.copy(
+                    wifiAuthEnabled = enabled,
+                    wifiAuthUser = user,
+                    wifiAuthPass = pass,
+                ),
+            )
+        }
+    }
+
     fun setSsidTrigger(trigger: SsidTrigger) {
         mutate { it.copy(ssidTrigger = trigger) }
     }

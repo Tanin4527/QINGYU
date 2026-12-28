@@ -375,8 +375,8 @@ else:
 app_gradle = (ROOT / "app/build.gradle.kts").read_text(encoding="utf-8")
 for needle in [
     'applicationId = "cc.tanin.qingyu"',
-    'versionName = "0.3.13"',
-    "versionCode = 21",
+    'versionName = "0.3.14"',
+    "versionCode = 22",
     "compileSdk = 35",
     "minSdk = 26",
     "targetSdk = 35",
@@ -401,9 +401,9 @@ for needle in ["cc.tanin.qingyu.core.model.**", "cc.tanin.qingyu.core.net.**", "
 
 # 版本号一致性（gradle / Defaults.APP_VERSION / YamlExporter / SubscriptionFetcher UA）
 ver_files = {
-    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.3.13"',
-    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.3.13"',
-    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.3.13 (Android)",
+    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.3.14"',
+    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.3.14"',
+    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.3.14 (Android)",
 }
 for rel_path, needle in ver_files.items():
     p = ROOT / rel_path
@@ -689,9 +689,9 @@ else:
 settings_src = (ROOT / "app/src/main/java/cc/tanin/qingyu/ui/screens/SettingsScreen.kt").read_text(encoding="utf-8")
 for needle in [
     "AI / MCP 远程连接", "remote_control", "AppIconPicker",
-    # v0.2.2 Loon / iOS 27 分级设置：身份卡片 + 彩色图标徽章 + 5 分组 + 子页路由
+    # v0.2.2 Loon / iOS 27 分级设置：身份卡片 + 彩色图标徽章 + 分组 + 子页路由（UI-21 起为 7 分组）
     "SettingsHeroCard", "SettingsGroupRow", "activity-alias",
-    "核心与网络", "外观与体验", "扩展与自动化", "远程与诊断", "关于与更新",
+    "常用连接", "网络与 DNS", "内核与 Root", "外观与体验", "扩展与自动化", "远程与诊断", "关于与更新",
     "root_mode", "general", "dns", "per_app", "wifi_auto", "network_switches",
     "app_icon", "appearance_theme", "extensions", "diag_log", "software_update", "data_reset",
 ]:
@@ -1180,8 +1180,8 @@ else:
 if "relay · 链式代理" not in (ROOT / "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt").read_text(encoding="utf-8"):
     errors.append("Defaults.kt 缺少（v0.3.1 策略组类型）：relay · 链式代理")
 
-if '请确认安装的是含 arm64-v8a 内核的 0.3.13 安装包' not in engine_text:
-    errors.append("MihomoEngine.kt 缺少（v0.3.1 版本文案）：0.3.13 安装包")
+if '请确认安装的是含 arm64-v8a 内核的 0.3.14 安装包' not in engine_text:
+    errors.append("MihomoEngine.kt 缺少（v0.3.1 版本文案）：0.3.14 安装包")
 
 # ---------------------------------------------------------------- v0.3.2 五大防呆功能
 rg_file = engine_dir / "RuntimeGuardrails.kt"
@@ -1813,6 +1813,15 @@ else:
     ]:
         if needle not in pdt_text:
             errors.append(f"PolicyDisplayTest.kt 缺少（v0.3.13）：{needle}")
+
+# ---------------------------------------------------------------- v0.3.14 SEC-42 局域网代理鉴权持久化接线
+for needle in ["onSetWifiAuth = {", "viewModel.setWifiAuth("]:
+    if needle not in nh_text2:
+        errors.append(f"QingyuNavHost.kt 缺少（v0.3.14 局域网鉴权接线）：{needle}")
+vm_text = (ROOT / "app/src/main/java/cc/tanin/qingyu/ui/QingyuViewModel.kt").read_text(encoding="utf-8")
+for needle in ["fun setWifiAuth(", "wifiAuthEnabled = enabled", "wifiAuthUser = user", "wifiAuthPass = pass"]:
+    if needle not in vm_text:
+        errors.append(f"QingyuViewModel.kt 缺少（v0.3.14 局域网鉴权持久化）：{needle}")
 
 # ---------------------------------------------------------------- 汇总
 if warnings:

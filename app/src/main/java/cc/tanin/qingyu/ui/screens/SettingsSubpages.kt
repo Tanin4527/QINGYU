@@ -263,8 +263,8 @@ fun NetworkSwitchesScreen(
     state: AppState,
     onBack: () -> Unit,
     onToggleOption: (String) -> Unit,
-    // SEC-42：局域网共享鉴权（开关 / 账号 / 密码）回写 GeneralConfig。
-    // 带默认值保持既有调用兼容；调用方接线见 PR「需要维护者跟进」。
+    // SEC-42：局域网共享鉴权（开关 / 账号 / 密码）回写 GeneralConfig；
+    // 由 QingyuNavHost 接线到 QingyuViewModel.setWifiAuth 持久化。
     onSetWifiAuth: (enabled: Boolean, user: String, pass: String) -> Unit = { _, _, _ -> },
 ) {
     val c = LocalQyColors.current
