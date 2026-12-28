@@ -119,16 +119,20 @@ jobs:
               raise SystemExit(0)
 
           parsed = json.loads(text)
+          if isinstance(parsed, list):
+              parsed = parsed[0] if (parsed and isinstance(parsed[0], dict)) else {"summary": "", "findings": parsed}
+          if not isinstance(parsed, dict):
+              parsed = {"summary": str(parsed)[:200], "findings": []}
           summary = str(parsed.get("summary", "")).strip()[:500]
-          findings = parsed.get("findings") or []
+          findings = parsed.get("findings") or parsed.get("items") or []
 
           if office_url and office_tok:
               try:
                   payload = {
-                      "source": f"github-actions:{used_model}",
-                      "pr": int(pr),
-                      "summary": f"[PR #{pr}] {summary}",
-                      "findings": findings[:20],
+                      "author": "gemini-ci",
+                      "baseline": f"PR #{pr}",
+                      "summary": f"[PR #{pr} · {used_model}] {summary}",
+                      "items": findings[:20],
                   }
                   req = urllib.request.Request(
                       f"{office_url}/v1/advisor/finding",
