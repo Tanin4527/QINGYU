@@ -3,7 +3,7 @@
 - 员工：muse-11（RES-18，座位 18）
 - 范围：mihomo v1.19.36 `listener/sing_tun`、Box for Root（`taamarin/box_for_magisk`，Magisk / KernelSU / APatch 模块）`box/scripts/box.iptables`、Android 14/15/16 APEX Conscrypt CA 注入
 - 约束：只新增本报告，不改任何 Kotlin。对应轻羽路径：`app/src/main/java/cc/tanin/qingyu/core/vpn/QingyuVpnService.kt`、`core/engine/MihomoEngine.kt`、`core/root/RootManager.kt`、`core/remote/RootDaemonInstaller.kt`
-- 证据原则：mihomo 与 Box 两条线为 2026-12-28 当天经 GitHub 连接器拉取的原文并核行号（mihomo 固定 tag `v1.19.36`，Box 为 main 分支当日版，行号会随上游漂移）；APEX CA 线为公开实证文章与开源模块 README / 提交记录，已逐条标注。模板中标「轻羽适配」的部分是本报告的工程建议，不是上游原文。未做真机验证。
+- 证据原则：mihomo 与 Box 两条线为 2026-12-28 当天经 GitHub 连接器拉取的原文并核行号（mihomo 固定 tag `v1.19.36`，Box 为 master 分支当日版，行号会随上游漂移）；APEX CA 线为公开实证文章与开源模块 README / 提交记录，已逐条标注。模板中标「轻羽适配」的部分是本报告的工程建议，不是上游原文。未做真机验证。
 
 ## 最关键 3 条
 
@@ -67,7 +67,7 @@ listener, err := sing_tun.New(LC.Tun{
 
 ## 2. Root 两段式 TPROXY：Box for Root 实证与最小模板
 
-### 2.1 Box 原文关键行（`box/scripts/box.iptables`，main 当日版）
+### 2.1 Box 原文关键行（`box/scripts/box.iptables`，master 当日版）
 
 | 环节 | 行号 | 实证内容 |
 |---|---|---|
@@ -81,7 +81,7 @@ listener, err := sing_tun.New(LC.Tun{
 | 核心 uid 探测 | :139-148 | `probe_user_group()`：`pidof` 找核心 PID，`stat -c %U/%G /proc/$PID` 取 uid/gid，探不到回退 settings 里的 `box_user_group` |
 | 清理 | :585-650 | `stop_tproxy()`：删 ip rule / route 并 `ip route flush table 2024`、摘 PREROUTING/OUTPUT 跳转、flush + 删除 BOX_EXTERNAL / BOX_LOCAL / DIVERT / LOCAL_IP 链、删 REJECT 兜底规则 |
 
-证据：https://github.com/taamarin/box_for_magisk/blob/main/box/scripts/box.iptables ；模式说明（tproxy = TCP+UDP、`tproxy_port` 默认 9898）见 https://deepwiki.com/taamarin/box_for_magisk/4.2-network-rules-management （二手索引，已与原文行号交叉核对）。
+证据：https://github.com/taamarin/box_for_magisk/blob/master/box/scripts/box.iptables ；模式说明（tproxy = TCP+UDP、`tproxy_port` 默认 9898）见 https://deepwiki.com/taamarin/box_for_magisk/4.2-network-rules-management （二手索引，已与原文行号交叉核对）。
 
 两段式原理一句话：本机 App 流量在 OUTPUT 只被打上 fwmark，策略路由（pref 100，table 2024，`local default dev lo`）把它送回 lo 接口，再在 PREROUTING 被 `BOX_EXTERNAL -i lo` 的 TPROXY 规则交给核心的透明监听端口；核心自身流量在 BOX_LOCAL 第一条就 RETURN，永不打标，天然无环。TPROXY 目标与 `IP_TRANSPARENT` socket 的内核要求见 https://docs.kernel.org/6.4/networking/tproxy.html （需 `NETFILTER_XT_MATCH_SOCKET` + `NETFILTER_XT_TARGET_TPROXY`）。
 
@@ -216,7 +216,7 @@ grep -c "$APEX_CA" /proc/$(pidof zygote64)/mountinfo
 ## 4. 未核实事项
 
 1. sing-tun（`github.com/metacubex/sing-tun`）内部对 `FileDescriptor` 的 dup / close 语义未读源码：`Listener.Close()` 是否恰好 close 一次 fd、fd 被 sing-tun dup 后原 fd 谁关，需 JNI-14 联调时以 `/proc/self/fd` 计数实测。
-2. Box main 分支行号为 2026-12-28 当日版，上游更新后漂移；`tproxy_port` 默认 9898 为二手索引结论，未读 settings.ini 原文复核。
+2. Box master 分支行号为 2026-12-28 当日版，上游更新后漂移；`tproxy_port` 默认 9898 为二手索引结论，未读 settings.ini 原文复核。
 3. Android 15/16 APEX CA 结论引 Trust-User-Certs 第三方自述（SDK 36 已验证），未真机复核；版本化 APEX 路径形态未核实。
 4. nftables 原生规则（`nft` 命令）在目标设备上的可用性未核实，模板按 iptables 给出；若设备 iptables 为 nft 后端，规则语义等价但计数器 / 链命名需实测。
 5. 核心以 root（uid 0）运行 TPROXY 时系统 root 进程流量的实际走向未实测，§2.2 的降权建议待 Root 联调验证。
