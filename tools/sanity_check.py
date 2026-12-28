@@ -375,8 +375,8 @@ else:
 app_gradle = (ROOT / "app/build.gradle.kts").read_text(encoding="utf-8")
 for needle in [
     'applicationId = "cc.tanin.qingyu"',
-    'versionName = "0.3.14"',
-    "versionCode = 22",
+    'versionName = "0.3.15"',
+    "versionCode = 23",
     "compileSdk = 35",
     "minSdk = 26",
     "targetSdk = 35",
@@ -408,9 +408,9 @@ for needle in ["cc.tanin.qingyu.core.model.**", "cc.tanin.qingyu.core.net.**", "
 
 # 版本号一致性（gradle / Defaults.APP_VERSION / YamlExporter / SubscriptionFetcher UA）
 ver_files = {
-    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.3.14"',
-    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.3.14"',
-    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.3.14 (Android)",
+    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.3.15"',
+    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.3.15"',
+    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.3.15 (Android)",
 }
 for rel_path, needle in ver_files.items():
     p = ROOT / rel_path
@@ -1187,8 +1187,8 @@ else:
 if "relay · 链式代理" not in (ROOT / "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt").read_text(encoding="utf-8"):
     errors.append("Defaults.kt 缺少（v0.3.1 策略组类型）：relay · 链式代理")
 
-if '请确认安装的是含 arm64-v8a 内核的 0.3.14 安装包' not in engine_text:
-    errors.append("MihomoEngine.kt 缺少（v0.3.1 版本文案）：0.3.14 安装包")
+if '请确认安装的是含 arm64-v8a 内核的 0.3.15 安装包' not in engine_text:
+    errors.append("MihomoEngine.kt 缺少（v0.3.1 版本文案）：0.3.15 安装包")
 
 # ---------------------------------------------------------------- v0.3.2 五大防呆功能
 rg_file = engine_dir / "RuntimeGuardrails.kt"
@@ -1829,6 +1829,27 @@ vm_text = (ROOT / "app/src/main/java/cc/tanin/qingyu/ui/QingyuViewModel.kt").rea
 for needle in ["fun setWifiAuth(", "wifiAuthEnabled = enabled", "wifiAuthUser = user", "wifiAuthPass = pass"]:
     if needle not in vm_text:
         errors.append(f"QingyuViewModel.kt 缺少（v0.3.14 局域网鉴权持久化）：{needle}")
+
+# ---------------------------------------------------------------- v0.3.15 四道护栏（SEC-44 / SIGN-47 / JNI-46 / DAEMON-45）
+for needle in ["skip-auth-prefixes: [", "::1/128", "账号含冒号"]:
+    if needle not in engine_text:
+        errors.append(f"MihomoEngine.kt 缺少（v0.3.15 SEC-44 回环放行 / 冒号账号拦截）：{needle}")
+jni_text = (ROOT / "core-native/jni_bridge.c").read_text(encoding="utf-8")
+for needle in ["(*env)->ExceptionClear(env);", "updateConfig: out of memory"]:
+    if needle not in jni_text:
+        errors.append(f"jni_bridge.c 缺少（v0.3.15 JNI-46 失败路径加固）：{needle}")
+rda_text2 = (ROOT / "app/src/main/res/raw/qingyu_remote_daemon.sh").read_text(encoding="utf-8")
+for needle in ['AUTH_HDR="$BASE/auth.hdr"', "detect_physical_iface", "--interface"]:
+    if needle not in rda_text2:
+        errors.append(f"qingyu_remote_daemon.sh 缺少（v0.3.15 DAEMON-45）：{needle}")
+pr_ai_review = ROOT / ".github/workflows/pr-ai-review.yml"
+if not pr_ai_review.exists():
+    errors.append("缺少 .github/workflows/pr-ai-review.yml（v0.3.15 PR 只读 AI 初审）")
+else:
+    par_text = pr_ai_review.read_text(encoding="utf-8")
+    for needle in ["PR AI Review (Read-only)", "pull_request:", "contents: read"]:
+        if needle not in par_text:
+            errors.append(f"pr-ai-review.yml 缺少（v0.3.15）：{needle}")
 
 # ---------------------------------------------------------------- 汇总
 if warnings:
