@@ -613,7 +613,8 @@ class LoonConfConverterTest {
             DEST-PORT,80,443,PROXY
             SRC-PORT,1000-1002,8443,DIRECT
             DEST-PORT,99999,PROXY
-            AND,((PROTOCOL,UDP),(DEST-PORT,80,443)),REJECT
+            AND,((NETWORK,UDP),(DEST-PORT,80,443)),REJECT
+            OR,((PROTOCOL,TCP),(DEST-PORT,8443)),DIRECT
             URL-REGEX,^http://example\.com,PROXY
             FINAL,PROXY
         """.trimIndent()
@@ -626,6 +627,7 @@ class LoonConfConverterTest {
         assertTrue(rules.contains("  - \"SRC-PORT,8443,DIRECT\""))
         assertFalse(rules.contains("99999"))
         assertTrue(rules.contains("  - \"AND,((NETWORK,UDP),(OR,((DST-PORT,80),(DST-PORT,443)))),REJECT\""))
+        assertTrue(rules.contains("  - \"OR,((NETWORK,TCP),(DST-PORT,8443)),DIRECT\""))
         assertFalse(rules.contains("URL-REGEX"))
         val dns = section(res.yaml, "dns")
         assertTrue(dns.contains("\"https://dns.example.com/dns-query\""))

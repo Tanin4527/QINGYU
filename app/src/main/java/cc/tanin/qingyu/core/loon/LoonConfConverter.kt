@@ -1918,6 +1918,17 @@ object LoonConfConverter {
                     warnings.add("$ctx：逻辑子规则中的 $st 在 mihomo 中无对应，已跳过整条规则")
                     return null
                 }
+                "NETWORK" -> {
+                    // CFG-23 审核反馈：mihomo 逻辑子规则支持 NETWORK,TCP|UDP（转换器自身
+                    // 也会由 PROTOCOL,UDP 生成它），直写 NETWORK 的配置不得整条丢弃。
+                    when (sv.uppercase(Locale.US)) {
+                        "TCP", "UDP" -> parts.add("(NETWORK,${sv.uppercase(Locale.US)})")
+                        else -> {
+                            warnings.add("$ctx：逻辑子规则 NETWORK,$sv 在 mihomo 中无对应，已跳过整条规则")
+                            return null
+                        }
+                    }
+                }
                 "PROCESS-NAME", "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-WILDCARD",
                 "IP-CIDR", "IP-CIDR6", "GEOIP", "IP-ASN" -> parts.add("($st,$sv)")
                 else -> {
