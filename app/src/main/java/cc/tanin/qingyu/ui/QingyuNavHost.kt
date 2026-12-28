@@ -391,6 +391,9 @@ fun QingyuNavHost(
                     state = state,
                     onBack = { navController.popBackStack() },
                     onToggleOption = { viewModel.toggleOption(it) },
+                    onSetWifiAuth = { enabled, user, pass ->
+                        viewModel.setWifiAuth(enabled, user, pass)
+                    },
                 )
             }
             composable("app_icon") {
