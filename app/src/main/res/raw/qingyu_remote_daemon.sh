@@ -1,5 +1,11 @@
 #!/system/bin/sh
 # QINGYU_DAEMON_VER=0.3.12-port-dyn
+# DAEMON-45 加固：动态探测物理默认出口网卡（排除 lo/tun*/dummy*，要求 operstate=up 且有默认路由，
+#   不写死任何具体网卡名），DoH 与直连 curl 加 --interface 绕开全局 TUN；通道顺序为
+#   物理网卡 --interface + DoH 锁 IP → 127.0.0.1:${PROXY_PORT} 本机代理 → 无 --interface 兜底；
+#   DEVICE_TOKEN 改走 chmod 600 的 $BASE/auth.hdr（curl -H @file），不进 curl 命令行；
+#   remote.env 改逐行白名单解析（仅 RELAY_URL/DEVICE_TOKEN/PKG，绝不执行文件内容）；
+#   响应临时文件回落改用 mktemp，不再用可预测的固定路径。
 # v0.3.12 动态端口：本机代理端口不再写死 127.0.0.1:7890（CFG-27 后默认监听 HTTP 7222 / SOCKS5 7221）：
 #   - PROXY_PORT 优先读取 $BASE/proxy.port（仅接受 1..65535 纯数字），其次 $MIX_DIR/proxy.port（App 引擎启动时写入的实际 HTTP/mixed 端口），
 #     再探测 7222（wifiHttpPort 默认值）是否在监听，最后回落 7890；
@@ -60,6 +66,10 @@ PROXY_DEFAULT_PORT="7890"
 PROXY_FALLBACK_PORT="7222"
 PROXY_PORT="$PROXY_DEFAULT_PORT"
 PROC_NET_TCP="${QINGYU_PROC_NET_TCP:-/proc/net/tcp}"
+AUTH_HDR="$BASE/auth.hdr"
+PHYS_IFACE=""
+NET_CLASS_DIR="${QINGYU_NET_CLASS_DIR:-/sys/class/net}"
+PROC_NET_ROUTE="${QINGYU_PROC_NET_ROUTE:-/proc/net/route}"
 
 PATH="/system/bin:/system/xbin:/vendor/bin:/data/adb/magisk:/data/adb/ksu/bin:$PATH"
 export PATH
@@ -100,13 +110,70 @@ stop_daemon() {
   rm -f "$PID_FILE"
 }
 
+trim_spaces() {
+  # 去掉首尾空格 / Tab（逐行解析 env 用，不做任何求值）
+  _ts_v="$1"
+  while case "$_ts_v" in ' '*) true ;; *) false ;; esac; do _ts_v="${_ts_v# }"; done
+  while case "$_ts_v" in *' ') true ;; *) false ;; esac; do _ts_v="${_ts_v% }"; done
+  _ts_tab=$(printf '\t')
+  while case "$_ts_v" in "$_ts_tab"*) true ;; *) false ;; esac; do _ts_v="${_ts_v#?}"; done
+  while case "$_ts_v" in *"$_ts_tab") true ;; *) false ;; esac; do _ts_v="${_ts_v%?}"; done
+  printf '%s' "$_ts_v"
+}
+
 load_env() {
+  # DAEMON-45：逐行白名单解析 remote.env，仅接受 RELAY_URL / DEVICE_TOKEN / PKG 三个键，
+  # 值只作字面字符串赋值（可带一对单/双引号），其余行一律忽略，绝不执行文件内容。
   [ -f "$ENV_FILE" ] || return 1
   RELAY_URL=""
   DEVICE_TOKEN=""
-  . "$ENV_FILE" 2>/dev/null || return 1
-  [ -n "$RELAY_URL" ] && [ -n "$DEVICE_TOKEN" ] || return 1
+  PKG="cc.tanin.qingyu"
+  while IFS= read -r _le_line || [ -n "$_le_line" ]; do
+    _le_line=$(printf '%s' "$_le_line" | tr -d '\r')
+    _le_line=$(trim_spaces "$_le_line")
+    case "$_le_line" in
+      ''|'#'*) continue ;;
+      'export '*) _le_line=$(trim_spaces "${_le_line#export }") ;;
+    esac
+    case "$_le_line" in
+      *=*) ;;
+      *) continue ;;
+    esac
+    _le_key=$(trim_spaces "${_le_line%%=*}")
+    _le_val=$(trim_spaces "${_le_line#*=}")
+    case "$_le_val" in
+      \"*\") _le_val="${_le_val#\"}"; _le_val="${_le_val%\"}" ;;
+      \'*\') _le_val="${_le_val#\'}"; _le_val="${_le_val%\'}" ;;
+    esac
+    case "$_le_key" in
+      RELAY_URL) RELAY_URL="$_le_val" ;;
+      DEVICE_TOKEN) DEVICE_TOKEN="$_le_val" ;;
+      PKG) PKG="$_le_val" ;;
+      *) continue ;;
+    esac
+  done < "$ENV_FILE"
+  case "$RELAY_URL" in ''|*[[:space:]]*) return 1 ;; esac
+  case "$DEVICE_TOKEN" in ''|*[[:space:]]*) return 1 ;; esac
+  case "$PKG" in ''|*[!A-Za-z0-9_.]*) PKG="cc.tanin.qingyu" ;; esac
   RELAY_URL="${RELAY_URL%/}"
+  SVC_REMOTE="$PKG/.core.remote.QingyuRemoteService"
+  SVC_VPN="$PKG/.core.vpn.QingyuVpnService"
+  write_auth_hdr || return 1
+  return 0
+}
+
+write_auth_hdr() {
+  # DAEMON-45：把 Authorization 头写进 chmod 600 的 $BASE/auth.hdr，curl 用 -H @file 读取，
+  # DEVICE_TOKEN 不再出现在 curl 命令行参数里（ps 不可见）。
+  case "$DEVICE_TOKEN" in ''|*[[:space:]]*) return 1 ;; esac
+  mkdir -p "$BASE" 2>/dev/null || true
+  _wa_old_umask=$(umask)
+  umask 077
+  printf 'Authorization: Bearer %s\n' "$DEVICE_TOKEN" > "$AUTH_HDR" 2>/dev/null
+  _wa_rc=$?
+  umask "$_wa_old_umask"
+  [ "$_wa_rc" = "0" ] || return 1
+  chmod 600 "$AUTH_HDR" 2>/dev/null || return 1
   return 0
 }
 
@@ -213,6 +280,69 @@ doh_json_ipv4_candidates() {
   tr ',' '\n' | sed -n 's/.*"data"[[:space:]]*:[[:space:]]*"\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p'
 }
 
+is_physical_iface_name() {
+  # 物理网卡名：排除 lo / tun* / dummy*，且只允许安全字符（防 --interface 参数注入）
+  case "$1" in
+    ''|lo|tun*|dummy*) return 1 ;;
+    *[!A-Za-z0-9_.-]*) return 1 ;;
+  esac
+  return 0
+}
+
+iface_is_up() {
+  _iu_state=$(cat "$NET_CLASS_DIR/$1/operstate" 2>/dev/null | tr -d ' \r\n')
+  [ "$_iu_state" = "up" ]
+}
+
+consider_default_iface() {
+  # consider_default_iface <iface> <metric>：候选须为物理网卡且 up，保留 metric 最小者
+  is_physical_iface_name "$1" || return 0
+  iface_is_up "$1" || return 0
+  case "$2" in ''|*[!0-9]*) _cd_metric=0 ;; *) _cd_metric="$2" ;; esac
+  if [ -z "$PHYS_IFACE" ] || [ "$_cd_metric" -lt "$_cd_best_metric" ] 2>/dev/null; then
+    PHYS_IFACE="$1"
+    _cd_best_metric="$_cd_metric"
+  fi
+}
+
+detect_physical_iface() {
+  # DAEMON-45：动态探测物理默认出口网卡（不写死具体网卡名）：默认路由里挑物理、up、metric 最小者。
+  # 优先读 /proc/net/route（Destination=00000000 为默认路由），不可读时回退 ip route show default。
+  # 结果写入 PHYS_IFACE 并输出；无可用物理网卡时 PHYS_IFACE 为空（调用方走无 --interface 兜底）。
+  PHYS_IFACE=""
+  _cd_best_metric=999999
+  if [ -r "$PROC_NET_ROUTE" ]; then
+    while IFS= read -r _di_line || [ -n "$_di_line" ]; do
+      # 列：Iface Destination Gateway Flags RefCnt Use Metric Mask ...
+      set -- $_di_line
+      [ "${2:-}" = "00000000" ] || continue
+      consider_default_iface "$1" "${7:-0}"
+    done < "$PROC_NET_ROUTE"
+  elif command -v ip >/dev/null 2>&1; then
+    ip route show default 2>/dev/null | while IFS= read -r _di_line || [ -n "$_di_line" ]; do
+      _di_dev=""
+      _di_metric=0
+      _di_prev=""
+      for _di_tok in $_di_line; do
+        case "$_di_prev" in
+          dev) _di_dev="$_di_tok" ;;
+          metric) _di_metric="$_di_tok" ;;
+        esac
+        _di_prev="$_di_tok"
+      done
+      [ -n "$_di_dev" ] && consider_default_iface "$_di_dev" "$_di_metric"
+      # 子 shell 里无法回写 PHYS_IFACE，输出候选供外层收集
+      [ -n "$PHYS_IFACE" ] && echo "$_cd_best_metric $PHYS_IFACE"
+    done > "$BASE/.phys-iface.tmp" 2>/dev/null
+    if [ -s "$BASE/.phys-iface.tmp" ]; then
+      PHYS_IFACE=$(sort -n "$BASE/.phys-iface.tmp" 2>/dev/null | head -n 1 | cut -d' ' -f2)
+    fi
+    rm -f "$BASE/.phys-iface.tmp" 2>/dev/null || true
+  fi
+  [ -n "$PHYS_IFACE" ] && echo "$PHYS_IFACE"
+  [ -n "$PHYS_IFACE" ]
+}
+
 doh_resolve_ip() {
   # doh_resolve_ip <host> [force]：先看 $BASE/relay.ip 缓存（TTL 600s），再依次用 IP 字面量调 DoH JSON
   # （223.5.5.5/resolve → 1.1.1.1/dns-query，不依赖系统 DNS），拿第一个干净 IPv4 写入缓存。
@@ -233,25 +363,35 @@ doh_resolve_ip() {
       fi
     fi
   fi
-  for _dr_url in \
-    "${DOH_SCHEME}://223.5.5.5/resolve?name=${_dr_host}&type=A" \
-    "${DOH_SCHEME}://1.1.1.1/dns-query?name=${_dr_host}&type=A"; do
-    _dr_body=$(curl -sS -H "Accept: application/dns-json" --connect-timeout 3 --max-time 5 "$_dr_url" 2>/dev/null)
-    [ -n "$_dr_body" ] || continue
-    _dr_ip=$(printf '%s' "$_dr_body" | doh_json_ipv4_candidates | while IFS= read -r _dr_cand || [ -n "$_dr_cand" ]; do
-      if [ -n "$_dr_cand" ] && ! is_poisoned_ipv4 "$_dr_cand"; then
-        echo "$_dr_cand"
-        break
+  # DAEMON-45：先经物理网卡 --interface 直连 DoH（绕开全局 TUN），失败再无 --interface 兜底一轮
+  detect_physical_iface >/dev/null 2>&1 || true
+  for _dr_iface in "$PHYS_IFACE" ""; do
+    for _dr_url in \
+      "${DOH_SCHEME}://223.5.5.5/resolve?name=${_dr_host}&type=A" \
+      "${DOH_SCHEME}://1.1.1.1/dns-query?name=${_dr_host}&type=A"; do
+      if [ -n "$_dr_iface" ]; then
+        _dr_body=$(curl -sS --interface "$_dr_iface" -H "Accept: application/dns-json" --connect-timeout 3 --max-time 5 "$_dr_url" 2>/dev/null)
+      else
+        _dr_body=$(curl -sS -H "Accept: application/dns-json" --connect-timeout 3 --max-time 5 "$_dr_url" 2>/dev/null)
       fi
-      _dr_cand=""
-    done)
-    if [ -n "$_dr_ip" ] && ! is_poisoned_ipv4 "$_dr_ip"; then
-      if [ "$_dr_now" -gt 0 ]; then
-        echo "$_dr_now $_dr_ip" > "$IP_CACHE" 2>/dev/null || true
+      [ -n "$_dr_body" ] || continue
+      _dr_ip=$(printf '%s' "$_dr_body" | doh_json_ipv4_candidates | while IFS= read -r _dr_cand || [ -n "$_dr_cand" ]; do
+        if [ -n "$_dr_cand" ] && ! is_poisoned_ipv4 "$_dr_cand"; then
+          echo "$_dr_cand"
+          break
+        fi
+        _dr_cand=""
+      done)
+      if [ -n "$_dr_ip" ] && ! is_poisoned_ipv4 "$_dr_ip"; then
+        if [ "$_dr_now" -gt 0 ]; then
+          echo "$_dr_now $_dr_ip" > "$IP_CACHE" 2>/dev/null || true
+        fi
+        echo "$_dr_ip"
+        return 0
       fi
-      echo "$_dr_ip"
-      return 0
-    fi
+    done
+    # 无物理网卡时只有一轮（无 --interface），不要重复查
+    [ -z "$PHYS_IFACE" ] && break
   done
   rm -f "$IP_CACHE" 2>/dev/null || true
   return 1
@@ -263,14 +403,21 @@ http_post() {
   # - curl 分支先对中继 host 做 DoH 直连解析，拿到干净 IPv4 就 --resolve 锁死（完全绕开系统 DNS）；
   # - 未拿到 / 失败且本机代理端口（PROXY_PORT 动态解析：proxy.port → 7222 → 7890）在监听 → 改走本机代理（-x）；
   # - 第 1 步用的是缓存 IP 且失败 → 清空缓存强制刷新 DoH，用新 IP 再 --resolve 重试一次；
-  # - 最后兜底原有 curl -4；响应写 $RESP_TMP 文件 + 硬超时杀死客户端本体，绝不挂死主循环；
-  # - wget 回退保持 -T 15 -t 1。
+  # - DAEMON-45 通道顺序：物理网卡 --interface + DoH 锁 IP → 127.0.0.1:${PROXY_PORT} 本机代理
+  #   → 缓存失效刷新重试 → curl -4（带 --interface）→ 无 --interface 兜底；
+  # - 响应写临时文件 + 硬超时杀死客户端本体，绝不挂死主循环；wget 回退保持 -T 15 -t 1
+  #   （busybox/toybox wget 无 @file 头文件支持，curl 主路径已改走 auth.hdr）。
   _path="$1"
   _body="$2"
   _url="${RELAY_URL}${_path}"
   pick_wget || return 127
-  : > "$RESP_TMP" 2>/dev/null || RESP_TMP="/data/local/tmp/qingyu-http-$$.tmp"
-  : > "$RESP_TMP" 2>/dev/null || true
+  RESP_TMP="$BASE/http.resp.tmp"
+  if ! ( : > "$RESP_TMP" ) 2>/dev/null; then
+    # DAEMON-45：回落用 mktemp 生成不可预测的临时文件，不再用固定可预测路径
+    _mt_tmp=$(mktemp "$BASE/qingyu-http.XXXXXX" 2>/dev/null) || _mt_tmp=$(mktemp 2>/dev/null) || _mt_tmp=""
+    [ -n "$_mt_tmp" ] && RESP_TMP="$_mt_tmp"
+  fi
+  ( : > "$RESP_TMP" ) 2>/dev/null || true
   if [ "$WGET_CMD" = "curl" ]; then
     _done="0"
     _rc=1
@@ -286,7 +433,7 @@ http_post() {
       if [ "$_prc" = "0" ] && [ -n "$_pin_ip" ]; then
         _tried_pin="1"
         _pin_cached="$DOH_FROM_CACHE"
-        : > "$RESP_TMP" 2>/dev/null || true
+        ( : > "$RESP_TMP" ) 2>/dev/null || true
         curl_post pin "$_url" "$_body" "$_pin_ip"
         _rc=$?
         if [ "$_rc" = "0" ] && [ -s "$RESP_TMP" ]; then
@@ -300,7 +447,7 @@ http_post() {
       resolve_proxy_port
       if local_proxy_listening; then
         log "直连失败（rc=$_rc），本机代理 ${PROXY_HOST}:${PROXY_PORT} 在监听，改走本机代理重试"
-        : > "$RESP_TMP" 2>/dev/null || true
+        ( : > "$RESP_TMP" ) 2>/dev/null || true
         curl_post proxy "$_url" "$_body"
         _rc=$?
         if [ "$_rc" = "0" ] && [ -s "$RESP_TMP" ]; then
@@ -312,7 +459,7 @@ http_post() {
     if [ "$_done" != "1" ] && [ "$_tried_pin" = "1" ] && [ "$_pin_cached" = "1" ]; then
       log "缓存 IP 失败（ip=$_pin_ip），清空缓存强制刷新 DoH 后重试 --resolve"
       rm -f "$IP_CACHE" 2>/dev/null || true
-      : > "$RESP_TMP" 2>/dev/null || true
+      ( : > "$RESP_TMP" ) 2>/dev/null || true
       doh_resolve_ip "$RELAY_HOST" force > "$DOH_OUT" 2>/dev/null
       _prc2=$?
       _pin_ip2=$(cat "$DOH_OUT" 2>/dev/null | tr -d ' \r\n')
@@ -327,9 +474,18 @@ http_post() {
       fi
     fi
     if [ "$_done" != "1" ]; then
-      : > "$RESP_TMP" 2>/dev/null || true
+      ( : > "$RESP_TMP" ) 2>/dev/null || true
       curl_post ipv4 "$_url" "$_body"
       _rc=$?
+      if [ "$_rc" = "0" ] && [ -s "$RESP_TMP" ]; then
+        _done="1"
+      elif [ -n "$PHYS_IFACE" ]; then
+        # DAEMON-45：最后一档无 --interface 兜底（物理网卡探测/绑定异常时仍能走系统默认路由）
+        log "带 --interface $PHYS_IFACE 直连失败（rc=$_rc），改无 --interface 兜底重试"
+        ( : > "$RESP_TMP" ) 2>/dev/null || true
+        curl_post ipv4-noiface "$_url" "$_body"
+        _rc=$?
+      fi
     fi
   else
     $WGET_CMD -q -T 15 -t 1 -O "$RESP_TMP" \
@@ -438,43 +594,49 @@ wait_http_proc() {
 }
 
 curl_post() {
-  # curl_post <pin|proxy|ipv4> <url> <body> [pin_ip]：后台 curl 写 $RESP_TMP，返回 curl 退出码（硬超时=124）
+  # curl_post <pin|proxy|ipv4|ipv4-noiface> <url> <body> [pin_ip]：后台 curl 写 $RESP_TMP，
+  # 返回 curl 退出码（硬超时=124）。DAEMON-45：pin/ipv4 直连带动态物理网卡 --interface
+  # （绕开全局 TUN），proxy 走 127.0.0.1 不绑网卡，ipv4-noiface 为无 --interface 兜底；
+  # Authorization 一律走 chmod 600 的 auth.hdr（-H @file），不进命令行。
   _cmode="$1"
   _curl_url="$2"
   _curl_body="$3"
   _curl_pin="${4:-}"
-  if [ "$_cmode" = "pin" ]; then
-    # v0.3.10：--resolve 锁死 DoH 拿到的干净 IP，完全绕开系统 DNS（cached=$DOH_FROM_CACHE）
-    curl -sS --resolve "${RELAY_HOST}:${RELAY_PORT}:${_curl_pin}" --connect-timeout 6 --max-time 12 -X POST \
-      -H "Authorization: Bearer $DEVICE_TOKEN" \
-      -H "Content-Type: application/json" \
-      -H "Accept: application/json" \
-      -H "User-Agent: QingYu-RootDaemon" \
-      --data "$_curl_body" "$_curl_url" > "$RESP_TMP" 2>/dev/null &
-    _cp=$!
-    wait_http_proc "$_cp" 14
-    return $?
+  _cwait=14
+  case "$_cmode" in
+    pin)
+      # v0.3.10：--resolve 锁死 DoH 拿到的干净 IP，完全绕开系统 DNS（cached=$DOH_FROM_CACHE）
+      detect_physical_iface >/dev/null 2>&1 || true
+      set -- curl -sS
+      [ -n "$PHYS_IFACE" ] && set -- "$@" --interface "$PHYS_IFACE"
+      set -- "$@" --resolve "${RELAY_HOST}:${RELAY_PORT}:${_curl_pin}" --connect-timeout 6 --max-time 12 -X POST
+      ;;
+    proxy)
+      set -- curl -sS -x "http://${PROXY_HOST}:${PROXY_PORT}" --connect-timeout 4 --max-time 10 -X POST
+      _cwait=12
+      ;;
+    ipv4-noiface)
+      # DAEMON-45：无 --interface 兜底，走系统默认路由
+      set -- curl -4 -sS --connect-timeout 6 --max-time 12 -X POST
+      ;;
+    *)
+      # v0.3.5：默认 -4（仅 IPv4），绕开电信 IPv6 DNS 污染（workers.dev → Facebook 黑洞 IPv6）
+      detect_physical_iface >/dev/null 2>&1 || true
+      set -- curl -4 -sS
+      [ -n "$PHYS_IFACE" ] && set -- "$@" --interface "$PHYS_IFACE"
+      set -- "$@" --connect-timeout 6 --max-time 12 -X POST
+      ;;
+  esac
+  if write_auth_hdr; then
+    set -- "$@" -H "@$AUTH_HDR"
   fi
-  if [ "$_cmode" = "proxy" ]; then
-    curl -sS -x "http://${PROXY_HOST}:${PROXY_PORT}" --connect-timeout 4 --max-time 10 -X POST \
-      -H "Authorization: Bearer $DEVICE_TOKEN" \
-      -H "Content-Type: application/json" \
-      -H "Accept: application/json" \
-      -H "User-Agent: QingYu-RootDaemon" \
-      --data "$_curl_body" "$_curl_url" > "$RESP_TMP" 2>/dev/null &
-    _cp=$!
-    wait_http_proc "$_cp" 12
-    return $?
-  fi
-  # v0.3.5：默认 -4（仅 IPv4），绕开电信 IPv6 DNS 污染（workers.dev → Facebook 黑洞 IPv6）
-  curl -4 -sS --connect-timeout 6 --max-time 12 -X POST \
-    -H "Authorization: Bearer $DEVICE_TOKEN" \
-    -H "Content-Type: application/json" \
+  set -- "$@" -H "Content-Type: application/json" \
     -H "Accept: application/json" \
     -H "User-Agent: QingYu-RootDaemon" \
-    --data "$_curl_body" "$_curl_url" > "$RESP_TMP" 2>/dev/null &
+    --data "$_curl_body" "$_curl_url"
+  "$@" > "$RESP_TMP" 2>/dev/null &
   _cp=$!
-  wait_http_proc "$_cp" 14
+  wait_http_proc "$_cp" "$_cwait"
   return $?
 }
 
