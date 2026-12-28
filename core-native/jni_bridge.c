@@ -122,14 +122,34 @@ Java_cc_tanin_qingyu_core_bridge_CoreBridge_nativeInit(JNIEnv *env, jobject thiz
         return -1;
     }
     jclass cb_class = (*env)->GetObjectClass(env, callback);
+    if (cb_class == NULL) {
+        /* 清掉 pending 异常，避免带回 Kotlin 后在后续 JNI 调用处爆出。 */
+        (*env)->ExceptionClear(env);
+        LOGE("GetObjectClass(TunInterface) failed");
+        return -1;
+    }
     jmethodID mark_socket = (*env)->GetMethodID(env, cb_class, "markSocket", "(I)Z");
     (*env)->DeleteLocalRef(env, cb_class);
     if (mark_socket == NULL) {
+        /* GetMethodID 失败会留下 NoSuchMethodError 的 pending 异常，
+         * 必须清掉再以 -1 返回，否则异常会被带回 Kotlin。 */
+        (*env)->ExceptionClear(env);
         LOGE("TunInterface.markSocket(I)Z not found");
+        return -1;
+    }
+    /* 先取 home 字符串再替换回调：取串失败（OOM 返回 NULL 并留 pending
+     * 异常）时旧回调保持不变，也不会把 NULL 传给 qingyu_core_init 或
+     * ReleaseStringUTFChars（后者传 NULL 属未定义行为）。 */
+    const char *home_c = (*env)->GetStringUTFChars(env, home, NULL);
+    if (home_c == NULL) {
+        (*env)->ExceptionClear(env);
+        LOGE("GetStringUTFChars(home) failed");
         return -1;
     }
     jobject new_callback = (*env)->NewGlobalRef(env, callback);
     if (new_callback == NULL) {
+        (*env)->ExceptionClear(env);
+        (*env)->ReleaseStringUTFChars(env, home, home_c);
         LOGE("NewGlobalRef(TunInterface) failed");
         return -1;
     }
@@ -145,7 +165,6 @@ Java_cc_tanin_qingyu_core_bridge_CoreBridge_nativeInit(JNIEnv *env, jobject thiz
         (*env)->DeleteGlobalRef(env, old_callback);
     }
 
-    const char *home_c = (*env)->GetStringUTFChars(env, home, NULL);
     jint rc = qingyu_core_init(home_c, protect_socket);
     (*env)->ReleaseStringUTFChars(env, home, home_c);
     return rc;
@@ -159,6 +178,13 @@ Java_cc_tanin_qingyu_core_bridge_CoreBridge_nativeUpdateConfig(JNIEnv *env, jobj
         return (*env)->NewStringUTF(env, "updateConfig: null path");
     }
     const char *path_c = (*env)->GetStringUTFChars(env, path, NULL);
+    if (path_c == NULL) {
+        /* OOM 时返回 NULL 并留 pending 异常：清掉异常后以错误串返回，
+         * 不把 NULL 传给 qingyu_update_config / ReleaseStringUTFChars。 */
+        (*env)->ExceptionClear(env);
+        LOGE("GetStringUTFChars(path) failed");
+        return (*env)->NewStringUTF(env, "updateConfig: out of memory");
+    }
     char *err = qingyu_update_config(path_c);
     (*env)->ReleaseStringUTFChars(env, path, path_c);
 
