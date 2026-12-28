@@ -536,3 +536,22 @@ python3 tools/sanity_check.py   # 校验 XML / YAML / 括号配平 / 无硬编�
 - **设置 → 软件更新 页「下载通道」分组（`SettingsSubpages.kt`）**：`SegmentedToggle` 选择 `自动 / 本机代理 / 镜像加速 / 直连`，下方提示当前通道策略与本机代理 `127.0.0.1:7890` 在线 / 未运行状态；选中 `自动` 或 `镜像加速` 时显示「镜像节点」列表（`自动择优` + 5 大内置镜像 + 自定义镜像输入框与有效性校验），右上角 `测速` 按钮并发探测并显示真实延迟；`QingyuNavHost` / `QingyuViewModel` 接入 `setUpdateChannel / setSelectedMirror / setCustomMirrorUrl / probeUpdateMirrors`。
 - **版本与校验**：`versionCode = 14` / `versionName = "0.3.6"` 同步到 `app/build.gradle.kts`、`Defaults.APP_VERSION`、`YamlExporter.VERSION_LABEL`、`SubscriptionFetcher.UA_QINGYU`、`MihomoEngine` 文案、Loon 转换 / 默认模板 / 资源解析器输出头、`tools/sanity_check.py`（新增 v0.3.6 全套断言）；新增 `UpdateChannelsTest.kt`（9 例：镜像 URL 构造 / 非法自定义地址拒绝 / 5 大镜像清单 / 四通道 × 代理可达不可达路由 / 镜像选择与自定义 / 速度格式化 / 窗口测速与重写 / 测速文案与排序）。
 - **如实说明 / 真机待验证**：本地 JVM 单测覆盖镜像 URL 构造与四通道路由规划；沙箱内 curl 实测 5 大镜像对 `镜像前缀 + https://github.com/Tanin4527/QINGYU/raw/main/README.md`（Range 0-65535）均返回 200/206（hk / cdn 经 302 重定向正常）。真机需升级 0.3.6 后观察：① 软件更新页切到「镜像加速」点「测速」能显示 5 个镜像延迟；② 选「镜像加速 / gh-proxy.org」下载时显示 `正在通过镜像 gh-proxy.org 下载 v0.3.6… · x MB/s` 并跑完；③ 中途断网 / 超时后重试能凭 `.part` 续传；④「本机代理」通道在 mihomo 未运行时给出明确提示。
+
+---
+
+## 开源许可与第三方声明
+
+轻羽（QINGYU）以 GNU General Public License v3.0（GPL-3.0）发布，完整许可文本见仓库根目录的 [`LICENSE`](LICENSE) 文件。使用、复制、修改与再分发本项目时，应遵守 GPL-3.0 的条款，包括保留版权与许可声明，并在分发修改版本或二进制文件时按该许可提供相应的完整源代码。
+
+### 第三方开源组件：MetaCubeX/mihomo
+
+轻羽依赖 [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo) 作为代理内核：`core-native/go.mod` 直接依赖 `github.com/metacubex/mihomo v1.19.36`，且 APK 内置由该上游组件构建/获取的 `libmihomo.so`。MetaCubeX/mihomo 以 GPL-3.0 许可发布，其版权归上游作者与贡献者所有；本声明不改变上游组件自身的许可与版权归属。项目中其他第三方依赖分别适用其各自的开源许可，依赖清单以仓库内的构建文件（如 `core-native/go.mod`）为准，本节不替代各依赖自身的许可文本与声明。
+
+### 源码获取方式
+
+- **轻羽源码**：https://github.com/Tanin4527/QINGYU 。分发 APK 或其他二进制文件时，应同时提供与该版本对应的完整源代码，或按 GPL-3.0 的要求提供获取相应源代码的方式；接收者可从上述仓库取得与所分发版本对应的源码（以对应版本标签或提交为准）。
+- **mihomo 上游源码**：https://github.com/MetaCubeX/mihomo ；本项目当前使用的 `v1.19.36` 对应源码见 https://github.com/MetaCubeX/mihomo/tree/v1.19.36 ，上游发布与许可说明见其仓库根目录。
+
+### 外部协议与格式兼容说明
+
+轻羽为互操作目的兼容或提及 Clash / Mihomo YAML、Loon `.conf`、Surge、Quantumult X 等外部配置格式、协议名称与字段语义；相关名称与商标归其各自权利人所有，提及仅用于说明兼容性，不表示与相关项目或权利人存在隶属、授权或背书关系。用户自行导入的订阅、节点与配置文件的权利与合规责任由用户自行承担；仓库内示例仅使用 `example.com` 等占位内容，不包含真实订阅地址或凭据。
