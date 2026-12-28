@@ -1,5 +1,10 @@
 #!/system/bin/sh
-# QINGYU_DAEMON_VER=0.3.5-ipv4-fallback
+# QINGYU_DAEMON_VER=0.3.10-doh-pin
+# v0.3.10 加固：根治运营商 / 漫游网络的假 IPv4 DNS 污染（把 *.workers.dev 解析成 199.59.148.247 等 Twitter/X 段）：
+#   - 纯 POSIX sh 直连 DoH JSON（223.5.5.5/resolve → 1.1.1.1/dns-query，IP 字面量不依赖系统 DNS）解析中继域名，
+#     用 sed/awk/grep 提取第一个合法且非污染的 IPv4，缓存到 $BASE/relay.ip（TTL 600s，失败强制刷新）；
+#   - curl 分支按序：curl --resolve 锁死干净 IP（完全绕开系统 DNS）→ 本机代理 127.0.0.1:7890 → 缓存 IP 失败清缓存重刷 DoH
+#     再 --resolve 重试 → 兜底原有 curl -4；wget 回退不变。
 # v0.3.5 加固：curl 优先 -4（仅 IPv4，绕开电信 IPv6 DNS 污染把 workers.dev 污染成 Facebook 黑洞 IPv6）；
 # 失败且本机 mihomo 混合端口 127.0.0.1:7890 在监听时，自动改走本机代理（curl -x）重试一次。
 # v0.3.4 加固：curl --connect-timeout / --max-time 硬超时 / wget -T 15，请求写临时文件 + 硬超时 20s 杀死客户端，
@@ -26,6 +31,14 @@ PID_FILE="$BASE/remote-daemon.pid"
 LOG_FILE="$BASE/remote-daemon.log"
 CMDS_TMP="$BASE/cmds.tmp"
 RESP_TMP="$BASE/http.resp.tmp"
+IP_CACHE="$BASE/relay.ip"
+DOH_OUT="$BASE/relay.ip.out"
+IP_CACHE_TTL=600
+DOH_SCHEME="https"
+RELAY_SCHEME=""
+RELAY_HOST=""
+RELAY_PORT=""
+DOH_FROM_CACHE="0"
 APP_FILES="${QINGYU_APP_FILES:-/data/user/0/cc.tanin.qingyu/files}"
 MIX_DIR="$APP_FILES/mihomo"
 MIX_PID="$MIX_DIR/mihomo.pid"
@@ -110,12 +123,140 @@ run_with_timeout() {
   "$@"
 }
 
+# ---------------------------------------------------------------- v0.3.10 DoH 直连解析 + 锁死干净 IP
+
+is_ipv4_literal() {
+  # 严格四段 0..255 的 IPv4 字面量返回 0
+  _lit_in="$1"
+  case "$_lit_in" in
+    ''|*[!0-9.]*|.*|*.|*..*) return 1 ;;
+  esac
+  _lit_n=0
+  _lit_rest="$_lit_in"
+  while [ -n "$_lit_rest" ]; do
+    _lit_oct="${_lit_rest%%.*}"
+    case "$_lit_rest" in
+      *.*) _lit_rest="${_lit_rest#*.}" ;;
+      *) _lit_rest="" ;;
+    esac
+    case "$_lit_oct" in
+      ''|*[!0-9]*) return 1 ;;
+    esac
+    while [ "${#_lit_oct}" -gt 1 ] && [ "${_lit_oct#0}" != "$_lit_oct" ]; do
+      _lit_oct="${_lit_oct#0}"
+    done
+    [ "${#_lit_oct}" -le 3 ] || return 1
+    [ "$_lit_oct" -le 255 ] 2>/dev/null || return 1
+    _lit_n=$((_lit_n + 1))
+  done
+  [ "$_lit_n" = "4" ]
+}
+
+is_poisoned_ipv4() {
+  # 污染 / 无效 IPv4 返回 0；干净 IPv4 返回 1
+  _po_ip="$1"
+  is_ipv4_literal "$_po_ip" || return 0
+  case "$_po_ip" in
+    0.0.0.0|127.*) return 0 ;;
+    199.59.148.*|199.59.149.*|199.59.150.*) return 0 ;;
+    104.244.42.*|104.244.43.*|31.13.*|157.240.*|69.63.*|173.252.*) return 0 ;;
+    59.24.3.173|59.24.4.173|243.185.187.39|46.82.174.68|78.16.49.15|8.7.198.45|37.61.54.158|93.46.8.89) return 0 ;;
+  esac
+  return 1
+}
+
+extract_relay_host() {
+  # 从 $RELAY_URL 提取 RELAY_SCHEME / RELAY_HOST / RELAY_PORT（未写端口默认 443）
+  RELAY_SCHEME="https"
+  _er_rest="$RELAY_URL"
+  case "$_er_rest" in
+    https://*) RELAY_SCHEME="https"; _er_rest="${_er_rest#https://}" ;;
+    http://*) RELAY_SCHEME="http"; _er_rest="${_er_rest#http://}" ;;
+  esac
+  _er_rest="${_er_rest%%/*}"
+  _er_rest="${_er_rest##*@}"
+  case "$_er_rest" in
+    \[*\]:*)
+      RELAY_HOST="${_er_rest#\[}"
+      RELAY_HOST="${RELAY_HOST%%]:*}"
+      RELAY_PORT="${_er_rest##*]:}"
+      ;;
+    \[*\])
+      RELAY_HOST="${_er_rest#\[}"
+      RELAY_HOST="${RELAY_HOST%\]}"
+      RELAY_PORT=""
+      ;;
+    *:*)
+      RELAY_HOST="${_er_rest%%:*}"
+      RELAY_PORT="${_er_rest##*:}"
+      ;;
+    *)
+      RELAY_HOST="$_er_rest"
+      RELAY_PORT=""
+      ;;
+  esac
+  case "$RELAY_PORT" in
+    ''|*[!0-9]*) RELAY_PORT=443 ;;
+  esac
+  [ -n "$RELAY_HOST" ]
+}
+
+doh_json_ipv4_candidates() {
+  # stdin 为 DoH JSON 响应；按出现顺序输出所有 data 字段是 IPv4 字面量的候选（每行一个，未过滤污染）
+  tr ',' '\n' | sed -n 's/.*"data"[[:space:]]*:[[:space:]]*"\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p'
+}
+
+doh_resolve_ip() {
+  # doh_resolve_ip <host> [force]：先看 $BASE/relay.ip 缓存（TTL 600s），再依次用 IP 字面量调 DoH JSON
+  # （223.5.5.5/resolve → 1.1.1.1/dns-query，不依赖系统 DNS），拿第一个干净 IPv4 写入缓存。
+  # 成功：stdout 输出 IP（DOH_FROM_CACHE=1 表示来自缓存）并返回 0；失败：清掉缓存并返回 1。
+  _dr_host="$1"
+  _dr_force="${2:-}"
+  DOH_FROM_CACHE="0"
+  _dr_now=$(date +%s 2>/dev/null)
+  case "$_dr_now" in ''|*[!0-9]*) _dr_now=0 ;; esac
+  if [ "$_dr_force" != "force" ] && [ -f "$IP_CACHE" ]; then
+    read -r _dr_cts _dr_cip _dr_crest < "$IP_CACHE" 2>/dev/null
+    case "$_dr_cts" in ''|*[!0-9]*) _dr_cts=0 ;; esac
+    if [ -n "$_dr_cip" ] && ! is_poisoned_ipv4 "$_dr_cip"; then
+      if [ "$_dr_now" -gt 0 ] && [ "$_dr_cts" -gt 0 ] && [ $((_dr_now - _dr_cts)) -ge 0 ] && [ $((_dr_now - _dr_cts)) -lt "$IP_CACHE_TTL" ]; then
+        DOH_FROM_CACHE="1"
+        echo "$_dr_cip"
+        return 0
+      fi
+    fi
+  fi
+  for _dr_url in \
+    "${DOH_SCHEME}://223.5.5.5/resolve?name=${_dr_host}&type=A" \
+    "${DOH_SCHEME}://1.1.1.1/dns-query?name=${_dr_host}&type=A"; do
+    _dr_body=$(curl -sS -H "Accept: application/dns-json" --connect-timeout 3 --max-time 5 "$_dr_url" 2>/dev/null)
+    [ -n "$_dr_body" ] || continue
+    _dr_ip=$(printf '%s' "$_dr_body" | doh_json_ipv4_candidates | while IFS= read -r _dr_cand || [ -n "$_dr_cand" ]; do
+      if [ -n "$_dr_cand" ] && ! is_poisoned_ipv4 "$_dr_cand"; then
+        echo "$_dr_cand"
+        break
+      fi
+      _dr_cand=""
+    done)
+    if [ -n "$_dr_ip" ] && ! is_poisoned_ipv4 "$_dr_ip"; then
+      if [ "$_dr_now" -gt 0 ]; then
+        echo "$_dr_now $_dr_ip" > "$IP_CACHE" 2>/dev/null || true
+      fi
+      echo "$_dr_ip"
+      return 0
+    fi
+  done
+  rm -f "$IP_CACHE" 2>/dev/null || true
+  return 1
+}
+
 http_post() {
   # $1 = path（如 /v1/device/heartbeat）  $2 = JSON body → 标准输出为响应体
-  # v0.3.5：
-  # - curl 优先 `-4`（仅 IPv4，--connect-timeout 6 --max-time 12），绕开电信 IPv6 DNS 污染；
-  # - `-4` 失败（退出码非 0 或响应为空）且本机 127.0.0.1:7890 在监听 → 改走本机代理（-x 127.0.0.1:7890）重试一次；
-  # - 响应写 $RESP_TMP 文件 + 硬超时杀死客户端本体，绝不挂死主循环；
+  # v0.3.10：
+  # - curl 分支先对中继 host 做 DoH 直连解析，拿到干净 IPv4 就 --resolve 锁死（完全绕开系统 DNS）；
+  # - 未拿到 / 失败且本机 127.0.0.1:7890 在监听 → 改走本机代理（-x 127.0.0.1:7890）；
+  # - 第 1 步用的是缓存 IP 且失败 → 清空缓存强制刷新 DoH，用新 IP 再 --resolve 重试一次；
+  # - 最后兜底原有 curl -4；响应写 $RESP_TMP 文件 + 硬超时杀死客户端本体，绝不挂死主循环；
   # - wget 回退保持 -T 15 -t 1。
   _path="$1"
   _body="$2"
@@ -124,18 +265,61 @@ http_post() {
   : > "$RESP_TMP" 2>/dev/null || RESP_TMP="/data/local/tmp/qingyu-http-$$.tmp"
   : > "$RESP_TMP" 2>/dev/null || true
   if [ "$WGET_CMD" = "curl" ]; then
-    curl_post ipv4 "$_url" "$_body"
-    _rc=$?
-    if [ "$_rc" != "0" ] || [ ! -s "$RESP_TMP" ]; then
-      if local_proxy_listening; then
-        log "IPv4 直连失败（rc=$_rc），本机代理 ${PROXY_HOST}:${PROXY_PORT} 在监听，改走本机代理重试"
+    _done="0"
+    _rc=1
+    _tried_pin="0"
+    _pin_cached="0"
+    _pin_ip=""
+    extract_relay_host 2>/dev/null || { RELAY_SCHEME=""; RELAY_HOST=""; RELAY_PORT=443; }
+    if [ "$RELAY_SCHEME" = "https" ] && [ -n "$RELAY_HOST" ] && ! is_ipv4_literal "$RELAY_HOST"; then
+      doh_resolve_ip "$RELAY_HOST" > "$DOH_OUT" 2>/dev/null
+      _prc=$?
+      _pin_ip=$(cat "$DOH_OUT" 2>/dev/null | tr -d ' \r\n')
+      rm -f "$DOH_OUT" 2>/dev/null || true
+      if [ "$_prc" = "0" ] && [ -n "$_pin_ip" ]; then
+        _tried_pin="1"
+        _pin_cached="$DOH_FROM_CACHE"
         : > "$RESP_TMP" 2>/dev/null || true
-        curl_post proxy "$_url" "$_body"
+        curl_post pin "$_url" "$_body" "$_pin_ip"
         _rc=$?
         if [ "$_rc" = "0" ] && [ -s "$RESP_TMP" ]; then
-          log "已通过本机代理 ${PROXY_HOST}:${PROXY_PORT} 恢复心跳"
+          _done="1"
+        else
+          log "DoH 锁 IP 直连失败（ip=$_pin_ip cached=$_pin_cached rc=$_rc），尝试下一通道"
         fi
       fi
+    fi
+    if [ "$_done" != "1" ] && local_proxy_listening; then
+      log "直连失败（rc=$_rc），本机代理 ${PROXY_HOST}:${PROXY_PORT} 在监听，改走本机代理重试"
+      : > "$RESP_TMP" 2>/dev/null || true
+      curl_post proxy "$_url" "$_body"
+      _rc=$?
+      if [ "$_rc" = "0" ] && [ -s "$RESP_TMP" ]; then
+        _done="1"
+        log "已通过本机代理 ${PROXY_HOST}:${PROXY_PORT} 恢复心跳"
+      fi
+    fi
+    if [ "$_done" != "1" ] && [ "$_tried_pin" = "1" ] && [ "$_pin_cached" = "1" ]; then
+      log "缓存 IP 失败（ip=$_pin_ip），清空缓存强制刷新 DoH 后重试 --resolve"
+      rm -f "$IP_CACHE" 2>/dev/null || true
+      : > "$RESP_TMP" 2>/dev/null || true
+      doh_resolve_ip "$RELAY_HOST" force > "$DOH_OUT" 2>/dev/null
+      _prc2=$?
+      _pin_ip2=$(cat "$DOH_OUT" 2>/dev/null | tr -d ' \r\n')
+      rm -f "$DOH_OUT" 2>/dev/null || true
+      if [ "$_prc2" = "0" ] && [ -n "$_pin_ip2" ]; then
+        curl_post pin "$_url" "$_body" "$_pin_ip2"
+        _rc=$?
+        if [ "$_rc" = "0" ] && [ -s "$RESP_TMP" ]; then
+          _done="1"
+          log "DoH 刷新缓存 IP 重试成功（ip=$_pin_ip2）"
+        fi
+      fi
+    fi
+    if [ "$_done" != "1" ]; then
+      : > "$RESP_TMP" 2>/dev/null || true
+      curl_post ipv4 "$_url" "$_body"
+      _rc=$?
     fi
   else
     $WGET_CMD -q -T 15 -t 1 -O "$RESP_TMP" \
@@ -189,10 +373,23 @@ wait_http_proc() {
 }
 
 curl_post() {
-  # curl_post <ipv4|proxy> <url> <body>：后台 curl 写 $RESP_TMP，返回 curl 退出码（硬超时=124）
+  # curl_post <pin|proxy|ipv4> <url> <body> [pin_ip]：后台 curl 写 $RESP_TMP，返回 curl 退出码（硬超时=124）
   _cmode="$1"
   _curl_url="$2"
   _curl_body="$3"
+  _curl_pin="${4:-}"
+  if [ "$_cmode" = "pin" ]; then
+    # v0.3.10：--resolve 锁死 DoH 拿到的干净 IP，完全绕开系统 DNS（cached=$DOH_FROM_CACHE）
+    curl -sS --resolve "${RELAY_HOST}:${RELAY_PORT}:${_curl_pin}" --connect-timeout 6 --max-time 12 -X POST \
+      -H "Authorization: Bearer $DEVICE_TOKEN" \
+      -H "Content-Type: application/json" \
+      -H "Accept: application/json" \
+      -H "User-Agent: QingYu-RootDaemon" \
+      --data "$_curl_body" "$_curl_url" > "$RESP_TMP" 2>/dev/null &
+    _cp=$!
+    wait_http_proc "$_cp" 14
+    return $?
+  fi
   if [ "$_cmode" = "proxy" ]; then
     curl -sS -x "http://${PROXY_HOST}:${PROXY_PORT}" --connect-timeout 4 --max-time 10 -X POST \
       -H "Authorization: Bearer $DEVICE_TOKEN" \
@@ -402,7 +599,7 @@ main_loop() {
   mkdir -p "$BASE" 2>/dev/null || true
   echo "$$" > "$PID_FILE"
   trap 'rm -f "$PID_FILE"; log "守护收到终止信号，已退出 pid=$$"; exit 0' TERM INT HUP
-  log "守护启动 pid=$$ ver=0.3.5-ipv4-fallback"
+  log "守护启动 pid=$$ ver=0.3.10-doh-pin"
   _fails=0
   _last_ok=$(date +%s 2>/dev/null)
   _env_warn=0
@@ -467,6 +664,8 @@ main_loop() {
   log "守护退出"
 }
 
+# 便于本地单测：QINGYU_DAEMON_LIB=1 时只加载函数与变量，不执行入口分发 / 主循环
+if [ "${QINGYU_DAEMON_LIB:-0}" != "1" ]; then
 case "$1" in
   --daemon)
     main_loop
@@ -499,3 +698,4 @@ case "$1" in
     echo "用法: $0 [--start|--restart|--stop|--status|--daemon]"
     ;;
 esac
+fi

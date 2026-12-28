@@ -26,12 +26,21 @@ import java.util.concurrent.TimeUnit
  * 会被 DNS 污染成 Facebook 的 IPv6 黑洞段 `2a03:2880:*`（典型 `2a03:2880:f131:83:face:b00c:0:25de`），
  * 导致心跳 / 更新下载 100% 超时。
  *
+ * v0.3.10：电信 / 漫游网络还会把 `*.workers.dev` 污染成**假 IPv4**（如 Twitter/X 的 `199.59.148.247`、
+ * `104.244.42.*`、Facebook 的 `31.13.*` 等），系统 DNS 返回了「看起来正常」的 IPv4，导致旧逻辑直接采信、
+ * 根本没切 DoH。现改为：
+ * - [isPoisonedIp] 扩展常见运营商 / GFW 假 IPv4 前缀；
+ * - [isDohFirstHost] 对 `*.workers.dev` **DoH 优先**：先查 DoH 拿干净 A 记录，拿到就直接返回、完全不信系统 DNS；
+ *   DoH 全部失败才回落到过滤后的系统 DNS。
+ *
  * 本文件提供：
- * 1. [isPoisonedIp]：识别已知污染 / 黑洞地址（`2a03:2880:*`、`face:b00c` hextet、回环 / 链路本地 / 已知欺骗 IPv4）；
+ * 1. [isPoisonedIp]：识别已知污染 / 黑洞地址（`2a03:2880:*`、`face:b00c` hextet、回环 / 链路本地 / 已知欺骗 IPv4
+ *    与假 IPv4 前缀）；
  * 2. [filterAndOrderHosts] / [filterAndOrderAddresses]：过滤污染地址，并把 IPv4 排在 IPv6 前面；
- * 3. [SafeDns]：OkHttp 自定义 `Dns`——系统 DNS 结果过滤 + IPv4 优先；系统 DNS 没有可用 IPv4（被污染 / 超时 / 只有 IPv6）时
- *    自动回退到 DoH（`https://223.5.5.5/dns-query`、`https://1.1.1.1/dns-query` 标准 wire-format，
- *    以及 `https://dns.alidns.com/resolve` / `https://1.1.1.1/dns-query` 的 JSON API）。
+ * 3. [SafeDns]：OkHttp 自定义 `Dns`——`*.workers.dev` DoH 优先；其余主机系统 DNS 结果过滤 + IPv4 优先；
+ *    系统 DNS 没有可用 IPv4（被污染 / 超时 / 只有 IPv6）时自动回退到 DoH（`https://223.5.5.5/dns-query`、
+ *    `https://1.1.1.1/dns-query` 标准 wire-format，以及 `https://dns.alidns.com/resolve` /
+ *    `https://1.1.1.1/dns-query` 的 JSON API）。
  */
 object RelayDns {
 
@@ -56,6 +65,31 @@ object RelayDns {
         "37.61.54.158",
         "93.46.8.89",
     )
+
+    /**
+     * v0.3.10：运营商 / GFW 假 IPv4 前缀（把 `*.workers.dev` 等域名污染成 Twitter/X、Facebook 的 IP 段）。
+     * 典型现场：`qingyu-relay.tanin4527.workers.dev` 被解析成 `199.59.148.247`（Twitter/X 段）。
+     */
+    val POISONED_IPV4_PREFIXES = listOf(
+        "199.59.148.",
+        "199.59.149.",
+        "199.59.150.",
+        "104.244.42.",
+        "104.244.43.",
+        "31.13.",
+        "157.240.",
+        "69.63.",
+        "173.252.",
+    )
+
+    /** v0.3.10：这些后缀的域名直接 DoH 优先（绕开系统 DNS，拿到干净 IPv4 就返回、不信系统 DNS）。 */
+    const val DOH_FIRST_SUFFIX = ".workers.dev"
+
+    /** v0.3.10：是否 DoH 优先主机（`*.workers.dev`，大小写不敏感）。 */
+    fun isDohFirstHost(host: String): Boolean {
+        val h = host.trim().lowercase(Locale.US).trimEnd('.')
+        return h.endsWith(DOH_FIRST_SUFFIX)
+    }
 
     /** DoH（标准 wire-format GET）端点：IP 字面量，不依赖系统 DNS。 */
     val DOH_WIRE_ENDPOINTS = listOf(
@@ -93,7 +127,8 @@ object RelayDns {
         }
         if (!isIpv4Literal(raw)) return false
         if (raw.startsWith("127.")) return true
-        return raw in POISONED_IPV4
+        if (raw in POISONED_IPV4) return true
+        return POISONED_IPV4_PREFIXES.any { raw.startsWith(it) }
     }
 
     /** 是否是 IPv4 字面量（严格四段 0..255）。 */
@@ -347,6 +382,14 @@ object RelayDns {
             if (host.isEmpty()) throw UnknownHostException("空主机名")
             if (isIpLiteral(host)) {
                 return listOf(InetAddress.getByName(host))
+            }
+            // v0.3.10：*.workers.dev 直接 DoH 优先——不信系统 DNS（电信 / 漫游下会被污染成假 IPv4）
+            if (isDohFirstHost(host)) {
+                val dohFirst = runCatching { dohA(host) }.getOrDefault(emptyList())
+                    .filter { isIpv4Literal(it) && !isPoisonedIp(it) }
+                    .mapNotNull { ip -> runCatching { InetAddress.getByName(ip) }.getOrNull() }
+                val orderedDoh = filterAndOrderAddresses(dohFirst)
+                if (orderedDoh.isNotEmpty()) return orderedDoh
             }
             val system = runCatching { systemLookup(host) }.getOrDefault(emptyList())
             val cleaned = filterAndOrderAddresses(system)

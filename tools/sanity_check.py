@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import pathlib
 import re
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
@@ -374,8 +375,8 @@ else:
 app_gradle = (ROOT / "app/build.gradle.kts").read_text(encoding="utf-8")
 for needle in [
     'applicationId = "cc.tanin.qingyu"',
-    'versionName = "0.3.9"',
-    "versionCode = 17",
+    'versionName = "0.3.10"',
+    "versionCode = 18",
     "compileSdk = 35",
     "minSdk = 26",
     "targetSdk = 35",
@@ -400,9 +401,9 @@ for needle in ["cc.tanin.qingyu.core.model.**", "cc.tanin.qingyu.core.net.**", "
 
 # 版本号一致性（gradle / Defaults.APP_VERSION / YamlExporter / SubscriptionFetcher UA）
 ver_files = {
-    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.3.9"',
-    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.3.9"',
-    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.3.9 (Android)",
+    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.3.10"',
+    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.3.10"',
+    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.3.10 (Android)",
 }
 for rel_path, needle in ver_files.items():
     p = ROOT / rel_path
@@ -1179,8 +1180,8 @@ else:
 if "relay · 链式代理" not in (ROOT / "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt").read_text(encoding="utf-8"):
     errors.append("Defaults.kt 缺少（v0.3.1 策略组类型）：relay · 链式代理")
 
-if '请确认安装的是含 arm64-v8a 内核的 0.3.9 安装包' not in engine_text:
-    errors.append("MihomoEngine.kt 缺少（v0.3.1 版本文案）：0.3.9 安装包")
+if '请确认安装的是含 arm64-v8a 内核的 0.3.10 安装包' not in engine_text:
+    errors.append("MihomoEngine.kt 缺少（v0.3.1 版本文案）：0.3.10 安装包")
 
 # ---------------------------------------------------------------- v0.3.2 五大防呆功能
 rg_file = engine_dir / "RuntimeGuardrails.kt"
@@ -1432,7 +1433,7 @@ for needle in ["onDismissNotice", "notice = testNotice.orEmpty()", "CoreProfileB
 
 daemon_text = daemon_sh.read_text(encoding="utf-8") if daemon_sh.exists() else ""
 for needle in [
-    "QINGYU_DAEMON_VER=0.3.5-ipv4-fallback", "--connect-timeout 6 --max-time 12", "-T 15", "RESP_TMP",
+    "QINGYU_DAEMON_VER=0.3.10-doh-pin", "--connect-timeout 6 --max-time 12", "-T 15", "RESP_TMP",
     "run_with_timeout", "心跳恢复", "心跳失败 rc=$_rc", "_nap=3",
 ]:
     if needle not in daemon_text:
@@ -1511,8 +1512,8 @@ for needle in ["curl -4", "-x \"http://${PROXY_HOST}:${PROXY_PORT}\"", "local_pr
 if "curl -sS --connect-timeout 8 --max-time 15" in daemon_text:
     errors.append("qingyu_remote_daemon.sh 仍使用 0.3.4 的 curl（无 -4 / 无代理兜底）")
 
-if "# QINGYU_DAEMON_VER=0.3.5-ipv4-fallback" not in rda_text:
-    errors.append("RootDaemonInstaller.kt 缺少 v0.3.5 守护版本标记 0.3.5-ipv4-fallback")
+if "# QINGYU_DAEMON_VER=0.3.10-doh-pin" not in rda_text:
+    errors.append("RootDaemonInstaller.kt 缺少 v0.3.10 守护版本标记 0.3.10-doh-pin")
 
 for needle in ["statusText", "正在下载"]:
     if needle not in subpages_now:
@@ -1710,6 +1711,57 @@ else:
     ]:
         if needle not in dt_text:
             errors.append(f"AndroidDnsTest.kt 缺少（v0.3.9）：{needle}")
+
+# ---------------------------------------------------------------- v0.3.10 双层 DoH 锁死 IP（假 IPv4 DNS 污染根治）
+rd_v310 = (ROOT / "app/src/main/java/cc/tanin/qingyu/core/net/RelayDns.kt").read_text(encoding="utf-8") if relay_dns.exists() else ""
+for needle in [
+    "isDohFirstHost", "DOH_FIRST_SUFFIX", 'DOH_FIRST_SUFFIX = ".workers.dev"',
+    "POISONED_IPV4_PREFIXES", "199.59.148.", "199.59.149.", "199.59.150.",
+    "104.244.42.", "104.244.43.", "31.13.", "157.240.", "69.63.", "173.252.",
+    "DoH 优先",
+]:
+    if needle not in rd_v310:
+        errors.append(f"RelayDns.kt 缺少（v0.3.10 DoH 优先 / 假 IPv4 过滤）：{needle}")
+
+rt_v310 = relay_dns_test.read_text(encoding="utf-8") if relay_dns_test.exists() else ""
+for needle in [
+    "isPoisonedIpFlagsFakeIpv4PrefixesFromCarrierDns",
+    "isDohFirstHostMatchesWorkersDevOnly",
+    "safeDnsUsesDohFirstForWorkersDevEvenWhenSystemReturnsUnlistedFakeIpv4",
+    "safeDnsWorkersDevFallsBackToFilteredSystemDnsWhenDohFailsOrReturnsPoison",
+    "199.59.148.247",
+    "203.0.113.9",
+]:
+    if needle not in rt_v310:
+        errors.append(f"RelayDnsTest.kt 缺少（v0.3.10）：{needle}")
+
+for needle in [
+    "QINGYU_DAEMON_VER=0.3.10-doh-pin", "ver=0.3.10-doh-pin",
+    "extract_relay_host", "is_poisoned_ipv4", "doh_resolve_ip", "doh_json_ipv4_candidates",
+    "is_ipv4_literal", "IP_CACHE_TTL=600", "relay.ip",
+    "223.5.5.5/resolve", "1.1.1.1/dns-query", "Accept: application/dns-json",
+    '--resolve "${RELAY_HOST}:${RELAY_PORT}:${_curl_pin}"',
+    "199.59.148.*", "104.244.42.*", "31.13.*", "157.240.*", "69.63.*", "173.252.*",
+    "DOH_FROM_CACHE", "curl_post pin", "curl_post proxy", "curl_post ipv4",
+]:
+    if needle not in daemon_text:
+        errors.append(f"qingyu_remote_daemon.sh 缺少（v0.3.10 DoH 锁 IP）：{needle}")
+if "cur --resolve" in daemon_text:
+    errors.append("qingyu_remote_daemon.sh 注释拼写错误：cur --resolve")
+if "https://" in "".join(line for line in daemon_text.splitlines() if "223.5.5.5" in line or "1.1.1.1" in line):
+    errors.append("qingyu_remote_daemon.sh 的 DoH 端点不要写死 https:// 字面量（应走 $DOH_SCHEME）")
+
+daemon_test = ROOT / "tools/test_daemon_doh.sh"
+if not daemon_test.exists():
+    errors.append("缺少 tools/test_daemon_doh.sh（v0.3.10 守护脚本本地单测）")
+else:
+    try:
+        proc = subprocess.run(["sh", str(daemon_test)], capture_output=True, text=True, timeout=120)
+        if proc.returncode != 0:
+            tail_out = ((proc.stdout or "") + (proc.stderr or "")).strip().splitlines()[-8:]
+            errors.append("tools/test_daemon_doh.sh 未通过：" + " | ".join(tail_out))
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"tools/test_daemon_doh.sh 运行异常：{e}")
 
 # ---------------------------------------------------------------- 汇总
 if warnings:
