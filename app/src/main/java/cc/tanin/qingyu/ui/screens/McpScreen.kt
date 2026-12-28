@@ -4,6 +4,9 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.os.Build
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -17,8 +20,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -249,6 +254,10 @@ private fun McpMainPage(
             daemonProbedAt = 0L
         }
     }
+    // UI-21：敏感权限与长说明默认折叠，首屏只突出双层状态与常用权限
+    var sensitiveExpanded by remember { mutableStateOf(false) }
+    var notesExpanded by remember { mutableStateOf(false) }
+    val sensitiveOnCount = listOf(cfg.sensitiveCapture, cfg.sensitiveScript, cfg.sensitiveMitm).count { it }
     val appActive = state.remoteEnabled && RemoteRuntime.isConfigured(state)
     val mcpStatus = formatMcpStatus(
         appOnline = appActive && remoteState.online,
@@ -275,6 +284,41 @@ private fun McpMainPage(
     ) {
         QyTopBar(title = "AI / MCP", onBack = onBack)
 
+        SectionHeader(title = "连接状态（双层）")
+        GlassGroup {
+            Column(modifier = Modifier.padding(horizontal = 15.dp, vertical = 11.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier.size(9.dp).background(
+                            when (mcpStatus.tone) {
+                                McpStatusTone.OK -> c.ok
+                                McpStatusTone.WARN -> c.warn
+                                McpStatusTone.NEUTRAL -> c.text3
+                            },
+                            CircleShape,
+                        ),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = mcpStatus.headline,
+                        color = when (mcpStatus.tone) {
+                            McpStatusTone.OK -> c.ok
+                            McpStatusTone.WARN -> c.warn
+                            McpStatusTone.NEUTRAL -> c.text
+                        },
+                        fontSize = 15.5.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(text = mcpStatus.appLine, color = c.text2, fontSize = 12.5.sp, lineHeight = 17.sp)
+                Text(text = mcpStatus.daemonLine, color = c.text2, fontSize = 12.5.sp, lineHeight = 17.sp)
+                Spacer(Modifier.height(4.dp))
+                Text(text = mcpStatus.detail, color = c.text3, fontSize = 12.sp, lineHeight = 17.sp)
+            }
+        }
+
+
         SectionHeader(title = "MCP")
         GlassGroup {
             SettingsGroupRow(
@@ -293,27 +337,6 @@ private fun McpMainPage(
         }
         Spacer(Modifier.height(6.dp))
         InfoNote("MCP 让 AI 助手能够连接轻羽，在你的授权下查看运行状态、诊断网络问题和管理配置。")
-
-        SectionHeader(title = "连接状态（双层）")
-        GlassGroup {
-            Column(modifier = Modifier.padding(horizontal = 15.dp, vertical = 11.dp)) {
-                Text(
-                    text = mcpStatus.headline,
-                    color = when (mcpStatus.tone) {
-                        McpStatusTone.OK -> c.ok
-                        McpStatusTone.WARN -> c.warn
-                        McpStatusTone.NEUTRAL -> c.text
-                    },
-                    fontSize = 14.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(text = mcpStatus.appLine, color = c.text2, fontSize = 12.5.sp, lineHeight = 17.sp)
-                Text(text = mcpStatus.daemonLine, color = c.text2, fontSize = 12.5.sp, lineHeight = 17.sp)
-                Spacer(Modifier.height(4.dp))
-                Text(text = mcpStatus.detail, color = c.text3, fontSize = 12.sp, lineHeight = 17.sp)
-            }
-        }
 
         SectionHeader(title = "功能权限")
         GlassGroup {
@@ -338,33 +361,90 @@ private fun McpMainPage(
             )
         }
 
-        SectionHeader(title = "敏感权限")
-        GlassGroup {
-            PermissionRow(
-                title = "抓包管理",
-                desc = "开关抓包，查看和导出正文，管理收藏和任务。删除任务会永久移除未收藏的数据。",
-                checked = cfg.sensitiveCapture,
-                onChange = { onSave(cfg.copy(sensitiveCapture = it)) },
-                phase2 = true,
-            )
-            PermissionRow(
-                title = "脚本管理",
-                desc = "控制脚本总开关，安装、修改、删除和运行脚本。脚本可访问网络、读写脚本存储和修改请求与响应。",
-                checked = cfg.sensitiveScript,
-                onChange = { onSave(cfg.copy(sensitiveScript = it)) },
-                phase2 = true,
-            )
-            PermissionRow(
-                title = "MITM 管理",
-                desc = "开关 MITM，管理 HTTPS 解密域名。临时域名可覆盖排除项，断开 VPN 后失效。",
-                checked = cfg.sensitiveMitm,
-                onChange = { onSave(cfg.copy(sensitiveMitm = it)) },
-                phase2 = true,
-                showDivider = false,
-            )
+        McpCollapsibleHeader(
+            title = "敏感权限",
+            summary = "抓包 · 脚本 · MITM · 已开启 $sensitiveOnCount/3 项 · Phase 2",
+            expanded = sensitiveExpanded,
+            onToggle = { sensitiveExpanded = !sensitiveExpanded },
+        )
+        AnimatedVisibility(visible = sensitiveExpanded, enter = expandVertically(), exit = shrinkVertically()) {
+            GlassGroup {
+                PermissionRow(
+                    title = "抓包管理",
+                    desc = "开关抓包，查看和导出正文，管理收藏和任务。删除任务会永久移除未收藏的数据。",
+                    checked = cfg.sensitiveCapture,
+                    onChange = { onSave(cfg.copy(sensitiveCapture = it)) },
+                    phase2 = true,
+                )
+                PermissionRow(
+                    title = "脚本管理",
+                    desc = "控制脚本总开关，安装、修改、删除和运行脚本。脚本可访问网络、读写脚本存储和修改请求与响应。",
+                    checked = cfg.sensitiveScript,
+                    onChange = { onSave(cfg.copy(sensitiveScript = it)) },
+                    phase2 = true,
+                )
+                PermissionRow(
+                    title = "MITM 管理",
+                    desc = "开关 MITM，管理 HTTPS 解密域名。临时域名可覆盖排除项，断开 VPN 后失效。",
+                    checked = cfg.sensitiveMitm,
+                    onChange = { onSave(cfg.copy(sensitiveMitm = it)) },
+                    phase2 = true,
+                    showDivider = false,
+                )
+            }
         }
-        InfoNote("敏感权限标注 Phase 2：当前版本仅记录你的授权选择；抓包 / 脚本 / MITM 的执行引擎将在 Root MitM 阶段接入，接入后严格按这里的开关放行。")
-        InfoNote("本版本 MCP 页负责授权 Key 与权限配置；云端中继通道沿用「AI / MCP 远程连接」的自建中继（无需 Tailscale）。本机 MCP 监听端口 2729 的本地服务将在后续版本接入，接入后 Bearer Token 使用上方授权 Key。")
+        McpCollapsibleHeader(
+            title = "说明",
+            summary = "Phase 2 标注 · 中继通道与本地服务边界",
+            expanded = notesExpanded,
+            onToggle = { notesExpanded = !notesExpanded },
+        )
+        AnimatedVisibility(visible = notesExpanded, enter = expandVertically(), exit = shrinkVertically()) {
+            Column {
+                InfoNote("敏感权限标注 Phase 2：当前版本仅记录你的授权选择；抓包 / 脚本 / MITM 的执行引擎将在 Root MitM 阶段接入，接入后严格按这里的开关放行。")
+                InfoNote("本版本 MCP 页负责授权 Key 与权限配置；云端中继通道沿用「AI / MCP 远程连接」的自建中继（无需 Tailscale）。本机 MCP 监听端口 2729 的本地服务将在后续版本接入，接入后 Bearer Token 使用上方授权 Key。")
+            }
+        }
+    }
+}
+
+
+/**
+ * UI-21：可折叠分组头（低频配置 / 长说明默认收起，点按展开/收起）。
+ * 与 [SectionHeader] 同字号，右侧显示摘要与展开指示。
+ */
+@Composable
+private fun McpCollapsibleHeader(
+    title: String,
+    summary: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+) {
+    val c = LocalQyColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable { onToggle() }
+            .padding(start = 4.dp, end = 4.dp, top = 6.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(text = title, color = c.text2, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = summary,
+            color = c.text3,
+            fontSize = 12.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            text = if (expanded) "收起 ▾" else "展开 ▸",
+            color = c.accent,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
     }
 }
 
@@ -425,6 +505,9 @@ private fun McpAccessPage(
     var confirmReset by remember { mutableStateOf(false) }
     var pendingClipClear by remember { mutableStateOf<String?>(null) }
     var selectedClient by remember { mutableStateOf(McpClients.first()) }
+    // UI-21：中继地址详情与长接入示例默认折叠
+    var relayExpanded by remember { mutableStateOf(false) }
+    var snippetExpanded by remember { mutableStateOf(false) }
 
     // 复制后 2 分钟自动清空剪贴板（仅当剪贴板内容仍是本次复制的值时才清空，避免误删用户后来复制的内容）
     androidx.compose.runtime.LaunchedEffect(pendingClipClear) {
@@ -533,89 +616,105 @@ private fun McpAccessPage(
         InfoNote("连接时请保持轻羽 VPN / 内核开启。本机地址仅供此设备上的客户端使用。认证方式选择 Bearer Token，填入授权 Key。")
 
         // ------------------------------------------------------------ 云端中继地址
-        SectionHeader(title = "云端中继地址（无需 Tailscale）")
-        GlassGroup {
-            Column(modifier = Modifier.padding(14.dp)) {
-                if (cloudDisplay.isBlank()) {
-                    Text(
-                        text = "未配置自建中继：请先到「设置 → AI / MCP 远程连接」填写 Relay URL 与设备令牌。配置后会显示 [secret]/mcp 形式的云端地址。",
-                        color = c.text2,
-                        fontSize = 12.5.sp,
-                        lineHeight = 17.sp,
-                    )
-                } else {
-                    Text(text = cloudDisplay, color = c.text, fontSize = 14.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold)
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = "经自建中继 + 设备令牌访问（与「AI / MCP 远程连接」同一通道），不走 Tailscale；完整地址中的密钥段以 [secret] 隐藏，复制示例时会填入真实地址。",
-                        color = c.text2,
-                        fontSize = 12.sp,
-                        lineHeight = 17.sp,
-                    )
-                    Spacer(Modifier.height(10.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TopActionButton(text = "复制地址（[secret]）", onClick = { copyAndAutoClear("云端中继地址（[secret] 占位）", cloudDisplay) })
-                        TopActionButton(
-                            text = "复制完整地址",
-                            onClick = { copyAndAutoClear("云端中继地址", cloudUrl) },
-                            primary = true,
+        McpCollapsibleHeader(
+            title = "云端中继地址（无需 Tailscale）",
+            summary = if (cloudDisplay.isBlank()) "未配置自建中继" else "已配置 · [secret]/mcp",
+            expanded = relayExpanded,
+            onToggle = { relayExpanded = !relayExpanded },
+        )
+        AnimatedVisibility(visible = relayExpanded, enter = expandVertically(), exit = shrinkVertically()) {
+            GlassGroup {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    if (cloudDisplay.isBlank()) {
+                        Text(
+                            text = "未配置自建中继：请先到「设置 → AI / MCP 远程连接」填写 Relay URL 与设备令牌。配置后会显示 [secret]/mcp 形式的云端地址。",
+                            color = c.text2,
+                            fontSize = 12.5.sp,
+                            lineHeight = 17.sp,
                         )
+                    } else {
+                        Text(text = cloudDisplay, color = c.text, fontSize = 14.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "经自建中继 + 设备令牌访问（与「AI / MCP 远程连接」同一通道），不走 Tailscale；完整地址中的密钥段以 [secret] 隐藏，复制示例时会填入真实地址。",
+                            color = c.text2,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TopActionButton(text = "复制地址（[secret]）", onClick = { copyAndAutoClear("云端中继地址（[secret] 占位）", cloudDisplay) })
+                            TopActionButton(
+                                text = "复制完整地址",
+                                onClick = { copyAndAutoClear("云端中继地址", cloudUrl) },
+                                primary = true,
+                            )
+                        }
                     }
                 }
             }
         }
 
         // ------------------------------------------------------------ 客户端接入示例
-        SectionHeader(title = "客户端接入示例")
-        GlassGroup {
-            Column(modifier = Modifier.padding(14.dp)) {
-                Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    McpClients.forEach { client ->
-                        PillChip(text = client, selected = selectedClient == client, onClick = { selectedClient = client })
-                    }
-                }
-                Spacer(Modifier.height(10.dp))
-                Text(
-                    text = if (cloudUrl.isNotBlank()) "已自动填入：云端中继地址 + 授权 Key" else "已自动填入：本机地址 + 授权 Key（未配置云端中继）",
-                    color = c.accent,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Spacer(Modifier.height(8.dp))
-                val snippet = remember(selectedClient, snippetUrl, snippetKey) { clientSnippet(selectedClient, snippetUrl, snippetKey) }
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(c.surface2)
-                        .border(0.5.dp, c.line, RoundedCornerShape(12.dp))
-                        .padding(12.dp),
-                ) {
-                    SelectionContainer {
+        McpCollapsibleHeader(
+            title = "客户端接入示例",
+            summary = "Claude Code · Codex · Antigravity · Muse Code",
+            expanded = snippetExpanded,
+            onToggle = { snippetExpanded = !snippetExpanded },
+        )
+        AnimatedVisibility(visible = snippetExpanded, enter = expandVertically(), exit = shrinkVertically()) {
+            Column {
+                GlassGroup {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            McpClients.forEach { client ->
+                                PillChip(text = client, selected = selectedClient == client, onClick = { selectedClient = client })
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
                         Text(
-                            text = snippet,
-                            color = c.text,
+                            text = if (cloudUrl.isNotBlank()) "已自动填入：云端中继地址 + 授权 Key" else "已自动填入：本机地址 + 授权 Key（未配置云端中继）",
+                            color = c.accent,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        val snippet = remember(selectedClient, snippetUrl, snippetKey) { clientSnippet(selectedClient, snippetUrl, snippetKey) }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(c.surface2)
+                                .border(0.5.dp, c.line, RoundedCornerShape(12.dp))
+                                .padding(12.dp),
+                        ) {
+                            SelectionContainer {
+                                Text(
+                                    text = snippet,
+                                    color = c.text,
+                                    fontSize = 11.5.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    lineHeight = 16.sp,
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        TopActionButton(
+                            text = "复制 $selectedClient 接入示例",
+                            onClick = { copyAndAutoClear(" $selectedClient 接入示例", snippet) },
+                            primary = true,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "认证方式：Bearer Token（Authorization: Bearer <授权 Key>）",
+                            color = c.text3,
                             fontSize = 11.5.sp,
-                            fontFamily = FontFamily.Monospace,
-                            lineHeight = 16.sp,
                         )
                     }
                 }
-                Spacer(Modifier.height(10.dp))
-                TopActionButton(
-                    text = "复制 $selectedClient 接入示例",
-                    onClick = { copyAndAutoClear(" $selectedClient 接入示例", snippet) },
-                    primary = true,
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = "认证方式：Bearer Token（Authorization: Bearer <授权 Key>）",
-                    color = c.text3,
-                    fontSize = 11.5.sp,
-                )
+                InfoNote("示例里的地址与 Key 来自当前配置，复制后粘贴到对应客户端即可。若更换授权 Key（重置），旧 Key 立即失效，请同步更新各客户端。复制的内容会在 2 分钟后自动从剪贴板清空。")
             }
         }
-        InfoNote("示例里的地址与 Key 来自当前配置，复制后粘贴到对应客户端即可。若更换授权 Key（重置），旧 Key 立即失效，请同步更新各客户端。复制的内容会在 2 分钟后自动从剪贴板清空。")
     }
 
     if (confirmReset) {
