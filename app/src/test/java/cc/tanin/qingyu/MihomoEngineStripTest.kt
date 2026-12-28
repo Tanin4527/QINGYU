@@ -2,8 +2,10 @@ package cc.tanin.qingyu
 
 import cc.tanin.qingyu.core.engine.DiagLog
 import cc.tanin.qingyu.core.engine.injectTailscaleProxyYaml
+import cc.tanin.qingyu.core.engine.lanAuthenticationYamlLines
 import cc.tanin.qingyu.core.engine.runtimePorts
 import cc.tanin.qingyu.core.engine.stripManagedTopLevelKeys
+import cc.tanin.qingyu.core.model.GeneralConfig
 import cc.tanin.qingyu.core.model.TailscaleConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -301,6 +303,63 @@ class MihomoEngineStripTest {
         assertTrue(stripped.contains("store-selected: true"))
         assertFalse(stripped.contains("tracing"))
         assertTrue(stripped.contains("proxies: []"))
+    }
+
+    // ------------------------------------------------------------ SEC-42 局域网共享鉴权
+
+    @Test
+    fun lanAuthEnabledOutputsAuthentication() {
+        val lines = lanAuthenticationYamlLines(
+            GeneralConfig(
+                allowWifiAccess = true,
+                wifiAuthEnabled = true,
+                wifiAuthUser = "qingyu",
+                wifiAuthPass = "example-pass",
+            ),
+        )
+        assertEquals(listOf("authentication: [\"qingyu:example-pass\"]"), lines)
+        // 密码含引号 / 反斜杠时走 yamlStr 转义，不破坏 YAML 结构
+        val escaped = lanAuthenticationYamlLines(
+            GeneralConfig(
+                allowWifiAccess = true,
+                wifiAuthEnabled = true,
+                wifiAuthUser = "qingyu",
+                wifiAuthPass = "a\"b\\c",
+            ),
+        )
+        assertEquals(listOf("authentication: [\"qingyu:a\\\"b\\\\c\"]"), escaped)
+    }
+
+    @Test
+    fun lanAuthDisabledOrIncompleteOutputsNothing() {
+        // 未开启鉴权：不输出（保持原有无鉴权行为）
+        assertTrue(
+            lanAuthenticationYamlLines(
+                GeneralConfig(allowWifiAccess = true, wifiAuthEnabled = false, wifiAuthPass = "example-pass"),
+            ).isEmpty(),
+        )
+        // 密码为空 / 账号为空白：不完整，不输出
+        assertTrue(
+            lanAuthenticationYamlLines(
+                GeneralConfig(allowWifiAccess = true, wifiAuthEnabled = true, wifiAuthUser = "qingyu", wifiAuthPass = ""),
+            ).isEmpty(),
+        )
+        assertTrue(
+            lanAuthenticationYamlLines(
+                GeneralConfig(allowWifiAccess = true, wifiAuthEnabled = true, wifiAuthUser = "  ", wifiAuthPass = "example-pass"),
+            ).isEmpty(),
+        )
+        // 未开启局域网共享：即使鉴权齐备也不输出
+        assertTrue(
+            lanAuthenticationYamlLines(
+                GeneralConfig(allowWifiAccess = false, wifiAuthEnabled = true, wifiAuthPass = "example-pass"),
+            ).isEmpty(),
+        )
+        // 旧存档兼容：新字段默认值即未开启鉴权、账号 qingyu、密码空
+        val legacy = GeneralConfig()
+        assertFalse(legacy.wifiAuthEnabled)
+        assertEquals("qingyu", legacy.wifiAuthUser)
+        assertEquals("", legacy.wifiAuthPass)
     }
 
     @Test
