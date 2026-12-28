@@ -186,8 +186,9 @@ fun DashboardScreen(
 
         // 首屏只留当前节点 + 延迟；连接/规则等低频指标收进下方折叠抽屉。
         val ms = exitNode?.ms ?: 0
+        // 未连接时不展示估算延迟，避免把估算值误读为真实测速结果。
         val msColor = when {
-            ms == 0 -> c.text3
+            !state.connected || ms == 0 -> c.text3
             ms < 120 -> c.ok
             ms < 260 -> c.warn
             else -> c.bad
@@ -204,8 +205,12 @@ fun DashboardScreen(
                 )
                 BentoCard(
                     title = "节点延迟",
-                    value = if (ms == 0) "—" else "$ms ms",
-                    sub = if (state.connected) "点击全部测速（mihomo 实测）" else "点击全部测速（本地估算）",
+                    value = when {
+                        !state.connected -> "未测速"
+                        ms == 0 -> "—"
+                        else -> "$ms ms"
+                    },
+                    sub = if (state.connected) "点击全部测速" else "连接后测速",
                     valueColor = msColor,
                     modifier = Modifier.weight(1f),
                     onClick = onTestAll,
@@ -213,15 +218,15 @@ fun DashboardScreen(
             }
         }
 
-        // ------------------------------------------------------------ v0.3.0：Loon 3.5.5 风格 2 列「快捷方式」宫格
+        // 2 列「快捷方式」宫格
         val lanIp = remember { localLanIp() }
         val lanOn = state.general.allowWifiAccess
         SectionHeader(title = "快捷方式")
         val shortcuts = listOf(
             ShortcutItem(
                 title = "AI",
-                value = if (state.mcp.enabled) "MCP 已启用" else "MCP 未启用",
-                dot = if (state.mcp.enabled) c.ok else c.text3,
+                value = "查看与设置",
+                dot = c.accent,
                 icon = Icons.Rounded.SmartToy,
                 onClick = onGoAi,
             ),
@@ -327,7 +332,7 @@ fun DashboardScreen(
                         },
                         sub = if (state.connected) {
                             "累计 ↓ ${formatTotalBytes(connections.downloadTotal)} · ↑ ${formatTotalBytes(connections.uploadTotal)}"
-                        } else "查看实时连接与内核状态",
+                        } else "查看实时连接与运行状态",
                         modifier = Modifier.weight(1f),
                         onClick = onGoConnections,
                     )
@@ -368,8 +373,7 @@ fun DashboardScreen(
                 Spacer(Modifier.height(10.dp))
                 val footerCore = RuntimeGuardrails.versionDisplay(engineVersion, MihomoRuntime.BUNDLED_CORE_VERSION)
                 Text(
-                    text = "当前版本 ${Defaults.APP_VERSION} · mihomo $footerCore（arm64-v8a）· " +
-                        "Root 直开 TUN / 免 Root 本机混合端口 ${MihomoRuntime.MIXED_PORT}",
+                    text = "当前版本 ${Defaults.APP_VERSION} · 代理核心 $footerCore",
                     color = c.text3,
                     fontSize = 11.5.sp,
                     textAlign = TextAlign.Center,
@@ -474,9 +478,9 @@ private fun TrafficChartCard(
         Spacer(Modifier.height(8.dp))
         Text(
             text = if (engineVersion.isNotBlank()) {
-                "mihomo ${RuntimeGuardrails.versionDisplay(engineVersion, MihomoRuntime.BUNDLED_CORE_VERSION)}"
+                "代理核心 ${RuntimeGuardrails.versionDisplay(engineVersion, MihomoRuntime.BUNDLED_CORE_VERSION)}"
             } else {
-                "mihomo 内核（未运行）"
+                "代理核心未运行"
             },
             color = c.text3,
             fontSize = 11.5.sp,
@@ -559,12 +563,12 @@ private fun HeroCard(
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    // 内核版本等诊断信息移入折叠抽屉，首屏只留模式与接管方式。
+                    // 版本等诊断信息移入折叠抽屉，首屏只留模式与接管方式。
                     text = when {
-                        connected && engineReady && isRoot -> "$modeText · Root 直开 /dev/tun"
-                        connected && engineReady -> "$modeText · 本机 :${MihomoRuntime.MIXED_PORT}（VpnService 未接管路由）"
+                        connected && engineReady && isRoot -> "$modeText · Root 模式接管全部流量"
+                        connected && engineReady -> "$modeText · 本机代理模式"
                         connected -> modeText
-                        connecting -> "正在启动内核并验证 GET /version …"
+                        connecting -> "正在启动连接服务…"
                         else -> "点击右侧开关开启连接"
                     },
                     color = if (connected) c.accent else c.text3,
@@ -625,7 +629,7 @@ private fun HeroCard(
             }
             Spacer(Modifier.weight(1f))
             Text(
-                text = if (connected && engineReady) "实时速率 · /traffic" else "尚未接管流量",
+                text = if (connected && engineReady) "实时速率" else "尚未接管流量",
                 color = c.text3,
                 fontSize = 11.sp,
             )
@@ -646,8 +650,8 @@ private fun LegendDot(color: Color) {
 }
 
 /**
- * 速率图：数据来自 mihomo `/traffic` 流（最近 24 个采样点，按当前最大值归一化）。
- * 未连接时画一条贴着底部的零基线并标注「连接并验证内核后显示实时速率」。
+ * 速率图：最近 24 个采样点，按当前最大值归一化。
+ * 未连接时画一条贴着底部的零基线并标注「连接后显示实时速率」。
  */
 @Composable
 private fun SpeedChart(chartType: String, active: Boolean, history: List<TrafficSnapshot>, modifier: Modifier = Modifier) {
@@ -741,7 +745,7 @@ private fun SpeedChart(chartType: String, active: Boolean, history: List<Traffic
     ) {
         if (!active) {
             Text(
-                text = "连接并验证内核后显示实时速率",
+                text = "连接后显示实时速率",
                 color = c.text3,
                 fontSize = 11.5.sp,
                 modifier = Modifier.align(Alignment.Center),

@@ -41,11 +41,11 @@ import androidx.lifecycle.LifecycleOwner
 import cc.tanin.qingyu.ui.theme.LocalQyColors
 
 /**
- * v0.3.2：Android 13+ 未授予 POST_NOTIFICATIONS（或系统通知总开关关闭）时，
- * 在「设置 → 软件更新」/ 设置主页顶部显示一条紧凑的一键引导横幅：
- * - 首次点按用 ActivityResultContracts.RequestPermission 弹系统授权；
+ * Android 13+ 未授予通知权限（或系统通知总开关关闭）时，
+ * 在设置页顶部显示一条紧凑的一键引导横幅：
+ * - 首次点按弹出系统授权；
  * - 被拒或系统总开关关闭时回落到应用通知设置页。
- * 远程 `check_update` 只有拿到通知权限才能弹出更新提醒（否则回执 reason=notification_permission_denied）。
+ * 开启后软件更新等重要提醒才能正常显示。
  */
 @Composable
 fun NotificationPermissionBanner(
@@ -101,7 +101,7 @@ fun NotificationPermissionBanner(
                 if (!compact) {
                     Spacer(Modifier.height(2.dp))
                     Text(
-                        text = "Android 13+ 未授权通知时，远程 check_update 只能返回 notified: false（notification_permission_denied），无法弹出更新提醒。",
+                        text = "开启后，软件更新等重要提醒才能正常显示；未开启时可能错过提醒。",
                         color = c.text2,
                         fontSize = 11.5.sp,
                         lineHeight = 16.sp,
