@@ -22,6 +22,7 @@ Go c-shared 产 `libclash.so`，C JNI 桥产 `libbridge.so`。本目录独立于
   所有权规则见文件头注释。
 - `CMakeLists.txt`：硬链接 `prebuilt/<abi>/libclash.so`，缺失即报错，
   不写「存在才链接」；显式带 16 KB 页对齐链接参数。
+- 并发安全（JNI-31）：hook 只安装一次且 stop 不写 nil（mihomo 无锁读该变量），停止后 hook 按 `running`/回调空检查 fail-closed 断连；C 侧 global ref 的读/换/删全走互斥锁，回调持 local ref 快照，`DeleteGlobalRef` 置空后单次释放，无重复释放与悬空 ref。
 
 ## Kotlin 占位说明（后续单接入，本单不改 app/）
 
