@@ -25,10 +25,8 @@ val missingExternalSigningEnv = listOfNotNull(
     "QINGYU_KEY_PASSWORD".takeIf { externalKeyPassword == null },
 )
 val hasExternalReleaseKeystore = missingExternalSigningEnv.isEmpty()
-val externalKeystoreFile = externalKeystorePath?.let { path ->
-    val file = java.io.File(path)
-    if (file.isAbsolute) file else rootProject.file(path)
-}
+// rootProject.file 对绝对路径原样使用、相对路径按仓库根解析。
+val externalKeystoreFile = externalKeystorePath?.let { path -> rootProject.file(path) }
 val debugKeystoreFile = rootProject.file("keystore/qingyu-debug.p12")
 val hasDebugKeystore = debugKeystoreFile.exists()
 // release signingConfig 是否可用：外部正式 keystore 或仓库 debug key 任一可用。
