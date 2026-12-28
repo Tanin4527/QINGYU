@@ -360,7 +360,7 @@ fun NetworkSwitchesScreen(
         InfoNote(
             when {
                 !state.general.allowWifiAccess ->
-                    "局域网共享未开启：本机混合端口 127.0.0.1:${MihomoRuntime.MIXED_PORT} 只对本机开放。开启后同 Wi-Fi 设备可走本机代理；绕过私有地址会把内网网段写入 bypass-tun（Root 模式同时写入 tun.route-exclude-address）。修改后在仪表盘重新连接内核生效。"
+                    "局域网共享未开启：本机代理端口 127.0.0.1:${MihomoRuntime.MIXED_PORT}（HTTP/mixed 实际端口；双端口拆分时 SOCKS5 为通用设置的 SOCKS5 端口）只对本机开放。开启后同 Wi-Fi 设备可走本机代理；绕过私有地址会把内网网段写入 bypass-tun（Root 模式同时写入 tun.route-exclude-address）。修改后在仪表盘重新连接内核生效。"
                 wifiAuthEnabled && wifiAuthUser.isNotBlank() && wifiAuthPass.isNotBlank() ->
                     "安全提示：局域网共享已开启且鉴权已设置，同 Wi-Fi 设备需输入账号密码才能使用本机代理（端口 ${MihomoRuntime.MIXED_PORT}）。密码只保存在本机配置里，不会写进日志；请勿与重要账号共用同一密码。修改后在仪表盘重新连接内核生效。"
                 else ->
@@ -637,7 +637,7 @@ fun SoftwareUpdateScreen(
     val c = LocalQyColors.current
     val haptics = rememberQyHaptics()
     val busy = updateState is UpdateUiState.Checking || updateState is UpdateUiState.Downloading || updateState is UpdateUiState.InstallingRoot
-    // v0.3.6：本机代理 127.0.0.1:7890 是否在线（IO 线程探测，不阻塞主线程）
+    // v0.3.6：本机代理 127.0.0.1:<MihomoRuntime.MIXED_PORT>（HTTP/mixed 实际端口）是否在线（IO 线程探测，不阻塞主线程）
     var proxyOnline by remember { mutableStateOf<Boolean?>(null) }
     LaunchedEffect(state.updateChannel, mirrorProbe.probing) {
         proxyOnline = withContext(Dispatchers.IO) { LocalProxy.isListening() }
@@ -823,7 +823,7 @@ fun SoftwareUpdateScreen(
             )
         }
 
-        InfoNote("v0.3.6 起可选下载通道：自动（本机代理 → 镜像加速 → 直连）/ 本机代理（仅 127.0.0.1:7890）/ 镜像加速（5 大镜像 + 自定义镜像）/ 直连（安全 DNS）；检查更新与下载都遵守所选通道，一条通道失败自动切下一条。下载没有总时长上限（callTimeout = 0），只要数据还在到达就会跑完；connectTimeout 15s / readTimeout 60s 只用于发现完全卡死的连接；单条通道最多重试 3 次，切换通道时保留 .part 并用 Range 断点续传，完成前按 asset.size 精确校验。")
+        InfoNote("v0.3.6 起可选下载通道：自动（本机代理 → 镜像加速 → 直连）/ 本机代理（仅 127.0.0.1:${MihomoRuntime.MIXED_PORT}，HTTP 代理端口；双端口拆分时 SOCKS5 走通用设置的 SOCKS5 端口）/ 镜像加速（5 大镜像 + 自定义镜像）/ 直连（安全 DNS）；检查更新与下载都遵守所选通道，一条通道失败自动切下一条。下载没有总时长上限（callTimeout = 0），只要数据还在到达就会跑完；connectTimeout 15s / readTimeout 60s 只用于发现完全卡死的连接；单条通道最多重试 3 次，切换通道时保留 .part 并用 Range 断点续传，完成前按 asset.size 精确校验。")
         InfoNote("更新器通过 releases/latest 的 302 重定向读取最新 tag（绕开 GitHub API 403 限流）；下载完成后 Root 模式可静默安装（pm install -r），免 Root 调起系统安装器；授权「安装未知应用」被系统重启后也能恢复已下载的更新包。")
         InfoNote("轻羽 ${Defaults.APP_VERSION} · 内置 MetaCubeX/mihomo 构建资产 ${MihomoRuntime.BUNDLED_CORE_VERSION}（版本号以二进制 /version 自报为准）· 沿用同一把签名 keystore，可直接覆盖安装。")
     }

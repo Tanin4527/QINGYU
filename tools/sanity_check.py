@@ -1521,8 +1521,8 @@ for needle in ["statusText", "正在下载"]:
 for needle in ["statusText", "onStatus = { statusText ->"]:
     if needle not in vm_text:
         errors.append(f"QingyuViewModel.kt 缺少（v0.3.5 下载通道状态）：{needle}")
-if "自动切本机代理 127.0.0.1:7890" not in rc_text:
-    errors.append("RemoteControlScreen.kt 缺少（v0.3.5 心跳双通道说明）")
+if "自动切本机代理 127.0.0.1:${MihomoRuntime.MIXED_PORT}" not in rc_text:
+    errors.append("RemoteControlScreen.kt 缺少（v0.3.5 心跳双通道说明，端口应动态读取 MihomoRuntime.MIXED_PORT）")
 
 relay_dns_test = ROOT / "app/src/test/java/cc/tanin/qingyu/RelayDnsTest.kt"
 if not relay_dns_test.exists():
