@@ -558,7 +558,7 @@ private fun McpAccessPage(
         GlassGroup {
             SettingsGroupRow(
                 title = "允许局域网访问",
-                sub = "本机服务规划中：当前仅保存配置，不会开放端口 ${cfg.port}"
+                sub = "本机服务规划中：当前仅保存配置，不会开放端口 ${cfg.port}",
                 trailing = { QySwitch(checked = cfg.lanAccess, onCheckedChange = { onSave(cfg.copy(lanAccess = it)) }) },
                 onClick = { onSave(cfg.copy(lanAccess = !cfg.lanAccess)) },
             )
