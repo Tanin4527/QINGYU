@@ -22,7 +22,9 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -79,7 +81,7 @@ private fun matchesLogFilter(line: String, filter: String): Boolean = when (filt
  * - 筛选胶囊：全部 / 错误 / REMOTE / ENGINE / VPN / CONFIG（匹配日志真实 TAG 前缀）；
  * - 一键「复制全部日志」（筛选时复制当前筛选结果）到剪贴板 + Toast + 触感确认；
  * - 下拉刷新 / 「↑ 回到最新」悬浮按钮（最新日志在最上方，长日志也能一键回到顶部）；
- * - 最新日志在最上方，最多保留 300 条（与原型诊断日志环形缓冲一致）。
+ * - 最新日志在最上方，最多保留 300 条。
  */
 @Composable
 fun DiagLogScreen(
@@ -96,6 +98,7 @@ fun DiagLogScreen(
 
     var filter by remember { mutableStateOf("all") }
     var refreshing by remember { mutableStateOf(false) }
+    var showClearConfirm by remember { mutableStateOf(false) }
 
     // 最新日志在最上方：只在日志 / 筛选变化时过滤 + 反转一次，滚动/重组不再重复计算
     val filtered = remember(lines, filter) { lines.filter { matchesLogFilter(it, filter) } }
@@ -150,8 +153,7 @@ fun DiagLogScreen(
                                 TopActionButton(text = "复制", onClick = copyLogs, primary = true)
                                 Spacer(Modifier.width(8.dp))
                                 TopActionButton(text = "清空", onClick = {
-                                    haptics.warn()
-                                    onClear()
+                                    showClearConfirm = true
                                 })
                             }
                         },
@@ -236,7 +238,7 @@ fun DiagLogScreen(
                 item(key = "note", contentType = "footer") {
                     Column {
                         Spacer(Modifier.height(6.dp))
-                        InfoNote("最新日志在最上方，最多保留 300 条（与原型诊断日志环形缓冲一致）。顶部可按 错误 / REMOTE / ENGINE / VPN / CONFIG 筛选；下拉或点右下角「↑ 最新」回到最新日志。")
+                        InfoNote("最新日志在最上方，最多保留 300 条。顶部可按 错误 / REMOTE / ENGINE / VPN / CONFIG 筛选；下拉或点右下角「↑ 最新」回到最新日志。")
                     }
                 }
             }
@@ -265,5 +267,27 @@ fun DiagLogScreen(
                 )
             }
         }
+    }
+
+    if (showClearConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearConfirm = false },
+            title = { Text(text = "清空诊断日志？") },
+            text = { Text(text = "将删除当前全部 ${lines.size} 条日志，此操作无法撤销。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showClearConfirm = false
+                    haptics.warn()
+                    onClear()
+                }) {
+                    Text(text = "清空", color = c.bad)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearConfirm = false }) {
+                    Text(text = "取消")
+                }
+            },
+        )
     }
 }

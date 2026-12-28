@@ -54,8 +54,8 @@ private fun matchesConnection(conn: MihomoConnection, q: String): Boolean {
 }
 
 /**
- * 实时连接页（GET /connections 每 2 秒刷新）：展示 mihomo 内核状态、累计流量与活跃连接列表。
- * v0.3.3：顶部搜索栏（按主机 / 域名 / 规则 / 策略链过滤）+ 下拉立即刷新一次 /connections。
+ * 实时连接页（每 2 秒刷新）：展示代理核心状态、累计流量与活跃连接列表。
+ * 顶部搜索栏按主机 / 域名 / 规则 / 策略链过滤，下拉可立即刷新。
  */
 @Composable
 fun ConnectionsScreen(
@@ -122,11 +122,11 @@ fun ConnectionsScreen(
                 Column {
                     GlassGroup {
                         GlassRow(
-                            title = "mihomo 内核",
+                            title = "代理核心",
                             sub = if (connected) {
-                                "运行中 · mihomo ${cc.tanin.qingyu.core.engine.RuntimeGuardrails.versionDisplay(engineVersion, MihomoRuntime.BUNDLED_CORE_VERSION)} · 控制器 127.0.0.1:${MihomoRuntime.API_PORT}"
+                                "运行中 · 版本 ${cc.tanin.qingyu.core.engine.RuntimeGuardrails.versionDisplay(engineVersion, MihomoRuntime.BUNDLED_CORE_VERSION)}"
                             } else {
-                                "未运行 · 内置构建资产 ${MihomoRuntime.BUNDLED_CORE_VERSION}（arm64-v8a）"
+                                "未运行 · 内置版本 ${MihomoRuntime.BUNDLED_CORE_VERSION}"
                             },
                             showDivider = true,
                         )
@@ -144,14 +144,14 @@ fun ConnectionsScreen(
                     Column {
                         GlassGroup {
                             EmptyState(
-                                if (connected) "当前没有活跃连接（有流量经过 mihomo 时会出现在这里；下拉可立即刷新）"
-                                else "内核未连接，暂无连接数据"
+                                if (connected) "当前没有活跃连接（有流量经过时会出现在这里；下拉可立即刷新）"
+                                else "尚未连接，暂无连接数据"
                             )
                         }
                         Spacer(Modifier.height(8.dp))
                         InfoNote(
-                            "免 Root 模式下 mihomo 以本机混合端口 127.0.0.1:${MihomoRuntime.MIXED_PORT} 运行（不接管系统流量）；" +
-                                "Root 模式下 mihomo 直开 /dev/tun 接管全部流量。"
+                            "免 Root 模式仅在本机提供代理，不接管系统流量；" +
+                                "Root 模式接管全部流量。"
                         )
                     }
                 }
@@ -212,7 +212,7 @@ fun ConnectionsScreen(
                 item(key = "foot", contentType = "footer") {
                     Column {
                         Spacer(Modifier.height(8.dp))
-                        InfoNote("连接列表每 2 秒从 mihomo 控制器 GET /connections 拉取（仅本机 127.0.0.1:${MihomoRuntime.API_PORT}，Bearer 随机 secret 鉴权）；下拉可立即刷新一次。")
+                        InfoNote("连接列表每 2 秒自动刷新，下拉可立即刷新一次。")
                     }
                 }
             }
