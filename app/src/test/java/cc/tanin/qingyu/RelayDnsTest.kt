@@ -92,7 +92,7 @@ class RelayDnsTest {
             dohA = { throw AssertionError("系统 DNS 有干净 IPv4 时不应该查 DoH") },
             dohAAAA = { throw AssertionError("不应该查 AAAA") },
         )
-        val out = dns.lookup("qingyu-relay.tanin4527.workers.dev")
+        val out = dns.lookup("api.github.com")
         assertEquals(2, out.size)
         assertEquals("104.21.10.20", out[0].hostAddress)
         assertTrue(out[0] is Inet4Address)
@@ -116,10 +116,90 @@ class RelayDnsTest {
             dohA = { listOf("104.21.10.20") },
             dohAAAA = { emptyList() },
         )
-        val out = dns.lookup("qingyu-relay.tanin4527.workers.dev")
+        val out = dns.lookup("api.github.com")
         assertEquals("104.21.10.20", out[0].hostAddress)
         assertTrue(out[0] is Inet4Address)
         assertEquals(2, out.size)
+    }
+
+    // ============================================================ v0.3.10 假 IPv4 污染 + workers.dev DoH 优先
+
+    @Test fun isPoisonedIpFlagsFakeIpv4PrefixesFromCarrierDns() {
+        // 实锤：电信把 qingyu-relay.tanin4527.workers.dev 解析成 Twitter/X 段 199.59.148.247
+        assertTrue(RelayDns.isPoisonedIp("199.59.148.247"))
+        assertTrue(RelayDns.isPoisonedIp("199.59.149.10"))
+        assertTrue(RelayDns.isPoisonedIp("199.59.150.1"))
+        assertTrue(RelayDns.isPoisonedIp("104.244.42.1"))
+        assertTrue(RelayDns.isPoisonedIp("104.244.43.5"))
+        assertTrue(RelayDns.isPoisonedIp("31.13.70.36"))
+        assertTrue(RelayDns.isPoisonedIp("157.240.1.35"))
+        assertTrue(RelayDns.isPoisonedIp("69.63.176.13"))
+        assertTrue(RelayDns.isPoisonedIp("173.252.100.1"))
+        // 原有规则保留
+        assertTrue(RelayDns.isPoisonedIp("2a03:2880:f131:83:face:b00c:0:25de"))
+        assertTrue(RelayDns.isPoisonedIp("59.24.3.173"))
+        assertTrue(RelayDns.isPoisonedIp("127.0.0.1"))
+        // 正常 Cloudflare / GitHub IPv4 不误判
+        assertFalse(RelayDns.isPoisonedIp("104.21.51.58"))
+        assertFalse(RelayDns.isPoisonedIp("172.67.221.170"))
+        assertFalse(RelayDns.isPoisonedIp("140.82.112.3"))
+    }
+
+    @Test fun isDohFirstHostMatchesWorkersDevOnly() {
+        assertTrue(RelayDns.isDohFirstHost("qingyu-relay.tanin4527.workers.dev"))
+        assertTrue(RelayDns.isDohFirstHost("QINGYU-RELAY.TANIN4527.WORKERS.DEV"))
+        assertFalse(RelayDns.isDohFirstHost("api.github.com"))
+        assertFalse(RelayDns.isDohFirstHost("notworkers.dev"))
+        assertFalse(RelayDns.isDohFirstHost("workers.dev"))
+    }
+
+    @Test fun safeDnsUsesDohFirstForWorkersDevEvenWhenSystemReturnsUnlistedFakeIpv4() {
+        // 系统 DNS 返回一个没被拉黑的假 IPv4（203.0.113.9），workers.dev DoH 优先必须返回 DoH 的干净结果
+        val dns = RelayDns.SafeDns(
+            systemLookup = { listOf(InetAddress.getByName("203.0.113.9")) },
+            dohA = { listOf("104.21.51.58") },
+            dohAAAA = { throw AssertionError("DoH 拿到干净 IPv4 后不应再查 AAAA") },
+        )
+        val out = dns.lookup("qingyu-relay.tanin4527.workers.dev")
+        assertEquals(1, out.size)
+        assertEquals("104.21.51.58", out[0].hostAddress)
+        assertTrue(out[0] is Inet4Address)
+    }
+
+    @Test fun safeDnsWorkersDevFallsBackToFilteredSystemDnsWhenDohFailsOrReturnsPoison() {
+        val system: (String) -> List<InetAddress> = {
+            listOf(
+                InetAddress.getByName("199.59.148.247"),
+                InetAddress.getByName("104.21.51.58"),
+            )
+        }
+        // DoH 全部空结果
+        val dnsEmpty = RelayDns.SafeDns(
+            systemLookup = system,
+            dohA = { emptyList() },
+            dohAAAA = { emptyList() },
+        )
+        val outEmpty = dnsEmpty.lookup("qingyu-relay.tanin4527.workers.dev")
+        assertEquals(1, outEmpty.size)
+        assertEquals("104.21.51.58", outEmpty[0].hostAddress)
+        // DoH 抛异常（全部失败）
+        val dnsDown = RelayDns.SafeDns(
+            systemLookup = system,
+            dohA = { throw java.net.UnknownHostException("doh down") },
+            dohAAAA = { throw java.net.UnknownHostException("doh down") },
+        )
+        val outDown = dnsDown.lookup("qingyu-relay.tanin4527.workers.dev")
+        assertEquals(1, outDown.size)
+        assertEquals("104.21.51.58", outDown[0].hostAddress)
+        // DoH 只返回假 IPv4（被过滤）→ 回落系统 DNS 过滤结果（199.59.148.247 被剔除）
+        val dnsPoison = RelayDns.SafeDns(
+            systemLookup = system,
+            dohA = { listOf("199.59.148.247") },
+            dohAAAA = { emptyList() },
+        )
+        val outPoison = dnsPoison.lookup("qingyu-relay.tanin4527.workers.dev")
+        assertEquals(1, outPoison.size)
+        assertEquals("104.21.51.58", outPoison[0].hostAddress)
     }
 
     @Test fun safeDnsWrapsLiteralIpWithoutSystemLookup() {

@@ -1,0 +1,265 @@
+#!/bin/sh
+# v0.3.10 守护脚本本地单测（不联网、零依赖）：mock curl + QINGYU_DAEMON_LIB=1 只加载函数。
+# 覆盖：extract_relay_host / is_poisoned_ipv4 / doh_resolve_ip（DoH JSON 提取 + 跳过污染 + 缓存 TTL + 端点回退）
+#       / http_post 通道顺序（--resolve 锁 IP → 本机代理 → 缓存失效强制刷新重试 → curl -4 兜底）。
+set -u
+
+TMP=$(mktemp -d 2>/dev/null || mktemp -d -t qydoh)
+trap 'rm -rf "$TMP"' EXIT INT TERM
+
+ROOT_DIR=$(cd "$(dirname "$0")/.." && pwd)
+DAEMON="$ROOT_DIR/app/src/main/res/raw/qingyu_remote_daemon.sh"
+[ -f "$DAEMON" ] || { echo "找不到守护脚本：$DAEMON"; exit 1; }
+
+PASS=0
+FAIL=0
+ok() { PASS=$((PASS + 1)); }
+bad() { FAIL=$((FAIL + 1)); echo "FAIL: $1"; }
+eq() { # eq <name> <expected> <actual>
+  if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (expected [$2] got [$3])"; fi
+}
+is_true() { if "$@"; then ok "$1"; else bad "$1"; fi; }
+
+# ---------------------------------------------------------------- mock curl
+MOCK_DIR="$TMP/mock"
+BIN="$TMP/bin"
+mkdir -p "$MOCK_DIR" "$BIN"
+export MOCK_DIR
+cat > "$BIN/curl" <<'MOCK'
+#!/bin/sh
+MOCK_DIR="${MOCK_DIR:?}"
+printf '%s\n' "$*" >> "$MOCK_DIR/calls.log"
+for _last in "$@"; do :; done
+case "$*" in
+  *"application/dns-json"*)
+    case "$_last" in
+      *"223.5.5.5"*) _f="$MOCK_DIR/doh_223" ;;
+      *"1.1.1.1"*) _f="$MOCK_DIR/doh_cf" ;;
+      *) _f="$MOCK_DIR/doh_none" ;;
+    esac
+    if [ -f "$_f" ]; then
+      _rc=0
+      [ -f "$_f.rc" ] && _rc=$(cat "$_f.rc")
+      cat "$_f"
+      exit "$_rc"
+    fi
+    exit 7
+    ;;
+esac
+if [ -f "$MOCK_DIR/http_rules" ]; then
+  while IFS='|' read -r _pat _r _body; do
+    [ -n "$_pat" ] || continue
+    case "$*" in
+      $_pat)
+        if [ "$_r" = "0" ]; then printf '%s' "$_body"; fi
+        exit "$_r"
+        ;;
+    esac
+  done < "$MOCK_DIR/http_rules"
+fi
+exit 7
+MOCK
+chmod +x "$BIN/curl"
+
+export PATH="$BIN:$PATH"
+export QINGYU_DAEMON_LIB=1
+export QINGYU_BASE="$TMP/base"
+export QINGYU_SELF="$TMP/not-used.sh"
+mkdir -p "$QINGYU_BASE"
+. "$DAEMON"
+
+reset_mock() {
+  rm -f "$MOCK_DIR/calls.log" "$MOCK_DIR/http_rules" "$MOCK_DIR/doh_223" "$MOCK_DIR/doh_223.rc" \
+        "$MOCK_DIR/doh_cf" "$MOCK_DIR/doh_cf.rc" "$IP_CACHE" "$DOH_OUT" "$TMP/doh.out" "$TMP/body.out"
+  : > "$MOCK_DIR/calls.log"
+}
+call_doh() {
+  doh_resolve_ip "$@" > "$TMP/doh.out" 2>/dev/null
+  DOH_RC=$?
+  DOH_IP=$(cat "$TMP/doh.out" 2>/dev/null)
+}
+
+# ---------------------------------------------------------------- extract_relay_host
+RELAY_URL="https://qingyu-relay.tanin4527.workers.dev"
+extract_relay_host
+eq "extract host" "qingyu-relay.tanin4527.workers.dev" "$RELAY_HOST"
+eq "extract default port 443" "443" "$RELAY_PORT"
+eq "extract scheme https" "https" "$RELAY_SCHEME"
+
+RELAY_URL="https://qingyu-relay.tanin4527.workers.dev:8443/v1/x?a=1"
+extract_relay_host
+eq "extract host with port+path" "qingyu-relay.tanin4527.workers.dev" "$RELAY_HOST"
+eq "extract explicit port" "8443" "$RELAY_PORT"
+
+RELAY_URL="http://relay.example.com"
+extract_relay_host
+eq "extract scheme http" "http" "$RELAY_SCHEME"
+eq "extract http default port" "443" "$RELAY_PORT"
+
+# ---------------------------------------------------------------- is_poisoned_ipv4
+for ip in 199.59.148.247 199.59.149.10 199.59.150.1 104.244.42.1 104.244.43.5 \
+          31.13.70.36 157.240.1.35 69.63.176.13 173.252.100.1 \
+          0.0.0.0 127.0.0.1 59.24.3.173 59.24.4.173 243.185.187.39 46.82.174.68 \
+          78.16.49.15 8.7.198.45 37.61.54.158 93.46.8.89 \
+          999.1.1.1 1.2.3 abc "" 1.2.3.4.5; do
+  is_poisoned_ipv4 "$ip" && ok || bad "should be poisoned/invalid: [$ip]"
+done
+for ip in 104.21.51.58 172.67.221.170 140.82.112.3 1.1.1.1 223.5.5.5; do
+  if is_poisoned_ipv4 "$ip"; then bad "should be clean: [$ip]"; else ok; fi
+done
+
+# ---------------------------------------------------------------- doh_resolve_ip
+reset_mock
+cat > "$MOCK_DIR/doh_223" <<'JSON'
+{"Status":0,"Answer":[{"name":"qingyu-relay.tanin4527.workers.dev.","TTL":300,"type":1,"data":"199.59.148.247"},{"name":"qingyu-relay.tanin4527.workers.dev.","TTL":300,"type":1,"data":"104.21.51.58"}]}
+JSON
+call_doh "qingyu-relay.tanin4527.workers.dev"
+eq "doh rc fresh" "0" "$DOH_RC"
+eq "doh skips poisoned picks clean ip" "104.21.51.58" "$DOH_IP"
+eq "doh fresh flag not cache" "0" "$DOH_FROM_CACHE"
+if grep -q "^[0-9][0-9]* 104.21.51.58$" "$IP_CACHE" 2>/dev/null; then ok; else bad "doh cache file written"; fi
+if grep -q "223.5.5.5/resolve?name=qingyu-relay.tanin4527.workers.dev&type=A" "$MOCK_DIR/calls.log"; then ok; else bad "doh first endpoint is 223.5.5.5"; fi
+
+# 缓存命中：不再发任何 curl
+: > "$MOCK_DIR/calls.log"
+call_doh "qingyu-relay.tanin4527.workers.dev"
+eq "doh cache hit rc" "0" "$DOH_RC"
+eq "doh cache hit ip" "104.21.51.58" "$DOH_IP"
+eq "doh cache hit flag" "1" "$DOH_FROM_CACHE"
+eq "doh cache hit no curl" "0" "$(wc -l < "$MOCK_DIR/calls.log" | tr -d ' ')"
+
+# 缓存过期（>600s）：重新查 DoH，取到新 IP 覆盖缓存
+reset_mock
+OLD_TS=$(( $(date +%s) - 700 ))
+echo "$OLD_TS 104.21.51.58" > "$IP_CACHE"
+cat > "$MOCK_DIR/doh_223" <<'JSON'
+{"Status":0,"Answer":[{"name":"x","TTL":300,"type":1,"data":"172.67.221.170"}]}
+JSON
+call_doh "qingyu-relay.tanin4527.workers.dev"
+eq "doh expired cache refreshes" "172.67.221.170" "$DOH_IP"
+eq "doh expired cache fresh flag" "0" "$DOH_FROM_CACHE"
+
+# 223 失败 → 回退 1.1.1.1/dns-query
+reset_mock
+echo "7" > "$MOCK_DIR/doh_223.rc"
+cat > "$MOCK_DIR/doh_cf" <<'JSON'
+{"Status":0,"Answer":[{"name":"x","type":1,"TTL":300,"data":"104.21.51.58"}]}
+JSON
+call_doh "qingyu-relay.tanin4527.workers.dev"
+eq "doh fallback to 1.1.1.1 rc" "0" "$DOH_RC"
+eq "doh fallback to 1.1.1.1 ip" "104.21.51.58" "$DOH_IP"
+if grep -q "1.1.1.1/dns-query?name=qingyu-relay.tanin4527.workers.dev&type=A" "$MOCK_DIR/calls.log"; then ok; else bad "doh second endpoint 1.1.1.1"; fi
+
+# DoH 全部只返回污染 IP → 失败，且清掉缓存
+reset_mock
+echo "0 104.21.51.58" > "$IP_CACHE"
+cat > "$MOCK_DIR/doh_223" <<'JSON'
+{"Status":0,"Answer":[{"name":"x","type":1,"TTL":300,"data":"199.59.148.247"}]}
+JSON
+cp "$MOCK_DIR/doh_223" "$MOCK_DIR/doh_cf"
+call_doh "qingyu-relay.tanin4527.workers.dev"
+eq "doh poison-only fails rc" "1" "$DOH_RC"
+if [ -f "$IP_CACHE" ]; then bad "doh poison-only clears cache"; else ok; fi
+
+# DoH 全失败（无响应）→ 失败
+reset_mock
+call_doh "qingyu-relay.tanin4527.workers.dev"
+eq "doh all-down fails rc" "1" "$DOH_RC"
+eq "doh all-down empty out" "" "$DOH_IP"
+
+# ---------------------------------------------------------------- http_post 通道顺序
+RELAY_URL="https://qingyu-relay.tanin4527.workers.dev"
+export RELAY_URL
+
+# 1) DoH 锁 IP --resolve 成功
+reset_mock
+cat > "$MOCK_DIR/doh_223" <<'JSON'
+{"Status":0,"Answer":[{"name":"x","type":1,"TTL":300,"data":"104.21.51.58"}]}
+JSON
+cat > "$MOCK_DIR/http_rules" <<'RULES'
+*--resolve qingyu-relay.tanin4527.workers.dev:443:104.21.51.58*|0|{"ok":true}
+*|7|
+RULES
+local_proxy_listening() { return 1; }
+http_post "/v1/device/heartbeat" '{"a":1}' > "$TMP/body.out" 2>/dev/null
+RC=$?
+eq "http_post pin rc" "0" "$RC"
+eq "http_post pin body" '{"ok":true}' "$(cat "$TMP/body.out")"
+if grep -q -- "--resolve qingyu-relay.tanin4527.workers.dev:443:104.21.51.58" "$MOCK_DIR/calls.log"; then ok; else bad "http_post uses --resolve with clean ip"; fi
+if grep -q -- "-4" "$MOCK_DIR/calls.log"; then bad "http_post pin should not fall to -4"; else ok; fi
+if grep -q -- " -x " "$MOCK_DIR/calls.log"; then bad "http_post pin should not use proxy"; else ok; fi
+
+# 2) --resolve 失败 → 本机代理成功（不刷新缓存）
+reset_mock
+OLD_TS=$(( $(date +%s) - 5 ))
+echo "$OLD_TS 104.21.51.58" > "$IP_CACHE"
+cat > "$MOCK_DIR/http_rules" <<'RULES'
+*--resolve qingyu-relay.tanin4527.workers.dev:443:104.21.51.58*|7|
+*-x http://127.0.0.1:7890*|0|{"ok":"proxy"}
+*|7|
+RULES
+local_proxy_listening() { return 0; }
+http_post "/v1/device/heartbeat" '{"a":1}' > "$TMP/body.out" 2>/dev/null
+RC=$?
+eq "http_post proxy rc" "0" "$RC"
+eq "http_post proxy body" '{"ok":"proxy"}' "$(cat "$TMP/body.out")"
+if grep -q -- "-x http://127.0.0.1:7890" "$MOCK_DIR/calls.log"; then ok; else bad "http_post proxy fallback"; fi
+
+# 3) 缓存 IP 失败 → 无代理 → 清缓存强制刷新 DoH 拿新 IP → --resolve 重试成功
+reset_mock
+OLD_TS=$(( $(date +%s) - 5 ))
+echo "$OLD_TS 104.21.51.58" > "$IP_CACHE"
+cat > "$MOCK_DIR/doh_223" <<'JSON'
+{"Status":0,"Answer":[{"name":"x","type":1,"TTL":300,"data":"172.67.221.170"}]}
+JSON
+cat > "$MOCK_DIR/http_rules" <<'RULES'
+*--resolve qingyu-relay.tanin4527.workers.dev:443:104.21.51.58*|7|
+*--resolve qingyu-relay.tanin4527.workers.dev:443:172.67.221.170*|0|{"ok":"fresh"}
+*|7|
+RULES
+local_proxy_listening() { return 1; }
+http_post "/v1/device/heartbeat" '{"a":1}' > "$TMP/body.out" 2>/dev/null
+RC=$?
+eq "http_post refresh rc" "0" "$RC"
+eq "http_post refresh body" '{"ok":"fresh"}' "$(cat "$TMP/body.out")"
+N_RESOLVE=$(grep -c -- "--resolve qingyu-relay.tanin4527.workers.dev:443:" "$MOCK_DIR/calls.log")
+eq "http_post refresh retried resolve twice" "2" "$N_RESOLVE"
+if grep -q "172.67.221.170" "$IP_CACHE"; then ok; else bad "http_post refresh updates cache"; fi
+if grep -q -- "-4" "$MOCK_DIR/calls.log"; then bad "http_post refresh should not reach -4"; else ok; fi
+
+# 4) 缓存 IP 失败 + 强制刷新也失败 + 无代理 → 兜底 curl -4
+reset_mock
+OLD_TS=$(( $(date +%s) - 5 ))
+echo "$OLD_TS 104.21.51.58" > "$IP_CACHE"
+cat > "$MOCK_DIR/doh_223" <<'JSON'
+{"Status":0,"Answer":[{"name":"x","type":1,"TTL":300,"data":"199.59.148.247"}]}
+JSON
+cp "$MOCK_DIR/doh_223" "$MOCK_DIR/doh_cf"
+cat > "$MOCK_DIR/http_rules" <<'RULES'
+*--resolve*|7|
+*-4 *|0|{"ok":"v4"}
+*|7|
+RULES
+local_proxy_listening() { return 1; }
+http_post "/v1/device/heartbeat" '{"a":1}' > "$TMP/body.out" 2>/dev/null
+RC=$?
+eq "http_post -4 fallback rc" "0" "$RC"
+eq "http_post -4 fallback body" '{"ok":"v4"}' "$(cat "$TMP/body.out")"
+if grep -q -- "^-4 " "$MOCK_DIR/calls.log"; then ok; else bad "http_post -4 final fallback"; fi
+
+# 5) DoH 完全不可用 + 无代理 → 直接兜底 curl -4
+reset_mock
+cat > "$MOCK_DIR/http_rules" <<'RULES'
+*-4 *|0|{"ok":"v4only"}
+*|7|
+RULES
+local_proxy_listening() { return 1; }
+http_post "/v1/device/heartbeat" '{"a":1}' > "$TMP/body.out" 2>/dev/null
+RC=$?
+eq "http_post doh-down -4 rc" "0" "$RC"
+eq "http_post doh-down -4 body" '{"ok":"v4only"}' "$(cat "$TMP/body.out")"
+
+echo "----------------------------------------"
+echo "PASS=$PASS FAIL=$FAIL"
+[ "$FAIL" = "0" ] || exit 1
+exit 0

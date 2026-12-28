@@ -29,8 +29,8 @@ object RootDaemonInstaller {
     const val LOG_FILE = "/data/adb/qingyu/remote-daemon.log"
     const val PKG = "cc.tanin.qingyu"
 
-    /** v0.3.5：内嵌守护脚本版本标记（与 res/raw/qingyu_remote_daemon.sh 第二行一致）；旧版脚本自动静默升级。 */
-    const val SCRIPT_VERSION_MARK = "# QINGYU_DAEMON_VER=0.3.5-ipv4-fallback"
+    /** v0.3.10：内嵌守护脚本版本标记（与 res/raw/qingyu_remote_daemon.sh 第二行一致）；旧版脚本自动静默升级。 */
+    const val SCRIPT_VERSION_MARK = "# QINGYU_DAEMON_VER=0.3.10-doh-pin"
 
     data class DaemonStatus(
         val rootOk: Boolean = false,
