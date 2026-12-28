@@ -352,6 +352,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 // v0.3.5：旧版脚本（0.3.4 及以前）自动升级到 0.3.5-ipv4-fallback（curl -4 优先 + 本机代理 7890 兜底）
                 // v0.3.10：只要 # QINGYU_DAEMON_VER= 变了（0.3.10-doh-pin：DoH 直连解析 + --resolve 锁死干净 IP）就自动替换并重启
                 // v0.3.12：升到 0.3.12-port-dyn（守护动态读取 proxy.port / 探测 7222，不再写死 7890）同样自动无损替换
+                // v0.3.13：本版无守护脚本改动，沿用 0.3.12-port-dyn 升级日志不变
                 if (loaded.remoteDaemonInstalled && loaded.runMode == RunMode.ROOT) {
                     viewModelScope.launch(Dispatchers.IO) {
                         val upgraded = runCatching {

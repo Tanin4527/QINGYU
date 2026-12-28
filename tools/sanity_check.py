@@ -375,8 +375,8 @@ else:
 app_gradle = (ROOT / "app/build.gradle.kts").read_text(encoding="utf-8")
 for needle in [
     'applicationId = "cc.tanin.qingyu"',
-    'versionName = "0.3.12"',
-    "versionCode = 20",
+    'versionName = "0.3.13"',
+    "versionCode = 21",
     "compileSdk = 35",
     "minSdk = 26",
     "targetSdk = 35",
@@ -401,9 +401,9 @@ for needle in ["cc.tanin.qingyu.core.model.**", "cc.tanin.qingyu.core.net.**", "
 
 # 版本号一致性（gradle / Defaults.APP_VERSION / YamlExporter / SubscriptionFetcher UA）
 ver_files = {
-    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.3.12"',
-    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.3.12"',
-    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.3.12 (Android)",
+    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.3.13"',
+    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.3.13"',
+    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.3.13 (Android)",
 }
 for rel_path, needle in ver_files.items():
     p = ROOT / rel_path
@@ -1048,7 +1048,7 @@ if not picker_fp.exists():
     errors.append("缺少 ui/components/PolicyPicker.kt（v0.3.0 策略胶囊 / 可用策略选择器）")
 else:
     pk_text = picker_fp.read_text(encoding="utf-8")
-    for needle in ["fun PolicyCapsule", "fun AvailablePoliciesSheet", "fun PolicyMemberPicker", "内置 (", "REJECT 类型的策略只有在 HTTP", "策略组 ("]:
+    for needle in ["fun PolicyCapsule", "fun AvailablePoliciesSheet", "fun PolicyMemberPicker", "内置策略 (", "REJECT 类型的策略只有在 HTTP", "策略组 (", "更多兼容策略（", "搜索可用策略", "PolicyDisplay.COMPAT_BUILTIN_NOTE"]:
         if needle not in pk_text:
             errors.append(f"PolicyPicker.kt 缺少：{needle}")
 
@@ -1180,8 +1180,8 @@ else:
 if "relay · 链式代理" not in (ROOT / "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt").read_text(encoding="utf-8"):
     errors.append("Defaults.kt 缺少（v0.3.1 策略组类型）：relay · 链式代理")
 
-if '请确认安装的是含 arm64-v8a 内核的 0.3.12 安装包' not in engine_text:
-    errors.append("MihomoEngine.kt 缺少（v0.3.1 版本文案）：0.3.12 安装包")
+if '请确认安装的是含 arm64-v8a 内核的 0.3.13 安装包' not in engine_text:
+    errors.append("MihomoEngine.kt 缺少（v0.3.1 版本文案）：0.3.13 安装包")
 
 # ---------------------------------------------------------------- v0.3.2 五大防呆功能
 rg_file = engine_dir / "RuntimeGuardrails.kt"
@@ -1777,6 +1777,42 @@ if 'PROXY_PORT_NAME = "proxy.port"' not in engine_text or 'PROXY_PORT_NAME).writ
     errors.append("MihomoEngine.kt 缺少（v0.3.12 写守护 proxy.port）")
 if 'fun runtimePorts(' not in engine_text:
     errors.append("MihomoEngine.kt 缺少 runtimePorts（v0.3.12 端口对齐）")
+
+# ---------------------------------------------------------------- v0.3.13 悬空刷新 / 隐藏内部 provider 占位 / 嵌套穿透 / 可用策略收敛
+for needle in ["refreshPulse", "mutableIntStateOf", "animateToHidden", "delay(160)", "runCatching"]:
+    if needle not in pr_text:
+        errors.append(f"QyPullRefresh.kt 缺少（v0.3.13 修复悬空刷新圆圈）：{needle}")
+
+pd_file = ROOT / "app/src/main/java/cc/tanin/qingyu/core/policy/PolicyDisplay.kt"
+if not pd_file.exists():
+    errors.append("缺少 core/policy/PolicyDisplay.kt（v0.3.13 策略展示层纯逻辑）")
+else:
+    pd_text = pd_file.read_text(encoding="utf-8")
+    for needle in [
+        "data class EffectiveTarget", "object PolicyDisplay", "fun resolveEffectiveTarget(",
+        "fun isInternalProviderPlaceholder(", "fun memberLabel(", "fun allMembersPlaceholder(",
+        "fun groupHint(", "fun isCoreBuiltinPolicy(", "MAX_DEPTH = 6", "qingyu-sub-",
+        "无匹配节点（未命中筛选条件）", "订阅筛选无命中", "自动测速优选最低延迟节点（以下为组内候选）",
+        "按顺序自动故障切换（前者不可用时切换）", "按策略自动负载均衡分发", "选择成员（点一下切换）",
+    ]:
+        if needle not in pd_text:
+            errors.append(f"PolicyDisplay.kt 缺少（v0.3.13）：{needle}")
+
+for needle in ["PolicyDisplay", "resolveEffectiveTarget", "allMembersPlaceholder", "isInternalProviderPlaceholder", "groupHint", "onOpenGroup"]:
+    if needle not in policies_now:
+        errors.append(f"PoliciesScreen.kt 缺少（v0.3.13 占位隐藏/嵌套穿透）：{needle}")
+
+pd_test = ROOT / "app/src/test/java/cc/tanin/qingyu/PolicyDisplayTest.kt"
+if not pd_test.exists():
+    errors.append("缺少 PolicyDisplayTest.kt（v0.3.13 单元测试）")
+else:
+    pdt_text = pd_test.read_text(encoding="utf-8")
+    for needle in [
+        "resolveEffectiveTarget", "cycleIsDetectedAndStops", "deepNestingIsCappedAtSixLayers",
+        "internalPlaceholderIsNeverShownRaw", "groupHintMatchesEachType", "coreBuiltinPoliciesAreDistinguishedFromCompatVariants",
+    ]:
+        if needle not in pdt_text:
+            errors.append(f"PolicyDisplayTest.kt 缺少（v0.3.13）：{needle}")
 
 # ---------------------------------------------------------------- 汇总
 if warnings:
