@@ -432,7 +432,10 @@ class YamlExporterTest {
         val active = yaml.lines().map { it.trim() }.filter { it.startsWith("- ") }
         assertFalse(active.any { it.startsWith("- URL-REGEX") })
         assertFalse(active.any { it.startsWith("- USER-AGENT") })
-        assertFalse(active.any { it.startsWith("- AND,") })
+        // 内置 disableUdpPorts 的合法 AND 规则不应被误伤；只断言 u3（含不支持的 USER-AGENT 子规则）未作为活动规则输出
+        assertTrue(active.any { it == "- AND,((NETWORK,UDP),(DST-PORT,443)),REJECT" })
+        assertFalse(active.any { it.contains("URL-REGEX") || it.contains("USER-AGENT") })
+        assertFalse(active.any { it.contains("AND,((DOMAIN-SUFFIX,example.com)") })
         // 注释保留留痕，不静默丢弃；正常规则不受影响
         assertTrue(yaml.contains("# [Loon-only] mihomo 不支持此规则类型，注释保留：URL-REGEX,"))
         assertTrue(yaml.contains("# [Loon-only] mihomo 不支持此规则类型，注释保留：USER-AGENT,ExampleApp*,DIRECT"))
