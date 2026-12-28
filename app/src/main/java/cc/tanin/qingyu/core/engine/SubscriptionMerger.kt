@@ -452,7 +452,7 @@ object SubscriptionMerger {
                         }
                         else -> {
                             // 块级列表：use:\n  - a（列表项缩进可与 use 键同级或更深）
-                            var lastItem = useIdx
+                            var lastItem: Int = useIdx
                             var itemIndent = ""
                             var k = useIdx + 1
                             while (k < end) {
