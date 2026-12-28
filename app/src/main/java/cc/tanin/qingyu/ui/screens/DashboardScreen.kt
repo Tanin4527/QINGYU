@@ -1,5 +1,16 @@
 package cc.tanin.qingyu.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -32,12 +43,18 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -47,9 +64,11 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cc.tanin.qingyu.core.engine.MihomoConnections
@@ -77,9 +96,12 @@ import java.util.Locale
 
 private val dashModes = listOf("rule", "global", "direct")
 private val dashModeLabels = listOf("自动分流", "全局代理", "全局直连")
-private val HeroShape = RoundedCornerShape(24.dp)
-private val BentoShape = RoundedCornerShape(18.dp)
-private val SpeedShape = RoundedCornerShape(14.dp)
+// UI-19：全页统一圆角梯度（主卡 28 / 普通卡 20 / 内嵌面 16），描边一律 1px 高光线（Dp.Hairline）。
+private val HeroShape = RoundedCornerShape(28.dp)
+private val BentoShape = RoundedCornerShape(20.dp)
+private val SpeedShape = RoundedCornerShape(16.dp)
+/** 等宽数字：网速/延迟/计数跳动时不左右抖动。 */
+private val TabularStyle = TextStyle(fontFeatureSettings = "tnum")
 
 @Composable
 fun DashboardScreen(
@@ -121,18 +143,18 @@ fun DashboardScreen(
             .fillMaxSize()
             .background(c.bg)
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp)
-            .padding(top = 8.dp, bottom = 24.dp),
+            .padding(horizontal = 20.dp)
+            .padding(top = 12.dp, bottom = 32.dp),
     ) {
         // 顶部栏：品牌 + 连接状态胶囊
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(bottom = 14.dp),
+                .padding(bottom = 18.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                Text(text = "轻羽", color = c.accent, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                Text(text = "轻羽", color = c.accent, fontSize = 28.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.5).sp)
             }
             StatusPill(
                 text = when {
@@ -148,14 +170,11 @@ fun DashboardScreen(
             state = state,
             connecting = connecting,
             traffic = traffic,
-            trafficHistory = trafficHistory,
-            engineVersion = engineVersion,
             exitLabel = exitLabel,
             onToggleConnect = onToggleConnect,
-            onToggleChart = onToggleChart,
         )
 
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(16.dp))
 
         SegmentedToggle(
             options = dashModeLabels,
@@ -163,9 +182,9 @@ fun DashboardScreen(
             onSelect = { idx -> onSelectMode(dashModes[idx]) },
         )
 
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(16.dp))
 
-        // Bento 四宫格
+        // 首屏只留当前节点 + 延迟；连接/规则等低频指标收进下方折叠抽屉。
         val ms = exitNode?.ms ?: 0
         val msColor = when {
             ms == 0 -> c.text3
@@ -190,28 +209,6 @@ fun DashboardScreen(
                     valueColor = msColor,
                     modifier = Modifier.weight(1f),
                     onClick = onTestAll,
-                )
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                BentoCard(
-                    title = "实时连接",
-                    value = when {
-                        state.connected -> "$activeConnections 条连接"
-                        connecting -> "启动中…"
-                        else -> "未连接"
-                    },
-                    sub = if (state.connected) {
-                        "累计 ↓ ${formatTotalBytes(connections.downloadTotal)} · ↑ ${formatTotalBytes(connections.uploadTotal)}"
-                    } else "查看实时连接与内核状态",
-                    modifier = Modifier.weight(1f),
-                    onClick = onGoConnections,
-                )
-                BentoCard(
-                    title = "分流规则",
-                    value = "$enabledRules 条启用",
-                    sub = "$enabledSets 集 · $dnsTag",
-                    modifier = Modifier.weight(1f),
-                    onClick = onGoRules,
                 )
             }
         }
@@ -285,8 +282,9 @@ fun DashboardScreen(
                 onClick = onGoLan,
             ),
         )
+        // 首屏快捷入口只露前排 4 个，其余（配置/DNS/插件/局域网）进折叠抽屉，功能不删。
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            shortcuts.chunked(2).forEach { pair ->
+            shortcuts.take(4).chunked(2).forEach { pair ->
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     pair.forEach { item ->
                         ShortcutCard(
@@ -299,29 +297,190 @@ fun DashboardScreen(
             }
         }
 
-        SectionHeader(title = "快捷策略", actionText = "全部 ›", onAction = onGoPolicies)
+        Spacer(Modifier.height(20.dp))
 
-        GlassGroup {
-            if (quickGroups.isEmpty()) {
-                EmptyState("暂无策略组，点「全部 ›」新建")
-            } else {
-                quickGroups.forEachIndexed { idx, g ->
-                    key(g.id) {
-                        QuickPolicyRow(state = state, group = g, showDivider = idx < quickGroups.lastIndex, onClick = onGoPolicies)
+        // 低频内容默认折叠：流量图表、连接/规则指标、其余快捷入口、快捷策略与版本信息。
+        var detailsExpanded by rememberSaveable { mutableStateOf(false) }
+        DetailsDrawerHeader(expanded = detailsExpanded) { detailsExpanded = !detailsExpanded }
+        AnimatedVisibility(
+            visible = detailsExpanded,
+            enter = expandVertically(animationSpec = tween(280)) + fadeIn(animationSpec = tween(280)),
+            exit = shrinkVertically(animationSpec = tween(220)) + fadeOut(animationSpec = tween(180)),
+        ) {
+            Column {
+                Spacer(Modifier.height(12.dp))
+                TrafficChartCard(
+                    state = state,
+                    active = state.connected && state.engineReady,
+                    trafficHistory = trafficHistory,
+                    engineVersion = engineVersion,
+                    onToggleChart = onToggleChart,
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    BentoCard(
+                        title = "实时连接",
+                        value = when {
+                            state.connected -> "$activeConnections 条连接"
+                            connecting -> "启动中…"
+                            else -> "未连接"
+                        },
+                        sub = if (state.connected) {
+                            "累计 ↓ ${formatTotalBytes(connections.downloadTotal)} · ↑ ${formatTotalBytes(connections.uploadTotal)}"
+                        } else "查看实时连接与内核状态",
+                        modifier = Modifier.weight(1f),
+                        onClick = onGoConnections,
+                    )
+                    BentoCard(
+                        title = "分流规则",
+                        value = "$enabledRules 条启用",
+                        sub = "$enabledSets 集 · $dnsTag",
+                        modifier = Modifier.weight(1f),
+                        onClick = onGoRules,
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    shortcuts.drop(4).chunked(2).forEach { pair ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            pair.forEach { item ->
+                                ShortcutCard(item = item, modifier = Modifier.weight(1f))
+                            }
+                            if (pair.size == 1) Spacer(Modifier.weight(1f))
+                        }
                     }
                 }
+
+                SectionHeader(title = "快捷策略", actionText = "全部 ›", onAction = onGoPolicies)
+
+                GlassGroup {
+                    if (quickGroups.isEmpty()) {
+                        EmptyState("暂无策略组，点「全部 ›」新建")
+                    } else {
+                        quickGroups.forEachIndexed { idx, g ->
+                            key(g.id) {
+                                QuickPolicyRow(state = state, group = g, showDivider = idx < quickGroups.lastIndex, onClick = onGoPolicies)
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                val footerCore = RuntimeGuardrails.versionDisplay(engineVersion, MihomoRuntime.BUNDLED_CORE_VERSION)
+                Text(
+                    text = "当前版本 ${Defaults.APP_VERSION} · mihomo $footerCore（arm64-v8a）· " +
+                        "Root 直开 TUN / 免 Root 本机混合端口 ${MihomoRuntime.MIXED_PORT}",
+                    color = c.text3,
+                    fontSize = 11.5.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
         }
+    }
+}
 
-        Spacer(Modifier.height(10.dp))
-        val footerCore = RuntimeGuardrails.versionDisplay(engineVersion, MihomoRuntime.BUNDLED_CORE_VERSION)
+/** 折叠抽屉头：整行可点，箭头随展开状态旋转。 */
+@Composable
+private fun DetailsDrawerHeader(expanded: Boolean, onToggle: () -> Unit) {
+    val c = LocalQyColors.current
+    val rotation by animateFloatAsState(
+        targetValue = if (expanded) 90f else 0f,
+        animationSpec = tween(240),
+        label = "detailsChevron",
+    )
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(BentoShape)
+            .background(c.surface)
+            .border(Dp.Hairline, c.glassBorder, BentoShape)
+            .clickable { onToggle() }
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(text = "详情与诊断", color = c.text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = "流量图表 · 连接与规则 · 更多入口 · 快捷策略",
+                color = c.text3,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
         Text(
-            text = "当前版本 ${Defaults.APP_VERSION} · mihomo $footerCore（arm64-v8a）· " +
-                "Root 直开 TUN / 免 Root 本机混合端口 ${MihomoRuntime.MIXED_PORT}",
+            text = "›",
+            color = c.text3,
+            fontSize = 18.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.rotate(rotation),
+        )
+    }
+}
+
+/** 详细流量图表卡（原 Hero 内图表，UI-19 移入折叠抽屉；图例与折线/柱状切换保留）。 */
+@Composable
+private fun TrafficChartCard(
+    state: AppState,
+    active: Boolean,
+    trafficHistory: List<TrafficSnapshot>,
+    engineVersion: String,
+    onToggleChart: () -> Unit,
+) {
+    val c = LocalQyColors.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(BentoShape)
+            .background(c.surface)
+            .border(Dp.Hairline, c.glassBorder, BentoShape)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                LegendDot(color = c.accent)
+                Text(text = "下行", color = c.text3, fontSize = 11.5.sp)
+                Spacer(Modifier.width(10.dp))
+                LegendDot(color = c.accent2)
+                Text(text = "上行", color = c.text3, fontSize = 11.5.sp)
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(c.surface2)
+                    .border(Dp.Hairline, c.line, RoundedCornerShape(999.dp))
+                    .clickable { onToggleChart() }
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+            ) {
+                Text(
+                    text = if (state.chartType == "bar") "柱状图 ⇄" else "折线图 ⇄",
+                    color = c.accent,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+        SpeedChart(
+            chartType = state.chartType,
+            active = active,
+            history = trafficHistory,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 10.dp)
+                .height(104.dp),
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = if (engineVersion.isNotBlank()) {
+                "mihomo ${RuntimeGuardrails.versionDisplay(engineVersion, MihomoRuntime.BUNDLED_CORE_VERSION)}"
+            } else {
+                "mihomo 内核（未运行）"
+            },
             color = c.text3,
             fontSize = 11.5.sp,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.fillMaxWidth(),
+            style = TabularStyle,
         )
     }
 }
@@ -346,11 +505,8 @@ private fun HeroCard(
     state: AppState,
     connecting: Boolean,
     traffic: TrafficSnapshot,
-    trafficHistory: List<TrafficSnapshot>,
-    engineVersion: String,
     exitLabel: String,
     onToggleConnect: () -> Unit,
-    onToggleChart: () -> Unit,
 ) {
     val c = LocalQyColors.current
     val haptics = rememberQyHaptics()
@@ -359,20 +515,22 @@ private fun HeroCard(
     val shape = HeroShape
     val isRoot = state.runMode == RunMode.ROOT
     val modeText = Defaults.modeLabels[state.mode] ?: state.mode
-    // v0.3.2：已运行时以二进制 /version 自报为准（与内置构建资产标签不同时标成「构建资产」）
-    val versionText = if (engineVersion.isNotBlank()) {
-        "mihomo ${RuntimeGuardrails.versionDisplay(engineVersion, MihomoRuntime.BUNDLED_CORE_VERSION)}"
-    } else {
-        "mihomo 内核（未运行）"
-    }
+    // 主状态呼吸感：连接中/已连接时开关轻微缩放，未连接静止。
+    val pulseTransition = rememberInfiniteTransition(label = "heroPulse")
+    val pulse by pulseTransition.animateFloat(
+        initialValue = 1f,
+        targetValue = 1.035f,
+        animationSpec = infiniteRepeatable(animation = tween(1600), repeatMode = RepeatMode.Reverse),
+        label = "heroPulseScale",
+    )
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(shape)
             .background(c.surface)
-            .border(0.5.dp, if (connected) c.accent.copy(alpha = 0.35f) else c.glassBorder, shape)
-            .padding(horizontal = 18.dp, vertical = 16.dp),
+            .border(Dp.Hairline, if (connected) c.accent.copy(alpha = 0.35f) else c.glassBorder, shape)
+            .padding(horizontal = 20.dp, vertical = 20.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = Modifier.weight(1f)) {
@@ -384,8 +542,9 @@ private fun HeroCard(
                             else -> "轻羽已就绪"
                         },
                         color = c.text,
-                        fontSize = 20.sp,
+                        fontSize = 22.sp,
                         fontWeight = FontWeight.Bold,
+                        letterSpacing = (-0.4).sp,
                     )
                     Spacer(Modifier.width(8.dp))
                     ModePill(text = if (isRoot) "Root" else "免 Root", isRoot = isRoot)
@@ -394,16 +553,17 @@ private fun HeroCard(
                 Text(
                     text = "当前出口 · $exitLabel",
                     color = c.text2,
-                    fontSize = 13.sp,
+                    fontSize = 14.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
+                    // 内核版本等诊断信息移入折叠抽屉，首屏只留模式与接管方式。
                     text = when {
-                        connected && engineReady && isRoot -> "$modeText · $versionText · Root 直开 /dev/tun"
-                        connected && engineReady -> "$modeText · $versionText · 本机 :${MihomoRuntime.MIXED_PORT}（VpnService 未接管路由）"
-                        connected -> "$modeText · $versionText"
+                        connected && engineReady && isRoot -> "$modeText · Root 直开 /dev/tun"
+                        connected && engineReady -> "$modeText · 本机 :${MihomoRuntime.MIXED_PORT}（VpnService 未接管路由）"
+                        connected -> modeText
                         connecting -> "正在启动内核并验证 GET /version …"
                         else -> "点击右侧开关开启连接"
                     },
@@ -416,7 +576,8 @@ private fun HeroCard(
             Spacer(Modifier.width(12.dp))
             Box(
                 modifier = Modifier
-                    .size(68.dp)
+                    .size(72.dp)
+                    .scale(if (connected || connecting) pulse else 1f)
                     .clip(CircleShape)
                     .background(
                         brush = if (connected) Brush.linearGradient(listOf(c.accent, c.accent2)) else SolidColor(c.surface3),
@@ -437,12 +598,12 @@ private fun HeroCard(
             }
         }
 
-        Spacer(Modifier.height(16.dp))
-        HorizontalDivider(thickness = 0.5.dp, color = c.line)
+        Spacer(Modifier.height(20.dp))
+        HorizontalDivider(thickness = Dp.Hairline, color = c.line)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 12.dp),
+                .padding(top = 14.dp),
             verticalAlignment = Alignment.Bottom,
         ) {
             Column {
@@ -450,8 +611,7 @@ private fun HeroCard(
                 Text(
                     text = formatSpeed(if (connected && engineReady) traffic.downBytesPerSec else 0L),
                     color = c.text,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
+                    style = TabularStyle.copy(fontSize = 17.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.3).sp),
                 )
             }
             Spacer(Modifier.width(22.dp))
@@ -460,8 +620,7 @@ private fun HeroCard(
                 Text(
                     text = formatSpeed(if (connected && engineReady) traffic.upBytesPerSec else 0L),
                     color = c.text,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
+                    style = TabularStyle.copy(fontSize = 17.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.3).sp),
                 )
             }
             Spacer(Modifier.weight(1f))
@@ -472,46 +631,6 @@ private fun HeroCard(
             )
         }
 
-        // 图表头：图例 + 折线 / 柱状切换
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                LegendDot(color = c.accent)
-                Text(text = "下行", color = c.text3, fontSize = 11.5.sp)
-                Spacer(Modifier.width(10.dp))
-                LegendDot(color = c.accent2)
-                Text(text = "上行", color = c.text3, fontSize = 11.5.sp)
-            }
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(c.surface2)
-                    .border(0.5.dp, c.line, RoundedCornerShape(999.dp))
-                    .clickable { onToggleChart() }
-                    .padding(horizontal = 10.dp, vertical = 5.dp),
-            ) {
-                Text(
-                    text = if (state.chartType == "bar") "柱状图 ⇄" else "折线图 ⇄",
-                    color = c.accent,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-        }
-
-        SpeedChart(
-            chartType = state.chartType,
-            active = connected && engineReady,
-            history = trafficHistory,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 8.dp)
-                .height(104.dp),
-        )
     }
 }
 
@@ -560,7 +679,7 @@ private fun SpeedChart(chartType: String, active: Boolean, history: List<Traffic
         modifier = modifier
             .clip(SpeedShape)
             .background(c.surface2)
-            .border(0.5.dp, c.line, SpeedShape)
+            .border(Dp.Hairline, c.line, SpeedShape)
             .drawBehind {
                 val pad = 6.dp.toPx()
                 val w = size.width
@@ -646,7 +765,7 @@ private fun BentoCard(
         modifier = modifier
             .clip(shape)
             .background(c.surface)
-            .border(0.5.dp, c.line, shape)
+            .border(Dp.Hairline, c.glassBorder, shape)
             .clickable { onClick() }
             .padding(14.dp),
     ) {
@@ -662,8 +781,7 @@ private fun BentoCard(
         Text(
             text = value,
             color = valueColor ?: c.text,
-            fontSize = 16.sp,
-            fontWeight = FontWeight.Bold,
+            style = TabularStyle.copy(fontSize = 16.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.2).sp),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -694,7 +812,7 @@ private fun ShortcutCard(item: ShortcutItem, modifier: Modifier = Modifier) {
         modifier = modifier
             .clip(shape)
             .background(c.surface)
-            .border(0.5.dp, c.line, shape)
+            .border(Dp.Hairline, c.glassBorder, shape)
             .clickable { item.onClick() }
             .padding(horizontal = 13.dp, vertical = 11.dp),
     ) {
@@ -719,8 +837,7 @@ private fun ShortcutCard(item: ShortcutItem, modifier: Modifier = Modifier) {
         Text(
             text = item.value,
             color = c.text,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.Bold,
+            style = TabularStyle.copy(fontSize = 15.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.2).sp),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
