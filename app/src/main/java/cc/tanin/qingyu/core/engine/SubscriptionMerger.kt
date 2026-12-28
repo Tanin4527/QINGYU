@@ -380,7 +380,7 @@ object SubscriptionMerger {
             val start = starts[blockIdx]
             val end = if (blockIdx + 1 < starts.size) starts[blockIdx + 1] else groupEnd
             val groupName = (start until end).firstNotNullOfOrNull { idx ->
-                nameRegex.find(out[idx])?.groupValues?.get(1)?.trim()?.trim('"', '\'')?.ifBlank { null }
+                nameRegex.find(out[idx])?.groupValues?.get(1)?.trim()?.trim('"', '\'')?.takeIf { it.isNotBlank() }
             } ?: "未命名策略组${blockIdx + 1}"
             val firstTrimmed = out[start].trim()
             var isFilterGroup = false
