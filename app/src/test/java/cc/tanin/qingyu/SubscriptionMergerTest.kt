@@ -4,6 +4,7 @@ import cc.tanin.qingyu.core.engine.ConfigAudit
 import cc.tanin.qingyu.core.engine.ProfileCandidate
 import cc.tanin.qingyu.core.engine.RuntimeGuardrails
 import cc.tanin.qingyu.core.engine.SubscriptionMerger
+import cc.tanin.qingyu.core.loon.LoonConfConverter
 import cc.tanin.qingyu.core.loon.UriParser
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.NodeItem
@@ -860,6 +861,79 @@ class SubscriptionMergerTest {
         val subPool = SubscriptionMerger.poolOf(withSub)
         assertEquals("Kitty", subPool.subName)
         assertTrue(subPool.nodes.none { it.source == "local" })
+    }
+
+    // ============================================================ iKeLee 2025-11-08 系列模板（8 份夹具）
+
+    private fun lcfFixture(name: String): String =
+        checkNotNull(javaClass.getResourceAsStream("/fixtures/$name")) { "缺少测试夹具 /fixtures/$name" }
+            .use { it.readBytes().toString(Charsets.UTF_8) }
+
+    private fun ikeleePoolNodes(): List<NodeItem> {
+        val names = listOf(
+            "🇭🇰 香港 01", "🇭🇰 香港 IEPL 02", "🇭🇰 香港 游戏专线",
+            "🇹🇼 台湾 01", "🇯🇵 日本 东京 01", "🇯🇵 日本 大阪 02",
+            "🇰🇷 韩国 首尔 01", "🇸🇬 新加坡 01", "🇺🇸 美国 洛杉矶 01",
+            "🇺🇸 美国 圣何塞 02", "🇬🇧 英国 伦敦 01", "🇩🇪 德国 法兰克福 01",
+            "🎮 游戏 专用 01", "剩余流量：114.53 GB", "官网：example.com",
+        )
+        return names.mapIndexed { i, n ->
+            NodeItem(
+                id = "n$i", name = n, proto = "Shadowsocks", host = "s$i.realnode.net:443",
+                source = "sub", subId = "sub1", password = "pw", cipher = "aes-128-gcm",
+            )
+        }
+    }
+
+    @Test
+    fun ikelee20251108FilterOnlyTemplatesAreRecognizedAsShellAndMergeAllFilterGroups() {
+        // 核心回归：2025-11-08 新模板 [Proxy] / [Remote Proxy] 为空（0 节点 0 provider），
+        // 以前 isShellConfig=false → 不合并 + preflight 误判「当前配置没有可用节点」直接拦截。
+        val cases = listOf(
+            Triple("ikelee-advanced.lcf", 8, 1),
+            Triple("ikelee-auto.lcf", 8, 1),
+            Triple("ikelee-beginner.lcf", 1, 1),
+            Triple("ikelee-manual-select.lcf", 8, 1),
+            Triple("ikelee-return-to-china.lcf", 2, 1),
+            Triple("ikelee-tvos.lcf", 8, 1),
+            Triple("ikelee-default-minimal.lcf", 8, 2),   // 模板自带 1 个 Remote Proxy + 合体新增 1 个
+        )
+        val nodes = ikeleePoolNodes()
+        for ((file, expectedGroups, expectedProviders) in cases) {
+            val conv = LoonConfConverter.convert(lcfFixture(file), file)
+            val audit = RuntimeGuardrails.auditConfig(conv.yaml)
+            assertEquals("$file filterGroupCount", expectedGroups, audit.filterGroupCount)
+            assertTrue("$file 应识别为配置壳", SubscriptionMerger.isShellConfig(audit))
+            assertNull(
+                "$file 有订阅池时不应被预检拦截",
+                RuntimeGuardrails.preflightDecision(file, audit, emptyList(), hasSubscriptionPool = true),
+            )
+            val merged = SubscriptionMerger.merge(conv.yaml, file, "Kitty", "https://sub.example.com/clash.yaml", nodes)
+            assertTrue("$file merged", merged.merged)
+            assertEquals("$file groupsUpdated", expectedGroups, merged.groupsUpdated)
+            assertEquals("$file attachedGroupNames", expectedGroups, merged.attachedGroupNames.size)
+            assertTrue("$file unattached=${merged.unattachedGroupNames}", merged.unattachedGroupNames.isEmpty())
+            assertEquals("$file mergedNodes", 13, merged.mergedNodeNames.size)
+            assertEquals("$file providerKey", "qingyu-sub-kitty", merged.providerKey)
+            assertTrue("$file providerAttached", merged.providerAttached)
+            assertTrue("$file sanity", LoonConfConverter.sanityCheck(merged.yaml).isEmpty())
+            assertEquals("$file providerCount", expectedProviders, RuntimeGuardrails.auditConfig(merged.yaml).providerCount)
+            // 合体后筛选组用 use: [qingyu-sub-kitty] 替换 DIRECT 占位，不再残留死组
+            assertEquals("$file use 挂载数", expectedGroups, Regex("use: \\[qingyu-sub-kitty\\]").findAll(merged.yaml).count())
+        }
+    }
+
+    @Test
+    fun ikeleeDebugTemplateHasNoFilterGroupsSoPreflightStaysHonest() {
+        val conv = LoonConfConverter.convert(lcfFixture("ikelee-debug.lcf"), "ikelee-debug.lcf")
+        val audit = RuntimeGuardrails.auditConfig(conv.yaml)
+        assertEquals(0, audit.filterGroupCount)
+        assertFalse(SubscriptionMerger.isShellConfig(audit))
+        val decision = RuntimeGuardrails.preflightDecision("ikelee-debug.lcf", audit, emptyList(), hasSubscriptionPool = true)
+        assertNotNull(decision)
+        assertEquals("empty", decision!!.reason)
+        val merged = SubscriptionMerger.merge(conv.yaml, "ikelee-debug.lcf", "Kitty", "https://sub.example.com/clash.yaml", ikeleePoolNodes())
+        assertFalse(merged.merged)
     }
 
     // ============================================================ fixtures

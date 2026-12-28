@@ -726,4 +726,495 @@ class LoonConfConverterTest {
         assertTrue(groups.contains("proxies:\n      - \"DIRECT\""))
         assertNotNull(DefaultTemplate.PROFILE_NAME)
     }
+
+    // ============================================================ iKeLee 2025-11-08 真实模板矩阵（8 份）
+
+    private fun fixture(name: String): String =
+        checkNotNull(javaClass.getResourceAsStream("/fixtures/$name")) { "缺少测试夹具 /fixtures/$name" }
+            .use { it.readBytes().toString(Charsets.UTF_8) }
+
+    private fun occurrences(text: String, regex: String): Int = Regex(regex).findAll(text).count()
+
+    @Test
+    fun ikeleeAdvancedTemplateConvertsAllBlocksEndToEnd() {
+        val raw = fixture("ikelee-advanced.lcf")
+        assertTrue(LoonConfConverter.isLoonConf(raw))
+        val res = LoonConfConverter.convert(raw, "Loon_Advanced_Config_By_iKeLee.lcf")
+        val yaml = res.yaml
+        val report = res.report
+
+        assertEquals(0, report.convertedProxies)
+        assertEquals(0, report.convertedProviders)
+        assertEquals(8, report.convertedFilters)
+        assertEquals(29, report.convertedGroups)
+        assertEquals(12, report.convertedRules)
+        assertEquals(6, report.convertedRuleProviders)
+        assertEquals(0, report.convertedHosts)
+        assertEquals(0, report.convertedDnsPolicies)
+        assertTrue(LoonConfConverter.sanityCheck(yaml).isEmpty())
+        // 头部提醒计数与最终 report 完全一致（回归：渲染 tun 阶段追加提醒后不再少 1 条）
+        assertTrue(yaml.contains("# 转换提醒：${report.warnings.size} 条"))
+        assertTrue(yaml.contains("# ===== 转换提醒 ${report.warnings.size} 条"))
+
+        // [General] → 顶层 / tun / dns
+        assertTrue(yaml.contains("allow-lan: false"))
+        assertTrue(yaml.contains("ipv6: false"))
+        assertTrue(yaml.contains("enhanced-mode: fake-ip"))
+        assertTrue(yaml.contains("fake-ip-range: 198.18.0.1/16"))
+        assertTrue(yaml.contains("- \"system\""))
+        assertTrue(yaml.contains("dns-hijack:"))
+        assertTrue(yaml.contains("- \"any:53\""))
+        assertTrue(yaml.contains("route-exclude-address:"))
+        assertTrue(yaml.contains("- \"10.0.0.0/8\""))
+        assertTrue(yaml.contains("- \"255.255.255.255/32\""))
+
+        // [Remote Filter] 8 个 NameRegex 筛选组：正则原样保留 + DIRECT 占位
+        val groups = section(yaml, "proxy-groups")
+        val filterPart = groups.substringBefore("- name: \"香港手动场景\"")
+        assertEquals(8, occurrences(filterPart, "- name: \""))
+        assertEquals(8, occurrences(filterPart, "filter: '"))
+        assertEquals(8, occurrences(filterPart, "proxies: \\[\"DIRECT\"\\]"))
+        assertTrue(filterPart.contains("- name: \"香港节点\""))
+        assertTrue(filterPart.contains("- name: \"全球节点\""))
+        assertTrue(filterPart.contains("(?=.*((?i)🇭🇰|香港|(\\b(HK|HKG|Hong)(\\d+)?\\b)))"))
+        // 负向先行（排除 游戏 / 流量 / 到期）必须原样保留给 mihomo(regexp2)
+        assertTrue(filterPart.contains("(?!.*((?i)回国|校园|游戏|🎮|(\\b(GAME)\\b)))"))
+        assertTrue(filterPart.contains("(?!.*((?i)群|邀请|返利|循环|官网|客服|"))
+
+        // [Proxy Group] 14 个 ssid 场景组 → select + 区域策略 + DIRECT；8 个手动 select；6 个 url-test；1 个 fallback
+        assertTrue(groups.contains("- name: \"香港手动场景\"\n    type: select\n    proxies: [\"香港手动策略\", \"DIRECT\"]"))
+        assertTrue(groups.contains("- name: \"美国自动场景\"\n    type: select\n    proxies: [\"美国自动策略\", \"DIRECT\"]"))
+        assertEquals(6, occurrences(groups, "type: url-test"))
+        assertEquals(1, occurrences(groups, "type: fallback"))
+        assertEquals(14, occurrences(report.warnings.joinToString("\n"), "为 ssid 类型"))
+        assertTrue(
+            groups.contains(
+                "- name: \"香港自动策略\"\n    type: url-test\n    proxies: [\"香港节点\"]\n" +
+                    "    url: \"http://www.gstatic.com/generate_204\"\n    interval: 60\n    tolerance: 50",
+            ),
+        )
+        val fallbackBlock = groups.substringAfter("- name: \"兜底后备策略\"").substringBefore("\n\n")
+        assertTrue(fallbackBlock.contains("type: fallback"))
+        assertTrue(
+            fallbackBlock.contains(
+                "proxies: [\"香港自动场景\", \"台湾自动场景\", \"日本自动场景\", \"韩国自动场景\", \"新国自动场景\", \"美国自动场景\"]",
+            ),
+        )
+        assertTrue(fallbackBlock.contains("interval: 60"))
+        assertFalse(yaml.contains("img-url"))
+        assertFalse(yaml.contains("max-timeout:"))
+        assertTrue(report.warnings.any { it.contains("max-timeout") })
+
+        // [Rule] + [Remote Rule]
+        val rules = section(yaml, "rules")
+        assertTrue(rules.contains("  - \"IP-CIDR,28.0.0.1/8,DIRECT\""))
+        assertTrue(rules.contains("  - \"IP-CIDR6,fc00::/18,DIRECT\""))
+        assertTrue(rules.contains("  - \"RULE-SET,TikTok,新国手动场景\""))
+        assertTrue(rules.contains("  - \"RULE-SET,AI,美国手动场景\""))
+        assertTrue(rules.contains("  - \"RULE-SET,Speedtest Intl,全球手动场景\""))
+        assertTrue(rules.contains("  - \"RULE-SET,Netflix,新国手动场景\""))
+        assertTrue(rules.contains("  - \"RULE-SET,LAN,DIRECT\""))
+        assertTrue(rules.contains("  - \"RULE-SET,CN REGION,DIRECT\""))
+        assertTrue(rules.contains("  - \"AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT\""))
+        assertTrue(rules.trimEnd().endsWith("  - \"MATCH,兜底后备策略\""))
+
+        val rps = section(yaml, "rule-providers")
+        assertEquals(6, occurrences(rps, "type: http"))
+        assertEquals(6, occurrences(rps, "behavior: classical"))
+        assertTrue(rps.contains("\"Speedtest Intl\":"))
+        assertTrue(rps.contains("path: ./ruleset/Speedtest_Intl_3.yaml"))
+        assertTrue(rps.contains("url: \"https://kelee.one/rules/TikTok.lsr\""))
+
+        // [Host] ssid 行被诚实告警忽略（不写入 hosts）
+        assertFalse(yaml.contains("\nhosts:"))
+        val w = report.warnings.joinToString("\n")
+        assertTrue(w.contains("[Host] SSID 指定 DNS「ssid: PHICOMM_5G」"))
+        // [Plugin] 9 条、[MITM] 敏感字段不落 YAML 不回显内容
+        assertEquals(9, report.warnings.count { it.startsWith("[Plugin] 未转换") })
+        assertTrue(w.contains("[MITM] 已忽略 ca-p12"))
+        assertTrue(w.contains("[MITM] 已忽略 ca-passphrase"))
+        assertTrue(w.contains("dns-reject-mode=LoopbackIP"))
+        assertTrue(w.contains("ipv6-vif=off"))
+        assertTrue(w.contains("disable-stun=true"))
+    }
+
+    @Test
+    fun ikeleeAutoTemplateConvertsFiltersFallbackAndRules() {
+        val res = LoonConfConverter.convert(fixture("ikelee-auto.lcf"), "Loon_Auto_Config_By_iKeLee.lcf")
+        val yaml = res.yaml
+        val report = res.report
+        assertEquals(0, report.convertedProxies)
+        assertEquals(0, report.convertedProviders)
+        assertEquals(8, report.convertedFilters)
+        assertEquals(15, report.convertedGroups)
+        assertEquals(8, report.convertedRules)
+        assertEquals(6, report.convertedRuleProviders)
+        assertTrue(LoonConfConverter.sanityCheck(yaml).isEmpty())
+
+        val groups = section(yaml, "proxy-groups")
+        assertEquals(8, occurrences(groups, "proxies: \\[\"DIRECT\"\\]"))
+        assertEquals(6, occurrences(groups, "type: url-test"))
+        assertEquals(1, occurrences(groups, "type: fallback"))
+        assertTrue(groups.contains("- name: \"香港手动策略\"\n    type: select\n    proxies: [\"香港节点\"]"))
+        assertTrue(
+            groups.contains(
+                "- name: \"香港时延优选\"\n    type: url-test\n    proxies: [\"香港节点\"]\n" +
+                    "    url: \"http://www.gstatic.com/generate_204\"\n    interval: 60\n    tolerance: 50",
+            ),
+        )
+        val fb = groups.substringAfter("- name: \"兜底后备策略\"").substringBefore("\n\n")
+        assertTrue(fb.contains("type: fallback"))
+        assertTrue(fb.contains("proxies: [\"香港时延优选\", \"台湾时延优选\", \"日本时延优选\", \"韩国时延优选\", \"新国时延优选\", \"美国时延优选\"]"))
+
+        val rules = section(yaml, "rules")
+        assertTrue(rules.contains("  - \"RULE-SET,Telegram,兜底后备策略\""))
+        assertTrue(rules.contains("  - \"RULE-SET,TikTok,新国手动策略\""))
+        assertTrue(rules.contains("  - \"RULE-SET,AI,美国手动策略\""))
+        assertTrue(rules.contains("  - \"RULE-SET,Speedtest Intl,全球手动策略\""))
+        assertTrue(rules.contains("  - \"RULE-SET,LAN,DIRECT\""))
+        assertTrue(rules.contains("  - \"RULE-SET,CN REGION,DIRECT\""))
+        assertTrue(rules.contains("  - \"AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT\""))
+        assertTrue(rules.trimEnd().endsWith("  - \"MATCH,兜底后备策略\""))
+        assertEquals(6, occurrences(section(yaml, "rule-providers"), "behavior: classical"))
+        val w = report.warnings.joinToString("\n")
+        assertEquals(8, report.warnings.count { it.contains("暂无可用订阅") })
+        assertEquals(9, report.warnings.count { it.startsWith("[Plugin] 未转换") })
+        assertTrue(w.contains("[MITM] 已忽略 ca-p12"))
+        assertTrue(w.contains("max-timeout"))
+        assertTrue(yaml.contains("# 转换提醒：${report.warnings.size} 条"))
+    }
+
+    @Test
+    fun ikeleeBeginnerTemplateConvertsSingleGlobalGroup() {
+        val res = LoonConfConverter.convert(fixture("ikelee-beginner.lcf"), "Loon_Beginner_Config_By_iKeLee.lcf")
+        val yaml = res.yaml
+        val report = res.report
+        assertEquals(0, report.convertedProxies)
+        assertEquals(0, report.convertedProviders)
+        assertEquals(1, report.convertedFilters)
+        assertEquals(1, report.convertedGroups)
+        assertEquals(5, report.convertedRuleProviders)
+        assertEquals(7, report.convertedRules)
+        assertTrue(LoonConfConverter.sanityCheck(yaml).isEmpty())
+
+        val groups = section(yaml, "proxy-groups")
+        assertTrue(groups.contains("- name: \"全球节点\"\n    type: select\n    filter: '^(?=.*(.))(?!.*((?i)群|邀请|"))
+        assertTrue(groups.contains("proxies: [\"DIRECT\"]"))
+        assertTrue(groups.contains("- name: \"全球手动策略\"\n    type: select\n    proxies: [\"全球节点\"]"))
+
+        val rps = section(yaml, "rule-providers")
+        assertTrue(rps.contains("\"TikTok\":"))
+        assertTrue(rps.contains("\"AI\":"))
+        assertTrue(rps.contains("\"Speedtest Intl\":"))
+        assertTrue(rps.contains("\"LAN\":"))
+        assertTrue(rps.contains("\"CN REGION\":"))
+        assertEquals(5, occurrences(rps, "behavior: classical"))
+
+        val rules = section(yaml, "rules")
+        assertTrue(rules.contains("  - \"RULE-SET,TikTok,全球手动策略\""))
+        assertTrue(rules.contains("  - \"RULE-SET,AI,全球手动策略\""))
+        assertTrue(rules.contains("  - \"RULE-SET,Speedtest Intl,全球手动策略\""))
+        assertTrue(rules.contains("  - \"RULE-SET,LAN,DIRECT\""))
+        assertTrue(rules.contains("  - \"RULE-SET,CN REGION,DIRECT\""))
+        assertTrue(rules.contains("  - \"AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT\""))
+        assertTrue(rules.trimEnd().endsWith("  - \"MATCH,全球手动策略\""))
+        val w = report.warnings.joinToString("\n")
+        assertEquals(1, report.warnings.count { it.contains("暂无可用订阅") })
+        assertEquals(9, report.warnings.count { it.startsWith("[Plugin] 未转换") })
+        assertTrue(w.contains("[MITM] 已忽略 ca-p12"))
+        assertTrue(yaml.contains("# 转换提醒：${report.warnings.size} 条"))
+    }
+
+    @Test
+    fun ikeleeDebugTemplateHasNoGroupsAndMapsBuiltinProxyToDirect() {
+        val res = LoonConfConverter.convert(fixture("ikelee-debug.lcf"), "Loon_Debug_Config_By_iKeLee.lcf")
+        val yaml = res.yaml
+        val report = res.report
+        assertEquals(0, report.convertedProxies)
+        assertEquals(0, report.convertedProviders)
+        assertEquals(0, report.convertedFilters)
+        assertEquals(0, report.convertedGroups)
+        assertEquals(2, report.convertedRuleProviders)
+        assertEquals(4, report.convertedRules)
+        assertTrue(LoonConfConverter.sanityCheck(yaml).isEmpty())
+        assertFalse(yaml.contains("proxy-groups:"))
+        assertFalse(yaml.contains("proxies:"))
+        assertFalse(yaml.contains("proxy-providers:"))
+
+        val rules = section(yaml, "rules")
+        assertTrue(rules.contains("  - \"RULE-SET,LAN,DIRECT\""))
+        assertTrue(rules.contains("  - \"RULE-SET,CN REGION,DIRECT\""))
+        assertTrue(rules.contains("  - \"AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT\""))
+        assertTrue(rules.trimEnd().endsWith("  - \"MATCH,DIRECT\""))
+        val w = report.warnings.joinToString("\n")
+        assertTrue(w.contains("Loon 内置策略 PROXY 没有同名策略组可对应，已统一映射为「DIRECT」"))
+        assertEquals(1, report.warnings.count { it.startsWith("[Plugin] 未转换") })
+        assertTrue(w.contains("[MITM] 已忽略 ca-p12"))
+        assertTrue(yaml.contains("# 转换提醒：${report.warnings.size} 条"))
+    }
+
+    @Test
+    fun ikeleeManualSelectTemplateConvertsEightFiltersAndEightGroups() {
+        val res = LoonConfConverter.convert(fixture("ikelee-manual-select.lcf"), "Loon_Manual_Select_Config_By_iKeLee.lcf")
+        val yaml = res.yaml
+        val report = res.report
+        assertEquals(0, report.convertedProxies)
+        assertEquals(0, report.convertedProviders)
+        assertEquals(8, report.convertedFilters)
+        assertEquals(8, report.convertedGroups)
+        assertEquals(6, report.convertedRuleProviders)
+        assertEquals(8, report.convertedRules)
+        assertTrue(LoonConfConverter.sanityCheck(yaml).isEmpty())
+
+        val groups = section(yaml, "proxy-groups")
+        assertEquals(8, occurrences(groups, "proxies: \\[\"DIRECT\"\\]"))
+        assertEquals(0, occurrences(groups, "type: url-test"))
+        assertEquals(0, occurrences(groups, "type: fallback"))
+        assertEquals(0, occurrences(report.warnings.joinToString("\n"), "为 ssid 类型"))
+        assertTrue(groups.contains("- name: \"香港手动策略\"\n    type: select\n    proxies: [\"香港节点\"]"))
+        assertTrue(groups.contains("- name: \"全球手动策略\"\n    type: select\n    proxies: [\"全球节点\"]"))
+
+        val rules = section(yaml, "rules")
+        assertTrue(rules.contains("  - \"RULE-SET,TikTok,全球手动策略\""))
+        assertTrue(rules.contains("  - \"RULE-SET,AI,全球手动策略\""))
+        assertTrue(rules.contains("  - \"RULE-SET,Netflix,新国手动策略\""))
+        assertTrue(rules.contains("  - \"RULE-SET,LAN,DIRECT\""))
+        assertTrue(rules.contains("  - \"RULE-SET,CN REGION,DIRECT\""))
+        assertTrue(rules.trimEnd().endsWith("  - \"MATCH,香港手动策略\""))
+        assertEquals(9, report.warnings.count { it.startsWith("[Plugin] 未转换") })
+        assertTrue(yaml.contains("# 转换提醒：${report.warnings.size} 条"))
+    }
+
+    @Test
+    fun ikeleeReturnToChinaTemplateConvertsDohAndTwoFilters() {
+        val res = LoonConfConverter.convert(fixture("ikelee-return-to-china.lcf"), "Loon_Return_to_China_Config_By_iKeLee.lcf")
+        val yaml = res.yaml
+        val report = res.report
+        assertEquals(0, report.convertedProxies)
+        assertEquals(0, report.convertedProviders)
+        assertEquals(2, report.convertedFilters)
+        assertEquals(2, report.convertedGroups)
+        assertEquals(8, report.convertedRuleProviders)
+        assertEquals(10, report.convertedRules)
+        assertTrue(LoonConfConverter.sanityCheck(yaml).isEmpty())
+
+        val dns = section(yaml, "dns")
+        assertTrue(dns.contains("- \"system\""))
+        assertTrue(dns.contains("- \"https://1.1.1.1/dns-query\""))
+        assertTrue(dns.contains("- \"https://dns.google/dns-query\""))
+
+        val groups = section(yaml, "proxy-groups")
+        val homeFilter = groups.substringAfter("- name: \"回国节点\"").substringBefore("- name: \"其他节点\"")
+        assertTrue(homeFilter.contains("filter: '"))
+        assertTrue(homeFilter.contains("🇨🇳|回国|中国|上海|广州|北京"))
+        assertTrue(homeFilter.contains("\\b(CN|China)(\\d+)?\\b"))
+        assertTrue(homeFilter.contains("proxies: [\"DIRECT\"]"))
+        val otherFilter = groups.substringAfter("- name: \"其他节点\"").substringBefore("- name: \"回国手动策略\"")
+        assertTrue(otherFilter.contains("(?!.*((?i)🇨🇳|回国|中国|上海|广州|北京"))
+        assertTrue(otherFilter.contains("proxies: [\"DIRECT\"]"))
+        assertTrue(groups.contains("- name: \"回国手动策略\"\n    type: select\n    proxies: [\"回国节点\"]"))
+        assertTrue(groups.contains("- name: \"其他手动策略\"\n    type: select\n    proxies: [\"其他节点\"]"))
+
+        val rps = section(yaml, "rule-providers")
+        for (tag in listOf("爱奇艺视频", "优酷视频", "腾讯视频", "哔哩哔哩", "网易云音乐", "喜马拉雅", "LAN", "CN REGION")) {
+            assertTrue("缺少远程规则集 $tag", rps.contains("\"$tag\":"))
+        }
+        val rules = section(yaml, "rules")
+        assertTrue(rules.contains("  - \"RULE-SET,爱奇艺视频,回国手动策略\""))
+        assertTrue(rules.contains("  - \"RULE-SET,网易云音乐,回国手动策略\""))
+        assertTrue(rules.contains("  - \"RULE-SET,LAN,DIRECT\""))
+        assertTrue(rules.contains("  - \"RULE-SET,CN REGION,回国手动策略\""))
+        assertTrue(rules.contains("  - \"AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT\""))
+        assertTrue(rules.trimEnd().endsWith("  - \"MATCH,DIRECT\""))
+        val w = report.warnings.joinToString("\n")
+        assertFalse(w.contains("不存在"))
+        assertEquals(9, report.warnings.count { it.startsWith("[Plugin] 未转换") })
+        assertTrue(yaml.contains("# 转换提醒：${report.warnings.size} 条"))
+    }
+
+    @Test
+    fun ikeleeTvosTemplateConvertsSelectorsUrlTestFallbackAnd18RuleProviders() {
+        val res = LoonConfConverter.convert(fixture("ikelee-tvos.lcf"), "Loon_tvOS_Config_By_iKeLee.lcf")
+        val yaml = res.yaml
+        val report = res.report
+        assertEquals(0, report.convertedProxies)
+        assertEquals(0, report.convertedProviders)
+        assertEquals(8, report.convertedFilters)
+        assertEquals(22, report.convertedGroups)
+        assertEquals(18, report.convertedRuleProviders)
+        assertEquals(20, report.convertedRules)
+        assertTrue(LoonConfConverter.sanityCheck(yaml).isEmpty())
+
+        val groups = section(yaml, "proxy-groups")
+        assertEquals(30, occurrences(groups, "- name: "))
+        assertEquals(23, occurrences(groups, "type: select"))   // 8 筛选组 + 15 选择组
+        assertEquals(6, occurrences(groups, "type: url-test"))
+        assertEquals(1, occurrences(groups, "type: fallback"))
+        assertTrue(
+            groups.contains(
+                "- name: \"香港时延优选\"\n    type: url-test\n    proxies: [\"香港节点\"]\n" +
+                    "    url: \"http://www.gstatic.com/generate_204\"\n    interval: 60\n    tolerance: 20",
+            ),
+        )
+        assertTrue(
+            groups.contains(
+                "- name: \"YouTube\"\n    type: select\n" +
+                    "    proxies: [\"香港时延优选\", \"台湾时延优选\", \"日本时延优选\", \"韩国时延优选\", \"新国时延优选\", \"美国时延优选\"]",
+            ),
+        )
+        assertTrue(groups.contains("- name: \"Apple Account\"\n    type: select\n    proxies: [\"DIRECT\", \"香港时延优选\""))
+        val fb = groups.substringAfter("- name: \"兜底后备策略\"").substringBefore("\n\n")
+        assertTrue(fb.contains("type: fallback"))
+        assertTrue(fb.contains("proxies: [\"香港时延优选\", \"台湾时延优选\", \"日本时延优选\", \"韩国时延优选\", \"新国时延优选\", \"美国时延优选\"]"))
+
+        val rps = section(yaml, "rule-providers")
+        assertEquals(18, occurrences(rps, "behavior: classical"))
+        assertTrue(rps.contains("\"Speedtest Intl\":"))
+        assertTrue(rps.contains("path: ./ruleset/Speedtest_Intl_2.yaml"))
+        assertTrue(rps.contains("\"Prime Video\":"))
+        assertTrue(rps.contains("path: ./ruleset/Prime_Video_7.yaml"))
+
+        val rules = section(yaml, "rules")
+        assertTrue(rules.contains("  - \"RULE-SET,AI,AI\""))
+        assertTrue(rules.contains("  - \"RULE-SET,Speedtest Intl,Speedtest Intl\""))
+        assertTrue(rules.contains("  - \"RULE-SET,Youtube,YouTube\""))
+        assertTrue(rules.contains("  - \"RULE-SET,CN REGION,DIRECT\""))
+        assertTrue(rules.contains("  - \"AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT\""))
+        assertTrue(rules.trimEnd().endsWith("  - \"MATCH,兜底后备策略\""))
+        val w = report.warnings.joinToString("\n")
+        assertFalse(w.contains("不存在"))
+        assertEquals(8, report.warnings.count { it.contains("暂无可用订阅") })
+        assertEquals(1, report.warnings.count { it.startsWith("[Plugin] 未转换") })
+        assertTrue(w.contains("max-timeout"))
+        assertTrue(yaml.contains("# 转换提醒：${report.warnings.size} 条"))
+    }
+
+    @Test
+    fun ikeleeDefaultMinimalTemplateConvertsWarpWireGuardAndFullSkeleton() {
+        // 夹具为第 8 份 default 模板的脱敏版：私有订阅 URL / 私钥 / reserved / 个人 SSID / CA 证书均替换为演示值。
+        val res = LoonConfConverter.convert(fixture("ikelee-default-minimal.lcf"), "default.lcf")
+        val yaml = res.yaml
+        val report = res.report
+        assertEquals(1, report.convertedProxies)
+        assertEquals(1, report.convertedProviders)
+        assertEquals(8, report.convertedFilters)
+        assertEquals(48, report.convertedGroups)
+        assertEquals(32, report.convertedRules)
+        assertEquals(19, report.convertedRuleProviders)
+        assertEquals(0, report.convertedHosts)
+        assertEquals(0, report.convertedDnsPolicies)
+        assertTrue(LoonConfConverter.sanityCheck(yaml).isEmpty())
+        assertTrue(yaml.contains("allow-lan: true"))
+        assertTrue(yaml.contains("ipv6: true"))
+
+        // [Proxy] WireGuard peers=[{...}] 带引号内的逗号与 reserved=[...]：修复前被 splitCsv 拆散导致整节点被跳过
+        val proxies = section(yaml, "proxies")
+        assertTrue(proxies.contains("- name: \"WARP\""))
+        assertTrue(proxies.contains("type: wireguard"))
+        assertTrue(proxies.contains("server: \"engage.nanocat.cloud\""))
+        assertTrue(proxies.contains("port: 2408"))
+        assertTrue(proxies.contains("ip: \"172.16.0.2\""))
+        assertTrue(proxies.contains("ipv6: \"2606:4700:cf1:1000::7\""))
+        assertTrue(proxies.contains("private-key: \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\""))
+        assertTrue(proxies.contains("public-key: \"bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=\""))
+        assertTrue(proxies.contains("reserved: [1, 2, 3]"))
+        assertTrue(proxies.contains("mtu: 1280"))
+        assertTrue(proxies.contains("dns: [\"1.1.1.1\", \"2606:4700:4700::1111\"]"))
+        assertTrue(proxies.contains("remote-dns-resolve: true"))
+        assertTrue(proxies.contains("udp: true"))
+        assertTrue(proxies.contains("persistent-keepalive: 45"))
+        val w = report.warnings.joinToString("\n")
+        assertFalse(w.contains("reserved="))
+        assertFalse(w.contains("keepalive 参数在 mihomo 中无对应"))
+
+        // [Remote Proxy] 启用的订阅 → proxy-provider；enabled=false 的 Kitty 跳过
+        val providers = section(yaml, "proxy-providers")
+        assertTrue(providers.contains("\"微斯人，吾谁与归\":"))
+        assertTrue(providers.contains("url: \"https://sub.example.com/ikelee-default.yaml\""))
+        assertTrue(providers.contains("path: ./providers/item_1.yaml"))
+        assertFalse(providers.contains("Kitty"))
+        assertTrue(w.contains("「Kitty」标记 enabled=false，已跳过"))
+
+        // [Proxy Group] 14 ssid + 48 组（含 6 url-test / 6 fallback 故障转移 + 1 兜底 / 6 load-balance）
+        val groups = section(yaml, "proxy-groups")
+        assertEquals(8, occurrences(groups, "proxies: \\[\"DIRECT\"\\]"))
+        assertEquals(14, report.warnings.count { it.contains("为 ssid 类型") })
+        assertEquals(6, occurrences(groups, "type: url-test"))
+        assertEquals(7, occurrences(groups, "type: fallback"))
+        assertEquals(6, occurrences(groups, "type: load-balance"))
+        assertTrue(groups.contains("- name: \"代理链测速\"\n    type: select\n    proxies: [\"WARP\"]"))
+        assertTrue(w.contains("策略组「代理链测速」引用了不存在的节点 / 订阅 / 筛选「美国代理链」"))
+        assertTrue(groups.contains("- name: \"香港手动场景\"\n    type: select\n    proxies: [\"香港手动策略\", \"DIRECT\"]"))
+        assertTrue(
+            groups.contains(
+                "- name: \"香港负载均衡\"\n    type: load-balance\n    proxies: [\"香港节点\"]\n" +
+                    "    url: \"http://www.gstatic.com/generate_204\"\n    interval: 60\n    strategy: consistent-hashing",
+            ),
+        )
+        val fb = groups.substringAfter("- name: \"兜底后备策略\"").substringBefore("\n\n")
+        assertTrue(fb.contains("type: fallback"))
+        assertTrue(fb.contains("proxies: [\"香港自动场景\", \"台湾自动场景\", \"日本自动场景\", \"美国自动场景\", \"韩国自动场景\", \"新国自动场景\"]"))
+
+        // [Rule] / [Remote Rule]：policy=WARP 直接解析到 WireGuard 节点；enabled=false 跳过
+        val rules = section(yaml, "rules")
+        assertTrue(rules.contains("  - \"DOMAIN-SUFFIX,apple-relay.apple.com,美国自动场景\""))
+        assertTrue(rules.contains("  - \"IP-CIDR,28.0.0.1/8,DIRECT\""))
+        assertTrue(rules.contains("  - \"RULE-SET,Bybit,DIRECT\""))
+        assertTrue(rules.contains("  - \"RULE-SET,Steam.lsr,WARP\""))
+        assertTrue(rules.contains("  - \"RULE-SET,Youtube,WARP\""))
+        assertTrue(rules.contains("  - \"RULE-SET,Apple Account,DIRECT\""))
+        assertTrue(rules.contains("  - \"RULE-SET,CN REGION,DIRECT\""))
+        assertTrue(rules.trimEnd().endsWith("  - \"MATCH,兜底后备策略\""))
+        assertFalse(rules.contains("Pinduoduo.lsr"))
+        assertFalse(rules.contains("AppStore.lsr"))
+        assertFalse(rules.contains("DST-PORT,3478"))   // disable-stun = false
+        val rps = section(yaml, "rule-providers")
+        assertEquals(19, occurrences(rps, "behavior: classical"))
+        assertFalse(rps.contains("Pinduoduo.lsr"))
+        assertFalse(rps.contains("AppStore.lsr"))
+
+        // [Host] / [Plugin] / [Proxy Chain] / [MITM]
+        assertFalse(yaml.contains("\nhosts:"))
+        assertTrue(w.contains("[Host] SSID 指定 DNS「ssid:HomeWiFi」"))
+        assertEquals(43, report.warnings.count { it.startsWith("[Plugin] 未转换") })
+        assertEquals(2, report.warnings.count { it.startsWith("[Proxy Chain] 未转换") })
+        assertTrue(w.contains("[MITM] 已忽略 ca-p12"))
+        assertTrue(w.contains("[MITM] 已忽略 ca-passphrase"))
+        assertTrue(yaml.contains("# 转换提醒：${report.warnings.size} 条"))
+        assertTrue(yaml.contains("# ===== 转换提醒 ${report.warnings.size} 条"))
+    }
+
+    @Test
+    fun allEightIkeleeTemplatesKeepWarningCountsInSyncAndNeverEmitZeroMemberGroups() {
+        val files = listOf(
+            "ikelee-advanced.lcf",
+            "ikelee-auto.lcf",
+            "ikelee-beginner.lcf",
+            "ikelee-debug.lcf",
+            "ikelee-manual-select.lcf",
+            "ikelee-return-to-china.lcf",
+            "ikelee-tvos.lcf",
+            "ikelee-default-minimal.lcf",
+        )
+        for (name in files) {
+            val res = LoonConfConverter.convert(fixture(name), name)
+            assertTrue("$name 转换出现内部校验问题", LoonConfConverter.sanityCheck(res.yaml).isEmpty())
+            assertTrue(
+                "$name 头部提醒计数与 report 不一致：" +
+                    res.yaml.lineSequence().firstOrNull { it.startsWith("# 转换提醒：") },
+                res.yaml.contains("# 转换提醒：${res.report.warnings.size} 条"),
+            )
+            assertTrue(
+                "$name 底部提醒计数与 report 不一致",
+                res.yaml.contains("# ===== 转换提醒 ${res.report.warnings.size} 条"),
+            )
+            // 严禁出现零成员策略组（既无 proxies 又无 use）
+            val groups = section(res.yaml, "proxy-groups")
+            if (groups.isNotBlank()) {
+                assertFalse("$name 产出空 proxies", groups.contains("proxies: []"))
+                assertFalse("$name 产出空 use", groups.contains("use: []"))
+            }
+        }
+    }
+
 }
