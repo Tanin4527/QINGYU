@@ -37,8 +37,8 @@ import cc.tanin.qingyu.ui.theme.LocalQyColors
 /**
  * Tailscale 组网（v0.3.0，路由 `tailscale`）。
  *
- * 配置保存到 [AppState.tailscale]；启用且校验通过时，[cc.tanin.qingyu.core.engine.MihomoEngine] 会在运行时 YAML 的
- * `proxies:` 中注入 `type: tailscale` 出站（名称固定 `qingyu-tailscale`），其余场景不会写入。
+ * 配置保存到 [AppState.tailscale]；启用且校验通过时，重新连接后将启用 Tailscale 出站
+ * （名称固定 `qingyu-tailscale`），其余场景不会启用。
  */
 @Composable
 fun TailscaleScreen(
@@ -67,7 +67,7 @@ fun TailscaleScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(text = "启用 Tailscale 出站", color = c.text, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
                         Text(
-                            text = "开启并保存后，内核启动时向 proxies 注入 `type: tailscale` 出站（名称 ${TailscaleConfig.PROXY_NAME}）；关闭则移除。",
+                            text = "开启并保存后，重新连接时将启用 Tailscale 出站（名称 ${TailscaleConfig.PROXY_NAME}）；关闭后移除。",
                             color = c.text2,
                             fontSize = 12.sp,
                         )
@@ -79,7 +79,7 @@ fun TailscaleScreen(
                     Text(text = "配置校验未通过：$err", color = c.bad, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                 } else if (draft.enabled) {
                     Spacer(Modifier.height(8.dp))
-                    Tag(text = "校验通过 · 重连内核后注入", kind = "ok")
+                    Tag(text = "校验通过 · 重新连接后生效", kind = "ok")
                 }
             }
         }
@@ -90,7 +90,7 @@ fun TailscaleScreen(
                 QyField(
                     value = draft.hostname,
                     onValueChange = { draft = draft.copy(hostname = it) },
-                    label = "设备名（hostname，留空由 tsnet 处理）",
+                    label = "设备名（hostname，留空自动生成）",
                     placeholder = "qingyu",
                 )
                 Spacer(Modifier.height(12.dp))
@@ -98,13 +98,13 @@ fun TailscaleScreen(
                     value = draft.authKey,
                     onValueChange = { draft = draft.copy(authKey = it) },
                     label = "登录密钥（auth-key：tskey-auth-… / tskey-client-…）",
-                    placeholder = "留空则首次启动由内核日志输出交互式登录 URL",
+                    placeholder = "留空时首次连接后按提示完成登录",
                 )
                 Spacer(Modifier.height(12.dp))
                 QyField(
                     value = draft.controlUrl,
                     onValueChange = { draft = draft.copy(controlUrl = it) },
-                    label = "control-url（自定义 control server / Headscale，留空用官方默认）",
+                    label = "控制服务器地址（control-url，留空使用官方默认）",
                     placeholder = "https://controlplane.tailscale.com",
                 )
             }
@@ -116,7 +116,7 @@ fun TailscaleScreen(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(text = "接受子网路由（accept-routes）", color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                        Text(text = "接受 Tailnet 中发布的 subnet routes（mihomo accept-routes）", color = c.text2, fontSize = 12.sp)
+                        Text(text = "接受组网中其他设备发布的子网路由", color = c.text2, fontSize = 12.sp)
                     }
                     QySwitch(checked = draft.acceptRoutes, onCheckedChange = { draft = draft.copy(acceptRoutes = it) })
                 }
@@ -124,7 +124,7 @@ fun TailscaleScreen(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(text = "启用 UDP（udp）", color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                        Text(text = "是否允许通过该出站转发 UDP（mihomo 默认 false，轻羽默认开启）", color = c.text2, fontSize = 12.sp)
+                        Text(text = "允许通过 Tailscale 转发 UDP 流量（默认开启）", color = c.text2, fontSize = 12.sp)
                     }
                     QySwitch(checked = draft.udp, onCheckedChange = { draft = draft.copy(udp = it) })
                 }
@@ -132,14 +132,14 @@ fun TailscaleScreen(
                 QyField(
                     value = draft.exitNode,
                     onValueChange = { draft = draft.copy(exitNode = it) },
-                    label = "出口节点（exit-node：节点 IP 或 auto:any，留空不用出口节点）",
+                    label = "出口节点（exit-node，填写节点地址，留空不使用）",
                     placeholder = "100.64.0.1",
                 )
                 Spacer(Modifier.height(8.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(text = "出口节点允许访问局域网（exit-node-allow-lan-access）", color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                        Text(text = "使用 exit node 时仍允许访问本地 LAN", color = c.text2, fontSize = 12.sp)
+                        Text(text = "使用出口节点时，仍可访问本地局域网", color = c.text2, fontSize = 12.sp)
                     }
                     QySwitch(
                         checked = draft.exitNodeAllowLanAccess,
@@ -151,12 +151,12 @@ fun TailscaleScreen(
                 QyField(
                     value = draft.dialerProxy,
                     onValueChange = { draft = draft.copy(dialerProxy = it) },
-                    label = "前置代理（dialer-proxy：节点 / 策略组名称，可选）",
+                    label = "前置代理（dialer-proxy，填写节点或策略组名称，可选）",
                     placeholder = "如：节点选择",
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = "当目标不在 Tailscale 路由内且未配置 exit-node / subnet routes 时，连接会直接报错，不会回退直连。",
+                    text = "当目标不在 Tailscale 路由范围内且未配置出口节点或子网路由时，连接将失败，不会自动改为直连。",
                     color = c.text3,
                     fontSize = 12.sp,
                     lineHeight = 17.sp,
@@ -171,8 +171,8 @@ fun TailscaleScreen(
             modifier = Modifier.fillMaxWidth(),
         )
 
-        InfoNote("官方 mihomo 说明（懒启动）：tailscale 只是一个可选代理节点，只有规则 / 策略组 / 路由把流量指向它时才会开始连接，并不会随内核同步启动；第一次访问 Tailscale 节点超时属于正常情况，请多次尝试直到 Tailscale 正常加载完成。")
-        InfoNote("如何把流量指向它：出站名称固定为 ${TailscaleConfig.PROXY_NAME}。界面策略组只引用已保存节点 / 策略组，因此在自定义 YAML 的规则 / 策略组中按名称引用它（例如 rules 里 `DOMAIN-SUFFIX,ts.net,${TailscaleConfig.PROXY_NAME}`），或把 dialer-proxy 指向已有节点。")
-        InfoNote("MagicDNS（可选）：如需解析 tailnet 内域名，可在自定义 YAML 的 dns.nameserver 中追加 `ts://${TailscaleConfig.PROXY_NAME}`。本页只负责把配置保存到内核运行时 YAML；账号登录、ACL 与密钥权限以 Tailscale 控制台为准。")
+        InfoNote("Tailscale 为按需连接（懒启动）：只有规则或策略组把流量指向它时才会开始连接，不会随应用同步启动；首次访问组网设备时可能较慢，请稍候重试。")
+        InfoNote("如何使用：出站名称固定为 ${TailscaleConfig.PROXY_NAME}。可在自定义配置的规则或策略组中按名称引用它（例如 `DOMAIN-SUFFIX,ts.net,${TailscaleConfig.PROXY_NAME}`），或将前置代理指向已有节点。")
+        InfoNote("MagicDNS（可选）：如需解析组网内域名，可在自定义配置的 DNS 服务器中追加 `ts://${TailscaleConfig.PROXY_NAME}`。账号登录与密钥权限以 Tailscale 控制台为准。")
     }
 }

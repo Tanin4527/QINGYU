@@ -60,13 +60,13 @@ fun RootModeScreen(
 
         SectionHeader(title = "运行模式")
         SegmentedToggle(
-            options = listOf("免 Root · VpnService", "Root · KernelSU / 直开 TUN"),
+            options = listOf("免 Root", "Root"),
             selectedIndex = if (isRoot) 1 else 0,
             onSelect = { onSetRunMode(if (it == 0) RunMode.VPN else RunMode.ROOT) },
         )
         Spacer(Modifier.height(6.dp))
         Text(
-            text = if (isRoot) "当前：Root 模式（Magisk / KernelSU）· 直开 /dev/tun，不占用系统 VPN 槽位" else "当前：免 Root 模式（VpnService）· 本机混合端口 127.0.0.1:${MihomoRuntime.MIXED_PORT}",
+            text = if (isRoot) "当前：Root 模式 · 不占用系统 VPN" else "当前：免 Root 模式 · 本机代理端口 ${MihomoRuntime.MIXED_PORT}",
             color = c.text3,
             fontSize = 12.sp,
             modifier = Modifier.padding(start = 4.dp),
@@ -77,13 +77,13 @@ fun RootModeScreen(
             Column(modifier = Modifier.padding(14.dp)) {
                 CapabilityRow(
                     title = "免 Root（默认）",
-                    desc = "mihomo 内核以应用进程运行：本机混合端口 127.0.0.1:${MihomoRuntime.MIXED_PORT}（HTTP/SOCKS5）+ 本地控制器 127.0.0.1:${MihomoRuntime.API_PORT}；VpnService 只建立无路由占位 TUN（官方 Android 二进制非 Root 无法读取 packages.xml 构建 TUN 规则），系统流量不会自动接管；不含 MITM、系统级 CA 与 TPROXY。",
+                    desc = "通过系统 VPN 转发流量，本机代理端口为 ${MihomoRuntime.MIXED_PORT}。此模式不包含 HTTPS 解密、系统证书与透明代理等高级功能。",
                     current = !isRoot,
                 )
                 Spacer(Modifier.height(10.dp))
                 CapabilityRow(
-                    title = "Root（Magisk / KernelSU）",
-                    desc = "同一 mihomo 内核通过 su 运行，直开 /dev/tun（stack: mixed · auto-route · auto-detect-interface · dns-hijack any:53），不占用系统 VPN 槽位；TPROXY 透明代理（iptables）尚未实现，Root 模式目前一律走 /dev/tun（不写入 tproxy-port、不执行 iptables）；MITM / 系统级 CA 仍仅保存选项。",
+                    title = "Root",
+                    desc = "以更高权限运行，不占用系统 VPN。透明代理功能规划中；HTTPS 解密与系统证书选项暂仅保存配置。",
                     current = isRoot,
                 )
             }
@@ -96,20 +96,20 @@ fun RootModeScreen(
                 val checked = when (key) {
                     "mitm" -> o.mitm
                     "sysCa" -> o.sysCa
-                    // v0.3.2 TPROXY 诚实护栏：iptables TPROXY 尚未实现，永远显示关闭
+                    // 透明代理尚未实现（未实现），界面统一标注「规划中」，永远显示关闭
                     "tproxy" -> false
                     "pinBypass" -> o.pinBypass
                     else -> false
                 }
                 GlassRow(
-                    title = if (tproxyUnimplemented) "$label（未实现）" else label,
-                    sub = sub,
+                    title = label,
+                    sub = if (tproxyUnimplemented) "规划中：当前不可用，流量通过系统隧道转发" else "$sub · 暂仅保存配置",
                     titleColor = if (isRoot && !tproxyUnimplemented) c.text else c.text3,
                     showDivider = index < Defaults.rootOptMeta.lastIndex,
                     trailing = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             if (tproxyUnimplemented) {
-                                Tag(text = "未实现", kind = "muted")
+                                Tag(text = "规划中", kind = "muted")
                                 Spacer(Modifier.width(6.dp))
                             }
                             QySwitch(
@@ -124,21 +124,21 @@ fun RootModeScreen(
         }
         Spacer(Modifier.height(6.dp))
         InfoNote(
-            if (isRoot) "Root 模式下可自由开关 MITM / 系统 CA / SSL Pinning 绕过等选项，配置会实时保存；连接时 mihomo 直开 /dev/tun。TPROXY 透明代理（iptables）尚未实现，已禁用：不会写入 tproxy-port，也不执行任何 iptables 规则，流量一律走 /dev/tun。"
-            else "当前为免 Root 模式，以上选项已置灰；切换到 Root 后会主动请求 Root 授权（Magisk / KernelSU 弹窗）。"
+            if (isRoot) "Root 模式下可开关下方选项，配置会实时保存；其中 HTTPS 解密、系统证书等功能暂仅保存配置，透明代理为规划中功能、当前不可用。"
+            else "当前为免 Root 模式，以上选项不可用；切换到 Root 后将请求 Root 授权。"
         )
 
-        SectionHeader(title = "Root 授权（su）")
+        SectionHeader(title = "Root 授权")
         GlassGroup {
             GlassRow(
                 title = "请求 Root 授权",
-                sub = rootStatus?.detail ?: "主动执行 su -c id，弹出 Magisk / KernelSU 授权提示（最长等 30 秒）",
+                sub = rootStatus?.detail ?: "点击后将弹出 Root 授权提示（最长等待 30 秒）",
                 showDivider = false,
                 trailing = { TopActionButton(text = "授权", onClick = onCheckRoot) },
             )
         }
         Spacer(Modifier.height(6.dp))
-        InfoNote("诚实说明：TPROXY 透明代理（iptables）尚未实现，Root 模式当前一律走 /dev/tun；SSL Pinning 严格的 App 仍需另行处理（如 frida / 定制模块），轻羽不承诺绕过所有 Pinning；系统 CA 自动挂载（/system/etc/security/cacerts 与 APEX Conscrypt）与 MITM 仅生成计划文本、不执行。")
+        InfoNote("说明：透明代理为规划中功能；部分应用的证书校验无法绕过，轻羽不承诺适用于所有应用；系统证书与 HTTPS 解密选项暂仅保存配置，不会实际生效。")
     }
 }
 
