@@ -760,4 +760,109 @@ class ProfileUiSyncTest {
         // 节点列表为空时原样返回
         assertEquals(groups, ProfileUiSync.expandGroupsWithNodes(groups, emptyList()))
     }
+
+    // ============================================================ CFG-25 use 归属 / exclude-filter / include-all* / 大小写
+
+    private fun multiSubNodes(): List<NodeItem> = listOf(
+        NodeItem(id = "a1", name = "HK-A 香港", source = "sub", subId = "Airport-A"),
+        NodeItem(id = "a2", name = "JP-A 日本", source = "sub", subId = "Airport-A"),
+        NodeItem(id = "b1", name = "HK-B 香港", source = "sub", subId = "Airport-B"),
+        NodeItem(id = "b2", name = "hk-b 小写香港", source = "sub", subId = "Airport-B"),
+        NodeItem(id = "l1", name = "HK-本地", source = "local"),
+    )
+
+    @Test
+    fun cfg25FilterIsCaseSensitiveUnlessExplicitIgnoreCase() {
+        val groups = listOf(
+            ProxyGroup(
+                id = "大写HK", name = "大写HK", type = "select", filter = "HK",
+                items = listOf("Airport-B"), useProviders = listOf("Airport-B"),
+            ),
+            ProxyGroup(
+                id = "忽略大小写HK", name = "忽略大小写HK", type = "select", filter = "(?i)HK",
+                items = listOf("Airport-B"), useProviders = listOf("Airport-B"),
+            ),
+        )
+        val expanded = ProfileUiSync.expandGroupsWithNodes(groups, multiSubNodes())
+        // filter: HK 仅匹配大写 HK（mihomo regexp2 语义），(?i) 才匹配 hk
+        assertEquals(listOf("HK-B 香港"), expanded[0].items)
+        assertEquals(listOf("HK-B 香港", "hk-b 小写香港"), expanded[1].items)
+        assertTrue(ProfileUiSync.compileNodeFilter("HK")!!.containsMatchIn("HK-01"))
+        assertFalse(ProfileUiSync.compileNodeFilter("HK")!!.containsMatchIn("hk-01"))
+        assertTrue(ProfileUiSync.compileNodeFilter("(?i)HK")!!.containsMatchIn("hk-01"))
+    }
+
+    @Test
+    fun cfg25UseProvidersIsolateMultipleSubscriptions() {
+        val groups = listOf(
+            ProxyGroup(
+                id = "A香港", name = "A香港", type = "select", filter = "HK",
+                items = listOf("Airport-A"), useProviders = listOf("Airport-A"),
+            ),
+            ProxyGroup(
+                id = "B全部", name = "B全部", type = "select",
+                items = listOf("DIRECT", "Airport-B"), useProviders = listOf("Airport-B"),
+            ),
+        )
+        val expanded = ProfileUiSync.expandGroupsWithNodes(groups, multiSubNodes())
+        // 多订阅隔离：A 组只见 Airport-A 节点，B 组只见 Airport-B 节点，本地节点不串入 use 组
+        assertEquals(listOf("HK-A 香港"), expanded[0].items)
+        assertEquals(listOf("DIRECT", "HK-B 香港", "hk-b 小写香港"), expanded[1].items)
+        assertEquals(expanded, ProfileUiSync.expandGroupsWithNodes(expanded, multiSubNodes()))
+    }
+
+    @Test
+    fun cfg25ExcludeFilterAndIncludeAllVariantsFromYaml() {
+        val yaml = """
+            proxy-groups:
+              - name: "排除组"
+                type: select
+                use: ["Airport-A", "Airport-B"]
+                filter: "(?i)HK"
+                exclude-filter: "小写"
+              - name: "本地组"
+                type: select
+                include-all-proxies: true
+                filter: "HK"
+              - name: "订阅组"
+                type: select
+                include-all-providers: true
+                filter: "HK"
+              - name: "全部组"
+                type: select
+                include-all: true
+                exclude-filter: "(?i)hk-b"
+              - name: "只有filter组"
+                type: select
+                proxies: ["DIRECT"]
+                filter: "HK"
+        """.trimIndent()
+        val expanded = ProfileUiSync.expandGroupsWithNodes(ProfileUiSync.parse(yaml).groups, multiSubNodes())
+        val byName = expanded.associateBy { it.name }
+        assertEquals(listOf("HK-A 香港", "HK-B 香港"), byName.getValue("排除组").items)
+        assertEquals(listOf("HK-本地"), byName.getValue("本地组").items)
+        assertEquals(listOf("HK-A 香港", "HK-B 香港"), byName.getValue("订阅组").items)
+        assertEquals(
+            listOf("HK-A 香港", "JP-A 日本", "HK-本地"),
+            byName.getValue("全部组").items,
+        )
+        // mihomo 语义：只有 filter、没有 use/include-all* 时不拉节点
+        assertEquals(listOf("DIRECT"), byName.getValue("只有filter组").items)
+        // 内部标记不进成员列表
+        assertTrue(expanded.none { g -> g.items.any { it.startsWith("__qingyu_") } })
+        assertEquals(expanded, ProfileUiSync.expandGroupsWithNodes(expanded, multiSubNodes()))
+    }
+
+    @Test
+    fun cfg25InvalidExcludeFilterFallsBackGracefully() {
+        val yaml = """
+            proxy-groups:
+              - name: "坏排除组"
+                type: select
+                use: ["Airport-A"]
+                exclude-filter: "(HK"
+        """.trimIndent()
+        val parsed = ProfileUiSync.parse(yaml).groups
+        assertEquals(parsed, ProfileUiSync.expandGroupsWithNodes(parsed, multiSubNodes()))
+    }
 }
