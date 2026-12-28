@@ -383,6 +383,10 @@ for needle in [
     "isMinifyEnabled = true",
     "isShrinkResources = true",
     "signingConfig = if (hasReleaseKeystore)",
+    # SIGN-47：外部 keystore 必须校验文件真实存在，且保留变量名与 rootProject.file() 用法
+    "externalKeystoreFile?.isFile == true",
+    "val hasReleaseKeystore =",
+    "rootProject.file(path)",
     # v0.2.0：legacy packaging + arm64-v8a-only + mihomo 内核解压可执行
     "useLegacyPackaging = true",
     "abiFilters += listOf(\"arm64-v8a\")",
@@ -390,6 +394,9 @@ for needle in [
 ]:
     if needle not in app_gradle:
         errors.append(f"app/build.gradle.kts 缺少：{needle}")
+# SIGN-47：Gradle Kotlin DSL 中直接写 java.io.File 会被解析为 java 扩展，禁止使用
+if "java.io.File" in app_gradle:
+    errors.append("app/build.gradle.kts 禁止直接写 java.io.File，应使用 rootProject.file()")
 
 # 确定性签名 keystore 与 R8 规则
 if not (ROOT / "keystore/qingyu-debug.p12").exists():
