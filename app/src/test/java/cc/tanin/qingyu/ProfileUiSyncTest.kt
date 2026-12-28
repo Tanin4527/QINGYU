@@ -5,6 +5,7 @@ import cc.tanin.qingyu.core.loon.DefaultTemplate
 import cc.tanin.qingyu.core.loon.LoonConfConverter
 import cc.tanin.qingyu.core.model.NodeItem
 import cc.tanin.qingyu.core.model.ProxyGroup
+import cc.tanin.qingyu.core.model.SubItem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -851,6 +852,107 @@ class ProfileUiSyncTest {
         // 内部标记不进成员列表
         assertTrue(expanded.none { g -> g.items.any { it.startsWith("__qingyu_") } })
         assertEquals(expanded, ProfileUiSync.expandGroupsWithNodes(expanded, multiSubNodes()))
+    }
+
+    // ============================================================ MAP-30 subId ↔ qingyu-sub-<slug> 映射
+
+    /** 真实数据形态：节点 subId 是 sub_######，provider 名是 qingyu-sub-<订阅名 slug>，两者天然对不上。 */
+    private fun mappedSubNodes(): List<NodeItem> = listOf(
+        NodeItem(id = "a1", name = "HK-A 香港", source = "sub", subId = "sub_111111"),
+        NodeItem(id = "a2", name = "JP-A 日本", source = "sub", subId = "sub_111111"),
+        NodeItem(id = "b1", name = "HK-B 香港", source = "sub", subId = "sub_222222"),
+        NodeItem(id = "b2", name = "JP-B 日本", source = "sub", subId = "sub_222222"),
+        NodeItem(id = "l1", name = "HK-本地", source = "local"),
+    )
+
+    private fun mappedSubGroups(): List<ProxyGroup> = listOf(
+        ProxyGroup(
+            id = "A香港", name = "A香港", type = "select", filter = "HK",
+            items = listOf("qingyu-sub-alpha"), useProviders = listOf("qingyu-sub-alpha"),
+        ),
+        ProxyGroup(
+            id = "B全部", name = "B全部", type = "select",
+            items = listOf("DIRECT", "qingyu-sub-beta"), useProviders = listOf("qingyu-sub-beta"),
+        ),
+    )
+
+    @Test
+    fun map30SubscriptionProviderMappingIsolatesMultipleSubscriptions() {
+        // 映射值写完整 provider 名与直接写订阅名都应命中
+        val mapping = mapOf("sub_111111" to "qingyu-sub-alpha", "sub_222222" to "Beta")
+        val expanded = ProfileUiSync.expandGroupsWithNodes(mappedSubGroups(), mappedSubNodes(), mapping)
+        // 多订阅真隔离：A 组只见 sub_111111 的香港节点，B 组只见 sub_222222 全部节点，本地节点不串入
+        assertEquals(listOf("HK-A 香港"), expanded[0].items)
+        assertEquals(listOf("DIRECT", "HK-B 香港", "JP-B 日本"), expanded[1].items)
+        // 幂等：带同一映射再次展开完全一致
+        assertEquals(expanded, ProfileUiSync.expandGroupsWithNodes(expanded, mappedSubNodes(), mapping))
+    }
+
+    @Test
+    fun map30EmptyMappingWithMultipleSubscriptionsFallsBackToAllRealNodes() {
+        // 空映射（旧两参调用）：多订阅归属未知，保持兼容回落全部真实节点，避免界面变空组
+        val expanded = ProfileUiSync.expandGroupsWithNodes(mappedSubGroups(), mappedSubNodes())
+        assertEquals(listOf("HK-A 香港", "HK-B 香港", "HK-本地"), expanded[0].items)
+        assertEquals(
+            listOf("DIRECT", "HK-A 香港", "JP-A 日本", "HK-B 香港", "JP-B 日本", "HK-本地"),
+            expanded[1].items,
+        )
+    }
+
+    @Test
+    fun map30SingleSubscriptionQingyuProviderExcludesLocalNodesWithoutMapping() {
+        val nodes = listOf(
+            NodeItem(id = "a1", name = "HK-A 香港", source = "sub", subId = "sub_111111"),
+            NodeItem(id = "a2", name = "JP-A 日本", source = "sub", subId = "sub_111111"),
+            NodeItem(id = "l1", name = "HK-本地", source = "local"),
+        )
+        val groups = listOf(
+            ProxyGroup(
+                id = "A香港", name = "A香港", type = "select", filter = "HK",
+                items = listOf("qingyu-sub-alpha"), useProviders = listOf("qingyu-sub-alpha"),
+            ),
+        )
+        // 单订阅空映射：qingyu-sub-* 必然是这唯一订阅，只取其节点，不混入本地节点
+        val expanded = ProfileUiSync.expandGroupsWithNodes(groups, nodes)
+        assertEquals(listOf("HK-A 香港"), expanded[0].items)
+    }
+
+    @Test
+    fun map30MappedProviderWithoutNodesDoesNotFallBackToOtherSubscription() {
+        val mapping = mapOf("sub_111111" to "qingyu-sub-alpha", "sub_222222" to "qingyu-sub-beta")
+        // 只有 Beta 订阅的节点在场：Alpha 组严格保留占位名，绝不串入 Beta / 本地节点
+        val betaOnly = mappedSubNodes().filter { it.subId != "sub_111111" }
+        val groups = mappedSubGroups() + ProxyGroup(
+            id = "已删订阅组", name = "已删订阅组", type = "select",
+            items = listOf("qingyu-sub-gamma"), useProviders = listOf("qingyu-sub-gamma"),
+        )
+        val expanded = ProfileUiSync.expandGroupsWithNodes(groups, betaOnly, mapping)
+        assertEquals(listOf("qingyu-sub-alpha"), expanded[0].items)
+        assertEquals(listOf("DIRECT", "HK-B 香港", "JP-B 日本"), expanded[1].items)
+        // 有映射时映射里查不到的 qingyu-sub-* 同样严格不回落
+        assertEquals(listOf("qingyu-sub-gamma"), expanded[2].items)
+    }
+
+    @Test
+    fun map30SubscriptionProviderMapBuildsSlugNamesAndDisambiguates() {
+        val mapping = ProfileUiSync.subscriptionProviderMap(
+            listOf(
+                SubItem(id = "sub_111111", name = "Alpha Airport"),
+                SubItem(id = "sub_222222", name = "Alpha Airport"),
+                SubItem(id = "sub_333333", name = ""),
+                SubItem(id = "", name = "No Id"),
+                SubItem(id = "sub_111111", name = "Duplicate Id"),
+            ),
+        )
+        assertEquals(
+            mapOf(
+                "sub_111111" to "qingyu-sub-alpha-airport",
+                "sub_222222" to "qingyu-sub-alpha-airport_2",
+                "sub_333333" to "qingyu-sub-pool",
+            ),
+            mapping,
+        )
+        assertEquals("qingyu-sub-kitty", ProfileUiSync.providerNameForSubscriptionName("Kitty"))
     }
 
     @Test

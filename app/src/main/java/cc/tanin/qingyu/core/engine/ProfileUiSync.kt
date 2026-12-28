@@ -3,6 +3,7 @@ package cc.tanin.qingyu.core.engine
 import cc.tanin.qingyu.core.model.NodeItem
 import cc.tanin.qingyu.core.model.ProxyGroup
 import cc.tanin.qingyu.core.model.RuleItem
+import cc.tanin.qingyu.core.model.SubItem
 import cc.tanin.qingyu.core.parser.UniversalResourceParser
 import java.util.Locale
 
@@ -83,6 +84,47 @@ object ProfileUiSync {
     /** 真实节点（展开候选池用）：保留订阅归属，`use:` 隔离靠它。 */
     private data class RealNode(val name: String, val source: String, val subId: String)
 
+    /** [SubscriptionMerger] 合成 provider 名前缀：`qingyu-sub-<订阅名 slug>`。 */
+    private const val PROVIDER_PREFIX = "qingyu-sub-"
+
+    /**
+     * MAP-30：订阅名 → 合成 provider 名，与 [SubscriptionMerger] 的 slug 规则保持一致
+     * （小写、非 `[a-z0-9_-]` 折叠为 `-`、去首尾 `-`、空名回落 `pool`、截断 24 字符）。
+     * 注意真实 provider 名还可能因 YAML 里已有同名条目被追加 `_2` 等后缀，或复用配置里
+     * 已有的 provider 键名；调用方拿到 [SubscriptionMerger.Result.providerKey] 时应以它为准
+     * 覆盖映射里的对应项，本函数只是无实际键名时的确定性推导。
+     */
+    fun providerNameForSubscriptionName(subscriptionName: String): String {
+        val slug = subscriptionName.trim().lowercase(Locale.US)
+            .replace(Regex("[^a-z0-9_-]+"), "-").trim('-')
+            .ifBlank { "pool" }.take(24)
+        return PROVIDER_PREFIX + slug
+    }
+
+    /**
+     * MAP-30：由订阅列表构建 [expandGroupsWithNodes] 的 `subscriptionProviders` 映射
+     * （`subId → qingyu-sub-<slug>`）。两个订阅名 slug 相同（或截断后相同）时，后者按
+     * 列表顺序追加 `_2`、`_3`……避免两个订阅映射到同一个 provider 名而串组；
+     * `id` 为空的订阅跳过，重复 `id` 只保留第一次出现。
+     */
+    fun subscriptionProviderMap(subscriptions: List<SubItem>): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        val used = HashSet<String>()
+        for (sub in subscriptions) {
+            val subId = sub.id.trim()
+            if (subId.isEmpty() || subId in out) continue
+            val base = providerNameForSubscriptionName(sub.name)
+            var provider = base
+            var n = 2
+            while (!used.add(provider)) {
+                provider = "${base}_$n"
+                n++
+            }
+            out[subId] = provider
+        }
+        return out
+    }
+
     /**
      * v0.3.8 + CFG-25：把带 `filter:` / `use:` / `exclude-filter:` / `include-all*` 的策略组按用户真实节点
      * （订阅 / 手动添加，自动剔除内置策略与机场提示假节点）展开成界面可直接点选的成员列表，严格对齐 mihomo：
@@ -90,7 +132,17 @@ object ProfileUiSync {
      * - 候选池只来自组声明的来源：`use:` 的 provider 节点、`include-all-proxies` 的本地节点、
      *   `include-all-providers` 的全部订阅节点、`include-all` 的全部真实节点（取并集、按节点顺序、同名去重）；
      * - `use:` 归属按节点 [NodeItem.subId]（或 source）与 provider 名匹配，多订阅互不串组；
-     *   旧数据里 subId 与 provider 名对不上、归属完全未知时回落到全部真实节点，避免界面变空组（兼容回落，非 mihomo 语义）；
+     *   MAP-30：真实 provider 名是 `qingyu-sub-<订阅名 slug>`，而节点只有 `sub_######` 形式的
+     *   subId，两者天然对不上，调用方应通过 [subscriptionProviders]（`subId → provider 名`，
+     *   可用 [subscriptionProviderMap] 由订阅列表构建）补齐对应关系，隔离才真实生效；
+     *   映射值也可以直接写订阅名 / slug，会自动补 `qingyu-sub-` 前缀再匹配；
+     * - 提供了非空映射时，`qingyu-sub-*` 是本应用自己的命名空间、映射即权威清单：
+     *   映射里查不到、或对应订阅当前没有节点的 `qingyu-sub-*` 组严格不回落到其他订阅
+     *   （保留 provider 占位名），绝不串组；
+     * - 空映射（旧调用）保持兼容回落：只有一个订阅的节点时 `qingyu-sub-*` 组只取该订阅
+     *   节点（不混入本地节点）；多订阅且归属完全未知时回落到全部真实节点，避免界面变空组
+     *   （兼容回落，非 mihomo 语义）；非 `qingyu-sub-*` 的外部 provider（如模板自带的
+     *   `iKeLee`）归属未知时同样回落全部真实节点，行为与旧版一致；
      * - 只有 `filter:`、没有 `use:` / `include-all*` 的组不拉任何节点（mihomo 里 filter 只过滤 use/include-all* 的成员）；
      *   旧持久化状态丢了 useProviders、只剩 provider 占位名时，按旧行为回落全部真实节点；
      * - `filter:` 命中且不被 `exclude-filter:` 命中才入组；两者都大小写敏感，仅正则显式写 `(?i)` 才忽略大小写；
@@ -98,7 +150,11 @@ object ProfileUiSync {
      * - 没有任何命中节点时保留原成员（provider 占位名），界面不会变成空组；
      * - 幂等：对展开结果再次调用不会重复追加节点。
      */
-    fun expandGroupsWithNodes(groups: List<ProxyGroup>, nodes: List<NodeItem>): List<ProxyGroup> {
+    fun expandGroupsWithNodes(
+        groups: List<ProxyGroup>,
+        nodes: List<NodeItem>,
+        subscriptionProviders: Map<String, String> = emptyMap(),
+    ): List<ProxyGroup> {
         if (groups.isEmpty() || nodes.isEmpty()) return groups
         val groupNames = groups.mapTo(HashSet()) { it.name.trim() }
         val realNodes = ArrayList<RealNode>()
@@ -111,6 +167,7 @@ object ProfileUiSync {
         }
         if (realNodes.isEmpty()) return groups
         val nodeNameSet = realNodes.mapTo(HashSet()) { it.name }
+        val normalizedProviders = normalizeSubscriptionProviders(subscriptionProviders)
         var changedAny = false
         val out = ArrayList<ProxyGroup>(groups.size)
         for (g in groups) {
@@ -133,6 +190,7 @@ object ProfileUiSync {
             val candidates = candidateNodeNames(
                 realNodes, declaredUse, includeAll, includeAllProxies, includeAllProviders,
                 legacyPlaceholderOnly = declaredUse.isEmpty() && !includeAll && !includeAllProxies && !includeAllProviders,
+                subscriptionProviders = normalizedProviders,
             )
             val filterRegex = if (filter.isEmpty()) null else compileNodeFilter(filter)
             if (filter.isNotEmpty() && filterRegex == null) {
@@ -171,16 +229,54 @@ object ProfileUiSync {
         entry.startsWith(MARKER_EXCLUDE_FILTER) || entry == MARKER_INCLUDE_ALL ||
             entry == MARKER_INCLUDE_ALL_PROXIES || entry == MARKER_INCLUDE_ALL_PROVIDERS
 
-    /** 节点是否属于某个 `use:` provider：subId / source 与 provider 名一致，或 provider 是合成名 `qingyu-sub-<subId>`。 */
-    private fun belongsToProvider(node: RealNode, providers: List<String>): Boolean =
-        providers.any { p ->
-            p == node.subId || p == node.source ||
-                (p.startsWith("qingyu-sub-") && p.removePrefix("qingyu-sub-") == node.subId)
+    /**
+     * MAP-30：规范化调用方传入的订阅映射。键为 subId（去空白）；值同时保留原文与
+     * `qingyu-sub-<slug>` 形式，所以映射值写完整 provider 名、订阅名或 slug 都能命中。
+     * 空键 / 空值的条目丢弃，规范化后为空即视为未提供映射（旧调用兼容回落）。
+     */
+    private fun normalizeSubscriptionProviders(
+        subscriptionProviders: Map<String, String>,
+    ): Map<String, Set<String>> {
+        if (subscriptionProviders.isEmpty()) return emptyMap()
+        val out = LinkedHashMap<String, Set<String>>()
+        for ((rawSubId, rawProvider) in subscriptionProviders) {
+            val subId = rawSubId.trim()
+            val provider = rawProvider.trim()
+            if (subId.isEmpty() || provider.isEmpty()) continue
+            val names = LinkedHashSet<String>()
+            names.add(provider)
+            names.add(providerNameForSubscriptionName(provider.removePrefix(PROVIDER_PREFIX)))
+            out[subId] = (out[subId].orEmpty() + names)
         }
+        return out
+    }
 
     /**
-     * CFG-25 候选池：`use:` 归属节点 ∪ include-all* 节点，按原节点顺序、同名只留第一个。
-     * `use:` 归属完全未知（旧数据 subId 对不上 provider 名）时回落全部真实节点，避免空组。
+     * 节点是否属于某个 `use:` provider：subId / source 与 provider 名一致、provider 是
+     * 合成名 `qingyu-sub-<subId>`，或 MAP-30 映射里该节点 subId 对应的 provider 名命中。
+     * 映射若被反着传（provider 名 → subId）也能命中，避免调用方方向写反就静默串组。
+     */
+    private fun belongsToProvider(
+        node: RealNode,
+        providers: List<String>,
+        subscriptionProviders: Map<String, Set<String>>,
+    ): Boolean {
+        val mappedNames = if (node.subId.isEmpty()) emptySet()
+            else subscriptionProviders[node.subId].orEmpty()
+        return providers.any { p ->
+            p == node.subId || p == node.source ||
+                (p.startsWith(PROVIDER_PREFIX) && p.removePrefix(PROVIDER_PREFIX) == node.subId) ||
+                p in mappedNames ||
+                (node.subId.isNotEmpty() && node.subId in subscriptionProviders[p].orEmpty())
+        }
+    }
+
+    /**
+     * CFG-25 + MAP-30 候选池：`use:` 归属节点 ∪ include-all* 节点，按原节点顺序、同名只留第一个。
+     * 归属判定顺序：映射 / 直接匹配命中 → 只用命中节点；提供了非空映射且 `use:` 全是
+     * `qingyu-sub-*` 却无人命中 → 严格空池（映射为权威清单，不串到其他订阅）；
+     * 空映射且只有一个订阅时 `qingyu-sub-*` 只取该订阅节点；其余归属完全未知的情况
+     * （旧数据 subId 对不上 provider 名、外部 provider）回落全部真实节点，避免空组。
      */
     private fun candidateNodeNames(
         realNodes: List<RealNode>,
@@ -189,13 +285,29 @@ object ProfileUiSync {
         includeAllProxies: Boolean,
         includeAllProviders: Boolean,
         legacyPlaceholderOnly: Boolean,
+        subscriptionProviders: Map<String, Set<String>>,
     ): List<String> {
         val useAttributed = if (declaredUse.isEmpty()) emptyList()
-            else realNodes.filter { belongsToProvider(it, declaredUse) }
+            else realNodes.filter { belongsToProvider(it, declaredUse, subscriptionProviders) }
+        val onlyQingyuProviders = declaredUse.isNotEmpty() &&
+            declaredUse.all { it.startsWith(PROVIDER_PREFIX) }
         val usePool: Set<RealNode> = when {
             declaredUse.isEmpty() -> emptySet()
             useAttributed.isNotEmpty() -> useAttributed.toSet()
-            else -> realNodes.toSet() // 归属未知：兼容回落
+            // MAP-30：有映射时 qingyu-sub-* 查不到 / 对应订阅无节点，严格不回落串组
+            onlyQingyuProviders && subscriptionProviders.isNotEmpty() -> emptySet()
+            onlyQingyuProviders -> {
+                // 空映射单订阅：qingyu-sub-* 必然是这唯一订阅的 provider，只取其节点（含旧数据里 subId 为空的订阅节点）
+                val subIds = realNodes.mapNotNull { it.subId.takeIf { id -> id.isNotEmpty() } }.toSet()
+                if (subIds.size == 1) {
+                    realNodes.filter {
+                        it.subId == subIds.single() || (it.source == "sub" && it.subId.isEmpty())
+                    }.toSet()
+                } else {
+                    realNodes.toSet() // 多订阅归属未知：兼容回落
+                }
+            }
+            else -> realNodes.toSet() // 外部 provider 归属未知：兼容回落
         }
         val seen = HashSet<String>()
         val out = ArrayList<String>()
