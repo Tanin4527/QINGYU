@@ -36,6 +36,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.Defaults
+import cc.tanin.qingyu.core.policy.PolicyDisplay
 import cc.tanin.qingyu.ui.theme.LocalQyColors
 
 private val CapsuleShape = RoundedCornerShape(999.dp)
@@ -77,8 +78,12 @@ fun PolicyCapsule(
 }
 
 /**
- * 统一「可用策略」选择器（Loon 3.5.5 风格，v0.3.0）：
- * 按 内置 (12) / 节点 / 策略组 分组，内置 12 项带说明文字；选中后回调 `(action, target)`：
+ * 统一「可用策略」选择器（Loon 3.5.5 风格，v0.3.0；v0.3.13 顺序/收敛重构）：
+ * 分区顺序改为 **策略组 (N) → 节点 (N) → 内置策略**（用户 99% 要选的排最上面）。
+ * 内置策略主列表只常显核心项（`DIRECT` / `REJECT` / `REJECT-DROP` / `PASS`），
+ * 其余 9 个 `REJECT-*` 兼容变体默认折叠进「更多兼容策略（9）」（标注 mihomo 兼容映射，实际按 REJECT 处理）；
+ * 顶部搜索框有关键词时自动展开全部区块并搜到所有内置变体（功能零丢失）。
+ * 选中后回调 `(action, target)`：
  * - DIRECT → `("direct", "direct")`；REJECT* → `("reject", 策略名)`；节点 / 策略组 → `("proxy", id)`。
  */
 @Composable
@@ -91,10 +96,36 @@ fun AvailablePoliciesSheet(
     onPick: (action: String, target: String) -> Unit,
 ) {
     val c = LocalQyColors.current
+    // 默认仅展开「内置策略」常用核心项（区块顺序已把策略组、节点放到最上面）
     var expanded by remember { mutableStateOf(setOf("builtin")) }
+    var showMoreBuiltin by remember { mutableStateOf(false) }
+    var query by remember { mutableStateOf("") }
     val nodes = remember(state.nodes) { state.nodes.filter { !it.builtin } }
     val groups = remember(state.groups) { state.groups }
     val curUpper = currentTarget.trim().uppercase()
+    val q = query.trim().lowercase()
+    val searching = q.isNotEmpty()
+    val coreBuiltins = remember { Defaults.builtinPolicies.filter { PolicyDisplay.isCoreBuiltinPolicy(it.first) } }
+    val extraBuiltins = remember { Defaults.builtinPolicies.filterNot { PolicyDisplay.isCoreBuiltinPolicy(it.first) } }
+    val filteredGroups = remember(groups, q) {
+        if (!searching) groups
+        else groups.filter { g ->
+            g.name.lowercase().contains(q) ||
+                (Defaults.groupTypeLabels[g.type] ?: g.type).lowercase().contains(q)
+        }
+    }
+    val filteredNodes = remember(nodes, q) {
+        if (!searching) nodes
+        else nodes.filter { n ->
+            n.name.lowercase().contains(q) || n.proto.lowercase().contains(q) || n.host.lowercase().contains(q)
+        }
+    }
+    val matchedBuiltins = remember(q) {
+        if (!searching) Defaults.builtinPolicies
+        else Defaults.builtinPolicies.filter { (name, desc) ->
+            name.lowercase().contains(q) || desc.lowercase().contains(q)
+        }
+    }
 
     fun toggle(section: String) {
         expanded = if (section in expanded) expanded - section else expanded + section
@@ -112,89 +143,203 @@ fun AvailablePoliciesSheet(
                 .padding(top = 8.dp, bottom = 16.dp),
         ) {
             QyTopBar(title = title, onBack = onDismiss)
+            QyField(
+                value = query,
+                onValueChange = { query = it },
+                label = "搜索可用策略",
+                placeholder = "搜索策略组 / 节点 / 内置策略",
+                modifier = Modifier.padding(bottom = 8.dp),
+                trailingIcon = if (query.isNotEmpty()) {
+                    {
+                        Text(
+                            text = "✕",
+                            color = c.text3,
+                            fontSize = 14.sp,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { query = "" }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        )
+                    }
+                } else null,
+            )
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                item(key = "sec_builtin") {
-                    GlassGroup {
-                        PickerSectionHeader(
-                            title = "内置 (${Defaults.builtinPolicies.size})",
-                            expanded = "builtin" in expanded,
-                            note = "REJECT 类型的策略只有在 HTTP 或者解密后的 HTTPS 中有效，其他情况下除了 REJECT-DROP 之外直接断开连接",
-                            onClick = { toggle("builtin") },
-                        )
-                        if ("builtin" in expanded) {
-                            Defaults.builtinPolicies.forEachIndexed { idx, (name, desc) ->
-                                val selected = (name == "DIRECT" && currentAction == "direct") ||
-                                    (name != "DIRECT" && (currentAction == "reject" || currentAction == "proxy") &&
-                                        curUpper == name && name.startsWith("REJECT"))
-                                PolicyOptionRow(
-                                    title = name,
-                                    sub = desc,
-                                    selected = selected,
-                                    showDivider = idx < Defaults.builtinPolicies.lastIndex,
-                                    accentTitle = true,
-                                    onClick = {
-                                        if (name == "DIRECT") onPick("direct", "direct") else onPick("reject", name)
-                                    },
-                                )
-                            }
-                        }
+                if (searching && filteredGroups.isEmpty() && filteredNodes.isEmpty() && matchedBuiltins.isEmpty()) {
+                    item(key = "search_empty") {
+                        GlassGroup { EmptyState("没有匹配「$query」的策略组 / 节点 / 内置策略") }
                     }
                 }
-                item(key = "sec_nodes") {
-                    GlassGroup {
-                        PickerSectionHeader(
-                            title = "节点 (${nodes.size})",
-                            expanded = "nodes" in expanded,
-                            note = "",
-                            onClick = { toggle("nodes") },
-                        )
-                        if ("nodes" in expanded) {
-                            if (nodes.isEmpty()) {
-                                EmptyState("暂无节点，可在节点页导入订阅 / URI")
-                            } else {
-                                nodes.forEachIndexed { idx, n ->
-                                    PolicyOptionRow(
-                                        title = n.name,
-                                        sub = "${n.proto} · ${n.host}",
-                                        selected = currentAction == "proxy" && currentTarget == n.id,
-                                        showDivider = idx < nodes.lastIndex,
-                                        onClick = { onPick("proxy", n.id) },
-                                    )
+                // ============================================================ 1. 策略组（最常用，排最上面）
+                if (!searching || filteredGroups.isNotEmpty()) {
+                    item(key = "sec_groups") {
+                        GlassGroup {
+                            PickerSectionHeader(
+                                title = "策略组 (${filteredGroups.size})",
+                                expanded = searching || "groups" in expanded,
+                                note = "",
+                                onClick = { if (!searching) toggle("groups") },
+                            )
+                            if (searching || "groups" in expanded) {
+                                if (filteredGroups.isEmpty()) {
+                                    EmptyState("暂无策略组")
+                                } else {
+                                    filteredGroups.forEachIndexed { idx, g ->
+                                        PolicyOptionRow(
+                                            title = g.name,
+                                            sub = "${Defaults.groupTypeLabels[g.type] ?: g.type} · ${g.items.size} 个成员",
+                                            selected = currentAction == "proxy" && currentTarget == g.id,
+                                            showDivider = idx < filteredGroups.lastIndex,
+                                            onClick = { onPick("proxy", g.id) },
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                item(key = "sec_groups") {
-                    GlassGroup {
-                        PickerSectionHeader(
-                            title = "策略组 (${groups.size})",
-                            expanded = "groups" in expanded,
-                            note = "",
-                            onClick = { toggle("groups") },
-                        )
-                        if ("groups" in expanded) {
-                            if (groups.isEmpty()) {
-                                EmptyState("暂无策略组")
-                            } else {
-                                groups.forEachIndexed { idx, g ->
-                                    PolicyOptionRow(
-                                        title = g.name,
-                                        sub = "${Defaults.groupTypeLabels[g.type] ?: g.type} · ${g.items.size} 个成员",
-                                        selected = currentAction == "proxy" && currentTarget == g.id,
-                                        showDivider = idx < groups.lastIndex,
-                                        onClick = { onPick("proxy", g.id) },
+                // ============================================================ 2. 节点
+                if (!searching || filteredNodes.isNotEmpty()) {
+                    item(key = "sec_nodes") {
+                        GlassGroup {
+                            PickerSectionHeader(
+                                title = "节点 (${filteredNodes.size})",
+                                expanded = searching || "nodes" in expanded,
+                                note = "",
+                                onClick = { if (!searching) toggle("nodes") },
+                            )
+                            if (searching || "nodes" in expanded) {
+                                if (filteredNodes.isEmpty()) {
+                                    EmptyState("暂无节点，可在节点页导入订阅 / URI")
+                                } else {
+                                    filteredNodes.forEachIndexed { idx, n ->
+                                        PolicyOptionRow(
+                                            title = n.name,
+                                            sub = "${n.proto} · ${n.host}",
+                                            selected = currentAction == "proxy" && currentTarget == n.id,
+                                            showDivider = idx < filteredNodes.lastIndex,
+                                            onClick = { onPick("proxy", n.id) },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // ============================================================ 3. 内置策略（核心常显 + 兼容变体折叠）
+                if (!searching || matchedBuiltins.isNotEmpty()) {
+                    item(key = "sec_builtin") {
+                        GlassGroup {
+                            PickerSectionHeader(
+                                title = "内置策略 (${if (searching) matchedBuiltins.size else Defaults.builtinPolicies.size})",
+                                expanded = searching || "builtin" in expanded,
+                                note = "REJECT 类型的策略只有在 HTTP 或者解密后的 HTTPS 中有效，其他情况下除了 REJECT-DROP 之外直接断开连接",
+                                onClick = { if (!searching) toggle("builtin") },
+                            )
+                            if (searching) {
+                                // 搜索时直接平铺全部命中变体（含 REJECT-* 兼容变体），功能零丢失
+                                matchedBuiltins.forEachIndexed { idx, (name, desc) ->
+                                    BuiltinPolicyRow(
+                                        name = name,
+                                        desc = desc,
+                                        currentAction = currentAction,
+                                        curUpper = curUpper,
+                                        showDivider = idx < matchedBuiltins.lastIndex,
+                                        onPick = onPick,
                                     )
+                                }
+                            } else if ("builtin" in expanded) {
+                                coreBuiltins.forEachIndexed { idx, (name, desc) ->
+                                    BuiltinPolicyRow(
+                                        name = name,
+                                        desc = desc,
+                                        currentAction = currentAction,
+                                        curUpper = curUpper,
+                                        showDivider = true,
+                                        onPick = onPick,
+                                    )
+                                }
+                                MoreBuiltinHeader(
+                                    count = extraBuiltins.size,
+                                    expanded = showMoreBuiltin,
+                                    onClick = { showMoreBuiltin = !showMoreBuiltin },
+                                )
+                                if (showMoreBuiltin) {
+                                    extraBuiltins.forEachIndexed { idx, (name, desc) ->
+                                        BuiltinPolicyRow(
+                                            name = name,
+                                            desc = if (idx == 0) "${PolicyDisplay.COMPAT_BUILTIN_NOTE} · $desc" else desc,
+                                            currentAction = currentAction,
+                                            curUpper = curUpper,
+                                            showDivider = idx < extraBuiltins.lastIndex,
+                                            onPick = onPick,
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+/** v0.3.13：内置策略行（核心项与兼容变体共用；选中判定与旧版一致）。 */
+@Composable
+private fun BuiltinPolicyRow(
+    name: String,
+    desc: String,
+    currentAction: String,
+    curUpper: String,
+    showDivider: Boolean,
+    onPick: (action: String, target: String) -> Unit,
+) {
+    val selected = (name == "DIRECT" && currentAction == "direct") ||
+        (name != "DIRECT" && (currentAction == "reject" || currentAction == "proxy") &&
+            curUpper == name && name.startsWith("REJECT"))
+    PolicyOptionRow(
+        title = name,
+        sub = desc,
+        selected = selected,
+        showDivider = showDivider,
+        accentTitle = true,
+        onClick = {
+            if (name == "DIRECT") onPick("direct", "direct") else onPick("reject", name)
+        },
+    )
+}
+
+/** v0.3.13：折叠的「更多兼容策略（N）」子项头（默认收起，不把常用项挤下去）。 */
+@Composable
+private fun MoreBuiltinHeader(
+    count: Int,
+    expanded: Boolean,
+    onClick: () -> Unit,
+) {
+    val c = LocalQyColors.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onClick() }
+            .padding(horizontal = 15.dp, vertical = 10.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "更多兼容策略（$count）",
+                color = c.text2,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+            )
+            Text(text = if (expanded) "⌃" else "⌄", color = c.text3, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+        }
+        if (expanded) {
+            Spacer(Modifier.height(3.dp))
+            Text(text = PolicyDisplay.COMPAT_BUILTIN_NOTE, color = c.text3, fontSize = 11.5.sp, lineHeight = 15.sp)
         }
     }
 }
@@ -298,17 +443,25 @@ data class PolicyMemberOption(
     val group: String,
 )
 
-/** 构建成员候选列表：内置策略 / 节点 / 策略组（排除自身）。 */
+/** 构建成员候选列表：策略组 / 节点 / 内置策略（排除自身；v0.3.13 常用策略组、节点排最上面）。 */
 fun buildMemberOptions(state: AppState, excludeGroupId: String?): List<PolicyMemberOption> {
     val out = ArrayList<PolicyMemberOption>()
-    state.nodes.filter { it.builtin }.forEach { n ->
-        out.add(PolicyMemberOption(n.id, n.name, n.policy.ifBlank { n.host }, "内置策略"))
+    state.groups.filter { it.id != excludeGroupId }.forEach { g ->
+        out.add(PolicyMemberOption(g.id, g.name, Defaults.groupTypeLabels[g.type] ?: g.type, "策略组"))
     }
     state.nodes.filter { !it.builtin }.forEach { n ->
         out.add(PolicyMemberOption(n.id, n.name, "${n.proto} · ${n.host}", "节点"))
     }
-    state.groups.filter { it.id != excludeGroupId }.forEach { g ->
-        out.add(PolicyMemberOption(g.id, g.name, Defaults.groupTypeLabels[g.type] ?: g.type, "策略组"))
+    state.nodes.filter { it.builtin }.forEach { n ->
+        val compat = n.policy.isNotBlank() && n.policy.startsWith("REJECT") && !PolicyDisplay.isCoreBuiltinPolicy(n.policy)
+        out.add(
+            PolicyMemberOption(
+                n.id,
+                n.name,
+                if (compat) PolicyDisplay.COMPAT_BUILTIN_NOTE else n.policy.ifBlank { n.host },
+                "内置策略",
+            )
+        )
     }
     return out
 }

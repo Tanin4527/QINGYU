@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -38,6 +39,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,6 +56,7 @@ import cc.tanin.qingyu.core.loon.YamlExporter
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.Defaults
 import cc.tanin.qingyu.core.model.ProxyGroup
+import cc.tanin.qingyu.core.policy.PolicyDisplay
 import cc.tanin.qingyu.ui.buildItemLabels
 import cc.tanin.qingyu.ui.components.ConfirmDialog
 import cc.tanin.qingyu.ui.components.EmptyState
@@ -70,6 +73,7 @@ import cc.tanin.qingyu.ui.components.TopActionButton
 import cc.tanin.qingyu.ui.components.buildMemberOptions
 import cc.tanin.qingyu.ui.components.rememberQyHaptics
 import cc.tanin.qingyu.ui.theme.LocalQyColors
+import kotlinx.coroutines.launch
 
 private val GroupTypes = listOf("select", "url-test", "fallback", "load-balance", "ssid")
 private val LoadBalanceAlgorithms = listOf("PCC", "Round-Robin", "Random")
@@ -109,19 +113,42 @@ fun PoliciesScreen(
     var sortMode by remember { mutableStateOf(false) }
     // id → 名称：只在节点 / 策略组变化时计算
     val labels = remember(state.nodes, state.groups) { buildItemLabels(state) }
+    // v0.3.13：策略组索引（同时按 id 与 name 建键，兼容 YAML 同步出来的同名单键与内置 id）
+    val groupsById = remember(state.groups) {
+        HashMap<String, ProxyGroup>(state.groups.size * 2).apply {
+            state.groups.forEach { g ->
+                put(g.id, g)
+                if (g.name.isNotBlank()) putIfAbsent(g.name, g)
+            }
+        }
+    }
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
     val q = remember(search) { search.trim().lowercase() }
-    val filteredGroups = remember(state.groups, state.nodes, state.groupSelections, labels, q) {
+    val filteredGroups = remember(state.groups, state.nodes, state.groupSelections, labels, groupsById, q) {
         if (q.isEmpty()) state.groups
         else state.groups.filter { g ->
             g.name.lowercase().contains(q) ||
                 g.type.lowercase().contains(q) ||
-                g.items.any { m -> (labels[m] ?: m).lowercase().contains(q) } ||
-                selectedIdOf(state, g).let { sel -> (labels[sel] ?: sel).lowercase().contains(q) }
+                g.items.any { m -> PolicyDisplay.memberLabel(m, g, labels).lowercase().contains(q) } ||
+                PolicyDisplay.resolveEffectiveTarget(g, groupsById, state.groupSelections, labels)
+                    .display.lowercase().contains(q)
         }
     }
     val editing = editingId?.let { id -> state.groups.firstOrNull { it.id == id } }
-    // UI-20：选中节点延迟查表（头行状态点 / 延迟文案），只在节点变化时重建
+    // UI-20：节点延迟查表（头行状态点 / 延迟文案 / 嵌套穿透末端延迟），只在节点变化时重建
     val nodeMsById = remember(state.nodes) { state.nodes.associate { it.id to it.ms } }
+    // v0.3.13：展开嵌套策略组并滚到对应卡片（切换 expandedId，清空搜索后定位 item 下标）。
+    // LazyColumn 前 3 个 item 固定是 topbar / search_bar / summary，策略组从下标 3 开始。
+    fun jumpToGroup(targetId: String) {
+        expandedId = targetId
+        if (search.isNotBlank()) {
+            search = ""
+            return
+        }
+        val idx = state.groups.indexOfFirst { it.id == targetId }
+        if (idx >= 0) scope.launch { listState.animateScrollToItem(3 + idx) }
+    }
 
     QyPullRefreshBox(
         isRefreshing = isRefreshing,
@@ -133,6 +160,7 @@ fun PoliciesScreen(
       LazyColumn(
         modifier = Modifier
             .fillMaxSize(),
+        state = listState,
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
       ) {
         item(key = "topbar", contentType = "header") {
@@ -250,15 +278,17 @@ fun PoliciesScreen(
             GroupCard(
                 labels = labels,
                 group = group,
+                groupsById = groupsById,
+                groupSelections = state.groupSelections,
+                nodeMsById = nodeMsById,
                 expanded = expandedId == group.id,
                 selected = selectedId,
-                // 选中成员是真实节点时才有延迟；选中嵌套组 / DIRECT 等内置项为 null
-                selectedMs = nodeMsById[selectedId],
                 sortMode = sortMode,
                 canMoveUp = filteredGroups.firstOrNull()?.id != group.id,
                 canMoveDown = filteredGroups.lastOrNull()?.id != group.id,
                 onToggleExpand = { expandedId = if (expandedId == group.id) null else group.id },
                 onSelectItem = onSelectItem,
+                onOpenGroup = { nestedId -> jumpToGroup(nestedId) },
                 onEdit = { editingId = group.id },
                 onDelete = { pendingDelete = group },
                 onMoveUp = { onMoveGroup(group.id, -1) },
@@ -310,7 +340,7 @@ fun PoliciesScreen(
 /** 策略组当前选中的成员 id（失效时回落到第一个成员）。 */
 private fun selectedIdOf(state: AppState, group: ProxyGroup): String {
     val sel = state.groupSelections[group.id]
-    if (sel != null && (group.items.contains(sel) || state.groups.any { it.id == sel } || state.nodes.any { it.id == sel })) {
+    if (sel != null && (group.items.contains(sel) || state.groups.any { it.id == sel || it.name == sel } || state.nodes.any { it.id == sel })) {
         return sel
     }
     return group.items.firstOrNull() ?: "direct"
@@ -331,14 +361,17 @@ private fun preferredMainGroupId(groups: List<ProxyGroup>): String? {
 private fun GroupCard(
     labels: Map<String, String>,
     group: ProxyGroup,
+    groupsById: Map<String, ProxyGroup>,
+    groupSelections: Map<String, String>,
+    nodeMsById: Map<String, Int>,
     expanded: Boolean,
     selected: String,
-    selectedMs: Int?,
     sortMode: Boolean,
     canMoveUp: Boolean,
     canMoveDown: Boolean,
     onToggleExpand: () -> Unit,
     onSelectItem: (String, String) -> Unit,
+    onOpenGroup: (String) -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onMoveUp: () -> Unit,
@@ -348,23 +381,43 @@ private fun GroupCard(
     val haptics = rememberQyHaptics()
     val typeLabel = Defaults.groupTypeLabels[group.type] ?: group.type
     val typeShort = typeLabel.substringBefore(" ·")
-    val selectedLabel = remember(labels, selected) { labels[selected] ?: selected.ifBlank { "-" } }
+    // v0.3.13：内部 provider 占位名（qingyu-sub-* / useProviders 命中）绝不裸展示；
+    // 当前选中是嵌套策略组时穿透显示真实末端节点（如「香港节点 → 🇭🇰 Hong Kong 03」）。
+    val allPlaceholder = remember(group) { PolicyDisplay.allMembersPlaceholder(group) }
+    val resolved = remember(group, groupsById, groupSelections, labels) {
+        PolicyDisplay.resolveEffectiveTarget(group, groupsById, groupSelections, labels)
+    }
+    val selectedLabel = PolicyDisplay.memberLabel(selected, group, labels)
+    val selectedMs = nodeMsById[selected]
+    val nestedSelected = groupsById[selected]?.takeIf { it.id != group.id && it.name != group.name }
+    val effectiveMs = resolved.leafId?.let { nodeMsById[it] }
+    val shownMs = when {
+        allPlaceholder || resolved.unresolved -> null
+        nestedSelected != null -> effectiveMs
+        else -> selectedMs
+    }
     // UI-20 状态点：与 LatencyBadge 同阈值（<120 绿 / <260 黄 / 其余红）；
-    // 选中嵌套组或内置项（无延迟）为 accent，空组为灰，未测节点为灰。
+    // 选中嵌套组或内置项（无延迟）为 accent，空组 / 未命中占位为灰，未测节点为灰。
     val statusColor = when {
-        group.items.isEmpty() -> c.text3
-        selectedMs == null -> c.accent
-        selectedMs <= 0 -> c.text3
-        selectedMs < 120 -> c.ok
-        selectedMs < 260 -> c.warn
+        resolved.cycle -> c.warn
+        allPlaceholder || group.items.isEmpty() || resolved.unresolved -> c.text3
+        shownMs == null -> c.accent
+        shownMs <= 0 -> c.text3
+        shownMs < 120 -> c.ok
+        shownMs < 260 -> c.warn
         else -> c.bad
     }
     val statusText = when {
+        resolved.cycle -> PolicyDisplay.CYCLE_LABEL
+        allPlaceholder -> "无匹配节点"
         group.items.isEmpty() -> "暂无成员"
-        selectedMs == null -> "嵌套 / 内置"
-        selectedMs <= 0 -> "未测"
-        else -> "$selectedMs ms"
+        resolved.unresolved -> "无匹配节点"
+        nestedSelected != null -> shownMs?.let { "$it ms" } ?: "嵌套组"
+        shownMs == null -> "嵌套 / 内置"
+        shownMs <= 0 -> "未测"
+        else -> "$shownMs ms"
     }
+    val summaryCurrent = if (allPlaceholder) PolicyDisplay.UNMATCHED_DETAIL else resolved.display
     // v0.3.0：圆角箭头 180° 平滑旋转
     val chevronRotation by animateFloatAsState(
         targetValue = if (expanded) 180f else 0f,
@@ -410,7 +463,7 @@ private fun GroupCard(
                 Spacer(Modifier.height(3.dp))
                 // UI-20 折叠头行：当前选中 + 成员数 + 状态，一行扫完不用展开
                 Text(
-                    text = "当前：$selectedLabel · ${group.items.size} 个成员 · $statusText",
+                    text = "当前：$summaryCurrent · ${group.items.size} 个成员 · $statusText",
                     color = c.text2,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium,
@@ -439,34 +492,68 @@ private fun GroupCard(
         if (expanded) {
             HorizontalDivider(thickness = 0.5.dp, color = c.line)
             Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                // v0.3.13：按策略组 type 显示准确引导文案（url-test / fallback / load-balance / select）
                 Text(
-                    text = "选择成员（点一下切换）· 已选「$selectedLabel」",
+                    text = "${PolicyDisplay.groupHint(group.type)} · 已选「$selectedLabel」",
                     color = c.text3,
                     fontSize = 12.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Spacer(Modifier.height(8.dp))
-                group.items.chunked(2).forEach { pair ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        pair.forEach { memberId ->
-                            MemberChip(
-                                label = labels[memberId] ?: memberId.ifBlank { "-" },
-                                selected = memberId == selected,
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    haptics.confirm()
-                                    onSelectItem(group.id, memberId)
-                                },
-                            )
+                if (allPlaceholder) {
+                    // 组内成员全是未命中的内部 provider 占位名：清晰提示，不裸露内部 id、不可点选
+                    Text(
+                        text = "${PolicyDisplay.UNMATCHED_DETAIL}：当前配置里没有节点命中该策略组的筛选规则，请检查订阅节点或 filter。",
+                        color = c.text3,
+                        fontSize = 12.5.sp,
+                        lineHeight = 17.sp,
+                    )
+                } else {
+                    group.items.chunked(2).forEach { pair ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            pair.forEach { memberId ->
+                                val placeholder = PolicyDisplay.isInternalProviderPlaceholder(memberId, group)
+                                val nestedMember = groupsById[memberId]?.takeIf { it.id != group.id && it.name != group.name }
+                                MemberChip(
+                                    label = PolicyDisplay.memberLabel(memberId, group, labels),
+                                    selected = memberId == selected,
+                                    enabled = !placeholder,
+                                    trailingOpen = nestedMember?.let { { onOpenGroup(memberId) } },
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        haptics.confirm()
+                                        onSelectItem(group.id, memberId)
+                                    },
+                                )
+                            }
+                            if (pair.size == 1) Spacer(Modifier.weight(1f))
                         }
-                        if (pair.size == 1) Spacer(Modifier.weight(1f))
                     }
+                }
+
+                // v0.3.13：嵌套策略组轻量跳转——展开目标组并滚到对应卡片
+                if (nestedSelected != null) {
+                    Text(
+                        text = "嵌套策略组 · 展开「${nestedSelected.name.ifBlank { selectedLabel }}」›",
+                        color = c.accent,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                haptics.tick()
+                                onOpenGroup(nestedSelected.id)
+                            }
+                            .padding(horizontal = 6.dp, vertical = 5.dp),
+                    )
                 }
 
                 Spacer(Modifier.height(4.dp))
@@ -490,26 +577,56 @@ private fun GroupCard(
 }
 
 @Composable
-private fun MemberChip(label: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+private fun MemberChip(
+    label: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    trailingOpen: (() -> Unit)? = null,
+    onClick: () -> Unit,
+) {
     val c = LocalQyColors.current
     val shape = RoundedCornerShape(12.dp)
-    Box(
+    Row(
         modifier = modifier
             .clip(shape)
             .background(if (selected) c.accentSoft else c.surface2)
-            .border(0.5.dp, if (selected) c.accent else c.line, shape)
-            .clickable { onClick() }
-            .padding(horizontal = 10.dp, vertical = 9.dp),
+            .border(0.5.dp, if (selected) c.accent else c.line, shape),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            // UI-20：选中成员带 ✓，展开态里选中状态不只靠颜色区分
-            text = if (selected) "✓ $label" else label,
-            color = if (selected) c.accent else c.text,
-            fontSize = 13.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .then(if (enabled) Modifier.clickable { onClick() } else Modifier)
+                .padding(horizontal = 10.dp, vertical = 9.dp),
+        ) {
+            Text(
+                // UI-20：选中成员带 ✓，展开态里选中状态不只靠颜色区分
+                text = if (selected) "✓ $label" else label,
+                color = when {
+                    !enabled -> c.text3
+                    selected -> c.accent
+                    else -> c.text
+                },
+                fontSize = 13.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        // v0.3.13：成员是嵌套策略组时，右侧轻量「›」跳转按钮（点击展开并滚到该组）
+        if (trailingOpen != null) {
+            Text(
+                text = "›",
+                color = if (selected) c.accent else c.text2,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(topEnd = 12.dp, bottomEnd = 12.dp))
+                    .clickable { trailingOpen() }
+                    .padding(horizontal = 9.dp, vertical = 6.dp),
+            )
+        }
     }
 }
 

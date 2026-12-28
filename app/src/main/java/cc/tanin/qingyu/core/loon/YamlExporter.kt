@@ -25,7 +25,7 @@ import java.util.Locale
  */
 object YamlExporter {
 
-    private const val VERSION_LABEL = "v0.3.12"
+    private const val VERSION_LABEL = "v0.3.13"
 
     /** v0.3.8：Android 兼容 DNS 默认值（显式 IP / DoH；绝不使用会读 /etc/resolv.conf 的 "system"）。 */
     val DEFAULT_NAMESERVERS: List<String> = listOf("223.5.5.5", "119.29.29.29")
