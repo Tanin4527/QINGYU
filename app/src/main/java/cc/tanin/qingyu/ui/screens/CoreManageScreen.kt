@@ -45,11 +45,11 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * 独立「内核管理」（v0.3.0，路由 `core_manage`）：
- * - 当前生效内核：内置 `libmihomo.so`（MihomoRuntime.BUNDLED_CORE_VERSION）或热更内核（filesDir/mihomo/core/mihomo）；
- * - 通道：Stable（releases/latest 302）/ Alpha（Prerelease-Alpha）；
- * - 检查并更新内核 → 下载 `.gz` → 解压 → ELF 魔数校验 → chmod 755 → 原子替换；
- * - 恢复内置内核（删除热更内核与元数据）。
+ * 「内核管理」页（路由 `core_manage`）：
+ * - 当前生效内核：内置内核（MihomoRuntime.BUNDLED_CORE_VERSION）或已下载的热更内核；
+ * - 通道：Stable（正式版）/ Alpha（预览版）；
+ * - 检查并更新内核 → 下载 → 完整性校验 → 安装；
+ * - 恢复内置内核（删除已下载内核与记录）。
  */
 @Composable
 fun CoreManageScreen(
@@ -84,14 +84,14 @@ fun CoreManageScreen(
                     trailing = { StatusPill(text = "优先", active = true) },
                 )
                 SettingsGroupRow(
-                    title = "安装时间 / 原始资产",
+                    title = "安装时间 / 安装包",
                     sub = "${formatTime(coreMeta.installedAt)} · ${coreMeta.assetName.ifBlank { coreMeta.tag }}",
                     showDivider = false,
                 )
             } else {
                 SettingsGroupRow(
-                    title = "内置构建资产 ${MihomoRuntime.BUNDLED_CORE_VERSION}",
-                    sub = "APK 内置 libmihomo.so（arm64-v8a，legacy packaging 解压到 nativeLibraryDir）；实际版本号以二进制 GET /version 自报为准",
+                    title = "内置内核 ${MihomoRuntime.BUNDLED_CORE_VERSION}",
+                    sub = "随应用一同安装，适用于 ARM64 设备",
                     trailing = { StatusPill(text = "内置", active = false) },
                     showDivider = false,
                 )
@@ -99,7 +99,7 @@ fun CoreManageScreen(
         }
         if (hotActive) {
             Spacer(Modifier.height(8.dp))
-            InfoNote("内核启动时优先使用热更内核；若热更内核缺失、校验失败或启动失败，会自动回落到 APK 内置构建资产 ${MihomoRuntime.BUNDLED_CORE_VERSION}，不会影响正常连接。内置资产标签与二进制 /version 自报不一致时，界面一律以 /version 为准并标注「构建资产」。")
+            InfoNote("启动时优先使用已下载的内核；若其缺失、校验失败或启动失败，将自动改用内置内核 ${MihomoRuntime.BUNDLED_CORE_VERSION}，不会影响正常连接。")
         }
 
         SectionHeader(title = "更新通道")
@@ -112,7 +112,7 @@ fun CoreManageScreen(
                         onClick = { channel = CoreUpdater.CHANNEL_STABLE },
                     )
                     PillChip(
-                        text = "Alpha（Prerelease）",
+                        text = "Alpha（预览版）",
                         selected = channel == CoreUpdater.CHANNEL_ALPHA,
                         onClick = { channel = CoreUpdater.CHANNEL_ALPHA },
                     )
@@ -120,9 +120,9 @@ fun CoreManageScreen(
                 Spacer(Modifier.height(8.dp))
                 Text(
                     text = if (channel == CoreUpdater.CHANNEL_ALPHA) {
-                        "Alpha 通道跟随 MetaCubeX/mihomo 的 Prerelease-Alpha 标签（最新提交构建，可能不稳定）。"
+                        "Alpha 为预览版，更新更频繁，可能不稳定。"
                     } else {
-                        "Stable 通道通过 github.com/MetaCubeX/mihomo/releases/latest 的 302 跳转取最新 tag，不调用 api.github.com（避免 403）。"
+                        "Stable 为正式版，稳定性更好，推荐大多数用户使用。"
                     },
                     color = c.text3,
                     fontSize = 12.sp,
@@ -145,7 +145,7 @@ fun CoreManageScreen(
                 SectionHeader(title = "更新状态")
                 GlassGroup {
                     Column(modifier = Modifier.padding(14.dp)) {
-                        Text(text = "正在查询 MetaCubeX/mihomo 最新发布…", color = c.text2, fontSize = 13.sp)
+                        Text(text = "正在查询最新内核版本…", color = c.text2, fontSize = 13.sp)
                     }
                 }
             }
@@ -158,7 +158,7 @@ fun CoreManageScreen(
                             Tag(text = "最新", kind = "ok")
                         }
                         Spacer(Modifier.height(4.dp))
-                        Text(text = "资产 ${coreState.release.assetName} · ${coreState.release.note}", color = c.text3, fontSize = 12.sp)
+                        Text(text = "安装包 ${coreState.release.assetName} · ${coreState.release.note}", color = c.text3, fontSize = 12.sp)
                     }
                 }
             }
@@ -196,7 +196,7 @@ fun CoreManageScreen(
                         QyProgress(fraction = d.progress)
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "${CoreUpdater.sizeLabel(d.downloaded)} / ${if (d.total > 0) CoreUpdater.sizeLabel(d.total) else "未知大小"} · 下载完成后自动解压、校验 ELF 魔数并 chmod 755",
+                            text = "${CoreUpdater.sizeLabel(d.downloaded)} / ${if (d.total > 0) CoreUpdater.sizeLabel(d.total) else "未知大小"} · 下载完成后将自动校验完整性",
                             color = c.text3,
                             fontSize = 12.sp,
                         )
@@ -210,7 +210,7 @@ fun CoreManageScreen(
                     Column(modifier = Modifier.padding(14.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(text = m.versionLabel, color = c.ok, fontSize = 15.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                            Tag(text = "已校验 ELF", kind = "ok")
+                            Tag(text = "已通过完整性校验", kind = "ok")
                         }
                         Spacer(Modifier.height(4.dp))
                         Text(text = "通道 ${if (m.channel == CoreUpdater.CHANNEL_ALPHA) "Alpha" else "Stable"} · ${CoreUpdater.sizeLabel(m.sizeBytes)}", color = c.text2, fontSize = 12.5.sp)
@@ -240,7 +240,7 @@ fun CoreManageScreen(
         GlassGroup {
             Column(modifier = Modifier.padding(14.dp)) {
                 Text(
-                    text = if (hotActive) "删除热更内核与元数据，重连后使用 APK 内置构建资产 ${MihomoRuntime.BUNDLED_CORE_VERSION}。" else "当前正在使用内置内核；恢复操作只会清理残余的热更文件。",
+                    text = if (hotActive) "删除已下载的内核，重新连接后使用内置内核 ${MihomoRuntime.BUNDLED_CORE_VERSION}。" else "当前正在使用内置内核；恢复操作只会清理残留的已下载文件。",
                     color = c.text2,
                     fontSize = 12.5.sp,
                     lineHeight = 17.sp,
@@ -255,11 +255,11 @@ fun CoreManageScreen(
             }
         }
 
-        InfoNote("热更内核保存在 filesDir/mihomo/core/mihomo（chmod 755，已校验 \\x7FELF 魔数与体积）。Android 10+ 禁止从应用私有可写目录 execve：Root 模式下经 su 启动不受限，可用热更内核；免 Root 模式下若无法启动会自动回落 APK 内置 libmihomo.so（诊断日志会记录回落原因）。")
-        InfoNote("下载安装包较大（约 15–30 MB gz），建议在 Wi-Fi 下更新。任何一步失败（HTTP 错误、解压失败、非 ELF、体积异常）都会保留现有内核不变。")
+        InfoNote("已下载的内核会先通过完整性校验再启用。若它无法启动，应用将自动改用内置内核，原因会记录在诊断日志中。")
+        InfoNote("下载文件较大（约 15–30 MB），建议在 Wi-Fi 下更新。更新失败时将保留现有内核不变。")
         Spacer(Modifier.height(8.dp))
         Text(
-            text = "MetaCubeX/mihomo · android-arm64-v8 · 仅替换内核二进制，不修改你的节点 / 规则 / 配置",
+            text = "适用于 ARM64 设备 · 仅更新内核，不修改你的节点、规则与配置",
             color = c.text3,
             fontSize = 11.sp,
             textAlign = TextAlign.Center,
@@ -270,7 +270,7 @@ fun CoreManageScreen(
     if (confirmRestore) {
         ConfirmDialog(
             title = "恢复内置内核",
-            message = "将删除热更内核（filesDir/mihomo/core/mihomo）与元数据，重连内核后改用 APK 内置构建资产 ${MihomoRuntime.BUNDLED_CORE_VERSION}。",
+            message = "将删除已下载的内核，重新连接后改用内置内核 ${MihomoRuntime.BUNDLED_CORE_VERSION}。",
             confirmText = "恢复内置",
             onConfirm = { onRestore() },
             onDismiss = { confirmRestore = false },

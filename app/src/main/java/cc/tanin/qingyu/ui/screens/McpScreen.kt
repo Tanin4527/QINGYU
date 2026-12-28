@@ -74,9 +74,9 @@ private val McpExpiryOptions = listOf(
 private val McpClients = listOf("Claude Code", "Codex", "Antigravity", "Muse Code")
 
 
-/** CORE-15：双层连接状态的总体判定（纯函数格式化，见 McpStatusFormatterTest）。 */
+/** 远程连接状态的总体判定（纯函数格式化，见 McpStatusFormatterTest）。 */
 enum class McpOverallState {
-    /** Layer 1 App 心跳与 Layer 2 Root 守护都在线。 */
+    /** 应用连接与守护进程都在线。 */
     ALL_ONLINE,
     /** App 心跳瞬时断连/重连中，但 Root 守护仍在线——中性提示，不吓人。 */
     APP_RECONNECTING_DAEMON_ONLINE,
@@ -86,7 +86,7 @@ enum class McpOverallState {
     APP_ONLINE_DAEMON_OFFLINE,
     /** 守护状态尚待确认（探测中 / su 不可用），不臆断离线。 */
     DAEMON_UNKNOWN,
-    /** 未启用 Root 守护（免 Root 模式等），只看 Layer 1。 */
+    /** 未启用守护进程（免 Root 模式等），只看应用连接。 */
     DAEMON_NOT_APPLICABLE,
     /** App 远程心跳未启用或未配置。 */
     APP_INACTIVE,
@@ -117,9 +117,9 @@ private fun mcpAgeText(atMs: Long, nowMs: Long, verb: String): String {
 }
 
 /**
- * CORE-15：把 Layer 1（App 前台心跳）与 Layer 2（Root 独立守护）并列格式化。
+ * 把应用连接与守护进程状态并列格式化。
  *
- * 冷启动偶发 `connection closed` 时 App 心跳会短暂失败并自动退避重连；只要守护仍在线，
+ * 冷启动偶发连接中断时应用连接会短暂失败并自动重连；只要守护仍在线，
  * 这只是瞬时重连，用中性文案说明，不再只挂「尚未成功心跳」的吓人红字。
  * 守护的「最近活跃」以最近一次 su 探测确认时间为准（如实标注为确认时间，不伪造守护心跳时刻）。
  */
@@ -152,32 +152,32 @@ fun formatMcpStatus(
         !appActive -> Quad(
             McpOverallState.APP_INACTIVE, McpStatusTone.NEUTRAL,
             "App 心跳未启用",
-            "开启远程连接并填好中继后，这里会并列显示 App 心跳与 Root 守护两层状态。",
+            "开启远程连接并填好中继后，这里会显示应用连接与守护进程的状态。",
         )
         appOnline && daemonState == McpDaemonState.ONLINE -> Quad(
             McpOverallState.ALL_ONLINE, McpStatusTone.OK,
-            "双层在线",
-            "App 前台心跳与 Root 独立守护都在工作。",
+            "全部在线",
+            "应用连接与守护进程都在工作。",
         )
         !appOnline && daemonState == McpDaemonState.ONLINE -> Quad(
             McpOverallState.APP_RECONNECTING_DAEMON_ONLINE, McpStatusTone.NEUTRAL,
             "App 瞬时重连中 · Root 守护仍在线",
-            "冷启动偶发 connection closed 多为瞬时断连，守护层仍在工作，App 会自动重连，无需处理。",
+            "刚启动时偶发的连接中断多为瞬时情况，守护进程仍在工作，应用会自动重连，无需处理。",
         )
         !appOnline && daemonState == McpDaemonState.OFFLINE -> Quad(
             McpOverallState.BOTH_OFFLINE, McpStatusTone.WARN,
             "双层都离线",
-            "App 心跳与 Root 守护都未在线，请检查网络与远程连接配置，或到「AI / MCP 远程连接」查看详情。",
+            "应用连接与守护进程都未在线，请检查网络与远程连接配置，或到「AI / MCP 远程连接」查看详情。",
         )
         appOnline && daemonState == McpDaemonState.OFFLINE -> Quad(
             McpOverallState.APP_ONLINE_DAEMON_OFFLINE, McpStatusTone.NEUTRAL,
             "App 心跳在线 · Root 守护未运行",
-            "当前靠 Layer 1 前台服务保持连接；如需开机常驻守护，可到「AI / MCP 远程连接」安装。",
+            "当前由应用保持连接；如需开机常驻守护，可到「AI / MCP 远程连接」安装。",
         )
         daemonState == McpDaemonState.NOT_APPLICABLE -> Quad(
             McpOverallState.DAEMON_NOT_APPLICABLE, McpStatusTone.NEUTRAL,
             if (appOnline) "App 心跳在线" else "App 心跳重连中",
-            "当前未启用 Root 守护（Layer 2），连接由 Layer 1 前台服务维持，断连后会自动重连。",
+            "当前未启用守护进程，连接由应用维持，断连后会自动重连。",
         )
         else -> Quad(
             McpOverallState.DAEMON_UNKNOWN, McpStatusTone.NEUTRAL,
@@ -196,10 +196,11 @@ private data class Quad(
 )
 
 /**
- * v0.3.0：Loon 3.5.5 风格「AI / MCP」设置页（路由 `ai_mcp`）。
- * - 主页：MCP 启用 / MCP 接入 / 功能权限（读取配置 / 网络诊断 / 配置管理）/ 敏感权限（抓包 / 脚本 / MITM 管理 · Phase 2 标注）；
+ * 「AI / MCP」设置页（路由 `ai_mcp`）。
+ * - 主页：MCP 授权 / MCP 接入 / 功能权限（读取配置 / 网络诊断 / 配置管理）/ 敏感权限（抓包 / 脚本 / MITM 管理，规划中）；
  * - 「MCP 接入」子页：允许局域网访问、授权 Key（复制 + 2 分钟后自动清空剪贴板 + 有效期选择 + 一键重置确认）、
- *   端口 2729、局域网 IP、云端中继地址（`[secret]/mcp`，无需 Tailscale）、客户端接入示例（自动填入真实 URL + Key，一键复制）。
+ *   本机服务端口、局域网 IP、云端中继地址（`[secret]/mcp`，无需 Tailscale）、客户端接入示例。
+ * 本机 MCP 监听服务尚未推出，相关开关当前仅保存配置；敏感权限原 Phase 2 标注已改为「规划中」。
  */
 @Composable
 fun McpScreen(
@@ -238,8 +239,8 @@ private fun McpMainPage(
     val c = LocalQyColors.current
     val cfg = state.mcp
 
-    // CORE-15：双层状态——Layer 1 直接读进程内 RemoteRuntime；Layer 2 仅在 Root 模式/
-    // 已装守护时 su 探测 PID（免 Root 用户不触发 su），探测不到如实显示「待确认」。
+    // 应用连接直接读进程内 RemoteRuntime；守护进程仅在 Root 模式/
+    // 已装守护时探测（免 Root 用户不触发授权），探测不到如实显示「待确认」。
     val remoteState by RemoteRuntime.state.collectAsState()
     var daemonStatus by remember { mutableStateOf<RootDaemonInstaller.DaemonStatus?>(null) }
     var daemonProbedAt by remember { mutableStateOf(0L) }
@@ -254,7 +255,7 @@ private fun McpMainPage(
             daemonProbedAt = 0L
         }
     }
-    // UI-21：敏感权限与长说明默认折叠，首屏只突出双层状态与常用权限
+    // 敏感权限与长说明默认折叠，首屏只突出连接状态与常用权限
     var sensitiveExpanded by remember { mutableStateOf(false) }
     var notesExpanded by remember { mutableStateOf(false) }
     val sensitiveOnCount = listOf(cfg.sensitiveCapture, cfg.sensitiveScript, cfg.sensitiveMitm).count { it }
@@ -284,7 +285,7 @@ private fun McpMainPage(
     ) {
         QyTopBar(title = "AI / MCP", onBack = onBack)
 
-        SectionHeader(title = "连接状态（双层）")
+        SectionHeader(title = "远程连接状态")
         GlassGroup {
             Column(modifier = Modifier.padding(horizontal = 15.dp, vertical = 11.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -311,8 +312,8 @@ private fun McpMainPage(
                     )
                 }
                 Spacer(Modifier.height(4.dp))
-                Text(text = mcpStatus.appLine, color = c.text2, fontSize = 12.5.sp, lineHeight = 17.sp)
-                Text(text = mcpStatus.daemonLine, color = c.text2, fontSize = 12.5.sp, lineHeight = 17.sp)
+                Text(text = "应用连接：" + mcpStatus.appLine.substringAfter("：", mcpStatus.appLine), color = c.text2, fontSize = 12.5.sp, lineHeight = 17.sp)
+                Text(text = "守护进程：" + mcpStatus.daemonLine.substringAfter("：", mcpStatus.daemonLine), color = c.text2, fontSize = 12.5.sp, lineHeight = 17.sp)
                 Spacer(Modifier.height(4.dp))
                 Text(text = mcpStatus.detail, color = c.text3, fontSize = 12.sp, lineHeight = 17.sp)
             }
@@ -322,21 +323,21 @@ private fun McpMainPage(
         SectionHeader(title = "MCP")
         GlassGroup {
             SettingsGroupRow(
-                title = "启用",
-                sub = if (cfg.enabled) "MCP 已启用 · 授权 Key ${if (cfg.authKey.isBlank()) "未生成" else "已生成"}" else "MCP 已关闭（默认）",
+                title = "MCP 授权",
+                sub = if (cfg.enabled) "授权已开启 · 本机服务规划中 · 授权 Key ${if (cfg.authKey.isBlank()) "未生成" else "已生成"}" else "授权已关闭（默认）· 本机服务规划中",
                 trailing = { QySwitch(checked = cfg.enabled, onCheckedChange = { onSave(cfg.copy(enabled = it)) }) },
                 onClick = { onSave(cfg.copy(enabled = !cfg.enabled)) },
             )
             SettingsGroupRow(
                 title = "MCP 接入",
-                sub = "授权 Key · 端口 ${cfg.port} · 云端中继 · 客户端接入示例",
+                sub = "授权 Key · 本机服务规划中（端口 ${cfg.port}）· 云端中继 · 客户端接入示例",
                 showChevron = true,
                 showDivider = false,
                 onClick = onOpenAccess,
             )
         }
         Spacer(Modifier.height(6.dp))
-        InfoNote("MCP 让 AI 助手能够连接轻羽，在你的授权下查看运行状态、诊断网络问题和管理配置。")
+        InfoNote("MCP 让 AI 助手能够连接轻羽，在你的授权下查看运行状态、诊断网络问题和管理配置。本机 MCP 服务（端口 ${cfg.port}）即将推出，当前开关仅保存授权与权限配置，不会启动本机监听。")
 
         SectionHeader(title = "功能权限")
         GlassGroup {
@@ -363,7 +364,7 @@ private fun McpMainPage(
 
         McpCollapsibleHeader(
             title = "敏感权限",
-            summary = "抓包 · 脚本 · MITM · 已开启 $sensitiveOnCount/3 项 · Phase 2",
+            summary = "抓包 · 脚本 · MITM · 已开启 $sensitiveOnCount/3 项 · 规划中",
             expanded = sensitiveExpanded,
             onToggle = { sensitiveExpanded = !sensitiveExpanded },
         )
@@ -374,35 +375,35 @@ private fun McpMainPage(
                     desc = "开关抓包，查看和导出正文，管理收藏和任务。删除任务会永久移除未收藏的数据。",
                     checked = cfg.sensitiveCapture,
                     onChange = { onSave(cfg.copy(sensitiveCapture = it)) },
-                    phase2 = true,
+                    planned = true,
                 )
                 PermissionRow(
                     title = "脚本管理",
                     desc = "控制脚本总开关，安装、修改、删除和运行脚本。脚本可访问网络、读写脚本存储和修改请求与响应。",
                     checked = cfg.sensitiveScript,
                     onChange = { onSave(cfg.copy(sensitiveScript = it)) },
-                    phase2 = true,
+                    planned = true,
                 )
                 PermissionRow(
                     title = "MITM 管理",
                     desc = "开关 MITM，管理 HTTPS 解密域名。临时域名可覆盖排除项，断开 VPN 后失效。",
                     checked = cfg.sensitiveMitm,
                     onChange = { onSave(cfg.copy(sensitiveMitm = it)) },
-                    phase2 = true,
+                    planned = true,
                     showDivider = false,
                 )
             }
         }
         McpCollapsibleHeader(
             title = "说明",
-            summary = "Phase 2 标注 · 中继通道与本地服务边界",
+            summary = "规划中功能 · 中继通道与本机服务说明",
             expanded = notesExpanded,
             onToggle = { notesExpanded = !notesExpanded },
         )
         AnimatedVisibility(visible = notesExpanded, enter = expandVertically(), exit = shrinkVertically()) {
             Column {
-                InfoNote("敏感权限标注 Phase 2：当前版本仅记录你的授权选择；抓包 / 脚本 / MITM 的执行引擎将在 Root MitM 阶段接入，接入后严格按这里的开关放行。")
-                InfoNote("本版本 MCP 页负责授权 Key 与权限配置；云端中继通道沿用「AI / MCP 远程连接」的自建中继（无需 Tailscale）。本机 MCP 监听端口 2729 的本地服务将在后续版本接入，接入后 Bearer Token 使用上方授权 Key。")
+                InfoNote("敏感权限为规划中功能：当前仅保存你的授权选择，暂不生效；相关功能推出后，将严格按这里的开关放行。")
+                InfoNote("本页负责授权 Key 与权限配置；云端中继沿用「AI / MCP 远程连接」的自建中继（无需 Tailscale）。本机 MCP 服务（端口 ${cfg.port}）即将推出，推出前不会在本机监听，届时将使用上方授权 Key 进行认证。")
             }
         }
     }
@@ -455,7 +456,7 @@ private fun PermissionRow(
     checked: Boolean,
     onChange: (Boolean) -> Unit,
     showDivider: Boolean = true,
-    phase2: Boolean = false,
+    planned: Boolean = false,
 ) {
     val c = LocalQyColors.current
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -468,9 +469,9 @@ private fun PermissionRow(
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(text = title, color = c.text, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                    if (phase2) {
+                    if (planned) {
                         Spacer(Modifier.width(6.dp))
-                        Tag(text = "Phase 2", kind = "warn")
+                        Tag(text = "规划中", kind = "warn")
                     }
                 }
                 Spacer(Modifier.height(2.dp))
@@ -557,7 +558,7 @@ private fun McpAccessPage(
         GlassGroup {
             SettingsGroupRow(
                 title = "允许局域网访问",
-                sub = "开启后局域网内设备可访问本机 MCP 端口（${cfg.port}）",
+                sub = "本机服务规划中：当前仅保存配置，不会开放端口 ${cfg.port}"
                 trailing = { QySwitch(checked = cfg.lanAccess, onCheckedChange = { onSave(cfg.copy(lanAccess = it)) }) },
                 onClick = { onSave(cfg.copy(lanAccess = !cfg.lanAccess)) },
             )
@@ -587,7 +588,7 @@ private fun McpAccessPage(
                     TopActionButton(text = "重置", onClick = { confirmReset = true })
                 }
                 Spacer(Modifier.height(6.dp))
-                Text(text = "有效期（占位：本地 MCP 服务接入后生效）", color = c.text3, fontSize = 11.5.sp)
+                Text(text = "有效期（本机服务推出后生效，暂仅保存配置）", color = c.text3, fontSize = 11.5.sp)
                 Spacer(Modifier.height(5.dp))
                 Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     McpExpiryOptions.forEach { (key, label) ->
@@ -597,7 +598,7 @@ private fun McpAccessPage(
             }
             SettingsGroupRow(
                 title = "端口",
-                sub = "${cfg.port}（与 Loon 一致，固定）",
+                sub = "${cfg.port} · 本机服务规划中，当前未监听",
                 showDivider = true,
             )
             SettingsGroupRow(
@@ -606,14 +607,12 @@ private fun McpAccessPage(
                 showDivider = true,
             )
             SettingsGroupRow(
-                title = "本机接入地址",
-                sub = localUrl,
-                trailing = { TopActionButton(text = "复制", onClick = { copyAndAutoClear("本机地址", localUrl) }) },
-                onClick = { copyAndAutoClear("本机地址", localUrl) },
+                title = "本机接入地址（规划中）",
+                sub = "$localUrl · 服务尚未推出，当前无法连接",
                 showDivider = false,
             )
         }
-        InfoNote("连接时请保持轻羽 VPN / 内核开启。本机地址仅供此设备上的客户端使用。认证方式选择 Bearer Token，填入授权 Key。")
+        InfoNote("通过云端中继连接时，请保持轻羽开启，并使用授权 Key 认证。本机地址为规划中功能，服务推出前无法连接。")
 
         // ------------------------------------------------------------ 云端中继地址
         McpCollapsibleHeader(
@@ -643,7 +642,7 @@ private fun McpAccessPage(
                         )
                         Spacer(Modifier.height(10.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            TopActionButton(text = "复制地址（[secret]）", onClick = { copyAndAutoClear("云端中继地址（[secret] 占位）", cloudDisplay) })
+                            TopActionButton(text = "复制地址（[secret]）", onClick = { copyAndAutoClear("云端中继地址（已隐藏密钥段）", cloudDisplay) })
                             TopActionButton(
                                 text = "复制完整地址",
                                 onClick = { copyAndAutoClear("云端中继地址", cloudUrl) },
@@ -673,7 +672,7 @@ private fun McpAccessPage(
                         }
                         Spacer(Modifier.height(10.dp))
                         Text(
-                            text = if (cloudUrl.isNotBlank()) "已自动填入：云端中继地址 + 授权 Key" else "已自动填入：本机地址 + 授权 Key（未配置云端中继）",
+                            text = if (cloudUrl.isNotBlank()) "已自动填入：云端中继地址 + 授权 Key" else "未配置云端中继：示例为规划中的本机地址，服务推出前无法连接",
                             color = c.accent,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,

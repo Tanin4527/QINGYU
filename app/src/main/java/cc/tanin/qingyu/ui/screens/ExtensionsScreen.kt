@@ -19,6 +19,10 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -33,7 +37,7 @@ import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.Defaults
 import cc.tanin.qingyu.core.model.RewriteRule
 import cc.tanin.qingyu.core.model.RunMode
-import cc.tanin.qingyu.ui.theme.QyColors
+import cc.tanin.qingyu.ui.components.ConfirmDialog
 import cc.tanin.qingyu.ui.components.EmptyState
 import cc.tanin.qingyu.ui.components.GlassGroup
 import cc.tanin.qingyu.ui.components.InfoNote
@@ -44,6 +48,7 @@ import cc.tanin.qingyu.ui.components.Tag
 import cc.tanin.qingyu.ui.components.TopActionButton
 import cc.tanin.qingyu.ui.components.glassGroupItem
 import cc.tanin.qingyu.ui.theme.LocalQyColors
+import cc.tanin.qingyu.ui.theme.QyColors
 
 @Composable
 fun ExtensionsScreen(
@@ -61,6 +66,8 @@ fun ExtensionsScreen(
     val clipboard = LocalClipboardManager.current
     val isRoot = state.runMode == RunMode.ROOT
     val hintShape = RoundedCornerShape(14.dp)
+    // 待确认删除的扩展项：(类型, id, 名称)
+    var pendingDelete by remember { mutableStateOf<Triple<String, String, String>?>(null) }
 
     LazyColumn(
         modifier = Modifier
@@ -70,13 +77,13 @@ fun ExtensionsScreen(
     ) {
         item(key = "topbar", contentType = "header") {
             Column {
-                QyTopBar(title = "扩展能力 · 深链", onBack = onBack)
-                // 运行模式提示条（对应原型 .mode-hint）
+                QyTopBar(title = "扩展与快捷指令", onBack = onBack)
+                // 运行模式提示条
                 Text(
                     text = if (isRoot) {
-                        "当前为 Root 模式：真机开启 MITM + QuickJS 后可执行改包脚本与 Rewrite"
+                        "当前为 Root 模式：脚本与复写规则的执行功能规划中，开关暂仅保存配置"
                     } else {
-                        "当前为免 Root 模式：仅生效分流 / 拒绝 / Cron / 面板类项，改包脚本需切换至 Root 模式"
+                        "当前为免 Root 模式：扩展执行功能规划中，开关暂仅保存配置"
                     },
                     color = if (isRoot) c.warn else c.accent,
                     fontSize = 12.5.sp,
@@ -92,11 +99,11 @@ fun ExtensionsScreen(
 
         // -------------------------------------------------- Rewrite
         item(key = "rewrites_header", contentType = "header") {
-            SectionHeader(title = "Rewrite 复写 · ${state.rewrites.size} 条")
+            SectionHeader(title = "复写规则 · ${state.rewrites.size} 条")
         }
         if (state.rewrites.isEmpty()) {
             item(key = "rewrites_empty", contentType = "form") {
-                GlassGroup { EmptyState("暂无 Rewrite") }
+                GlassGroup { EmptyState("暂无复写规则") }
             }
         } else {
             itemsIndexed(
@@ -110,7 +117,7 @@ fun ExtensionsScreen(
                     count = state.rewrites.size,
                     colors = c,
                     onToggle = { onToggleRewrite(r.id) },
-                    onDelete = { onDeleteRewrite(r.id) },
+                    onDelete = { pendingDelete = Triple("rewrite", r.id, r.name) },
                 )
             }
         }
@@ -141,19 +148,19 @@ fun ExtensionsScreen(
                         ),
                         checked = s.on,
                         onToggle = { onToggleScript(s.id) },
-                        onDelete = { onDeleteScript(s.id) },
+                        onDelete = { pendingDelete = Triple("script", s.id, s.name) },
                         showDivider = false,
                     )
                 }
             }
         }
         item(key = "scripts_note", contentType = "footer") {
-            InfoNote("v0.2.0 仅做配置管理：QuickJS / 原生 JS 执行运行时与 MITM 引擎尚未实现，本版本不执行任何脚本。")
+            InfoNote("脚本执行功能规划中：当前开关暂仅保存配置，不会运行任何脚本。")
         }
 
         // -------------------------------------------------- 插件
         item(key = "plugins_header", contentType = "header") {
-            SectionHeader(title = "插件管理（.lpx）· ${state.plugins.size} 个")
+            SectionHeader(title = "插件管理 · ${state.plugins.size} 个")
         }
         if (state.plugins.isEmpty()) {
             item(key = "plugins_empty", contentType = "form") {
@@ -175,19 +182,19 @@ fun ExtensionsScreen(
                         lines = listOf(p.url, "${p.argCount} 个参数"),
                         checked = p.on,
                         onToggle = { onTogglePlugin(p.id) },
-                        onDelete = { onDeletePlugin(p.id) },
+                        onDelete = { pendingDelete = Triple("plugin", p.id, p.name) },
                         showDivider = false,
                     )
                 }
             }
         }
         item(key = "plugins_note", contentType = "footer") {
-            InfoNote(".lpx 拉取、解析与规则合并属于真机阶段（Phase 2）；免 Root 模式只应用插件的规则部分（本地规则 > 插件规则 > 订阅规则）。")
+            InfoNote("插件下载与规则合并功能规划中：当前开关暂仅保存配置。功能推出后，规则优先级为本地规则、插件规则、订阅规则。")
         }
 
         // -------------------------------------------------- 深链
         item(key = "deeplinks_header", contentType = "header") {
-            SectionHeader(title = "快捷指令与深链")
+            SectionHeader(title = "快捷指令")
         }
         itemsIndexed(
             items = Defaults.deepLinks,
@@ -234,9 +241,25 @@ fun ExtensionsScreen(
         item(key = "deeplinks_note", contentType = "footer") {
             Column {
                 Spacer(Modifier.height(6.dp))
-                InfoNote("深链已由 AndroidManifest 注册（scheme: qingyu），可用 adb shell am start -a android.intent.action.VIEW -d \"qingyu://on\" 测试。")
+                InfoNote("可通过快捷指令或其他应用打开上方链接，也可以复制后粘贴到支持打开链接的应用中使用。")
             }
         }
+    }
+
+    pendingDelete?.let { (kind, id, name) ->
+        ConfirmDialog(
+            title = "删除「$name」",
+            message = "删除后将无法恢复，确定要删除吗？",
+            confirmText = "删除",
+            onConfirm = {
+                when (kind) {
+                    "rewrite" -> onDeleteRewrite(id)
+                    "script" -> onDeleteScript(id)
+                    else -> onDeletePlugin(id)
+                }
+            },
+            onDismiss = { pendingDelete = null },
+        )
     }
 }
 
