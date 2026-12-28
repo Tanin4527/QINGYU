@@ -761,8 +761,8 @@ class MihomoEngine(private val context: Context) : CoreEngine {
             DiagLog.add(
                 "ENGINE",
                 when {
-                    lanAuthLines.isNotEmpty() -> "局域网共享已开启且已注入 authentication 鉴权（账号密码不写日志）"
-                    state.general.wifiAuthEnabled -> "局域网共享已开启但鉴权账号或密码为空，未注入 authentication：同 Wi-Fi 设备可直接使用本机代理"
+                    lanAuthLines.isNotEmpty() -> "局域网共享已开启且已注入 authentication 鉴权 + skip-auth-prefixes 回环放行（账号密码不写日志）"
+                    state.general.wifiAuthEnabled -> "局域网共享已开启但鉴权账号或密码为空、或账号含冒号，未注入 authentication：同 Wi-Fi 设备可直接使用本机代理"
                     else -> "局域网共享已开启且未开启鉴权：同 Wi-Fi 设备可直接使用本机代理"
                 },
             )
@@ -870,20 +870,30 @@ class MihomoEngine(private val context: Context) : CoreEngine {
 }
 
 /**
- * SEC-42：局域网共享（allow-lan）鉴权的运行时 YAML 行（纯函数，可单测）。
+ * SEC-42 / SEC-44：局域网共享（allow-lan）鉴权的运行时 YAML 行（纯函数，可单测）。
  *
  * 仅当 allowWifiAccess && wifiAuthEnabled 且账号、密码均非空白时才注入
- * `authentication: ["user:pass"]`（经 [YamlExporter.yamlStr] 转义，密码含引号 / 反斜杠也安全）；
+ * `authentication: ["user:pass"]`（经 [YamlExporter.yamlStr] 转义，密码含引号 / 反斜杠也安全），
+ * 并同步注入 `skip-auth-prefixes: ["127.0.0.1/8", "::1/128"]` 放行回环——否则 authentication
+ * 会同时拦截 127.0.0.1，导致 App SmartHttp 与 Root 守护兜底吃 407（SEC-44）。
  * 任一条件不满足返回空列表——关闭鉴权或账号密码不完整都不输出 authentication，
  * 保持原有无鉴权行为（风险由设置页文案与 DiagLog 提示）。
- * 账号首尾空白会被去掉（冒号是 user:pass 分隔符，账号不得含冒号，设置页已提示）。
+ * 账号首尾空白会被去掉；冒号是 user:pass 分隔符，账号 trim 后含冒号时拒绝注入，
+ * 并记录不含密码的警告日志（SEC-44）。
  */
 internal fun lanAuthenticationYamlLines(general: GeneralConfig): List<String> {
     if (!general.allowWifiAccess || !general.wifiAuthEnabled) return emptyList()
     val user = general.wifiAuthUser.trim()
     val pass = general.wifiAuthPass.trim()
     if (user.isBlank() || pass.isBlank()) return emptyList()
-    return listOf("authentication: [${YamlExporter.yamlStr("$user:$pass")}]")
+    if (':' in user) {
+        DiagLog.add("ENGINE", "警告：局域网鉴权账号含冒号（user:pass 分隔符），已拒绝注入 authentication，请修改账号后重试（密码不写日志）")
+        return emptyList()
+    }
+    return listOf(
+        "authentication: [${YamlExporter.yamlStr("$user:$pass")}]",
+        "skip-auth-prefixes: [\"127.0.0.1/8\", \"::1/128\"]",
+    )
 }
 
 /**
