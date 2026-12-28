@@ -16,7 +16,10 @@ import cc.tanin.qingyu.core.loon.YamlExporter
  * 3. 缺失或为空的 `default-nameserver` / `nameserver` / `proxy-server-nameserver` 补上显式 IP / DoH
  *    （223.5.5.5、119.29.29.29、https://dns.alidns.com/dns-query、https://doh.pub/dns-query）；
  * 4. 基础 YAML 完全没有 `dns:` 段（或流式 `dns: {...}`）时，生成完整的 Android 兼容 dns 段
- *    （含显式 fallback DoH + fallback-filter，按调用方开关决定）。
+ *    （含显式 fallback DoH + fallback-filter，按调用方开关决定；含默认 fake-ip-filter）。
+ *    流式写法转换时逐键保留原有键（nameserver-policy、自定义 fake-ip-filter、fallback、
+ *    fake-ip-range、listen 等不丢失），仅 enable/enhanced-mode/ipv6 按兜底规则重写；
+ * 5. 已有块级 `dns.ipv6` 与入参 [ipv6] 不一致时同步为入参值（缺失时不新增，健康段原样返回）。
  *
  * 已经健康的 dns 段原样返回（changed = false）。
  */
@@ -84,23 +87,41 @@ object AndroidDns {
         val notes = ArrayList<String>()
         val headerRest = dnsKeyRegex.matchEntire(lines[dnsIdx])!!.groupValues[1].trim()
         if (headerRest.startsWith("{")) {
-            val modeVal = Regex("""enhanced-mode\s*:\s*["']?([A-Za-z0-9_-]+)""").find(headerRest)?.groupValues?.get(1)
-            val block = generatedBlock(fallback, modeVal?.let { it != "redir-host" } ?: fakeIp, ipv6)
-            // v0.3.9：流式 dns 可能跨多行，找到闭合的 `}` 所在行再整体替换，避免残留悬空的流式行
+            // 流式 dns 可能跨多行且内嵌 nameserver-policy: {...} 等嵌套映射：
+            // 按花括号深度（跳过引号内字符）找外层闭合 `}` 所在行，避免残留悬空的流式行。
             var flowEnd = dnsIdx + 1
-            if (!headerRest.contains("}")) {
-                for (j in dnsIdx + 1 until lines.size) {
-                    if (lines[j].contains("}")) {
-                        flowEnd = j + 1
-                        break
-                    }
+            var depth = 0
+            var closed = false
+            for (j in dnsIdx until lines.size) {
+                depth += braceDelta(lines[j])
+                if (depth <= 0) {
+                    flowEnd = j + 1
+                    closed = true
+                    break
                 }
             }
+            if (!closed) flowEnd = lines.size
+            val flowText = lines.subList(dnsIdx, flowEnd).joinToString("\n")
+            val preserved = parseFlowDnsEntries(extractFlowBody(flowText))
+            val modeVal = preserved.firstOrNull { it.first == "enhanced-mode" }
+                ?.second?.trim()?.trim('"', '\'')
+                ?: Regex("""enhanced-mode\s*:\s*["']?([A-Za-z0-9_-]+)""").find(headerRest)?.groupValues?.get(1)
+            // enable / enhanced-mode / ipv6 由生成块统一重写（ipv6 同步入参）；
+            // 其余键逐键保留，nameserver-policy 与自定义 fake-ip-filter 不再丢失。
+            val keep = preserved.filter { (key, value) ->
+                key !in setOf("enable", "enhanced-mode", "ipv6") && isPreservableFlowValue(key, value)
+            }
+            val block = generatedBlock(
+                fallback,
+                modeVal?.let { it != "redir-host" } ?: fakeIp,
+                ipv6,
+                preserved = keep,
+            )
             val out = ArrayList<String>()
             out.addAll(lines.subList(0, dnsIdx))
             out.addAll(block)
             out.addAll(lines.subList(flowEnd, lines.size))
-            notes.add("dns 段为流式写法，已改写为 Android 兼容的块级 DNS 配置（显式 IP + DoH）")
+            notes.add("dns 段为流式写法，已改写为 Android 兼容的块级 DNS 配置（显式 IP + DoH，保留原有 nameserver-policy / fake-ip-filter 等键）")
             return Result(out.joinToString("\n"), true, notes)
         }
 
@@ -139,6 +160,26 @@ object AndroidDns {
                 inner[enableIdx] = "${lead.ifEmpty { indent }}enable: true"
                 changed = true
                 notes.add("dns.enable=false 已改为 true（Android 没有 /etc/resolv.conf，关闭 DNS 会回落到系统解析失败）")
+            }
+        }
+
+        // 2b) 已有 dns.ipv6 与入参不一致时同步为入参（缺失不新增，避免改动健康段）
+        val ipv6Regex = Regex("^\\s+ipv6\\s*:(.*)$")
+        val ipv6Idx = inner.indexOfFirst { ipv6Regex.matches(it) }
+        if (ipv6Idx >= 0) {
+            val rest = ipv6Regex.matchEntire(inner[ipv6Idx])!!.groupValues[1]
+            val value = rest.substringBefore('#').trim().trim('"', '\'')
+            val current = when {
+                value.equals("true", ignoreCase = true) -> true
+                value.equals("false", ignoreCase = true) -> false
+                else -> null
+            }
+            if (current != null && current != ipv6) {
+                val lead = inner[ipv6Idx].takeWhile { it == ' ' || it == '\t' }
+                val comment = if (rest.contains('#')) " #" + rest.substringAfter('#') else ""
+                inner[ipv6Idx] = "${lead.ifEmpty { indent }}ipv6: $ipv6$comment"
+                changed = true
+                notes.add("dns.ipv6 已按设置同步为 $ipv6")
             }
         }
 
@@ -193,26 +234,224 @@ object AndroidDns {
 
     // ============================================================ 工具
 
-    private fun generatedBlock(fallback: Boolean, fakeIp: Boolean, ipv6: Boolean): List<String> {
+    /**
+     * 生成完整 dns 块。[preserved] 为流式 dns 转换时保留的原有键（键 to 流式值），
+     * 已保留的键不再生成默认值，避免重复键；未保留 fake-ip-filter 时补默认清单
+     * （与 YamlExporter 导出共用同一份，避免 captive portal / NTP / STUN 被 fake-ip 抓走）。
+     */
+    private fun generatedBlock(
+        fallback: Boolean,
+        fakeIp: Boolean,
+        ipv6: Boolean,
+        preserved: List<Pair<String, String>> = emptyList(),
+    ): List<String> {
+        val preservedKeys = preserved.map { it.first }.toSet()
         val out = ArrayList<String>()
         out.add("dns:")
         out.add("  enable: true")
         out.add("  enhanced-mode: ${if (fakeIp) "fake-ip" else "redir-host"}")
         out.add("  ipv6: $ipv6")
-        out.add("  default-nameserver:")
-        DEFAULT_NAMESERVERS.forEach { out.add("    - $it") }
-        out.add("  nameserver:")
-        DEFAULT_NAMESERVERS_WITH_DOH.forEach { out.add("    - ${YamlExporter.yamlStr(it)}") }
-        out.add("  proxy-server-nameserver:")
-        DEFAULT_NAMESERVERS.forEach { out.add("    - $it") }
-        if (fallback) {
+        if ("default-nameserver" !in preservedKeys) {
+            out.add("  default-nameserver:")
+            DEFAULT_NAMESERVERS.forEach { out.add("    - $it") }
+        }
+        if ("nameserver" !in preservedKeys) {
+            out.add("  nameserver:")
+            DEFAULT_NAMESERVERS_WITH_DOH.forEach { out.add("    - ${YamlExporter.yamlStr(it)}") }
+        }
+        if ("proxy-server-nameserver" !in preservedKeys) {
+            out.add("  proxy-server-nameserver:")
+            DEFAULT_NAMESERVERS.forEach { out.add("    - $it") }
+        }
+        if (fallback && "fallback" !in preservedKeys) {
             out.add("  fallback:")
             FALLBACK_DOH.forEach { out.add("    - ${YamlExporter.yamlStr(it)}") }
+        }
+        if (fallback && "fallback-filter" !in preservedKeys) {
             out.add("  fallback-filter:")
             out.add("    geoip: true")
             out.add("    geoip-code: CN")
         }
+        if ("fake-ip-filter" !in preservedKeys) {
+            out.add("  fake-ip-filter:")
+            YamlExporter.DEFAULT_FAKE_IP_FILTER.forEach { out.add("    - ${YamlExporter.yamlSingle(it)}") }
+        }
+        // 保留键原样落块（值保持流式写法，system 解析器仍清洗为显式安全 DNS）
+        for ((key, value) in preserved) {
+            out.add(sanitizeDnsLine("  $key: $value").first)
+        }
         return out
+    }
+
+    /** 一行里引号外花括号的净增减（`{` 为 +1，`}` 为 -1）。 */
+    private fun braceDelta(line: String): Int {
+        var delta = 0
+        var quote: Char? = null
+        var i = 0
+        while (i < line.length) {
+            val ch = line[i]
+            if (quote != null) {
+                if (quote == '"' && ch == '\\') i++
+                else if (ch == quote) quote = null
+            } else if (ch == '"' || ch == '\'') {
+                quote = ch
+            } else if (ch == '#') {
+                break
+            } else if (ch == '{') {
+                delta++
+            } else if (ch == '}') {
+                delta--
+            }
+            i++
+        }
+        return delta
+    }
+
+    /** 取流式映射外层 `{...}` 内部文本（按深度匹配闭合，嵌套映射的 `}` 不误截）。 */
+    private fun extractFlowBody(flowText: String): String {
+        val start = flowText.indexOf('{')
+        if (start < 0) return ""
+        var depth = 0
+        var quote: Char? = null
+        var i = start
+        while (i < flowText.length) {
+            val ch = flowText[i]
+            if (quote != null) {
+                if (quote == '"' && ch == '\\') i++
+                else if (ch == quote) quote = null
+            } else if (ch == '"' || ch == '\'') {
+                quote = ch
+            } else if (ch == '{') {
+                depth++
+            } else if (ch == '}') {
+                depth--
+                if (depth == 0) return flowText.substring(start + 1, i)
+            }
+            i++
+        }
+        return flowText.substring(start + 1)
+    }
+
+    /**
+     * 解析流式 dns 映射体（外层 `{` 之后的内容）为顶层键值对：
+     * 按深度 0 的逗号切分（跳过引号与嵌套 `[]`/`{}` 内的逗号，如 nameserver-policy），
+     * 同名键只保留首次出现，值里的换行折叠为空格以便落成单行块级写法。
+     */
+    private fun parseFlowDnsEntries(flowBody: String): List<Pair<String, String>> {
+        val entries = ArrayList<Pair<String, String>>()
+        val seen = HashSet<String>()
+        for (part in splitTopLevel(flowBody, ',')) {
+            val entry = part.trim()
+            if (entry.isEmpty()) continue
+            val colon = indexOfTopLevel(entry, ':')
+            if (colon <= 0) continue
+            val key = entry.substring(0, colon).trim().trim('"', '\'')
+            if (key.isEmpty() || !seen.add(key)) continue
+            val value = collapseFlowWhitespace(entry.substring(colon + 1)).trim()
+            entries.add(key to value)
+        }
+        return entries
+    }
+
+    /** 流式值是否值得保留：空值 / null 不保留；服务器类键只剩 system 时不保留（改用默认块）。 */
+    private fun isPreservableFlowValue(key: String, value: String): Boolean {
+        val v = value.trim()
+        if (v.isEmpty() || v == "[]" || v == "{}" || v.equals("null", ignoreCase = true) || v == "~") return false
+        if (key in setOf("default-nameserver", "nameserver", "proxy-server-nameserver", "fallback", "direct-nameserver")) {
+            val items = if (v.startsWith("[") && v.endsWith("]")) {
+                splitTopLevel(v.substring(1, v.length - 1), ',').map { it.trim() }.filter { it.isNotEmpty() }
+            } else {
+                listOf(v)
+            }
+            if (items.isEmpty()) return false
+            if (items.all { YamlExporter.isSystemDnsServer(it) }) return false
+        }
+        return true
+    }
+
+    /** 按深度 0（引号与 `[]`/`{}` 之外）的分隔符切分流式文本。 */
+    private fun splitTopLevel(text: String, delimiter: Char): List<String> {
+        val parts = ArrayList<String>()
+        var depth = 0
+        var quote: Char? = null
+        var start = 0
+        var i = 0
+        while (i < text.length) {
+            val ch = text[i]
+            if (quote != null) {
+                if (quote == '"' && ch == '\\') i++
+                else if (ch == quote) quote = null
+            } else if (ch == '"' || ch == '\'') {
+                quote = ch
+            } else if (ch == '[' || ch == '{') {
+                depth++
+            } else if (ch == ']' || ch == '}') {
+                if (depth > 0) depth--
+            } else if (ch == delimiter && depth == 0) {
+                parts.add(text.substring(start, i))
+                start = i + 1
+            }
+            i++
+        }
+        parts.add(text.substring(start))
+        return parts
+    }
+
+    /** 找深度 0（引号与 `[]`/`{}` 之外）首次出现的字符位置；没有返回 -1。 */
+    private fun indexOfTopLevel(text: String, target: Char): Int {
+        var depth = 0
+        var quote: Char? = null
+        var i = 0
+        while (i < text.length) {
+            val ch = text[i]
+            if (quote != null) {
+                if (quote == '"' && ch == '\\') i++
+                else if (ch == quote) quote = null
+            } else if (ch == '"' || ch == '\'') {
+                quote = ch
+            } else if (ch == '[' || ch == '{') {
+                depth++
+            } else if (ch == ']' || ch == '}') {
+                if (depth > 0) depth--
+            } else if (ch == target && depth == 0) {
+                return i
+            }
+            i++
+        }
+        return -1
+    }
+
+    /** 把流式值里引号外的换行与连续空白折叠为单个空格，引号内原样保留。 */
+    private fun collapseFlowWhitespace(value: String): String {
+        val sb = StringBuilder()
+        var quote: Char? = null
+        var pendingSpace = false
+        var i = 0
+        while (i < value.length) {
+            val ch = value[i]
+            if (quote != null) {
+                sb.append(ch)
+                if (quote == '"' && ch == '\\' && i + 1 < value.length) {
+                    sb.append(value[i + 1])
+                    i++
+                } else if (ch == quote) {
+                    quote = null
+                }
+            } else if (ch == '"' || ch == '\'') {
+                if (pendingSpace && sb.isNotEmpty()) sb.append(' ')
+                pendingSpace = false
+                quote = ch
+                sb.append(ch)
+            } else if (ch.isWhitespace()) {
+                pendingSpace = true
+            } else {
+                if (pendingSpace && sb.isNotEmpty()) sb.append(' ')
+                pendingSpace = false
+                sb.append(ch)
+            }
+            i++
+        }
+        return sb.toString()
     }
 
     /** v0.3.9：探测 dns 段内键层级的最小缩进（默认 2 空格）；忽略空行、注释与列表项。 */

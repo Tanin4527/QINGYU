@@ -249,4 +249,114 @@ class AndroidDnsTest {
         assertFalse(res.changed)
         assertEquals(healthy, res.yaml)
     }
+
+    // ---- CFG-28：流式 dns 保键 + 默认 fake-ip-filter + ipv6 同步 ----
+
+    @Test
+    fun androidDnsFlowStylePreservesNameserverPolicyAndCustomFakeIpFilter() {
+        val yaml = listOf(
+            "mixed-port: 7890",
+            "dns: {enable: true, ipv6: true, enhanced-mode: fake-ip, nameserver: [223.5.5.5], " +
+                "nameserver-policy: {\"+.example.com\": [https://dns.example.com/dns-query], \"geosite:cn\": 223.5.5.5}, " +
+                "fake-ip-filter: ['*.custom.example', '+.lan'], fake-ip-range: 198.18.0.1/16}",
+            "proxies:",
+            "  - name: \"hk-01\"",
+        ).joinToString("\n")
+        val res = AndroidDns.ensureAndroidSafe(yaml, ipv6 = false)
+        assertTrue(res.changed)
+        val outLines = res.yaml.lines()
+        assertEquals(listOf("mixed-port: 7890", "dns:", "proxies:"), topLevelLines(res.yaml))
+        // nameserver-policy 与自定义 fake-ip-filter 原样保留，不被生成块吞掉
+        assertTrue(res.yaml.contains("  nameserver-policy: {\"+.example.com\": [https://dns.example.com/dns-query], \"geosite:cn\": 223.5.5.5}"))
+        assertTrue(outLines.contains("  fake-ip-filter: ['*.custom.example', '+.lan']"))
+        assertTrue(outLines.contains("  fake-ip-range: 198.18.0.1/16"))
+        // 自定义 fake-ip-filter 在时不再补默认清单，也不重复键
+        assertEquals(1, outLines.count { it.trimStart().startsWith("fake-ip-filter:") })
+        assertFalse(res.yaml.contains("captive.apple.com"))
+        // 自定义 nameserver 保留，不重复生成
+        assertTrue(outLines.contains("  nameserver: [223.5.5.5]"))
+        assertEquals(1, outLines.count { it.trimStart().startsWith("nameserver:") })
+        // ipv6 按入参同步（流式里是 true，入参 false）
+        assertTrue(outLines.contains("  ipv6: false"))
+        assertEquals(1, outLines.count { it.trimStart().startsWith("ipv6:") })
+        assertTrue(res.yaml.endsWith("proxies:\n  - name: \"hk-01\""))
+    }
+
+    @Test
+    fun androidDnsMultilineFlowStylePreservesNestedPolicy() {
+        val yaml = listOf(
+            "mode: rule",
+            "dns: {",
+            "  enable: true,",
+            "  nameserver-policy: {",
+            "    \"+.example.com\": [system, 119.29.29.29]",
+            "  },",
+            "  fake-ip-filter: ['*.lan']",
+            "}",
+            "rules:",
+            "  - MATCH,DIRECT",
+        ).joinToString("\n")
+        val res = AndroidDns.ensureAndroidSafe(yaml)
+        assertTrue(res.changed)
+        assertEquals(listOf("mode: rule", "dns:", "rules:"), topLevelLines(res.yaml))
+        // 嵌套 policy 保留且其中 system 清洗为显式安全 DNS
+        assertTrue(res.yaml.contains("  nameserver-policy: { \"+.example.com\": [223.5.5.5, 119.29.29.29] }"))
+        assertTrue(res.yaml.lines().contains("  fake-ip-filter: ['*.lan']"))
+        assertFalse(Regex("system", RegexOption.IGNORE_CASE).containsMatchIn(res.yaml.substringAfter("dns:").substringBefore("\nrules:")))
+        assertTrue(res.yaml.endsWith("rules:\n  - MATCH,DIRECT"))
+    }
+
+    @Test
+    fun androidDnsGeneratedBlockContainsDefaultFakeIpFilter() {
+        val yaml = listOf(
+            "mode: rule",
+            "proxies:",
+            "  - name: \"hk-01\"",
+        ).joinToString("\n")
+        val res = AndroidDns.ensureAndroidSafe(yaml)
+        assertTrue(res.changed)
+        val outLines = res.yaml.lines()
+        assertTrue(outLines.contains("  fake-ip-filter:"))
+        assertTrue(outLines.contains("    - 'captive.apple.com'"))
+        assertTrue(outLines.contains("    - 'connectivitycheck.gstatic.com'"))
+        assertTrue(outLines.contains("    - '*.lan'"))
+        assertTrue(outLines.contains("    - '+.msftconnecttest.com'"))
+        assertEquals(1, outLines.count { it.trimStart().startsWith("fake-ip-filter:") })
+    }
+
+    @Test
+    fun androidDnsFlowStyleWithoutFakeIpFilterGetsDefaultFilter() {
+        val yaml = "dns: {enable: true, nameserver: [system]}"
+        val res = AndroidDns.ensureAndroidSafe(yaml)
+        assertTrue(res.changed)
+        assertTrue(res.yaml.lines().contains("  fake-ip-filter:"))
+        assertTrue(res.yaml.lines().contains("    - 'captive.apple.com'"))
+        // nameserver 只剩 system 时仍用默认块，不保留流式写法
+        assertFalse(res.yaml.contains("nameserver: ["))
+    }
+
+    @Test
+    fun androidDnsExistingIpv6IsSyncedToParameter() {
+        val base = listOf(
+            "dns:",
+            "  enable: true",
+            "  ipv6: false",
+            "  nameserver:",
+            "    - 223.5.5.5",
+            "  default-nameserver:",
+            "    - 223.5.5.5",
+            "  proxy-server-nameserver:",
+            "    - 223.5.5.5",
+            "proxies:",
+            "  - name: \"hk-01\"",
+        ).joinToString("\n")
+        val synced = AndroidDns.ensureAndroidSafe(base, ipv6 = true)
+        assertTrue("已有 ipv6=false 与入参 true 不一致时必须同步", synced.changed)
+        assertTrue(synced.yaml.lines().contains("  ipv6: true"))
+        assertFalse(synced.yaml.lines().contains("  ipv6: false"))
+        // 与入参一致时健康段原样返回
+        val untouched = AndroidDns.ensureAndroidSafe(base, ipv6 = false)
+        assertFalse(untouched.changed)
+        assertEquals(base, untouched.yaml)
+    }
 }
