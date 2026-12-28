@@ -272,6 +272,124 @@ class SubscriptionMergerTest {
         assertEquals(1, healthy.yaml.split('\n').count { it.trim() == "qingyu-sub-kitty:" })
     }
 
+    // ============================================================ MERGE-16：9 组混合写法全部挂载（真机只挂 2 组的回归）
+
+    @Test fun mergeAttachesProviderToAllNineGroupsAcrossYamlForms() {
+        // 9 个地区/全球筛选组，覆盖真机模板的混合写法：
+        // 行内 use / 块级 use / 只有 filter 没有 use / 组首键不是 name / 流式组 /
+        // `-` 独占一行 / 引号键 / 跨行行内数组 / use 列表项与 use 键同缩进，
+        // 且 proxy-groups: 行尾带注释。旧版只认 `- name:` 打头 + 带 use 的组，只会挂上其中 2 个。
+        val shell = """
+            mixed-port: 7890
+            mode: rule
+            proxies:
+              - name: "HK#1"
+                type: trojan
+                server: hk1.example.net
+                port: 443
+                password: "pw1"
+              - {name: "JP#1", type: ss, server: jp1.example.net, port: 8388, cipher: aes-128-gcm, password: "pw2"}
+            proxy-providers:
+              ikelee_1:
+                type: http
+                url: "https://sub.example.invalid/1"
+                path: ./providers/ikelee_1.yaml
+            proxy-groups: # 筛选策略组
+              - name: "香港节点"
+                type: url-test
+                use: ["ikelee_1"]
+                filter: "(?i)香港"
+              - name: "日本节点"
+                type: url-test
+                use:
+                  - ikelee_1
+                filter: "(?i)日本"
+              - name: "新加坡节点"
+                type: url-test
+                filter: "(?i)新加坡"
+                url: http://www.gstatic.com/generate_204
+                interval: 300
+              - type: url-test
+                name: "美国节点"
+                use: [ikelee_1]
+                filter: "(?i)美国"
+              - {name: "台湾节点", type: url-test, filter: "(?i)台湾"}
+              -
+                name: "韩国节点"
+                type: url-test
+                "use": [ikelee_1]
+                filter: "(?i)韩国"
+              - name: "英国节点"
+                type: url-test
+                use: [
+                  ikelee_1,
+                ]
+                filter: "(?i)英国"
+              - name: "德国节点"
+                type: url-test
+                use:
+                - ikelee_1
+                filter: "(?i)德国"
+              - name: "全球节点"
+                type: select
+                proxies:
+                  - "香港节点"
+                  - DIRECT
+                filter: ".*"
+              - name: "策略"
+                type: select
+                proxies:
+                  - "香港节点"
+                  - DIRECT
+            rules:
+              - MATCH,策略
+        """.trimIndent() + "\n"
+        val res = SubscriptionMerger.merge(
+            shellYaml = shell,
+            profileName = "iKeLee.lcf",
+            subName = "Kitty",
+            subUrl = "https://sub.example.invalid/kitty",
+            subNodes = kittyNodes(6),
+        )
+        assertTrue(res.merged)
+        assertTrue(res.providerAttached)
+        // 9 个筛选组全部新挂上；普通 select 组「策略」不挂
+        assertEquals(9, res.groupsUpdated)
+        val expectedGroups = listOf(
+            "香港节点", "日本节点", "新加坡节点", "美国节点", "台湾节点",
+            "韩国节点", "英国节点", "德国节点", "全球节点",
+        )
+        assertEquals(expectedGroups, res.attachedGroupNames)
+        assertTrue(res.unattachedGroupNames.isEmpty())
+        // 日志带挂载组名明细，且没有未挂载告警
+        assertTrue(res.logLine.contains("9 个筛选策略组"))
+        for (name in expectedGroups) {
+            assertTrue("日志应包含组名：$name", res.logLine.contains(name))
+        }
+        assertFalse(res.logLine.contains("未挂载"))
+        // 每组都真正写入了 provider：行内/补行 use 含 qingyu-sub-kitty，块级 use 有列表项
+        val mergedLines = res.yaml.split('\n')
+        assertEquals(
+            7,
+            mergedLines.count { it.contains("use") && it.contains("qingyu-sub-kitty") },
+        )
+        assertEquals(2, mergedLines.count { it.trim() == "- qingyu-sub-kitty" })
+        // 只有 filter 的组补上了 use 行（新加坡 / 台湾流式 / 全球）
+        assertTrue(res.yaml.contains("use: [qingyu-sub-kitty]"))
+        assertTrue(res.yaml.contains("{use: [qingyu-sub-kitty], name: \"台湾节点\""))
+        // 跨行行内数组被收拢成一行，没有残留的孤儿行
+        assertTrue(res.yaml.contains("use: [ikelee_1, qingyu-sub-kitty]"))
+        assertFalse(mergedLines.any { it.trim() == "ikelee_1," })
+
+        // 幂等：再合体一次不重复挂，组数不再增加
+        val again = SubscriptionMerger.merge(
+            res.yaml, "iKeLee.lcf", "Kitty", "https://sub.example.invalid/kitty", kittyNodes(6),
+        )
+        assertEquals(0, again.groupsUpdated)
+        assertTrue(again.attachedGroupNames.isEmpty())
+        assertTrue(again.unattachedGroupNames.isEmpty())
+    }
+
     // ============================================================ fixtures
 
     /** 类似 iKeLee.lcf 转换后的配置壳：2 个本地节点 + N 个 proxy-providers + 9 个 use:+filter: 过滤组 + 11 个普通策略组 + 22 条规则。 */
