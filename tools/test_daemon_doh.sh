@@ -67,16 +67,23 @@ export QINGYU_BASE="$TMP/base"
 export QINGYU_SELF="$TMP/not-used.sh"
 export QINGYU_APP_FILES="$TMP/appfiles"
 export QINGYU_PROC_NET_TCP="$TMP/proc_net_tcp"
-mkdir -p "$QINGYU_BASE" "$QINGYU_APP_FILES/mihomo"
+export QINGYU_PROC_NET_ROUTE="$TMP/proc_net_route"
+export QINGYU_NET_CLASS_DIR="$TMP/net"
+mkdir -p "$QINGYU_BASE" "$QINGYU_APP_FILES/mihomo" "$QINGYU_NET_CLASS_DIR"
 : > "$QINGYU_PROC_NET_TCP"
+: > "$QINGYU_PROC_NET_ROUTE"
 . "$DAEMON"
 
 reset_mock() {
   rm -f "$MOCK_DIR/calls.log" "$MOCK_DIR/http_rules" "$MOCK_DIR/doh_223" "$MOCK_DIR/doh_223.rc" \
         "$MOCK_DIR/doh_cf" "$MOCK_DIR/doh_cf.rc" "$IP_CACHE" "$DOH_OUT" "$TMP/doh.out" "$TMP/body.out" \
-        "$BASE/proxy.port" "$MIX_DIR/proxy.port"
+        "$BASE/proxy.port" "$MIX_DIR/proxy.port" "$BASE/auth.hdr"
+  rm -rf "$QINGYU_NET_CLASS_DIR"
+  mkdir -p "$QINGYU_NET_CLASS_DIR"
+  PHYS_IFACE=""
   : > "$MOCK_DIR/calls.log"
   : > "$QINGYU_PROC_NET_TCP"
+  : > "$QINGYU_PROC_NET_ROUTE"
 }
 call_doh() {
   doh_resolve_ip "$@" > "$TMP/doh.out" 2>/dev/null
@@ -175,6 +182,7 @@ eq "doh all-down empty out" "" "$DOH_IP"
 # ---------------------------------------------------------------- http_post 通道顺序
 RELAY_URL="https://qingyu-relay.tanin4527.workers.dev"
 export RELAY_URL
+DEVICE_TOKEN=$(printf 'test-token-%s' placeholder)
 
 # 1) DoH 锁 IP --resolve 成功
 reset_mock
@@ -345,6 +353,138 @@ eq "http_post dynamic proxy rc" "0" "$RC"
 eq "http_post dynamic proxy body" '{"ok":"dyn"}' "$(cat "$TMP/body.out")"
 if grep -q -- "-x http://127.0.0.1:7333" "$MOCK_DIR/calls.log"; then ok; else bad "http_post uses dynamic proxy port 7333"; fi
 if grep -q -- "-x http://127.0.0.1:7890" "$MOCK_DIR/calls.log"; then bad "http_post must not hardcode 7890"; else ok; fi
+
+
+# ---------------------------------------------------------------- DAEMON-45 物理网卡 / auth.hdr / env 白名单 / mktemp
+# mock sysfs + /proc/net/route：tun/lo/dummy 即使 metric 最小也排除，down 的物理网卡排除，
+# up 的物理网卡里取 metric 最小者（phys7 metric 50 胜 phys9 metric 100）
+mock_iface() { # mock_iface <name> <operstate>
+  mkdir -p "$QINGYU_NET_CLASS_DIR/$1"
+  printf '%s\n' "$2" > "$QINGYU_NET_CLASS_DIR/$1/operstate"
+}
+mock_default_route() { # mock_default_route <iface> <metric>
+  printf '%s\t00000000\t0101A8C0\t0003\t0\t0\t%s\t00000000\t0\t0\t0\n' "$1" "$2" >> "$QINGYU_PROC_NET_ROUTE"
+}
+setup_phys_ifaces() {
+  reset_mock
+  printf 'Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n' > "$QINGYU_PROC_NET_ROUTE"
+  mock_iface tun0 up;    mock_default_route tun0 0
+  mock_iface lo up;      mock_default_route lo 0
+  mock_iface dummy0 up;  mock_default_route dummy0 0
+  mock_iface phys8 down; mock_default_route phys8 10
+  mock_iface phys9 up;   mock_default_route phys9 100
+  mock_iface phys7 up;   mock_default_route phys7 50
+}
+setup_phys_ifaces
+detect_physical_iface >/dev/null 2>&1
+eq "detect physical iface excludes tun/lo/dummy/down, lowest metric" "phys7" "$PHYS_IFACE"
+if is_physical_iface_name tun0; then bad "tun0 not physical"; else ok; fi
+if is_physical_iface_name "bad;name"; then bad "iface name injection rejected"; else ok; fi
+
+# 无物理默认路由 → PHYS_IFACE 为空（走无 --interface 兜底）
+reset_mock
+printf 'Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n' > "$QINGYU_PROC_NET_ROUTE"
+mock_iface tun0 up; mock_default_route tun0 0
+if detect_physical_iface >/dev/null 2>&1; then bad "detect no physical iface fails"; else ok; fi
+eq "detect no physical iface empty" "" "$PHYS_IFACE"
+
+# DoH + pin 直连均带 --interface phys7；token 只进 auth.hdr（600），不进 curl 命令行
+setup_phys_ifaces
+RELAY_URL="https://qingyu-relay.tanin4527.workers.dev"
+DEVICE_TOKEN=$(printf 'test-token-%s' placeholder)
+cat > "$MOCK_DIR/doh_223" <<'JSON'
+{"Status":0,"Answer":[{"name":"x","type":1,"TTL":300,"data":"104.21.51.58"}]}
+JSON
+cat > "$MOCK_DIR/http_rules" <<'RULES'
+*--interface phys7*--resolve qingyu-relay.tanin4527.workers.dev:443:104.21.51.58*|0|{"ok":"iface-pin"}
+*|7|
+RULES
+local_proxy_listening() { return 1; }
+http_post "/v1/device/heartbeat" '{"a":1}' > "$TMP/body.out" 2>/dev/null
+RC=$?
+eq "http_post iface pin rc" "0" "$RC"
+eq "http_post iface pin body" '{"ok":"iface-pin"}' "$(cat "$TMP/body.out")"
+if grep -q -- "--interface phys7 .*application/dns-json" "$MOCK_DIR/calls.log"; then ok; else bad "doh uses --interface phys7"; fi
+if grep -q -- "--interface phys7 --resolve" "$MOCK_DIR/calls.log"; then ok; else bad "pin uses --interface phys7"; fi
+if grep -q "test-token-placeholder" "$MOCK_DIR/calls.log"; then bad "token must not be in curl argv"; else ok; fi
+if grep -q -- "-H @$BASE/auth.hdr" "$MOCK_DIR/calls.log"; then ok; else bad "curl uses -H @auth.hdr"; fi
+eq "auth.hdr content" "Authorization: Bearer test-token-placeholder" "$(cat "$BASE/auth.hdr")"
+case "$(ls -l "$BASE/auth.hdr")" in
+  -rw-------*) ok ;;
+  *) bad "auth.hdr mode 600: $(ls -l "$BASE/auth.hdr")" ;;
+esac
+
+# 顺序：--interface pin 失败 → 无代理 → -4 带 --interface 失败 → 无 --interface 兜底成功
+setup_phys_ifaces
+cat > "$MOCK_DIR/doh_223" <<'JSON'
+{"Status":0,"Answer":[{"name":"x","type":1,"TTL":300,"data":"104.21.51.58"}]}
+JSON
+cat > "$MOCK_DIR/http_rules" <<'RULES'
+*--interface phys7*--resolve*|7|
+*-4 *--interface phys7*|7|
+*-4 *|0|{"ok":"noiface"}
+*|7|
+RULES
+local_proxy_listening() { return 1; }
+http_post "/v1/device/heartbeat" '{"a":1}' > "$TMP/body.out" 2>/dev/null
+RC=$?
+eq "http_post noiface fallback rc" "0" "$RC"
+eq "http_post noiface fallback body" '{"ok":"noiface"}' "$(cat "$TMP/body.out")"
+LAST_V4=$(grep -- "^-4 " "$MOCK_DIR/calls.log" | tail -n 1)
+case "$LAST_V4" in
+  *--interface*) bad "final fallback must not use --interface: $LAST_V4" ;;
+  *) ok ;;
+esac
+eq "ipv4 tried with then without interface" "2" "$(grep -c -- '^-4 ' "$MOCK_DIR/calls.log")"
+
+# load_env 逐行白名单：引号/export/注释/未知键/恶意行都不执行，仅三键生效
+reset_mock
+cat > "$ENV_FILE" <<EOF
+# comment
+RELAY_URL="https://relay.example.com/"
+export DEVICE_TOKEN='$DEVICE_TOKEN'
+PKG=com.example.app
+EVIL=\$(touch $TMP/pwned)
+touch $TMP/pwned2
+PATH=/tmp/evil
+EOF
+if load_env; then ok; else bad "load_env whitelist rc"; fi
+eq "load_env relay url stripped slash" "https://relay.example.com" "$RELAY_URL"
+eq "load_env token" "test-token-placeholder" "$DEVICE_TOKEN"
+eq "load_env pkg" "com.example.app" "$PKG"
+eq "load_env svc follows pkg" "com.example.app/.core.remote.QingyuRemoteService" "$SVC_REMOTE"
+if [ -e "$TMP/pwned" ] || [ -e "$TMP/pwned2" ]; then bad "load_env must not execute env file"; else ok; fi
+eq "load_env writes auth.hdr" "Authorization: Bearer test-token-placeholder" "$(cat "$BASE/auth.hdr")"
+
+# load_env 缺 token / 值含空白 → 失败
+printf 'RELAY_URL=https://relay.example.com\n' > "$ENV_FILE"
+if load_env; then bad "load_env missing token fails"; else ok; fi
+printf 'RELAY_URL=https://relay.example.com\nDEVICE_TOKEN=bad token\n' > "$ENV_FILE"
+if load_env; then bad "load_env token with space fails"; else ok; fi
+rm -f "$ENV_FILE"
+RELAY_URL="https://qingyu-relay.tanin4527.workers.dev"
+DEVICE_TOKEN=$(printf 'test-token-%s' placeholder)
+PKG="cc.tanin.qingyu"
+
+# mktemp 回落：$BASE/http.resp.tmp 被目录占用时仍能完成请求，且源码无固定可预测回落路径
+reset_mock
+mkdir -p "$BASE/http.resp.tmp"
+cat > "$MOCK_DIR/doh_223" <<'JSON'
+{"Status":0,"Answer":[{"name":"x","type":1,"TTL":300,"data":"104.21.51.58"}]}
+JSON
+cat > "$MOCK_DIR/http_rules" <<'RULES'
+*--resolve*|0|{"ok":"mktemp"}
+*|7|
+RULES
+local_proxy_listening() { return 1; }
+http_post "/v1/device/heartbeat" '{"a":1}' > "$TMP/body.out" 2>/dev/null
+RC=$?
+eq "http_post mktemp fallback rc" "0" "$RC"
+eq "http_post mktemp fallback body" '{"ok":"mktemp"}' "$(cat "$TMP/body.out")"
+rmdir "$BASE/http.resp.tmp"
+if grep -q 'qingyu-http-\$\$' "$DAEMON"; then bad "daemon must not use predictable tmp fallback"; else ok; fi
+if grep -q 'mktemp' "$DAEMON"; then ok; else bad "daemon uses mktemp"; fi
+if grep -q -- '-H "Authorization' "$DAEMON"; then bad "daemon curl must not pass Authorization header inline"; else ok; fi
 
 echo "----------------------------------------"
 echo "PASS=$PASS FAIL=$FAIL"
