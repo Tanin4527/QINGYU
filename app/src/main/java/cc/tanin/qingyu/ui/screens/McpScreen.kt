@@ -101,7 +101,7 @@ data class McpStatusSummary(
 )
 
 private fun mcpAgeText(atMs: Long, nowMs: Long, verb: String): String {
-    if (atMs <= 0L) return "尚无$verb记录"
+    if (atMs <= 0L) return "尚无${verb}记录"
     val ageSec = ((nowMs - atMs) / 1000L).coerceAtLeast(0L)
     return when {
         ageSec <= 15L -> "刚刚$verb"
