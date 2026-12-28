@@ -65,13 +65,18 @@ export PATH="$BIN:$PATH"
 export QINGYU_DAEMON_LIB=1
 export QINGYU_BASE="$TMP/base"
 export QINGYU_SELF="$TMP/not-used.sh"
-mkdir -p "$QINGYU_BASE"
+export QINGYU_APP_FILES="$TMP/appfiles"
+export QINGYU_PROC_NET_TCP="$TMP/proc_net_tcp"
+mkdir -p "$QINGYU_BASE" "$QINGYU_APP_FILES/mihomo"
+: > "$QINGYU_PROC_NET_TCP"
 . "$DAEMON"
 
 reset_mock() {
   rm -f "$MOCK_DIR/calls.log" "$MOCK_DIR/http_rules" "$MOCK_DIR/doh_223" "$MOCK_DIR/doh_223.rc" \
-        "$MOCK_DIR/doh_cf" "$MOCK_DIR/doh_cf.rc" "$IP_CACHE" "$DOH_OUT" "$TMP/doh.out" "$TMP/body.out"
+        "$MOCK_DIR/doh_cf" "$MOCK_DIR/doh_cf.rc" "$IP_CACHE" "$DOH_OUT" "$TMP/doh.out" "$TMP/body.out" \
+        "$BASE/proxy.port" "$MIX_DIR/proxy.port"
   : > "$MOCK_DIR/calls.log"
+  : > "$QINGYU_PROC_NET_TCP"
 }
 call_doh() {
   doh_resolve_ip "$@" > "$TMP/doh.out" 2>/dev/null
@@ -258,6 +263,88 @@ http_post "/v1/device/heartbeat" '{"a":1}' > "$TMP/body.out" 2>/dev/null
 RC=$?
 eq "http_post doh-down -4 rc" "0" "$RC"
 eq "http_post doh-down -4 body" '{"ok":"v4only"}' "$(cat "$TMP/body.out")"
+
+# ---------------------------------------------------------------- v0.3.12 守护动态端口（proxy.port → 7222 → 7890）
+reset_mock
+eq "proc_port_hex 7222" "1C36" "$(proc_port_hex 7222)"
+eq "proc_port_hex 7890" "1ED2" "$(proc_port_hex 7890)"
+eq "proc_port_hex 65535" "FFFF" "$(proc_port_hex 65535)"
+
+# read_proxy_port_file：仅接受 1..65535 纯数字
+printf '7223\n' > "$TMP/p_valid"
+eq "port file valid" "7223" "$(read_proxy_port_file "$TMP/p_valid")"
+printf '  0080 \r\n' > "$TMP/p_pad"
+eq "port file trims + strips leading zeros" "80" "$(read_proxy_port_file "$TMP/p_pad")"
+printf 'abc\n' > "$TMP/p_alpha"
+if read_proxy_port_file "$TMP/p_alpha" >/dev/null 2>&1; then bad "port file alpha rejected"; else ok; fi
+printf '0\n' > "$TMP/p_zero"
+if read_proxy_port_file "$TMP/p_zero" >/dev/null 2>&1; then bad "port file 0 rejected"; else ok; fi
+printf '65536\n' > "$TMP/p_big"
+if read_proxy_port_file "$TMP/p_big" >/dev/null 2>&1; then bad "port file 65536 rejected"; else ok; fi
+printf '7890\n9999\n' > "$TMP/p_multi"
+eq "port file first line only" "7890" "$(read_proxy_port_file "$TMP/p_multi")"
+if read_proxy_port_file "$TMP/p_missing" >/dev/null 2>&1; then bad "port file missing rejected"; else ok; fi
+
+# port_is_listening：按动态端口转十六进制 + grep -i 兼容大小写
+printf '   0: 0100007F:1c36 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 0 0 0\n' > "$PROC_NET_TCP"
+if port_is_listening 7222; then ok; else bad "port_is_listening 7222 (lowercase hex)"; fi
+if port_is_listening 7223; then bad "port_is_listening 7223 false"; else ok; fi
+printf '   0: 0100007F:1ED2 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 0 0 0\n' > "$PROC_NET_TCP"
+if port_is_listening 7890; then ok; else bad "port_is_listening 7890"; fi
+if port_is_listening 7222; then bad "port_is_listening 7222 after overwrite false"; else ok; fi
+if port_is_listening 99999; then bad "port_is_listening out of range false"; else ok; fi
+: > "$PROC_NET_TCP"
+
+# resolve_proxy_port：优先 $BASE/proxy.port
+reset_mock
+printf '7333\n' > "$BASE/proxy.port"
+resolve_proxy_port
+eq "resolve prefers BASE/proxy.port" "7333" "$PROXY_PORT"
+
+# 无效 $BASE/proxy.port → 其次 $MIX_DIR/proxy.port（App 引擎写入的私有副本）
+printf 'abc\n' > "$BASE/proxy.port"
+printf '7444\n' > "$MIX_DIR/proxy.port"
+resolve_proxy_port
+eq "resolve falls to MIX_DIR/proxy.port" "7444" "$PROXY_PORT"
+
+# 都没有 → 探测 7222（wifiHttpPort 默认值）是否在监听
+rm -f "$BASE/proxy.port" "$MIX_DIR/proxy.port"
+printf '   0: 0100007F:1C36 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 0 0 0\n' > "$PROC_NET_TCP"
+resolve_proxy_port
+eq "resolve probes 7222 listening" "7222" "$PROXY_PORT"
+
+# 7222 不在监听 → 回落 7890
+: > "$PROC_NET_TCP"
+resolve_proxy_port
+eq "resolve falls back 7890" "7890" "$PROXY_PORT"
+
+# local_proxy_listening 按动态 PROXY_PORT 检查（先恢复真实实现：前面的用例用同名桩覆盖了它）
+local_proxy_listening() { port_is_listening "$PROXY_PORT"; }
+printf '   0: 0100007F:1C36 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 0 0 0\n' > "$PROC_NET_TCP"
+PROXY_PORT=7222
+if local_proxy_listening; then ok; else bad "local_proxy_listening dynamic 7222"; fi
+PROXY_PORT=7890
+if local_proxy_listening; then bad "local_proxy_listening dynamic 7890 false"; else ok; fi
+: > "$PROC_NET_TCP"
+
+# http_post 走本机代理时用动态端口 7333（不再写死 7890）
+reset_mock
+printf '7333\n' > "$BASE/proxy.port"
+cat > "$MOCK_DIR/doh_223" <<'JSON'
+{"Status":0,"Answer":[{"name":"x","type":1,"TTL":300,"data":"104.21.51.58"}]}
+JSON
+cat > "$MOCK_DIR/http_rules" <<'RULES'
+*--resolve qingyu-relay.tanin4527.workers.dev:443:104.21.51.58*|7|
+*-x http://127.0.0.1:7333*|0|{"ok":"dyn"}
+*|7|
+RULES
+local_proxy_listening() { return 0; }
+http_post "/v1/device/heartbeat" '{"a":1}' > "$TMP/body.out" 2>/dev/null
+RC=$?
+eq "http_post dynamic proxy rc" "0" "$RC"
+eq "http_post dynamic proxy body" '{"ok":"dyn"}' "$(cat "$TMP/body.out")"
+if grep -q -- "-x http://127.0.0.1:7333" "$MOCK_DIR/calls.log"; then ok; else bad "http_post uses dynamic proxy port 7333"; fi
+if grep -q -- "-x http://127.0.0.1:7890" "$MOCK_DIR/calls.log"; then bad "http_post must not hardcode 7890"; else ok; fi
 
 echo "----------------------------------------"
 echo "PASS=$PASS FAIL=$FAIL"

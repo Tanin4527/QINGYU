@@ -28,8 +28,8 @@ object SubscriptionFetcher {
     /** 订阅拉取 UA 链：Clash 兼容 UA 优先，失败回落 Loon UA。 */
     const val UA_CLASH = "clash-verge/v1.7.7"
     const val UA_LOON = "Loon/3.5.5"
-    /** 轻羽自身 UA（同步 Defaults.APP_VERSION = 0.3.11）。 */
-    const val UA_QINGYU = "QingYu/0.3.11 (Android)"
+    /** 轻羽自身 UA（同步 Defaults.APP_VERSION = 0.3.12）。 */
+    const val UA_QINGYU = "QingYu/0.3.12 (Android)"
 
     data class FetchedSub(
         val body: String,

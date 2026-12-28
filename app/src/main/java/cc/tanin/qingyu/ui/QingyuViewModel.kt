@@ -351,13 +351,14 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 // v0.3.4：已安装过 Root 守护但脚本还是旧版（心跳无硬超时）→ 自动静默升级并重启守护
                 // v0.3.5：旧版脚本（0.3.4 及以前）自动升级到 0.3.5-ipv4-fallback（curl -4 优先 + 本机代理 7890 兜底）
                 // v0.3.10：只要 # QINGYU_DAEMON_VER= 变了（0.3.10-doh-pin：DoH 直连解析 + --resolve 锁死干净 IP）就自动替换并重启
+                // v0.3.12：升到 0.3.12-port-dyn（守护动态读取 proxy.port / 探测 7222，不再写死 7890）同样自动无损替换
                 if (loaded.remoteDaemonInstalled && loaded.runMode == RunMode.ROOT) {
                     viewModelScope.launch(Dispatchers.IO) {
                         val upgraded = runCatching {
                             RootDaemonInstaller.upgradeIfOutdated(qingyuApp, loaded.remoteRelayUrl, loaded.remoteDeviceToken)
                         }.getOrDefault(false)
                         if (upgraded) {
-                            DiagLog.add("REMOTE", "已自动升级 Root 守护脚本到 v0.3.10（DoH 直连解析 + --resolve 锁死干净 IP）")
+                            DiagLog.add("REMOTE", "已自动升级 Root 守护脚本到 v0.3.12（动态代理端口 proxy.port / 7222 探测）")
                         }
                     }
                 }

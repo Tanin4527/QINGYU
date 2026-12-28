@@ -502,6 +502,82 @@ class SubscriptionMergerTest {
     }
 
 
+    // ============================================================ v0.3.12：只有 filter 没有 use 的组清掉占位 DIRECT
+
+    @Test fun mergeReplacesSingleDirectPlaceholderInFilterOnlyGroups() {
+        // v0.3.12：只有 filter 没有 use 的组若 proxies 仅含占位单个 "DIRECT"（块级行内数组 /
+        // 块级列表 / 流式首字段或末字段），补挂 use 时把占位 DIRECT 换成 use，不再残留 DIRECT；
+        // 多成员 proxies（如全球组）原样保留。
+        val shell = """
+            mixed-port: 7890
+            mode: rule
+            proxies:
+              - name: "HK#1"
+                type: trojan
+                server: hk1.example.net
+                port: 443
+                password: "pw1"
+            proxy-providers:
+              ikelee_1:
+                type: http
+                url: "https://sub.example.invalid/1"
+                path: ./providers/ikelee_1.yaml
+            proxy-groups:
+              - name: "香港节点"
+                type: url-test
+                proxies: ["DIRECT"]
+                filter: "(?i)香港"
+              - name: "日本节点"
+                type: url-test
+                proxies:
+                  - "DIRECT"
+                filter: "(?i)日本"
+              - {name: "台湾节点", type: url-test, proxies: ["DIRECT"], filter: "(?i)台湾"}
+              - {name: "英国节点", type: url-test, filter: "(?i)英国", proxies: ["DIRECT"]}
+              - {name: "美国节点", type: url-test, filter: "(?i)美国"}
+              - name: "全球节点"
+                type: select
+                proxies:
+                  - "香港节点"
+                  - DIRECT
+                filter: ".*"
+            rules:
+              - MATCH,香港节点
+        """.trimIndent() + "\n"
+        val res = SubscriptionMerger.merge(
+            shellYaml = shell,
+            profileName = "iKeLee.lcf",
+            subName = "Kitty",
+            subUrl = "https://sub.example.invalid/kitty",
+            subNodes = kittyNodes(2),
+        )
+        assertTrue(res.merged)
+        assertTrue(res.providerAttached)
+        assertEquals(6, res.groupsUpdated)
+        val lines = res.yaml.split('\n')
+        // 6 组全部挂上 qingyu-sub-kitty（香港 / 日本 / 台湾流式 / 英国流式末字段 / 美国流式 / 全球多成员）
+        assertEquals(6, lines.count { it.contains("use: [qingyu-sub-kitty]") })
+        // 占位 DIRECT 已全部清掉：只剩全球组的 1 处
+        assertEquals(1, lines.count { it.contains("DIRECT") })
+        assertFalse(res.yaml.contains("proxies: [\"DIRECT\"]"))
+        assertFalse(lines.any { it.trim() == "- \"DIRECT\"" })
+        // 流式组：先移除 proxies 占位再补 use，仍是合法流式映射
+        assertTrue(res.yaml.contains("{use: [qingyu-sub-kitty], name: \"台湾节点\", type: url-test, filter: \"(?i)台湾\"}"))
+        assertTrue(res.yaml.contains("{use: [qingyu-sub-kitty], name: \"英国节点\", type: url-test, filter: \"(?i)英国\"}"))
+        assertTrue(res.yaml.contains("{use: [qingyu-sub-kitty], name: \"美国节点\", type: url-test, filter: \"(?i)美国\"}"))
+        // 全球组多成员 proxies 不被误改
+        val globalBlock = res.yaml.substringAfter("- name: \"全球节点\"")
+        assertTrue(globalBlock.contains("use: [qingyu-sub-kitty]"))
+        assertTrue(globalBlock.contains("- DIRECT"))
+
+        // 幂等：再合体一次不重复挂
+        val again = SubscriptionMerger.merge(
+            res.yaml, "iKeLee.lcf", "Kitty", "https://sub.example.invalid/kitty", kittyNodes(2),
+        )
+        assertEquals(0, again.groupsUpdated)
+        assertTrue(again.unattachedGroupNames.isEmpty())
+    }
+
     // ============================================================ CFG-24：引号 provider 键 + 手工节点 attach
 
     @Test fun mergeRecognizesQuotedExistingProviderKeyAndDoesNotAttachNonexistentProvider() {

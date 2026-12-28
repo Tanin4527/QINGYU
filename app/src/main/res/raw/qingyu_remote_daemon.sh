@@ -1,5 +1,9 @@
 #!/system/bin/sh
-# QINGYU_DAEMON_VER=0.3.10-doh-pin
+# QINGYU_DAEMON_VER=0.3.12-port-dyn
+# v0.3.12 动态端口：本机代理端口不再写死 127.0.0.1:7890（CFG-27 后默认监听 HTTP 7222 / SOCKS5 7221）：
+#   - PROXY_PORT 优先读取 $BASE/proxy.port（仅接受 1..65535 纯数字），其次 $MIX_DIR/proxy.port（App 引擎启动时写入的实际 HTTP/mixed 端口），
+#     再探测 7222（wifiHttpPort 默认值）是否在监听，最后回落 7890；
+#   - local_proxy_listening() 按当前 PROXY_PORT 动态转 4 位十六进制查 /proc/net/tcp（grep -i 兼容大小写）+ ss 兜底。
 # v0.3.10 加固：根治运营商 / 漫游网络的假 IPv4 DNS 污染（把 *.workers.dev 解析成 199.59.148.247 等 Twitter/X 段）：
 #   - 纯 POSIX sh 直连 DoH JSON（223.5.5.5/resolve → 1.1.1.1/dns-query，IP 字面量不依赖系统 DNS）解析中继域名，
 #     用 sed/awk/grep 提取第一个合法且非污染的 IPv4，缓存到 $BASE/relay.ip（TTL 600s，失败强制刷新）；
@@ -52,7 +56,10 @@ RELAY_URL=""
 DEVICE_TOKEN=""
 WGET_CMD=""
 PROXY_HOST="127.0.0.1"
-PROXY_PORT="7890"
+PROXY_DEFAULT_PORT="7890"
+PROXY_FALLBACK_PORT="7222"
+PROXY_PORT="$PROXY_DEFAULT_PORT"
+PROC_NET_TCP="${QINGYU_PROC_NET_TCP:-/proc/net/tcp}"
 
 PATH="/system/bin:/system/xbin:/vendor/bin:/data/adb/magisk:/data/adb/ksu/bin:$PATH"
 export PATH
@@ -254,7 +261,7 @@ http_post() {
   # $1 = path（如 /v1/device/heartbeat）  $2 = JSON body → 标准输出为响应体
   # v0.3.10：
   # - curl 分支先对中继 host 做 DoH 直连解析，拿到干净 IPv4 就 --resolve 锁死（完全绕开系统 DNS）；
-  # - 未拿到 / 失败且本机 127.0.0.1:7890 在监听 → 改走本机代理（-x 127.0.0.1:7890）；
+  # - 未拿到 / 失败且本机代理端口（PROXY_PORT 动态解析：proxy.port → 7222 → 7890）在监听 → 改走本机代理（-x）；
   # - 第 1 步用的是缓存 IP 且失败 → 清空缓存强制刷新 DoH，用新 IP 再 --resolve 重试一次；
   # - 最后兜底原有 curl -4；响应写 $RESP_TMP 文件 + 硬超时杀死客户端本体，绝不挂死主循环；
   # - wget 回退保持 -T 15 -t 1。
@@ -289,14 +296,17 @@ http_post() {
         fi
       fi
     fi
-    if [ "$_done" != "1" ] && local_proxy_listening; then
-      log "直连失败（rc=$_rc），本机代理 ${PROXY_HOST}:${PROXY_PORT} 在监听，改走本机代理重试"
-      : > "$RESP_TMP" 2>/dev/null || true
-      curl_post proxy "$_url" "$_body"
-      _rc=$?
-      if [ "$_rc" = "0" ] && [ -s "$RESP_TMP" ]; then
-        _done="1"
-        log "已通过本机代理 ${PROXY_HOST}:${PROXY_PORT} 恢复心跳"
+    if [ "$_done" != "1" ]; then
+      resolve_proxy_port
+      if local_proxy_listening; then
+        log "直连失败（rc=$_rc），本机代理 ${PROXY_HOST}:${PROXY_PORT} 在监听，改走本机代理重试"
+        : > "$RESP_TMP" 2>/dev/null || true
+        curl_post proxy "$_url" "$_body"
+        _rc=$?
+        if [ "$_rc" = "0" ] && [ -s "$RESP_TMP" ]; then
+          _done="1"
+          log "已通过本机代理 ${PROXY_HOST}:${PROXY_PORT} 恢复心跳"
+        fi
       fi
     fi
     if [ "$_done" != "1" ] && [ "$_tried_pin" = "1" ] && [ "$_pin_cached" = "1" ]; then
@@ -336,16 +346,71 @@ http_post() {
   return $_rc
 }
 
-local_proxy_listening() {
-  # v0.3.5：检测本机 mihomo 混合端口 127.0.0.1:7890 是否在监听。
-  # /proc/net/tcp 中 127.0.0.1:7890 = 0100007F:1ED2，状态 0A = LISTEN。
-  if [ -r /proc/net/tcp ] && grep -qi '0100007F:1ED2 00000000:0000 0A' /proc/net/tcp 2>/dev/null; then
+proc_port_hex() {
+  # proc_port_hex <port>：十进制端口 → /proc/net/tcp 的 4 位大写十六进制（如 7222 → 1C36，7890 → 1ED2）
+  _ph_port="$1"
+  _ph_hex=$(printf '%04X' "$_ph_port" 2>/dev/null)
+  case "$_ph_hex" in
+    ''|*[!0-9A-Fa-f]*) _ph_hex=$(awk -v p="$_ph_port" 'BEGIN { printf "%04X", p }' 2>/dev/null) ;;
+  esac
+  [ -n "$_ph_hex" ] || return 1
+  echo "$_ph_hex" | tr 'a-f' 'A-F'
+}
+
+port_is_listening() {
+  # port_is_listening <port>：检测本机 127.0.0.1:<port> 是否在 LISTEN。
+  # /proc/net/tcp 中 127.0.0.1:7222 = 0100007F:1C36，状态 0A = LISTEN（grep -i 兼容大小写）。
+  _pl_port="$1"
+  case "$_pl_port" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$_pl_port" -ge 1 ] && [ "$_pl_port" -le 65535 ] 2>/dev/null || return 1
+  _pl_hex=$(proc_port_hex "$_pl_port") || return 1
+  if [ -r "$PROC_NET_TCP" ] && grep -qi "0100007F:${_pl_hex} 00000000:0000 0A" "$PROC_NET_TCP" 2>/dev/null; then
     return 0
   fi
-  if command -v ss >/dev/null 2>&1 && ss -ltn 2>/dev/null | grep -q '127.0.0.1:7890'; then
+  if command -v ss >/dev/null 2>&1 && ss -ltn 2>/dev/null | grep -Eq "127\.0\.0\.1:${_pl_port}([^0-9]|$)"; then
     return 0
   fi
   return 1
+}
+
+read_proxy_port_file() {
+  # read_proxy_port_file <file>：读取代理端口文件，仅接受 1..65535 纯数字（忽略空白 / CR / 前导 0）
+  _rp_file="$1"
+  [ -f "$_rp_file" ] || return 1
+  _rp_val=$(head -n 1 "$_rp_file" 2>/dev/null | tr -d ' \t\r\n')
+  case "$_rp_val" in ''|*[!0-9]*) return 1 ;; esac
+  while [ "${#_rp_val}" -gt 1 ] && [ "${_rp_val#0}" != "$_rp_val" ]; do
+    _rp_val="${_rp_val#0}"
+  done
+  [ "${#_rp_val}" -le 5 ] || return 1
+  [ "$_rp_val" -ge 1 ] && [ "$_rp_val" -le 65535 ] 2>/dev/null || return 1
+  echo "$_rp_val"
+}
+
+resolve_proxy_port() {
+  # v0.3.12：动态解析本机 mihomo HTTP/mixed 端口：
+  #   1) $BASE/proxy.port（优先）  2) $MIX_DIR/proxy.port（App 引擎启动时写入，root 守护可读）
+  #   3) 探测 7222（wifiHttpPort 默认值）是否在监听  4) 回落 7890
+  _rpp_port=""
+  if _rpp_port=$(read_proxy_port_file "$BASE/proxy.port"); then
+    PROXY_PORT="$_rpp_port"
+    return 0
+  fi
+  if _rpp_port=$(read_proxy_port_file "$MIX_DIR/proxy.port"); then
+    PROXY_PORT="$_rpp_port"
+    return 0
+  fi
+  if port_is_listening "$PROXY_FALLBACK_PORT"; then
+    PROXY_PORT="$PROXY_FALLBACK_PORT"
+    return 0
+  fi
+  PROXY_PORT="$PROXY_DEFAULT_PORT"
+  return 0
+}
+
+local_proxy_listening() {
+  # v0.3.12：按当前 PROXY_PORT 动态检测本机 mihomo HTTP/mixed 端口是否在监听（不再写死 7890）。
+  port_is_listening "$PROXY_PORT"
 }
 
 wait_http_proc() {
@@ -599,7 +664,7 @@ main_loop() {
   mkdir -p "$BASE" 2>/dev/null || true
   echo "$$" > "$PID_FILE"
   trap 'rm -f "$PID_FILE"; log "守护收到终止信号，已退出 pid=$$"; exit 0' TERM INT HUP
-  log "守护启动 pid=$$ ver=0.3.10-doh-pin"
+  log "守护启动 pid=$$ ver=0.3.12-port-dyn"
   _fails=0
   _last_ok=$(date +%s 2>/dev/null)
   _env_warn=0

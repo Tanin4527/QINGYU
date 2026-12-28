@@ -375,8 +375,8 @@ else:
 app_gradle = (ROOT / "app/build.gradle.kts").read_text(encoding="utf-8")
 for needle in [
     'applicationId = "cc.tanin.qingyu"',
-    'versionName = "0.3.11"',
-    "versionCode = 19",
+    'versionName = "0.3.12"',
+    "versionCode = 20",
     "compileSdk = 35",
     "minSdk = 26",
     "targetSdk = 35",
@@ -401,9 +401,9 @@ for needle in ["cc.tanin.qingyu.core.model.**", "cc.tanin.qingyu.core.net.**", "
 
 # 版本号一致性（gradle / Defaults.APP_VERSION / YamlExporter / SubscriptionFetcher UA）
 ver_files = {
-    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.3.11"',
-    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.3.11"',
-    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.3.11 (Android)",
+    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.3.12"',
+    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.3.12"',
+    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.3.12 (Android)",
 }
 for rel_path, needle in ver_files.items():
     p = ROOT / rel_path
@@ -1180,8 +1180,8 @@ else:
 if "relay · 链式代理" not in (ROOT / "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt").read_text(encoding="utf-8"):
     errors.append("Defaults.kt 缺少（v0.3.1 策略组类型）：relay · 链式代理")
 
-if '请确认安装的是含 arm64-v8a 内核的 0.3.11 安装包' not in engine_text:
-    errors.append("MihomoEngine.kt 缺少（v0.3.1 版本文案）：0.3.11 安装包")
+if '请确认安装的是含 arm64-v8a 内核的 0.3.12 安装包' not in engine_text:
+    errors.append("MihomoEngine.kt 缺少（v0.3.1 版本文案）：0.3.12 安装包")
 
 # ---------------------------------------------------------------- v0.3.2 五大防呆功能
 rg_file = engine_dir / "RuntimeGuardrails.kt"
@@ -1433,7 +1433,7 @@ for needle in ["onDismissNotice", "notice = testNotice.orEmpty()", "CoreProfileB
 
 daemon_text = daemon_sh.read_text(encoding="utf-8") if daemon_sh.exists() else ""
 for needle in [
-    "QINGYU_DAEMON_VER=0.3.10-doh-pin", "--connect-timeout 6 --max-time 12", "-T 15", "RESP_TMP",
+    "QINGYU_DAEMON_VER=0.3.12-port-dyn", "--connect-timeout 6 --max-time 12", "-T 15", "RESP_TMP",
     "run_with_timeout", "心跳恢复", "心跳失败 rc=$_rc", "_nap=3",
 ]:
     if needle not in daemon_text:
@@ -1506,14 +1506,14 @@ for needle in [
     if needle not in um_text:
         errors.append(f"UpdateManager.kt 缺少（v0.3.5 代理优先 + 断点续传）：{needle}")
 
-for needle in ["curl -4", "-x \"http://${PROXY_HOST}:${PROXY_PORT}\"", "local_proxy_listening", "0100007F:1ED2", "curl_post ipv4", "curl_post proxy", "wait_http_proc", "--connect-timeout 6 --max-time 12"]:
+for needle in ["curl -4", "-x \"http://${PROXY_HOST}:${PROXY_PORT}\"", "local_proxy_listening", "0100007F:${_pl_hex} 00000000:0000 0A", "curl_post ipv4", "curl_post proxy", "wait_http_proc", "--connect-timeout 6 --max-time 12"]:
     if needle not in daemon_text:
         errors.append(f"qingyu_remote_daemon.sh 缺少（v0.3.5 IPv4 优先 + 本机代理兜底）：{needle}")
 if "curl -sS --connect-timeout 8 --max-time 15" in daemon_text:
     errors.append("qingyu_remote_daemon.sh 仍使用 0.3.4 的 curl（无 -4 / 无代理兜底）")
 
-if "# QINGYU_DAEMON_VER=0.3.10-doh-pin" not in rda_text:
-    errors.append("RootDaemonInstaller.kt 缺少 v0.3.10 守护版本标记 0.3.10-doh-pin")
+if "# QINGYU_DAEMON_VER=0.3.12-port-dyn" not in rda_text:
+    errors.append("RootDaemonInstaller.kt 缺少 v0.3.12 守护版本标记 0.3.12-port-dyn")
 
 for needle in ["statusText", "正在下载"]:
     if needle not in subpages_now:
@@ -1736,7 +1736,7 @@ for needle in [
         errors.append(f"RelayDnsTest.kt 缺少（v0.3.10）：{needle}")
 
 for needle in [
-    "QINGYU_DAEMON_VER=0.3.10-doh-pin", "ver=0.3.10-doh-pin",
+    "QINGYU_DAEMON_VER=0.3.12-port-dyn", "ver=0.3.12-port-dyn",
     "extract_relay_host", "is_poisoned_ipv4", "doh_resolve_ip", "doh_json_ipv4_candidates",
     "is_ipv4_literal", "IP_CACHE_TTL=600", "relay.ip",
     "223.5.5.5/resolve", "1.1.1.1/dns-query", "Accept: application/dns-json",
@@ -1762,6 +1762,21 @@ else:
             errors.append("tools/test_daemon_doh.sh 未通过：" + " | ".join(tail_out))
     except Exception as e:  # noqa: BLE001
         errors.append(f"tools/test_daemon_doh.sh 运行异常：{e}")
+
+# ---------------------------------------------------------------- v0.3.12 Root 守护动态端口（不再写死 7890）
+for needle in [
+    "resolve_proxy_port", "read_proxy_port_file", "port_is_listening", "proc_port_hex",
+    'PROXY_FALLBACK_PORT="7222"', 'PROXY_DEFAULT_PORT="7890"', "proxy.port",
+    '0100007F:${_pl_hex} 00000000:0000 0A', "tr 'a-f' 'A-F'",
+]:
+    if needle not in daemon_text:
+        errors.append(f"qingyu_remote_daemon.sh 缺少（v0.3.12 守护动态端口）：{needle}")
+if 'PROXY_PORT="7890"' in daemon_text:
+    errors.append("qingyu_remote_daemon.sh 仍写死 PROXY_PORT=\"7890\"（v0.3.12 应动态解析）")
+if 'PROXY_PORT_NAME = "proxy.port"' not in engine_text or 'PROXY_PORT_NAME).writeText(ports.httpPort.toString())' not in engine_text:
+    errors.append("MihomoEngine.kt 缺少（v0.3.12 写守护 proxy.port）")
+if 'fun runtimePorts(' not in engine_text:
+    errors.append("MihomoEngine.kt 缺少 runtimePorts（v0.3.12 端口对齐）")
 
 # ---------------------------------------------------------------- 汇总
 if warnings:
