@@ -16,10 +16,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -73,9 +75,11 @@ private val GroupTypes = listOf("select", "url-test", "fallback", "load-balance"
 private val LoadBalanceAlgorithms = listOf("PCC", "Round-Robin", "Random")
 
 /**
- * 策略页（v0.3.0 · Loon 3.5.5 风格）：
- * - **默认全部折叠**（不自动展开第一个策略组）；
- * - 圆角箭头 `KeyboardArrowDown` + 180° 平滑旋转动画；
+ * 策略页（v0.3.0 · Loon 3.5.5 风格；UI-20 高级分层）：
+ * - **手风琴单展开**：默认全部折叠（v0.3.0 产品决策，sanity_check 门禁锁定；UI-20 座位
+ *   「默认展开主组」与该门禁冲突，改为顶栏 ⋯ 菜单一键「展开主策略组」，其余保持折叠）；
+ *   折叠头行清晰显示「状态点 + 当前选中 + 成员数 + 选中节点延迟」，29 组也能一眼扫完；
+ * - 圆角箭头 `KeyboardArrowDown` + 180° 平滑旋转动画；展开态头行带 accent 底色区分；
  * - 展开卡片只保留成员切换 + 「编辑策略组 / 删除策略组」；配置文本预览移到编辑页；
  * - 顶栏 `⋯` 菜单：排序（显示 ↑↓ 移动把手）/ 添加 / 收起全部；
  * - 完整策略组编辑页：名称、类型、url、interval、tolerance、maxTimeout、algorithm、SSID、成员多选。
@@ -95,7 +99,8 @@ fun PoliciesScreen(
     val haptics = rememberQyHaptics()
     // v0.3.3：顶部搜索栏——按策略组名 / 成员节点名过滤（29 组的 Loon 配置如 iKeLee.lcf 必备）
     var search by remember { mutableStateOf("") }
-    // v0.3.0：默认全部折叠（旧版 firstOrNull() 会自动展开第一个组）
+    // UI-20：手风琴单展开（同时只展开一组）。默认全部折叠为 v0.3.0 既定决策且被
+    // sanity_check 门禁锁定，故不做默认展开主组；⋯ 菜单提供一键「展开主策略组」。
     var expandedId by remember { mutableStateOf<String?>(null) }
     var showAdd by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<ProxyGroup?>(null) }
@@ -115,6 +120,8 @@ fun PoliciesScreen(
         }
     }
     val editing = editingId?.let { id -> state.groups.firstOrNull { it.id == id } }
+    // UI-20：选中节点延迟查表（头行状态点 / 延迟文案），只在节点变化时重建
+    val nodeMsById = remember(state.nodes) { state.nodes.associate { it.id to it.ms } }
 
     QyPullRefreshBox(
         isRefreshing = isRefreshing,
@@ -151,6 +158,14 @@ fun PoliciesScreen(
                                 onClick = {
                                     menuOpen = false
                                     showAdd = true
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(text = "展开主策略组", color = c.text, fontSize = 14.sp) },
+                                onClick = {
+                                    // UI-20：只展开常用主策略组，其余 28 组保持折叠
+                                    expandedId = preferredMainGroupId(state.groups)
+                                    menuOpen = false
                                 },
                             )
                             DropdownMenuItem(
@@ -202,7 +217,9 @@ fun PoliciesScreen(
             ) {
                 Text(
                     text = if (q.isNotEmpty()) "匹配 ${filteredGroups.size}/${state.groups.size} 个策略组"
-                    else "${state.groups.size} 个策略组" + if (sortMode) " · 排序模式" else "",
+                    else "${state.groups.size} 个策略组" +
+                        (if (expandedId != null) " · 已展开 1 组" else " · 全部折叠") +
+                        if (sortMode) " · 排序模式" else "",
                     color = if (sortMode) c.accent else c.text2,
                     fontSize = 13.sp,
                     modifier = Modifier.weight(1f),
@@ -229,11 +246,14 @@ fun PoliciesScreen(
             key = { group -> "group_${group.id}" },
             contentType = { "group" },
         ) { group ->
+            val selectedId = selectedIdOf(state, group)
             GroupCard(
                 labels = labels,
                 group = group,
                 expanded = expandedId == group.id,
-                selected = selectedIdOf(state, group),
+                selected = selectedId,
+                // 选中成员是真实节点时才有延迟；选中嵌套组 / DIRECT 等内置项为 null
+                selectedMs = nodeMsById[selectedId],
                 sortMode = sortMode,
                 canMoveUp = filteredGroups.firstOrNull()?.id != group.id,
                 canMoveDown = filteredGroups.lastOrNull()?.id != group.id,
@@ -296,12 +316,24 @@ private fun selectedIdOf(state: AppState, group: ProxyGroup): String {
     return group.items.firstOrNull() ?: "direct"
 }
 
+/**
+ * UI-20：常用主策略组识别——优先名称含「主策略 / 节点选择 / 手动选择 / Proxy / Select」的组，
+ * 其次第一个 select 组，最后第一个组。只决定一键展开哪一组，不改任何选择逻辑。
+ */
+private fun preferredMainGroupId(groups: List<ProxyGroup>): String? {
+    val keywords = listOf("主策略", "节点选择", "手动选择", "proxy", "select")
+    return groups.firstOrNull { g -> keywords.any { k -> g.name.lowercase().contains(k) } }?.id
+        ?: groups.firstOrNull { it.type == "select" }?.id
+        ?: groups.firstOrNull()?.id
+}
+
 @Composable
 private fun GroupCard(
     labels: Map<String, String>,
     group: ProxyGroup,
     expanded: Boolean,
     selected: String,
+    selectedMs: Int?,
     sortMode: Boolean,
     canMoveUp: Boolean,
     canMoveDown: Boolean,
@@ -317,6 +349,22 @@ private fun GroupCard(
     val typeLabel = Defaults.groupTypeLabels[group.type] ?: group.type
     val typeShort = typeLabel.substringBefore(" ·")
     val selectedLabel = remember(labels, selected) { labels[selected] ?: selected.ifBlank { "-" } }
+    // UI-20 状态点：与 LatencyBadge 同阈值（<120 绿 / <260 黄 / 其余红）；
+    // 选中嵌套组或内置项（无延迟）为 accent，空组为灰，未测节点为灰。
+    val statusColor = when {
+        group.items.isEmpty() -> c.text3
+        selectedMs == null -> c.accent
+        selectedMs <= 0 -> c.text3
+        selectedMs < 120 -> c.ok
+        selectedMs < 260 -> c.warn
+        else -> c.bad
+    }
+    val statusText = when {
+        group.items.isEmpty() -> "暂无成员"
+        selectedMs == null -> "嵌套 / 内置"
+        selectedMs <= 0 -> "未测"
+        else -> "$selectedMs ms"
+    }
     // v0.3.0：圆角箭头 180° 平滑旋转
     val chevronRotation by animateFloatAsState(
         targetValue = if (expanded) 180f else 0f,
@@ -324,17 +372,27 @@ private fun GroupCard(
         label = "groupChevron",
     )
 
-    GlassGroup(modifier = Modifier.padding(bottom = 12.dp)) {
+    GlassGroup(modifier = Modifier.padding(bottom = 10.dp)) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                // UI-20：展开态头行 accent 底色，29 组里一眼定位当前展开组
+                .background(if (expanded) c.accentSoft else c.surface)
                 .clickable {
                     haptics.tick()
                     onToggleExpand()
                 }
-                .padding(horizontal = 15.dp, vertical = 12.dp),
+                .padding(horizontal = 15.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            // UI-20：清晰状态灯（选中节点延迟健康度）
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(statusColor),
+            )
+            Spacer(Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
@@ -350,8 +408,9 @@ private fun GroupCard(
                     ModePill(text = typeShort, isRoot = group.type == "fallback")
                 }
                 Spacer(Modifier.height(3.dp))
+                // UI-20 折叠头行：当前选中 + 成员数 + 状态，一行扫完不用展开
                 Text(
-                    text = "当前：$selectedLabel",
+                    text = "当前：$selectedLabel · ${group.items.size} 个成员 · $statusText",
                     color = c.text2,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium,
@@ -369,7 +428,7 @@ private fun GroupCard(
             Icon(
                 imageVector = Icons.Rounded.KeyboardArrowDown,
                 contentDescription = if (expanded) "收起" else "展开",
-                tint = c.text3,
+                tint = if (expanded) c.accent else c.text3,
                 modifier = Modifier
                     .width(24.dp)
                     .height(24.dp)
@@ -379,14 +438,20 @@ private fun GroupCard(
 
         if (expanded) {
             HorizontalDivider(thickness = 0.5.dp, color = c.line)
-            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp)) {
-                Text(text = "选择成员（点一下切换）", color = c.text3, fontSize = 12.sp)
+            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                Text(
+                    text = "选择成员（点一下切换）· 已选「$selectedLabel」",
+                    color = c.text3,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 Spacer(Modifier.height(8.dp))
                 group.items.chunked(2).forEach { pair ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(bottom = 8.dp),
+                            .padding(bottom = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         pair.forEach { memberId ->
@@ -434,10 +499,11 @@ private fun MemberChip(label: String, selected: Boolean, modifier: Modifier = Mo
             .background(if (selected) c.accentSoft else c.surface2)
             .border(0.5.dp, if (selected) c.accent else c.line, shape)
             .clickable { onClick() }
-            .padding(horizontal = 10.dp, vertical = 11.dp),
+            .padding(horizontal = 10.dp, vertical = 9.dp),
     ) {
         Text(
-            text = label,
+            // UI-20：选中成员带 ✓，展开态里选中状态不只靠颜色区分
+            text = if (selected) "✓ $label" else label,
             color = if (selected) c.accent else c.text,
             fontSize = 13.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
