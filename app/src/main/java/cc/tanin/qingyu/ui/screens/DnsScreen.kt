@@ -123,14 +123,14 @@ fun DnsScreen(
                     QyField(
                         value = dnsServerText,
                         onValueChange = { dnsServerText = it },
-                        label = "dns-server（UDP，逗号分隔）",
+                        label = "普通 DNS 服务器（UDP，逗号分隔）",
                         placeholder = "223.5.5.5, 119.29.29.29",
                     )
                     Spacer(Modifier.height(10.dp))
                     QyField(
                         value = dohServerText,
                         onValueChange = { dohServerText = it },
-                        label = "doh-server（每行一条）",
+                        label = "加密 DNS · DoH（每行一条）",
                         placeholder = "https://dns.alidns.com/dns-query",
                         singleLine = false,
                         minLines = 2,
@@ -139,7 +139,7 @@ fun DnsScreen(
                     QyField(
                         value = doqServerText,
                         onValueChange = { doqServerText = it },
-                        label = "doq-server（每行一条）",
+                        label = "加密 DNS · DoQ（每行一条）",
                         placeholder = "quic://dns.adguard-dns.com:853",
                         singleLine = false,
                         minLines = 1,
@@ -148,7 +148,7 @@ fun DnsScreen(
                     QyField(
                         value = doh3ServerText,
                         onValueChange = { doh3ServerText = it },
-                        label = "doh3-server（每行一条）",
+                        label = "加密 DNS · DoH3（每行一条）",
                         placeholder = "h3://dns.google/dns-query",
                         singleLine = false,
                         minLines = 1,
@@ -157,7 +157,7 @@ fun DnsScreen(
                     QyField(
                         value = realIpText,
                         onValueChange = { realIpText = it },
-                        label = "real-ip · 不走 Fake-IP 的域名（逗号分隔）",
+                        label = "不走 Fake-IP 的域名（逗号分隔）",
                         placeholder = "*.apple.com, *.icloud.com",
                     )
                     Spacer(Modifier.height(10.dp))
@@ -173,7 +173,7 @@ fun DnsScreen(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(text = "加密 DNS 失败回落普通 DNS", color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                            Text(text = "对应 Loon 加密 DNS 失败回落开关", color = c.text2, fontSize = 12.sp)
+                            Text(text = "加密 DNS 不可用时改用普通 DNS 解析", color = c.text2, fontSize = 12.sp)
                         }
                         QySwitch(checked = fallback, onCheckedChange = { fallback = it })
                     }
@@ -211,7 +211,7 @@ fun DnsScreen(
                     )
                 }
                 Spacer(Modifier.height(6.dp))
-                InfoNote("修改 DNS 后在仪表盘重新连接内核生效；Host Map 的 ip / ip2ip 类型会写入 mihomo YAML 的 hosts:。")
+                InfoNote("修改 DNS 后在仪表盘重新连接内核生效；Host Map 的 ip / ip2ip 类型会写入内核配置。")
             }
         }
         } else {
@@ -247,7 +247,7 @@ fun DnsScreen(
         item(key = "hostmap_note", contentType = "footer") {
             Column {
                 Spacer(Modifier.height(6.dp))
-                InfoNote("ip / ip2ip 类型会写入 mihomo YAML 的 hosts:；其余 Loon-only 类型以注释附在 hosts 旁。IP → IP 映射也会在「路由命中测试」里生效。")
+                InfoNote("ip / ip2ip 类型会写入内核配置的 hosts；其余类型以注释形式保留。IP → IP 映射也会在「路由命中测试」里生效。")
                 Spacer(Modifier.height(8.dp))
             }
         }
