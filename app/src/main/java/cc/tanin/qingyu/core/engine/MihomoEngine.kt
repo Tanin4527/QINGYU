@@ -28,7 +28,16 @@ import java.util.concurrent.TimeUnit
 object MihomoRuntime {
     const val API_HOST = "127.0.0.1"
     const val API_PORT = 9090
-    const val MIXED_PORT = 7890
+    /** 默认本机代理端口；启动时按通用设置 wifiHttpPort/wifiSocks5Port 更新为实际 HTTP/mixed 端口。 */
+    const val DEFAULT_MIXED_PORT = 7890
+
+    @Volatile
+    var MIXED_PORT: Int = DEFAULT_MIXED_PORT
+        private set
+
+    internal fun setMixedPort(port: Int) {
+        MIXED_PORT = port
+    }
     const val TPROXY_PORT = 7893
     /** 与 CI 下载步骤锁定的 MetaCubeX/mihomo 版本一致（仅用于界面展示；真实版本以 /version 为准）。 */
     const val BUNDLED_CORE_VERSION = "v1.19.36"
@@ -178,7 +187,9 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         // 也不覆盖旧隧道正在使用的 config.yaml / 控制器 API / 版本状态。
         val wasActive = active || appProcess != null || rootProcess != null
         val root = state.runMode == RunMode.ROOT
-        val modeLabel = if (root) "Root · 直开 /dev/tun" else "免 Root · 本机混合端口 ${MihomoRuntime.MIXED_PORT}"
+        val ports = runtimePorts(state.general.wifiHttpPort, state.general.wifiSocks5Port)
+        MihomoRuntime.setMixedPort(ports.httpPort)
+        val modeLabel = if (root) "Root · 直开 /dev/tun" else "免 Root · 本机代理端口 ${ports.label}"
         val dir = workDir
         if (!dir.exists() && !dir.mkdirs()) {
             return failBeforeStop("无法创建内核工作目录：${dir.absolutePath}", wasActive)
@@ -732,7 +743,9 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         sb.append("# ===== 轻羽运行时注入：控制器 / 本地端口 / TUN（mihomo 内核实际生效） =====\n")
         sb.append("external-controller: ${MihomoRuntime.API_HOST}:${MihomoRuntime.API_PORT}\n")
         sb.append("secret: ${YamlExporter.yamlStr(secret)}\n")
-        sb.append("mixed-port: ${MihomoRuntime.MIXED_PORT}\n")
+        val ports = runtimePorts(state.general.wifiHttpPort, state.general.wifiSocks5Port)
+        ports.yamlLines.forEach { sb.append(it).append('\n') }
+        DiagLog.add("ENGINE", "运行时端口已按通用设置注入：${ports.label}（wifiHttpPort=${state.general.wifiHttpPort} / wifiSocks5Port=${state.general.wifiSocks5Port}）")
         if (gfp.isNotEmpty()) sb.append("global-client-fingerprint: $gfp\n")
         sb.append("allow-lan: ${state.general.allowWifiAccess}\n")
         if (state.general.allowWifiAccess) sb.append("bind-address: \"*\"\n")
@@ -769,7 +782,7 @@ class MihomoEngine(private val context: Context) : CoreEngine {
             }
         } else {
             sb.append("# 免 Root：不启用 tun（官方 Android 二进制在非 Root 下无法读取 /data/system/packages.xml 构建 TUN 规则）；\n")
-            sb.append("# 本机 HTTP/SOCKS5 混合代理监听 127.0.0.1:${MihomoRuntime.MIXED_PORT}（开启局域网共享时对外网卡可访问）。\n")
+            sb.append("# 本机代理监听 ${ports.label}（开启局域网共享时对外网卡可访问）。\n")
         }
         if (state.general.sniSniffing) {
             sb.append("# ===== 轻羽运行时注入：SNI 辅助规则匹配（sniffer） =====\n")
@@ -814,46 +827,8 @@ class MihomoEngine(private val context: Context) : CoreEngine {
      * 向基础 YAML 注入 `type: tailscale` 出站（名称 [TailscaleConfig.PROXY_NAME]）。
      * 返回（新 YAML, 是否注入, 备注）；基础 YAML 已存在同名出站时不重复注入。
      */
-    private fun injectTailscaleProxy(yaml: String, ts: TailscaleConfig): Triple<String, Boolean, String> {
-        val name = TailscaleConfig.PROXY_NAME
-        val exists = Regex("(?m)^\\s*-\\s*name:\\s*[\"']?${Regex.escape(name)}[\"']?\\s*$").containsMatchIn(yaml)
-        if (exists) return Triple(yaml, false, "基础配置里已存在同名出站 $name")
-        val block = ArrayList<String>()
-        block.add("  - name: ${YamlExporter.yamlStr(name)}")
-        block.add("    type: tailscale")
-        if (ts.hostname.isNotBlank()) block.add("    hostname: ${YamlExporter.yamlStr(ts.hostname.trim())}")
-        if (ts.authKey.isNotBlank()) block.add("    auth-key: ${YamlExporter.yamlStr(ts.authKey.trim())}")
-        if (ts.controlUrl.isNotBlank()) block.add("    control-url: ${YamlExporter.yamlStr(ts.controlUrl.trim())}")
-        block.add("    state-dir: ./tailscale")
-        block.add("    ephemeral: false")
-        block.add("    udp: ${ts.udp}")
-        block.add("    accept-routes: ${ts.acceptRoutes}")
-        if (ts.exitNode.isNotBlank()) {
-            block.add("    exit-node: ${YamlExporter.yamlStr(ts.exitNode.trim())}")
-            block.add("    exit-node-allow-lan-access: ${ts.exitNodeAllowLanAccess}")
-        }
-        if (ts.dialerProxy.isNotBlank()) block.add("    dialer-proxy: ${YamlExporter.yamlStr(ts.dialerProxy.trim())}")
-        val lines = yaml.split('\n').toMutableList()
-        val keyIdx = lines.indexOfFirst { Regex("^proxies\\s*:").containsMatchIn(it) }
-        return when {
-            keyIdx < 0 -> {
-                val head = StringBuilder()
-                head.append("proxies:\n")
-                block.forEach { head.append(it).append('\n') }
-                head.append(yaml)
-                Triple(head.toString(), true, "")
-            }
-            lines[keyIdx].substringAfter(':', "").trim().startsWith("[") -> {
-                lines[keyIdx] = "proxies:"
-                lines.addAll(keyIdx + 1, block)
-                Triple(lines.joinToString("\n"), true, "")
-            }
-            else -> {
-                lines.addAll(keyIdx + 1, block)
-                Triple(lines.joinToString("\n"), true, "")
-            }
-        }
-    }
+    private fun injectTailscaleProxy(yaml: String, ts: TailscaleConfig): Triple<String, Boolean, String> =
+        injectTailscaleProxyYaml(yaml, ts)
 
     /** 旧入口名保留为委托：纯逻辑已抽到同文件顶层 [stripManagedTopLevelKeys] 以便单测。 */
     private fun stripManagedTopLevel(yaml: String, extraManaged: Set<String> = emptySet()): String =
@@ -880,7 +855,7 @@ class MihomoEngine(private val context: Context) : CoreEngine {
  * 托管集合除原有的 tun / 端口 / 控制器 / allow-lan / sniffer 外，扩容覆盖
  * listeners、external-doh-server、external-ui、external-ui-url、external-ui-name、
  * tunnels、authentication、skip-auth-prefixes、lan-allowed-ips、lan-disallowed-ips、
- * interface-name、routing-mark、experimental、profile；[extraManaged] 再叠加
+ * interface-name、routing-mark、experimental；profile 按 CFG-27 策略仅保留 store-selected/store-fake-ip；[extraManaged] 再叠加
  * 调用方按状态决定的键（如 geox-url、global-client-fingerprint）。
  *
  * 只按顶层键名精确匹配：external-controller-cors、hosts、proxies、dns、rules
@@ -894,19 +869,73 @@ internal fun stripManagedTopLevelKeys(yaml: String, extraManaged: Set<String> = 
         "sniffer",
         "listeners", "external-doh-server", "external-ui", "external-ui-url", "external-ui-name",
         "tunnels", "authentication", "skip-auth-prefixes", "lan-allowed-ips", "lan-disallowed-ips",
-        "interface-name", "routing-mark", "experimental", "profile",
+        "interface-name", "routing-mark", "experimental",
     ) + extraManaged
+    // CFG-27 profile 策略：只保留 mihomo 合法且无害的 store-selected / store-fake-ip，
+    // 其余 profile 子键（如 tracing）剥离；有剥离时在 DiagLog 记录 profile。
+    val profileAllowed = setOf("store-selected", "store-fake-ip")
     val out = ArrayList<String>()
     val stripped = LinkedHashSet<String>()
     var skipping = false
-    val topKey = Regex("""^["']?([A-Za-z0-9_-]+)["']?\s*:""")
+    var inProfile = false
+    var profileKept = ArrayList<String>()
+    var profileDropped = false
+    fun flushProfile() {
+        if (!inProfile) return
+        if (profileKept.isNotEmpty()) {
+            out.add("profile:")
+            out.addAll(profileKept)
+        }
+        if (profileDropped || profileKept.isEmpty()) stripped.add("profile")
+        inProfile = false
+        profileKept = ArrayList()
+        profileDropped = false
+    }
+    val topKey = Regex("""^["']?([A-Za-z0-9_-]+)["']?\s*:\s*(.*)$""")
+    val subKey = Regex("""^\s+["']?([A-Za-z0-9_-]+)["']?\s*:\s*(\S.*)?$""")
     for (line in yaml.split('\n')) {
         val m = topKey.find(line)
         if (m != null) {
+            flushProfile()
             val key = m.groupValues[1]
+            if (key == "profile") {
+                inProfile = true
+                skipping = false
+                val inline = m.groupValues[2].trim()
+                if (inline.startsWith("{")) {
+                    // 流式 profile: {store-selected: true, tracing: true}
+                    val inner = inline.removePrefix("{").substringBeforeLast("}")
+                    for (item in splitFlowItems(inner)) {
+                        val kv = item.split(":", limit = 2)
+                        val sub = kv[0].trim().trim('"', '\'')
+                        if (sub in profileAllowed && kv.size == 2) {
+                            profileKept.add("  $sub: ${kv[1].trim()}")
+                        } else {
+                            profileDropped = true
+                        }
+                    }
+                    flushProfile()
+                } else if (inline.isNotEmpty() && !inline.startsWith("#")) {
+                    profileDropped = true
+                    flushProfile()
+                }
+                continue
+            }
             skipping = key in managed
             if (skipping) {
                 stripped.add(key)
+                continue
+            }
+        } else if (inProfile) {
+            if (line.trim() == "---" || line.trim() == "...") {
+                flushProfile()
+            } else {
+                val sub = subKey.find(line)
+                if (sub != null && sub.groupValues[1] in profileAllowed && sub.groupValues[2].isNotBlank()) {
+                    profileKept.add("  ${sub.groupValues[1]}: ${sub.groupValues[2].trim()}")
+                } else if (line.isNotBlank()) {
+                    profileDropped = true
+                }
                 continue
             }
         } else if (skipping) {
@@ -920,11 +949,163 @@ internal fun stripManagedTopLevelKeys(yaml: String, extraManaged: Set<String> = 
         }
         out.add(line)
     }
+    flushProfile()
     if (stripped.isNotEmpty()) {
         DiagLog.add(
             "ENGINE",
-            "基础 YAML 托管顶层键已剥离：${stripped.joinToString("、")}（由轻羽运行时统一注入/管理）",
+            "基础 YAML 托管顶层键已剥离：${stripped.joinToString("、")}（由轻羽运行时统一注入/管理；profile 仅保留 store-selected/store-fake-ip）",
         )
     }
     return out.joinToString("\n")
+}
+
+/** CFG-27：运行时端口注入结果。[httpPort] 为本机 HTTP/mixed 实际端口（回写 MihomoRuntime.MIXED_PORT）。 */
+internal data class RuntimePorts(val httpPort: Int, val yamlLines: List<String>, val label: String)
+
+/**
+ * CFG-27：按通用设置 wifiHttpPort / wifiSocks5Port 生成运行时端口行，不再写死 7890。
+ * - 两者有效且不同：`port:`（HTTP）+ `socks-port:`（SOCKS5）分别生效；
+ * - 两者相同、或只有一个有效：单个 `mixed-port:` 同时服务 HTTP/SOCKS5；
+ * - 都无效（<=0 或 >65535）：回落默认 `mixed-port: 7890`。
+ */
+internal fun runtimePorts(wifiHttpPort: Int, wifiSocks5Port: Int): RuntimePorts {
+    val http = wifiHttpPort.takeIf { it in 1..65535 }
+    val socks = wifiSocks5Port.takeIf { it in 1..65535 }
+    return when {
+        http != null && socks != null && http != socks -> RuntimePorts(
+            httpPort = http,
+            yamlLines = listOf("port: $http", "socks-port: $socks"),
+            label = "HTTP $http / SOCKS5 $socks",
+        )
+        http != null || socks != null -> {
+            val port = http ?: socks!!
+            RuntimePorts(port, listOf("mixed-port: $port"), "mixed-port $port")
+        }
+        else -> RuntimePorts(
+            MihomoRuntime.DEFAULT_MIXED_PORT,
+            listOf("mixed-port: ${MihomoRuntime.DEFAULT_MIXED_PORT}"),
+            "mixed-port ${MihomoRuntime.DEFAULT_MIXED_PORT}（通用端口设置无效，回落默认）",
+        )
+    }
+}
+
+/**
+ * CFG-27：向基础 YAML 注入 `type: tailscale` 出站（名称 [TailscaleConfig.PROXY_NAME]）。
+ * 返回（新 YAML, 是否注入, 备注）；已存在同名出站时不重复注入。
+ *
+ * 流式 `proxies: [{...}, {...}]`（含跨行）不再被覆盖丢弃：原有流式节点逐个转成
+ * 块级列表项保全，Tailscale 出站插在最前。空流式 `proxies: []` 直接转块级。
+ */
+internal fun injectTailscaleProxyYaml(yaml: String, ts: TailscaleConfig): Triple<String, Boolean, String> {
+    val name = TailscaleConfig.PROXY_NAME
+    val exists = Regex("""name\s*:\s*["']?${Regex.escape(name)}["']?\s*(?:$|[,}\]])""", RegexOption.MULTILINE)
+        .containsMatchIn(yaml)
+    if (exists) return Triple(yaml, false, "基础配置里已存在同名出站 $name")
+    val block = ArrayList<String>()
+    block.add("  - name: ${YamlExporter.yamlStr(name)}")
+    block.add("    type: tailscale")
+    if (ts.hostname.isNotBlank()) block.add("    hostname: ${YamlExporter.yamlStr(ts.hostname.trim())}")
+    if (ts.authKey.isNotBlank()) block.add("    auth-key: ${YamlExporter.yamlStr(ts.authKey.trim())}")
+    if (ts.controlUrl.isNotBlank()) block.add("    control-url: ${YamlExporter.yamlStr(ts.controlUrl.trim())}")
+    block.add("    state-dir: ./tailscale")
+    block.add("    ephemeral: false")
+    block.add("    udp: ${ts.udp}")
+    block.add("    accept-routes: ${ts.acceptRoutes}")
+    if (ts.exitNode.isNotBlank()) {
+        block.add("    exit-node: ${YamlExporter.yamlStr(ts.exitNode.trim())}")
+        block.add("    exit-node-allow-lan-access: ${ts.exitNodeAllowLanAccess}")
+    }
+    if (ts.dialerProxy.isNotBlank()) block.add("    dialer-proxy: ${YamlExporter.yamlStr(ts.dialerProxy.trim())}")
+    val lines = yaml.split('\n').toMutableList()
+    val keyRegex = Regex("""^["']?proxies["']?\s*:\s*(.*)$""")
+    val keyIdx = lines.indexOfFirst { keyRegex.containsMatchIn(it) }
+    if (keyIdx < 0) {
+        val head = StringBuilder()
+        head.append("proxies:\n")
+        block.forEach { head.append(it).append('\n') }
+        head.append(yaml)
+        return Triple(head.toString(), true, "")
+    }
+    val inline = keyRegex.find(lines[keyIdx])!!.groupValues[1].trim()
+    if (!inline.startsWith("[")) {
+        lines.addAll(keyIdx + 1, block)
+        return Triple(lines.joinToString("\n"), true, "")
+    }
+    // 流式 proxies：收集到配平的 ] 为止（含跨行），原节点逐个转块级保全。
+    var depth = 0
+    var endIdx = keyIdx
+    val flowText = StringBuilder()
+    var closed = false
+    while (endIdx < lines.size && !closed) {
+        val part = if (endIdx == keyIdx) inline else lines[endIdx]
+        flowText.append(part).append('\n')
+        var inSingle = false
+        var inDouble = false
+        for (c in part) {
+            when {
+                inSingle -> if (c == '\'') inSingle = false
+                inDouble -> if (c == '"') inDouble = false
+                c == '\'' -> inSingle = true
+                c == '"' -> inDouble = true
+                c == '[' || c == '{' -> depth++
+                c == ']' || c == '}' -> {
+                    depth--
+                    if (depth == 0) closed = true
+                }
+            }
+        }
+        if (!closed) endIdx++
+    }
+    if (!closed) {
+        // 流式列表未配平：不冒险改写原配置，明确报未注入原因。
+        return Triple(yaml, false, "proxies 流式列表未配平（缺少 ]），为保全原节点未注入 Tailscale 出站")
+    }
+    val inner = flowText.toString().trim().removePrefix("[").let { text ->
+        val close = text.lastIndexOf(']')
+        if (close >= 0) text.substring(0, close) else text
+    }
+    val preserved = splitFlowItems(inner).map { "  - $it" }
+    val replacement = ArrayList<String>()
+    replacement.add("proxies:")
+    replacement.addAll(block)
+    replacement.addAll(preserved)
+    val out = ArrayList<String>()
+    out.addAll(lines.subList(0, keyIdx))
+    out.addAll(replacement)
+    out.addAll(lines.subList(endIdx + 1, lines.size))
+    return Triple(out.joinToString("\n"), true, "")
+}
+
+/** 按顶层逗号拆分流式集合内容，尊重引号与嵌套 []/{}。 */
+internal fun splitFlowItems(inner: String): List<String> {
+    val items = ArrayList<String>()
+    val cur = StringBuilder()
+    var depth = 0
+    var inSingle = false
+    var inDouble = false
+    for (c in inner) {
+        when {
+            inSingle -> {
+                cur.append(c)
+                if (c == '\'') inSingle = false
+            }
+            inDouble -> {
+                cur.append(c)
+                if (c == '"') inDouble = false
+            }
+            c == '\'' -> { inSingle = true; cur.append(c) }
+            c == '"' -> { inDouble = true; cur.append(c) }
+            c == '[' || c == '{' -> { depth++; cur.append(c) }
+            c == ']' || c == '}' -> { depth--; cur.append(c) }
+            c == ',' && depth == 0 -> {
+                val item = cur.toString().trim()
+                if (item.isNotEmpty()) items.add(item.replace(Regex("\\s*\n\\s*"), " "))
+                cur.clear()
+            }
+            else -> cur.append(c)
+        }
+    }
+    val last = cur.toString().trim()
+    if (last.isNotEmpty()) items.add(last.replace(Regex("\\s*\n\\s*"), " "))
+    return items
 }

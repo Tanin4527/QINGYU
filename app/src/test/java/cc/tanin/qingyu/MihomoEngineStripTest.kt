@@ -1,7 +1,10 @@
 package cc.tanin.qingyu
 
 import cc.tanin.qingyu.core.engine.DiagLog
+import cc.tanin.qingyu.core.engine.injectTailscaleProxyYaml
+import cc.tanin.qingyu.core.engine.runtimePorts
 import cc.tanin.qingyu.core.engine.stripManagedTopLevelKeys
+import cc.tanin.qingyu.core.model.TailscaleConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -72,7 +75,7 @@ class MihomoEngineStripTest {
         val managed = listOf(
             "listeners", "external-doh-server", "external-ui", "external-ui-url", "external-ui-name",
             "tunnels", "authentication", "skip-auth-prefixes", "lan-allowed-ips", "lan-disallowed-ips",
-            "interface-name", "routing-mark", "experimental", "profile",
+            "interface-name", "routing-mark", "experimental",
         )
         for (key in managed) {
             assertFalse("顶层键 $key 应被剥离", Regex("(?m)^$key:").containsMatchIn(stripped))
@@ -80,7 +83,9 @@ class MihomoEngineStripTest {
         // 被剥段落的值也不能残留（顶格列表项 / 缩进块）
         assertFalse(stripped.contains("inbound-1"))
         assertFalse(stripped.contains("user:pass"))
-        assertFalse(stripped.contains("store-selected"))
+        // CFG-27：profile 合法键 store-selected 保留
+        assertTrue(stripped.contains("profile:"))
+        assertTrue(stripped.contains("store-selected: true"))
         assertFalse(stripped.contains("wlan0"))
 
         // 用户配置保留，external-controller-cors 不被误剥，嵌套同名键不受影响
@@ -103,6 +108,7 @@ class MihomoEngineStripTest {
                 type: mixed
             profile:
               store-selected: true
+              tracing: true
             profile:
               store-fake-ip: true
             external-controller-cors:
@@ -116,8 +122,8 @@ class MihomoEngineStripTest {
         assertTrue(log.contains("托管顶层键已剥离"))
         assertTrue(log.contains("listeners"))
         assertTrue(log.contains("profile"))
-        // 重复出现的键只记一次
-        assertEquals(1, Regex("profile").findAll(log).count())
+        // 重复出现的键只记一次（剥离清单里 listeners、profile 各一次）
+        assertTrue(log.contains("listeners、profile"))
         // 没被剥的键不进日志
         assertFalse(log.contains("external-controller-cors"))
     }
@@ -163,7 +169,9 @@ class MihomoEngineStripTest {
 
         val stripped = stripManagedTopLevelKeys(yaml)
 
-        assertFalse(stripped.contains("store-selected"))
+        // CFG-27：profile 合法键 store-selected 保留
+        assertTrue(stripped.contains("profile:"))
+        assertTrue(stripped.contains("store-selected: true"))
         assertTrue(stripped.contains("proxies: []"))
     }
 
@@ -181,5 +189,124 @@ class MihomoEngineStripTest {
 
         assertEquals(yaml, stripManagedTopLevelKeys(yaml))
         assertTrue(DiagLog.lines.value.isEmpty())
+    }
+
+    // ------------------------------------------------------------ CFG-27 端口
+
+    @Test
+    fun runtimePortsUseCustomHttpAndSocksPorts() {
+        val ports = runtimePorts(7222, 7221)
+        assertEquals(listOf("port: 7222", "socks-port: 7221"), ports.yamlLines)
+        assertEquals(7222, ports.httpPort)
+    }
+
+    @Test
+    fun runtimePortsSameOrSingleValidUsesMixedPort() {
+        assertEquals(listOf("mixed-port: 7890"), runtimePorts(7890, 7890).yamlLines)
+        assertEquals(listOf("mixed-port: 8080"), runtimePorts(8080, 0).yamlLines)
+        assertEquals(listOf("mixed-port: 1080"), runtimePorts(0, 1080).yamlLines)
+        assertEquals(1080, runtimePorts(0, 1080).httpPort)
+    }
+
+    @Test
+    fun runtimePortsInvalidFallsBackToDefault7890() {
+        assertEquals(listOf("mixed-port: 7890"), runtimePorts(0, 0).yamlLines)
+        assertEquals(listOf("mixed-port: 7890"), runtimePorts(-1, 70000).yamlLines)
+        assertEquals(7890, runtimePorts(0, 0).httpPort)
+    }
+
+    // ------------------------------------------------------------ CFG-27 Tailscale 流式 proxies
+
+    @Test
+    fun tailscaleInjectionPreservesFlowProxies() {
+        val yaml = """
+            proxies: [{name: HK 01, type: ss, server: a.example.com, port: 443}, {name: "JP, 02", type: vmess, server: b.example.com, port: 443}]
+            rules:
+              - MATCH,DIRECT
+        """.trimIndent()
+        val (out, injected, _) = injectTailscaleProxyYaml(yaml, TailscaleConfig(enabled = true))
+        assertTrue(injected)
+        assertTrue(out.contains("qingyu-tailscale"))
+        assertTrue(out.contains("type: tailscale"))
+        assertTrue("流式节点 HK 01 不得丢失", out.contains("{name: HK 01, type: ss, server: a.example.com, port: 443}"))
+        assertTrue("含逗号引号名节点不得丢失/拆碎", out.contains("{name: \"JP, 02\", type: vmess, server: b.example.com, port: 443}"))
+        assertTrue(out.contains("MATCH,DIRECT"))
+        assertFalse(Regex("(?m)^proxies: \\[ ").containsMatchIn(out))
+    }
+
+    @Test
+    fun tailscaleInjectionPreservesMultilineFlowProxies() {
+        val yaml = """
+            proxies: [
+              {name: HK 01, type: ss, server: a.example.com, port: 443},
+              {name: US 01, type: trojan, server: c.example.com, port: 443}
+            ]
+            proxy-groups:
+              - name: 策略
+                type: select
+                proxies: [HK 01, US 01]
+        """.trimIndent()
+        val (out, injected, _) = injectTailscaleProxyYaml(yaml, TailscaleConfig(enabled = true))
+        assertTrue(injected)
+        assertTrue(out.contains("{name: HK 01, type: ss, server: a.example.com, port: 443}"))
+        assertTrue(out.contains("{name: US 01, type: trojan, server: c.example.com, port: 443}"))
+        assertTrue(out.contains("proxy-groups:"))
+        assertTrue(out.contains("proxies: [HK 01, US 01]"))
+    }
+
+    @Test
+    fun tailscaleInjectionEmptyFlowAndBlockAndExisting() {
+        val empty = injectTailscaleProxyYaml("proxies: []\nrules:\n  - MATCH,DIRECT\n", TailscaleConfig(enabled = true))
+        assertTrue(empty.second)
+        assertTrue(empty.first.contains("qingyu-tailscale"))
+        assertTrue(empty.first.contains("MATCH,DIRECT"))
+
+        val block = injectTailscaleProxyYaml(
+            "proxies:\n  - name: HK 01\n    type: ss\n",
+            TailscaleConfig(enabled = true),
+        )
+        assertTrue(block.second)
+        assertTrue(block.first.contains("HK 01"))
+        assertTrue(block.first.contains("qingyu-tailscale"))
+
+        val existingFlow = injectTailscaleProxyYaml(
+            "proxies: [{name: qingyu-tailscale, type: tailscale}]\n",
+            TailscaleConfig(enabled = true),
+        )
+        assertFalse("流式已有同名出站不得重复注入", existingFlow.second)
+    }
+
+    // ------------------------------------------------------------ CFG-27 profile 策略
+
+    @Test
+    fun profileKeepsOnlyStoreSelectedAndStoreFakeIp() {
+        val yaml = """
+            profile:
+              store-selected: true
+              store-fake-ip: false
+              tracing: true
+            proxies: []
+        """.trimIndent()
+        val stripped = stripManagedTopLevelKeys(yaml)
+        assertTrue(stripped.contains("profile:"))
+        assertTrue(stripped.contains("store-selected: true"))
+        assertTrue(stripped.contains("store-fake-ip: false"))
+        assertFalse(stripped.contains("tracing"))
+        assertTrue(DiagLog.lines.value.joinToString("\n").contains("profile"))
+    }
+
+    @Test
+    fun profileFlowStyleKeepsAllowedKeysOnly() {
+        val stripped = stripManagedTopLevelKeys("profile: {store-selected: true, tracing: true}\nproxies: []\n")
+        assertTrue(stripped.contains("store-selected: true"))
+        assertFalse(stripped.contains("tracing"))
+        assertTrue(stripped.contains("proxies: []"))
+    }
+
+    @Test
+    fun profileWithoutAllowedKeysIsStripped() {
+        val stripped = stripManagedTopLevelKeys("profile:\n  tracing: true\nproxies: []\n")
+        assertFalse(Regex("(?m)^profile:").containsMatchIn(stripped))
+        assertFalse(stripped.contains("tracing"))
     }
 }
