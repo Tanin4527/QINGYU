@@ -3,6 +3,7 @@ package cc.tanin.qingyu
 import cc.tanin.qingyu.core.engine.AndroidDns
 import cc.tanin.qingyu.core.loon.YamlExporter
 import cc.tanin.qingyu.core.model.AppState
+import cc.tanin.qingyu.core.model.NodeItem
 import cc.tanin.qingyu.core.model.RunMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -286,5 +287,85 @@ class YamlExporterTest {
         assertTrue(lines.first().startsWith("  - name:"))
         assertTrue(lines.any { it.trim() == "type: trojan" })
         assertTrue(lines.any { it.trim() == "server: \"jp2.example.com\"" })
+    }
+
+    // ---- PROTO-17：ss plugin / username / tuic* / xhttp 导出 ----
+
+    @Test
+    fun ssPluginUsernameTuicAndXhttpAreExported() {
+        val ss = YamlExporter.proxyEntryLines(
+            NodeItem(
+                id = "ss1", name = "SS", proto = "Shadowsocks", host = "example.com:8388",
+                cipher = "aes-256-gcm", password = "pass123",
+                plugin = "obfs-local", pluginOpts = "obfs=http;obfs-host=www.bing.com",
+            ),
+        ).joinToString("\n")
+        assertTrue(ss.contains("plugin: obfs"))
+        assertTrue(ss.contains("plugin-opts:"))
+        assertTrue(ss.contains("mode: http"))
+        assertTrue(ss.contains("host: \"www.bing.com\""))
+
+        val v2ray = YamlExporter.proxyEntryLines(
+            NodeItem(
+                id = "ss2", name = "SS2", proto = "Shadowsocks", host = "example.com:8388",
+                cipher = "aes-256-gcm", password = "pass123",
+                plugin = "v2ray-plugin", pluginOpts = "mode=websocket;host=cdn.example.com;path=/ws;tls=true",
+            ),
+        ).joinToString("\n")
+        assertTrue(v2ray.contains("plugin: \"v2ray-plugin\""))
+        assertTrue(v2ray.contains("mode: \"websocket\""))
+        assertTrue(v2ray.contains("tls: true"))
+
+        val https = YamlExporter.proxyEntryLines(
+            NodeItem(
+                id = "h1", name = "HTTPS", proto = "HTTP", host = "example.com:443",
+                username = "user", password = "pass", tls = true,
+            ),
+        ).joinToString("\n")
+        assertTrue(https.contains("type: http"))
+        assertTrue(https.contains("username: \"user\""))
+        assertTrue(https.contains("tls: true"))
+
+        val tuic = YamlExporter.proxyEntryLines(
+            NodeItem(
+                id = "t1", name = "TUIC", proto = "TUIC", host = "example.com:443",
+                uuid = "11111111-1111-1111-1111-111111111111", password = "pw",
+                sni = "tuic.example.com", alpn = "h3", tls = true,
+                tuicCongestion = "bbr", tuicUdpRelayMode = "native",
+                tuicReduceRtt = true, tuicDisableSni = true,
+            ),
+        ).joinToString("\n")
+        assertTrue(tuic.contains("type: tuic"))
+        assertTrue(tuic.contains("congestion-controller: \"bbr\""))
+        assertTrue(tuic.contains("udp-relay-mode: \"native\""))
+        assertTrue(tuic.contains("reduce-rtt: true"))
+        assertTrue(tuic.contains("disable-sni: true"))
+
+        val xhttp = YamlExporter.proxyEntryLines(
+            NodeItem(
+                id = "x1", name = "XH", proto = "VLESS", host = "example.com:443",
+                uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", tls = true,
+                transport = "xhttp", wsPath = "/xhttp", wsHost = "cdn.example.com",
+                xhttpMode = "packet-up",
+            ),
+        ).joinToString("\n")
+        assertTrue(xhttp.contains("network: xhttp"))
+        assertTrue(xhttp.contains("xhttp-opts:"))
+        assertTrue(xhttp.contains("path: \"/xhttp\""))
+        assertTrue(xhttp.contains("host: \"cdn.example.com\""))
+        assertTrue(xhttp.contains("mode: packet-up"))
+    }
+
+    @Test
+    fun nodeItemNewFieldsDefaultToEmpty() {
+        val node = NodeItem(id = "n1")
+        assertEquals("", node.plugin)
+        assertEquals("", node.pluginOpts)
+        assertEquals("", node.username)
+        assertEquals("", node.tuicCongestion)
+        assertEquals("", node.tuicUdpRelayMode)
+        assertFalse(node.tuicReduceRtt)
+        assertFalse(node.tuicDisableSni)
+        assertEquals("", node.xhttpMode)
     }
 }

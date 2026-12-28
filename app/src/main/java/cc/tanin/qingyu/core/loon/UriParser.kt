@@ -59,6 +59,8 @@ object UriParser {
         val tuicUdpRelayMode: String = "",
         val tuicReduceRtt: Boolean = false,
         val tuicDisableSni: Boolean = false,
+        /** XHTTP 传输模式（分享链接 `mode` / `xhttp-mode`）；path/host 复用 wsPath/wsHost。 */
+        val xhttpMode: String = "",
         /** 原始查询串（不含 `?` 与 `#name`），便于上层调试 / 后续字段落地。 */
         val rawQuery: String = "",
     )
@@ -290,6 +292,7 @@ object UriParser {
             tls = security == "tls" || security == "reality" || scheme == "trojan",
             skipCert = skipCertFromQuery(q),
             tlsProfile = queryValue(q, "fp").trim().ifBlank { "default" },
+            xhttpMode = queryValue(q, "mode", "xhttp-mode").trim().lowercase(),
             rawQuery = qpart,
         )
         return ParseResult(true, node = node, raw = raw)
@@ -340,7 +343,11 @@ object UriParser {
         val body = parts.body.trimEnd('/')
         val at = body.lastIndexOf('@')
         val userInfo = if (at >= 0) body.substring(0, at) else ""
-        val defaultPort = if (scheme == "socks5" || scheme == "socks") 1080 else 8080
+        val defaultPort = when (scheme) {
+            "socks5", "socks" -> 1080
+            "https" -> 443
+            else -> 80
+        }
         val hp = splitHostPortWithDefault(
             if (at >= 0) body.substring(at + 1) else body,
             defaultPort,
@@ -514,6 +521,14 @@ object UriParser {
         obfsPassword = p.obfsPassword,
         skipCert = p.skipCert,
         udp = p.udp,
+        plugin = p.plugin,
+        pluginOpts = p.pluginOpts,
+        username = p.username,
+        tuicCongestion = p.tuicCongestion,
+        tuicUdpRelayMode = p.tuicUdpRelayMode,
+        tuicReduceRtt = p.tuicReduceRtt,
+        tuicDisableSni = p.tuicDisableSni,
+        xhttpMode = p.xhttpMode,
     )
 
     fun decodeBase64(input: String): String? {

@@ -116,6 +116,21 @@ data class NodeItem(
     val bandwidthDown: String = "",
     /** VMess / VLESS / Trojan 等是否启用 TLS（mihomo `tls: true`） */
     val tls: Boolean = false,
+    // ---- PROTO-17：协议尾巴字段（全部带默认值，旧 JSON / 旧构造调用不受影响） ----
+    /** Shadowsocks SIP002 plugin 名称（obfs-local / v2ray-plugin / shadow-tls 等）。 */
+    val plugin: String = "",
+    /** Shadowsocks plugin 的分号参数串（不含 plugin 名称本身）。 */
+    val pluginOpts: String = "",
+    /** SOCKS5 / HTTP(S) 代理用户名。 */
+    val username: String = "",
+    /** TUIC 拥塞控制（cubic / new_reno / bbr）。 */
+    val tuicCongestion: String = "",
+    /** TUIC UDP 中继模式（native / quic）。 */
+    val tuicUdpRelayMode: String = "",
+    val tuicReduceRtt: Boolean = false,
+    val tuicDisableSni: Boolean = false,
+    /** XHTTP 传输模式（auto / stream-one / stream-up / packet-up）；path/host 复用 wsPath/wsHost。 */
+    val xhttpMode: String = "",
 )
 
 @Immutable

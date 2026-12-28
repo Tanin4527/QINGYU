@@ -112,6 +112,19 @@ object YamlExporter {
         if (type == "ss") {
             out.add("    cipher: ${yamlStr(n.cipher.ifBlank { "aes-128-gcm" })}")
             if (n.password.isNotEmpty()) out.add("    password: ${yamlStr(n.password)}")
+            if (n.plugin.isNotBlank()) out.addAll(ssPluginLines(n))
+        }
+        if (type == "tuic") {
+            if (n.uuid.isNotEmpty()) out.add("    uuid: ${yamlStr(n.uuid)}")
+            if (n.password.isNotEmpty()) out.add("    password: ${yamlStr(n.password)}")
+            if (n.tuicCongestion.isNotBlank()) {
+                out.add("    congestion-controller: ${yamlStr(n.tuicCongestion)}")
+            }
+            if (n.tuicUdpRelayMode.isNotBlank()) {
+                out.add("    udp-relay-mode: ${yamlStr(n.tuicUdpRelayMode)}")
+            }
+            if (n.tuicReduceRtt) out.add("    reduce-rtt: true")
+            if (n.tuicDisableSni) out.add("    disable-sni: true")
         }
         if (type == "vmess") {
             if (n.uuid.isNotEmpty()) out.add("    uuid: ${yamlStr(n.uuid)}")
@@ -143,7 +156,9 @@ object YamlExporter {
             out.add("    password: ${yamlStr(n.password)}")
         }
         if (type == "socks5" || type == "http") {
+            if (n.username.isNotEmpty()) out.add("    username: ${yamlStr(n.username)}")
             if (n.password.isNotEmpty()) out.add("    password: ${yamlStr(n.password)}")
+            if (type == "http" && n.tls) out.add("    tls: true")
         }
 
         if (n.sni.isNotBlank()) {
@@ -179,16 +194,69 @@ object YamlExporter {
                 out.add("    grpc-opts:")
                 out.add("      grpc-service-name: ${yamlStr(n.wsPath)}")
             }
+            if (n.transport == "xhttp") {
+                out.add("    xhttp-opts:")
+                out.add("      path: ${yamlStr(n.wsPath.ifBlank { "/" })}")
+                if (n.wsHost.isNotBlank()) out.add("      host: ${yamlStr(n.wsHost)}")
+                val mode = n.xhttpMode.trim().lowercase(Locale.US)
+                if (mode in setOf("auto", "stream-one", "stream-up", "packet-up")) {
+                    out.add("      mode: $mode")
+                }
+            }
         }
         if (relayName != null && relayName != n.name) out.add("    dialer-proxy: ${yamlStr(relayName)}")
         // v0.3.0：节点级 TLS 指纹（节点 tls-profile → client-fingerprint）；
         // Reality 节点即便未指定也保持原先写入 chrome 的行为。
-        if (type == "vmess" || type == "vless" || type == "trojan" || type == "hysteria2" || type == "anytls") {
+        if (type == "vmess" || type == "vless" || type == "trojan" || type == "hysteria2" || type == "anytls" || type == "tuic") {
             var fp = nodeFingerprintValue(n.tlsProfile, globalFingerprint)
             if (fp.isEmpty() && n.realityPublicKey.isNotBlank()) {
                 fp = globalFingerprintValue(globalFingerprint).ifEmpty { "chrome" }
             }
             if (fp.isNotEmpty()) out.add("    client-fingerprint: $fp")
+        }
+        return out
+    }
+
+    /**
+     * Shadowsocks SIP002 plugin → mihomo `plugin` + `plugin-opts`。
+     * obfs-local / simple-obfs 归一为 mihomo 的 `obfs`（mode 取 obfs=，host 取 obfs-host=）；
+     * 其余插件（v2ray-plugin / shadow-tls 等）原样保留名称，分号参数串逐项映射，
+     * 布尔/整数值不加引号，其余值加引号。无参数时只写 plugin 行。
+     */
+    fun ssPluginLines(n: NodeItem): List<String> {
+        val rawName = n.plugin.trim()
+        val opts = LinkedHashMap<String, String>()
+        n.pluginOpts.split(';').forEach { part ->
+            val kv = part.trim()
+            if (kv.isEmpty()) return@forEach
+            val ix = kv.indexOf('=')
+            if (ix > 0) opts[kv.substring(0, ix).trim()] = kv.substring(ix + 1).trim()
+            else opts[kv] = "true"
+        }
+        val out = ArrayList<String>()
+        when (rawName.lowercase(Locale.US)) {
+            "obfs-local", "simple-obfs", "obfs" -> {
+                out.add("    plugin: obfs")
+                out.add("    plugin-opts:")
+                val mode = (opts["obfs"] ?: opts["mode"] ?: "http").lowercase(Locale.US)
+                out.add("      mode: ${if (mode == "tls") "tls" else "http"}")
+                val host = opts["obfs-host"] ?: opts["host"] ?: ""
+                if (host.isNotBlank()) out.add("      host: ${yamlStr(host)}")
+            }
+            else -> {
+                out.add("    plugin: ${yamlStr(rawName)}")
+                if (opts.isNotEmpty()) {
+                    out.add("    plugin-opts:")
+                    opts.forEach { (k, v) ->
+                        val rendered = when {
+                            v == "true" || v == "false" -> v
+                            v.toIntOrNull() != null -> v
+                            else -> yamlStr(v)
+                        }
+                        out.add("      $k: $rendered")
+                    }
+                }
+            }
         }
         return out
     }

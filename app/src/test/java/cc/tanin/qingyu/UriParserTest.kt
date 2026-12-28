@@ -165,7 +165,7 @@ class UriParserTest {
 
         val https = parsed("https://user:pass@example.com#HS")
         assertEquals("HTTP", https.proto)
-        assertEquals("example.com:8080", https.host)
+        assertEquals("example.com:443", https.host)
         assertTrue(https.tls)
     }
 
@@ -200,5 +200,50 @@ class UriParserTest {
             assertFalse(uri, result.ok)
             assertTrue(uri, result.error.isNotBlank())
         }
+    }
+
+    @Test
+    fun httpAndHttpsDefaultPortsAndExplicitPortWins() {
+        assertEquals("example.com:80", parsed("http://user:pass@example.com#H").host)
+        assertEquals("example.com:443", parsed("https://user:pass@example.com#HS").host)
+        assertEquals("example.com:8443", parsed("https://user:pass@example.com:8443#HS").host)
+        assertEquals("example.com:8080", parsed("http://user:pass@example.com:8080#H").host)
+    }
+
+    @Test
+    fun protoFieldsSurviveToNodeItem() {
+        val ss = UriParser.toNodeItem(
+            parsed("ss://${b64("aes-256-gcm:pass123")}@example.com:8388?plugin=obfs-local;obfs=http;obfs-host=www.bing.com#HK"),
+            "ss1", 0,
+        )
+        assertEquals("obfs-local", ss.plugin)
+        assertTrue(ss.pluginOpts.contains("obfs=http"))
+
+        val http = UriParser.toNodeItem(parsed("https://user:pass@example.com#HS"), "h1", 0)
+        assertEquals("user", http.username)
+        assertTrue(http.tls)
+        assertEquals("example.com:443", http.host)
+
+        val tuic = UriParser.toNodeItem(
+            parsed(
+                "tuic://11111111-1111-1111-1111-111111111111:pw@example.com:443" +
+                    "?congestion_control=bbr&udp_relay_mode=native&reduce_rtt=1&disable_sni=1#TUIC",
+            ),
+            "t1", 0,
+        )
+        assertEquals("bbr", tuic.tuicCongestion)
+        assertEquals("native", tuic.tuicUdpRelayMode)
+        assertTrue(tuic.tuicReduceRtt)
+        assertTrue(tuic.tuicDisableSni)
+
+        val xhttp = parsed(
+            "vless://aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee@example.com:443" +
+                "?type=xhttp&path=%2Fxhttp&host=cdn.example.com&mode=packet-up&security=tls#XH",
+        )
+        assertEquals("xhttp", xhttp.transport)
+        assertEquals("/xhttp", xhttp.wsPath)
+        assertEquals("cdn.example.com", xhttp.wsHost)
+        assertEquals("packet-up", xhttp.xhttpMode)
+        assertEquals("packet-up", UriParser.toNodeItem(xhttp, "x1", 0).xhttpMode)
     }
 }
