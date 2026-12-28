@@ -34,7 +34,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -88,9 +87,9 @@ private val SubIntervals = listOf("6h", "12h", "24h", "手动")
  * UI-32：折叠状态 Set<String> 的保存器——以 List<String> 存入 savedInstanceState，
  * 配置变更 / 后台杀进程重建后恢复，避免折叠态丢失全部展开。
  */
-private val StringSetSaver = listSaver<MutableState<Set<String>>, String>(
-    save = { it.value.toList() },
-    restore = { mutableStateOf(it.toSet()) },
+private val StringSetSaver = listSaver<Set<String>, String>(
+    save = { it.toList() },
+    restore = { it.toSet() },
 )
 
 /**
