@@ -24,6 +24,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -39,6 +40,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.McpConfig
+import cc.tanin.qingyu.core.model.RunMode
+import cc.tanin.qingyu.core.remote.RemoteRuntime
+import cc.tanin.qingyu.core.remote.RootDaemonInstaller
 import cc.tanin.qingyu.ui.components.ConfirmDialog
 import cc.tanin.qingyu.ui.components.GlassGroup
 import cc.tanin.qingyu.ui.components.InfoNote
@@ -50,7 +54,9 @@ import cc.tanin.qingyu.ui.components.SettingsGroupRow
 import cc.tanin.qingyu.ui.components.Tag
 import cc.tanin.qingyu.ui.components.TopActionButton
 import cc.tanin.qingyu.ui.theme.LocalQyColors
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import java.net.Inet4Address
 import java.net.NetworkInterface
 
@@ -61,6 +67,128 @@ private val McpExpiryOptions = listOf(
     "forever" to "永久",
 )
 private val McpClients = listOf("Claude Code", "Codex", "Antigravity", "Muse Code")
+
+
+/** CORE-15：双层连接状态的总体判定（纯函数格式化，见 McpStatusFormatterTest）。 */
+enum class McpOverallState {
+    /** Layer 1 App 心跳与 Layer 2 Root 守护都在线。 */
+    ALL_ONLINE,
+    /** App 心跳瞬时断连/重连中，但 Root 守护仍在线——中性提示，不吓人。 */
+    APP_RECONNECTING_DAEMON_ONLINE,
+    /** 两层都确认离线。 */
+    BOTH_OFFLINE,
+    /** App 在线但守护未运行。 */
+    APP_ONLINE_DAEMON_OFFLINE,
+    /** 守护状态尚待确认（探测中 / su 不可用），不臆断离线。 */
+    DAEMON_UNKNOWN,
+    /** 未启用 Root 守护（免 Root 模式等），只看 Layer 1。 */
+    DAEMON_NOT_APPLICABLE,
+    /** App 远程心跳未启用或未配置。 */
+    APP_INACTIVE,
+}
+
+enum class McpDaemonState { ONLINE, OFFLINE, UNKNOWN, NOT_APPLICABLE }
+
+enum class McpStatusTone { OK, NEUTRAL, WARN }
+
+data class McpStatusSummary(
+    val overall: McpOverallState,
+    val tone: McpStatusTone,
+    val headline: String,
+    val detail: String,
+    val appLine: String,
+    val daemonLine: String,
+)
+
+private fun mcpAgeText(atMs: Long, nowMs: Long, verb: String): String {
+    if (atMs <= 0L) return "尚无${verb}记录"
+    val ageSec = ((nowMs - atMs) / 1000L).coerceAtLeast(0L)
+    return when {
+        ageSec <= 15L -> "刚刚$verb"
+        ageSec < 60L -> "${ageSec}秒前$verb"
+        ageSec < 3600L -> "${ageSec / 60L}分钟前$verb"
+        else -> "${ageSec / 3600L}小时前$verb"
+    }
+}
+
+/**
+ * CORE-15：把 Layer 1（App 前台心跳）与 Layer 2（Root 独立守护）并列格式化。
+ *
+ * 冷启动偶发 `connection closed` 时 App 心跳会短暂失败并自动退避重连；只要守护仍在线，
+ * 这只是瞬时重连，用中性文案说明，不再只挂「尚未成功心跳」的吓人红字。
+ * 守护的「最近活跃」以最近一次 su 探测确认时间为准（如实标注为确认时间，不伪造守护心跳时刻）。
+ */
+fun formatMcpStatus(
+    appOnline: Boolean,
+    appRetrying: Boolean = false,
+    appActive: Boolean = true,
+    lastHeartbeatAt: Long = 0L,
+    daemonState: McpDaemonState,
+    daemonPid: Int = 0,
+    daemonProbedAt: Long = 0L,
+    nowMs: Long = System.currentTimeMillis(),
+): McpStatusSummary {
+    val appLine = when {
+        !appActive -> "Layer 1 · App 心跳：未启用或未配置"
+        appOnline -> "Layer 1 · App 心跳：在线 · ${mcpAgeText(lastHeartbeatAt, nowMs, "心跳")}"
+        appRetrying -> "Layer 1 · App 心跳：重连中 · ${mcpAgeText(lastHeartbeatAt, nowMs, "心跳")}"
+        else -> "Layer 1 · App 心跳：离线 · ${mcpAgeText(lastHeartbeatAt, nowMs, "心跳")}"
+    }
+    val daemonLine = when (daemonState) {
+        McpDaemonState.ONLINE ->
+            "Layer 2 · Root 守护：在线" +
+                (if (daemonPid > 0) " · PID $daemonPid" else "") +
+                " · ${mcpAgeText(daemonProbedAt, nowMs, "确认")}"
+        McpDaemonState.OFFLINE -> "Layer 2 · Root 守护：未运行"
+        McpDaemonState.UNKNOWN -> "Layer 2 · Root 守护：状态待确认"
+        McpDaemonState.NOT_APPLICABLE -> "Layer 2 · Root 守护：未启用（免 Root 模式）"
+    }
+    val (overall, tone, headline, detail) = when {
+        !appActive -> Quad(
+            McpOverallState.APP_INACTIVE, McpStatusTone.NEUTRAL,
+            "App 心跳未启用",
+            "开启远程连接并填好中继后，这里会并列显示 App 心跳与 Root 守护两层状态。",
+        )
+        appOnline && daemonState == McpDaemonState.ONLINE -> Quad(
+            McpOverallState.ALL_ONLINE, McpStatusTone.OK,
+            "双层在线",
+            "App 前台心跳与 Root 独立守护都在工作。",
+        )
+        !appOnline && daemonState == McpDaemonState.ONLINE -> Quad(
+            McpOverallState.APP_RECONNECTING_DAEMON_ONLINE, McpStatusTone.NEUTRAL,
+            "App 瞬时重连中 · Root 守护仍在线",
+            "冷启动偶发 connection closed 多为瞬时断连，守护层仍在工作，App 会自动重连，无需处理。",
+        )
+        !appOnline && daemonState == McpDaemonState.OFFLINE -> Quad(
+            McpOverallState.BOTH_OFFLINE, McpStatusTone.WARN,
+            "双层都离线",
+            "App 心跳与 Root 守护都未在线，请检查网络与远程连接配置，或到「AI / MCP 远程连接」查看详情。",
+        )
+        appOnline && daemonState == McpDaemonState.OFFLINE -> Quad(
+            McpOverallState.APP_ONLINE_DAEMON_OFFLINE, McpStatusTone.NEUTRAL,
+            "App 心跳在线 · Root 守护未运行",
+            "当前靠 Layer 1 前台服务保持连接；如需开机常驻守护，可到「AI / MCP 远程连接」安装。",
+        )
+        daemonState == McpDaemonState.NOT_APPLICABLE -> Quad(
+            McpOverallState.DAEMON_NOT_APPLICABLE, McpStatusTone.NEUTRAL,
+            if (appOnline) "App 心跳在线" else "App 心跳重连中",
+            "当前未启用 Root 守护（Layer 2），连接由 Layer 1 前台服务维持，断连后会自动重连。",
+        )
+        else -> Quad(
+            McpOverallState.DAEMON_UNKNOWN, McpStatusTone.NEUTRAL,
+            if (appOnline) "App 心跳在线 · Root 守护状态待确认" else "App 心跳重连中 · Root 守护状态待确认",
+            "守护状态尚在确认中，先不下离线结论；App 心跳断连后会自动重连。",
+        )
+    }
+    return McpStatusSummary(overall, tone, headline, detail, appLine, daemonLine)
+}
+
+private data class Quad(
+    val overall: McpOverallState,
+    val tone: McpStatusTone,
+    val headline: String,
+    val detail: String,
+)
 
 /**
  * v0.3.0：Loon 3.5.5 风格「AI / MCP」设置页（路由 `ai_mcp`）。
@@ -105,6 +233,38 @@ private fun McpMainPage(
     val c = LocalQyColors.current
     val cfg = state.mcp
 
+    // CORE-15：双层状态——Layer 1 直接读进程内 RemoteRuntime；Layer 2 仅在 Root 模式/
+    // 已装守护时 su 探测 PID（免 Root 用户不触发 su），探测不到如实显示「待确认」。
+    val remoteState by RemoteRuntime.state.collectAsState()
+    var daemonStatus by remember { mutableStateOf<RootDaemonInstaller.DaemonStatus?>(null) }
+    var daemonProbedAt by remember { mutableStateOf(0L) }
+    val daemonApplicable = state.runMode == RunMode.ROOT || state.remoteDaemonInstalled
+    androidx.compose.runtime.LaunchedEffect(state.runMode, state.remoteDaemonInstalled) {
+        if (daemonApplicable) {
+            val probed = withContext(Dispatchers.IO) { RootDaemonInstaller.status() }
+            daemonStatus = probed
+            daemonProbedAt = System.currentTimeMillis()
+        } else {
+            daemonStatus = null
+            daemonProbedAt = 0L
+        }
+    }
+    val appActive = state.remoteEnabled && RemoteRuntime.isConfigured(state)
+    val mcpStatus = formatMcpStatus(
+        appOnline = appActive && remoteState.online,
+        appRetrying = appActive && (remoteState.retrying || (remoteState.running && !remoteState.online)),
+        appActive = appActive,
+        lastHeartbeatAt = remoteState.lastHeartbeatAt,
+        daemonState = when {
+            !daemonApplicable -> McpDaemonState.NOT_APPLICABLE
+            daemonStatus == null || daemonStatus?.rootOk != true -> McpDaemonState.UNKNOWN
+            daemonStatus?.daemonRunning == true -> McpDaemonState.ONLINE
+            else -> McpDaemonState.OFFLINE
+        },
+        daemonPid = daemonStatus?.pid ?: 0,
+        daemonProbedAt = daemonProbedAt,
+    )
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -133,6 +293,27 @@ private fun McpMainPage(
         }
         Spacer(Modifier.height(6.dp))
         InfoNote("MCP 让 AI 助手能够连接轻羽，在你的授权下查看运行状态、诊断网络问题和管理配置。")
+
+        SectionHeader(title = "连接状态（双层）")
+        GlassGroup {
+            Column(modifier = Modifier.padding(horizontal = 15.dp, vertical = 11.dp)) {
+                Text(
+                    text = mcpStatus.headline,
+                    color = when (mcpStatus.tone) {
+                        McpStatusTone.OK -> c.ok
+                        McpStatusTone.WARN -> c.warn
+                        McpStatusTone.NEUTRAL -> c.text
+                    },
+                    fontSize = 14.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(text = mcpStatus.appLine, color = c.text2, fontSize = 12.5.sp, lineHeight = 17.sp)
+                Text(text = mcpStatus.daemonLine, color = c.text2, fontSize = 12.5.sp, lineHeight = 17.sp)
+                Spacer(Modifier.height(4.dp))
+                Text(text = mcpStatus.detail, color = c.text3, fontSize = 12.sp, lineHeight = 17.sp)
+            }
+        }
 
         SectionHeader(title = "功能权限")
         GlassGroup {
