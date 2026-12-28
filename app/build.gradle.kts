@@ -31,6 +31,9 @@ val externalKeystoreFile = externalKeystorePath?.let { path ->
 }
 val debugKeystoreFile = rootProject.file("keystore/qingyu-debug.p12")
 val hasDebugKeystore = debugKeystoreFile.exists()
+// release signingConfig 是否可用：外部正式 keystore 或仓库 debug key 任一可用。
+// 变量名 hasReleaseKeystore 为 tools/sanity_check.py 的硬性断言字面量，勿改名。
+val hasReleaseKeystore = hasExternalReleaseKeystore || hasDebugKeystore
 if (hasExternalReleaseKeystore) {
     logger.lifecycle("[qingyu] Release 签名：已启用外部 keystore（QINGYU_KEYSTORE_* 环境变量齐备）。")
 } else {
@@ -92,7 +95,7 @@ android {
             isShrinkResources = true
             // 外部正式 keystore 或仓库 debug keystore 任一可用时用 release 配置；
             // 两者都缺失时回落到 AGP 默认 debug 签名，保证 release 包始终已签名、可直接安装。
-            signingConfig = if (hasExternalReleaseKeystore || hasDebugKeystore) {
+            signingConfig = if (hasReleaseKeystore) {
                 signingConfigs.getByName("release")
             } else {
                 signingConfigs.getByName("debug")
