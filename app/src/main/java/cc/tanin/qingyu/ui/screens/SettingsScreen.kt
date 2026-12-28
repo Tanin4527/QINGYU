@@ -1,5 +1,8 @@
 package cc.tanin.qingyu.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -45,8 +48,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -108,7 +113,8 @@ private fun themeLabel(theme: String): String = when (theme) {
  *
  * - 顶部身份卡片 [SettingsHeroCard]：当前图标缩略图 + 轻羽 + 版本胶囊 + mihomo 版本 + 运行模式 / 远程在线胶囊，
  *   点一下进入「桌面图标」子页；
- * - 5 个分组：核心与网络 / 外观与体验 / 扩展与自动化 / 远程与诊断 / 关于与更新；
+ * - UI-21 减法重组：原「核心与网络」拆为 常用连接 / 网络与 DNS / 内核与 Root，
+ *   加 外观与体验 / 扩展与自动化（低频，默认折叠）/ 远程与诊断 / 关于与更新；全部入口保留；
  * - 主界面不再塞内联开关，所有开关与表单都进各自独立子页（网络开关、外观主题、软件更新、数据与重置等）。
  */
 @Composable
@@ -133,6 +139,8 @@ fun SettingsScreen(
     val rewriteCounts = remember(state.rewrites) { state.rewrites.size to state.rewrites.count { it.on } }
     val scriptCounts = remember(state.scripts) { state.scripts.size to state.scripts.count { it.on } }
     val pluginArgCount = remember(state.plugins) { state.plugins.sumOf { it.argCount } }
+    // UI-21：低频的「扩展与自动化」默认折叠，减少首屏平铺噪声
+    var extensionsExpanded by remember { mutableStateOf(false) }
     val hasUpdateBadge = updateState is UpdateUiState.Available || updateState is UpdateUiState.ReadyToInstall
 
     Column(
@@ -156,19 +164,42 @@ fun SettingsScreen(
         // v0.3.2：未授予通知权限时顶部一键引导（远程 check_update 推更新需要它）
         NotificationPermissionBanner(compact = true, modifier = Modifier.padding(bottom = 12.dp))
 
-        // ------------------------------------------------------------ ① 核心与网络
-        SectionHeader(title = "核心与网络")
+        // ------------------------------------------------------------ ① 常用连接（UI-21）
+        SectionHeader(title = "常用连接")
         GlassGroup {
             SettingsGroupRow(
-                title = "运行模式",
-                sub = if (state.runMode == RunMode.ROOT) "Root · KernelSU / 直开 TUN" else "免 Root · VpnService",
-                icon = Icons.Rounded.Router,
-                iconStart = BadgeBlue.first,
-                iconEnd = BadgeBlue.second,
+                title = "常用网络开关",
+                sub = "局域网共享 ${onOff(state.general.allowWifiAccess)} · IPv6 ${onOff(state.options["ipv6"] ?: false)} · 绕过私有地址 ${onOff(state.options["bypass_lan"] ?: false)}",
+                icon = Icons.Rounded.PowerSettingsNew,
+                iconStart = BadgeSlate.first,
+                iconEnd = BadgeSlate.second,
                 showChevron = true,
-                trailing = { ModePill(text = if (state.runMode == RunMode.ROOT) "Root" else "免 Root", isRoot = state.runMode == RunMode.ROOT) },
-                onClick = { onOpenRoute("root_mode") },
+                onClick = { onOpenRoute("network_switches") },
             )
+            SettingsGroupRow(
+                title = "分应用代理",
+                sub = "已排除 $excludedApps 个应用走直连",
+                icon = Icons.Rounded.Apps,
+                iconStart = BadgePurple.first,
+                iconEnd = BadgePurple.second,
+                showChevron = true,
+                onClick = { onOpenRoute("per_app") },
+            )
+            SettingsGroupRow(
+                title = "Wi-Fi 自动化",
+                sub = "$enabledSsids 条启用 / ${state.ssids.size} 条 Wi-Fi 规则",
+                icon = Icons.Rounded.Wifi,
+                iconStart = BadgeGreen.first,
+                iconEnd = BadgeGreen.second,
+                showChevron = true,
+                onClick = { onOpenRoute("wifi_auto") },
+                showDivider = false,
+            )
+        }
+
+        // ------------------------------------------------------------ ② 网络与 DNS（UI-21）
+        SectionHeader(title = "网络与 DNS")
+        GlassGroup {
             SettingsGroupRow(
                 title = "通用参数",
                 sub = "${Defaults.ipModeLabels[state.general.ipMode] ?: state.general.ipMode} · " +
@@ -189,24 +220,6 @@ fun SettingsScreen(
                 onClick = { onOpenRoute("dns") },
             )
             SettingsGroupRow(
-                title = "分应用代理",
-                sub = "已排除 $excludedApps 个应用走直连",
-                icon = Icons.Rounded.Apps,
-                iconStart = BadgePurple.first,
-                iconEnd = BadgePurple.second,
-                showChevron = true,
-                onClick = { onOpenRoute("per_app") },
-            )
-            SettingsGroupRow(
-                title = "Wi-Fi 自动化",
-                sub = "$enabledSsids 条启用 / ${state.ssids.size} 条 Wi-Fi 规则",
-                icon = Icons.Rounded.Wifi,
-                iconStart = BadgeGreen.first,
-                iconEnd = BadgeGreen.second,
-                showChevron = true,
-                onClick = { onOpenRoute("wifi_auto") },
-            )
-            SettingsGroupRow(
                 title = "Tailscale 组网",
                 sub = if (state.tailscale.enabled) {
                     "已启用 · hostname ${state.tailscale.hostname.ifBlank { "tsnet 默认" }} · 出站 ${cc.tanin.qingyu.core.model.TailscaleConfig.PROXY_NAME}"
@@ -216,20 +229,38 @@ fun SettingsScreen(
                 iconEnd = BadgeTeal.second,
                 showChevron = true,
                 onClick = { onOpenRoute("tailscale") },
-            )
-            SettingsGroupRow(
-                title = "常用网络开关",
-                sub = "局域网共享 ${onOff(state.general.allowWifiAccess)} · IPv6 ${onOff(state.options["ipv6"] ?: false)} · 绕过私有地址 ${onOff(state.options["bypass_lan"] ?: false)}",
-                icon = Icons.Rounded.PowerSettingsNew,
-                iconStart = BadgeSlate.first,
-                iconEnd = BadgeSlate.second,
-                showChevron = true,
                 showDivider = false,
-                onClick = { onOpenRoute("network_switches") },
             )
         }
 
-        // ------------------------------------------------------------ ② 外观与体验
+        // ------------------------------------------------------------ ③ 内核与 Root（UI-21）
+        SectionHeader(title = "内核与 Root")
+        GlassGroup {
+            SettingsGroupRow(
+                title = "运行模式",
+                sub = if (state.runMode == RunMode.ROOT) "Root · KernelSU / 直开 TUN" else "免 Root · VpnService",
+                icon = Icons.Rounded.Router,
+                iconStart = BadgeBlue.first,
+                iconEnd = BadgeBlue.second,
+                showChevron = true,
+                trailing = { ModePill(text = if (state.runMode == RunMode.ROOT) "Root" else "免 Root", isRoot = state.runMode == RunMode.ROOT) },
+                onClick = { onOpenRoute("root_mode") },
+            )
+            SettingsGroupRow(
+                title = "内核管理（热更新）",
+                sub = if (coreMeta != null) {
+                    "当前：热更内核 ${coreMeta!!.versionLabel} · ${if (coreMeta!!.channel == CoreUpdater.CHANNEL_ALPHA) "Alpha" else "Stable"} · SHA-256 ${coreMeta!!.sha256.take(10)}…"
+                } else "当前：内置构建资产 ${MihomoRuntime.BUNDLED_CORE_VERSION} · 检查并更新 Stable / Alpha 内核",
+                icon = Icons.Rounded.Memory,
+                iconStart = BadgeIndigo.first,
+                iconEnd = BadgeIndigo.second,
+                showChevron = true,
+                onClick = { onOpenRoute("core_manage") },
+                showDivider = false,
+            )
+        }
+
+        // ------------------------------------------------------------ ④ 外观与体验
         SectionHeader(title = "外观与体验")
         GlassGroup {
             SettingsGroupRow(
@@ -248,54 +279,61 @@ fun SettingsScreen(
                 iconStart = BadgePink.first,
                 iconEnd = BadgePink.second,
                 showChevron = true,
-                showDivider = false,
                 onClick = { onOpenRoute("appearance_theme") },
-            )
-        }
-
-        // ------------------------------------------------------------ ③ 扩展与自动化
-        SectionHeader(title = "扩展与自动化")
-        GlassGroup {
-            SettingsGroupRow(
-                title = "Rewrite 复写",
-                sub = "${rewriteCounts.first} 条 · ${rewriteCounts.second} 条启用",
-                icon = Icons.Rounded.SwapHoriz,
-                iconStart = BadgeBlue.first,
-                iconEnd = BadgeBlue.second,
-                showChevron = true,
-                onClick = { onOpenRoute("extensions") },
-            )
-            SettingsGroupRow(
-                title = "脚本管理",
-                sub = "${scriptCounts.first} 个 · ${scriptCounts.second} 个启用",
-                icon = Icons.Rounded.Code,
-                iconStart = BadgeIndigo.first,
-                iconEnd = BadgeIndigo.second,
-                showChevron = true,
-                onClick = { onOpenRoute("extensions") },
-            )
-            SettingsGroupRow(
-                title = "插件管理（.lpx）",
-                sub = "${state.plugins.size} 个 · $pluginArgCount 个参数",
-                icon = Icons.Rounded.Extension,
-                iconStart = BadgePink.first,
-                iconEnd = BadgePink.second,
-                showChevron = true,
-                onClick = { onOpenRoute("extensions") },
-            )
-            SettingsGroupRow(
-                title = "快捷指令与深链",
-                sub = "qingyu://on · off · mode · import",
-                icon = Icons.Rounded.Bolt,
-                iconStart = BadgeOrange.first,
-                iconEnd = BadgeOrange.second,
-                showChevron = true,
                 showDivider = false,
-                onClick = { onOpenRoute("extensions") },
             )
         }
 
-        // ------------------------------------------------------------ ④ 远程与诊断
+        // ------------------------------------------------------------ ⑤ 扩展与自动化（低频，默认折叠）
+        CollapsibleSectionHeader(
+            title = "扩展与自动化",
+            summary = "Rewrite · 脚本 · 插件 · 快捷指令与深链",
+            expanded = extensionsExpanded,
+            onToggle = { extensionsExpanded = !extensionsExpanded },
+        )
+        AnimatedVisibility(visible = extensionsExpanded, enter = expandVertically(), exit = shrinkVertically()) {
+            GlassGroup {
+                SettingsGroupRow(
+                    title = "Rewrite 复写",
+                    sub = "${rewriteCounts.first} 条 · ${rewriteCounts.second} 条启用",
+                    icon = Icons.Rounded.SwapHoriz,
+                    iconStart = BadgeBlue.first,
+                    iconEnd = BadgeBlue.second,
+                    showChevron = true,
+                    onClick = { onOpenRoute("extensions") },
+                )
+                SettingsGroupRow(
+                    title = "脚本管理",
+                    sub = "${scriptCounts.first} 个 · ${scriptCounts.second} 个启用",
+                    icon = Icons.Rounded.Code,
+                    iconStart = BadgeIndigo.first,
+                    iconEnd = BadgeIndigo.second,
+                    showChevron = true,
+                    onClick = { onOpenRoute("extensions") },
+                )
+                SettingsGroupRow(
+                    title = "插件管理（.lpx）",
+                    sub = "${state.plugins.size} 个 · $pluginArgCount 个参数",
+                    icon = Icons.Rounded.Extension,
+                    iconStart = BadgePink.first,
+                    iconEnd = BadgePink.second,
+                    showChevron = true,
+                    onClick = { onOpenRoute("extensions") },
+                )
+                SettingsGroupRow(
+                    title = "快捷指令与深链",
+                    sub = "qingyu://on · off · mode · import",
+                    icon = Icons.Rounded.Bolt,
+                    iconStart = BadgeOrange.first,
+                    iconEnd = BadgeOrange.second,
+                    showChevron = true,
+                    onClick = { onOpenRoute("extensions") },
+                    showDivider = false,
+                )
+            }
+        }
+
+        // ------------------------------------------------------------ ⑥ 远程与诊断
         SectionHeader(title = "远程与诊断")
         GlassGroup {
             SettingsGroupRow(
@@ -328,13 +366,13 @@ fun SettingsScreen(
                 iconStart = BadgeSlate.first,
                 iconEnd = BadgeSlate.second,
                 showChevron = true,
-                showDivider = false,
                 trailing = { Text(text = "$logCount 条", color = c.text3, fontSize = 12.5.sp) },
                 onClick = { onOpenRoute("diag_log") },
+                showDivider = false,
             )
         }
 
-        // ------------------------------------------------------------ ⑤ 关于与更新
+        // ------------------------------------------------------------ ⑦ 关于与更新
         SectionHeader(title = "关于与更新")
         GlassGroup {
             SettingsGroupRow(
@@ -356,31 +394,60 @@ fun SettingsScreen(
                 onClick = { onOpenRoute("software_update") },
             )
             SettingsGroupRow(
-                title = "内核管理（热更新）",
-                sub = if (coreMeta != null) {
-                    "当前：热更内核 ${coreMeta!!.versionLabel} · ${if (coreMeta!!.channel == CoreUpdater.CHANNEL_ALPHA) "Alpha" else "Stable"} · SHA-256 ${coreMeta!!.sha256.take(10)}…"
-                } else "当前：内置构建资产 ${MihomoRuntime.BUNDLED_CORE_VERSION} · 检查并更新 Stable / Alpha 内核",
-                icon = Icons.Rounded.Memory,
-                iconStart = BadgeIndigo.first,
-                iconEnd = BadgeIndigo.second,
-                showChevron = true,
-                onClick = { onOpenRoute("core_manage") },
-            )
-            SettingsGroupRow(
                 title = "数据与重置",
                 sub = "示例数据摘要 · 重置示例配置（危险操作）",
                 icon = Icons.Rounded.DeleteSweep,
                 iconStart = BadgeRed.first,
                 iconEnd = BadgeRed.second,
                 showChevron = true,
-                showDivider = false,
                 onClick = { onOpenRoute("data_reset") },
+                showDivider = false,
             )
         }
 
         InfoNote("轻羽 ${Defaults.APP_VERSION} · 内置 MetaCubeX/mihomo 构建资产 ${MihomoRuntime.BUNDLED_CORE_VERSION} 真内核 · 免 Root 本机混合端口 ${MihomoRuntime.MIXED_PORT} / Root 直开 /dev/tun")
     }
 
+}
+
+
+/**
+ * UI-21：可折叠分组头（低频分组默认收起，点按展开/收起）。
+ * 与 [SectionHeader] 同高同字号，右侧显示摘要与展开指示，减少同屏平铺噪声。
+ */
+@Composable
+private fun CollapsibleSectionHeader(
+    title: String,
+    summary: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+) {
+    val c = LocalQyColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable { onToggle() }
+            .padding(start = 4.dp, end = 4.dp, top = 6.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(text = title, color = c.text2, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = summary,
+            color = c.text3,
+            fontSize = 12.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            text = if (expanded) "收起 ▾" else "展开 ▸",
+            color = c.accent,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+    }
 }
 
 @Composable
