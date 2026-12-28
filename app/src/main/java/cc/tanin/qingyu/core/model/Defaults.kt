@@ -227,7 +227,7 @@ object Defaults {
         RuleItem(
             id = "and_set", matchType = "AND", pattern = "", name = "国内 HTTPS 直连（AND 逻辑）",
             action = "direct", target = "direct",
-            subRules = listOf(SubRule("DOMAIN-SUFFIX", "cn"), SubRule("DEST-PORT", "443")),
+            subRules = listOf(SubRule("DOMAIN-SUFFIX", "cn"), SubRule("DST-PORT", "443")),
         ),
         RuleItem(id = "wx_set", matchType = "PROCESS-NAME", pattern = "com.tencent.mm", name = "微信（按应用包名直连）", action = "direct", target = "direct"),
     )

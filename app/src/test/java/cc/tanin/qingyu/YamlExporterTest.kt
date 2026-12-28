@@ -3,8 +3,11 @@ package cc.tanin.qingyu
 import cc.tanin.qingyu.core.engine.AndroidDns
 import cc.tanin.qingyu.core.loon.YamlExporter
 import cc.tanin.qingyu.core.model.AppState
+import cc.tanin.qingyu.core.model.Defaults
 import cc.tanin.qingyu.core.model.NodeItem
+import cc.tanin.qingyu.core.model.RuleItem
 import cc.tanin.qingyu.core.model.RunMode
+import cc.tanin.qingyu.core.model.SubRule
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -367,5 +370,109 @@ class YamlExporterTest {
         assertFalse(node.tuicReduceRtt)
         assertFalse(node.tuicDisableSni)
         assertEquals("", node.xhttpMode)
+    }
+
+    // ---- CFG-22：DEST-PORT→DST-PORT、URL-REGEX/USER-AGENT 注释保留、h3:// 降级 https ----
+
+    @Test
+    fun defaultYamlHasNoDestPortOrH3Scheme() {
+        // 默认 AND 规则 + 默认 doh3Server(h3://dns.google/dns-query) 都不得让 mihomo -t 报错
+        val yaml = YamlExporter.buildYaml(AppState())
+        assertTrue(yaml.contains("  - AND,((DOMAIN-SUFFIX,cn),(DST-PORT,443)),DIRECT"))
+        assertFalse("导出不得再出现 DEST-PORT", yaml.contains("DEST-PORT"))
+        assertFalse("导出不得再出现 h3:// scheme", yaml.contains("h3://"))
+        assertTrue(yaml.contains("\"https://dns.google/dns-query\""))
+        assertTrue(yaml.contains("# DNS 降级：DoH3 端点已改写为 https"))
+        // Defaults 默认子规则同步为 DST-PORT
+        assertTrue(
+            Defaults.rules.flatMap { it.subRules }.any { it.type == "DST-PORT" && it.pattern == "443" }
+        )
+        assertFalse(Defaults.rules.flatMap { it.subRules }.any { it.type == "DEST-PORT" })
+    }
+
+    @Test
+    fun legacyDestPortMapsToDstPortTopLevelAndInLogicSubRules() {
+        val state = AppState().copy(
+            rules = listOf(
+                RuleItem(id = "r1", matchType = "DEST-PORT", pattern = "443", action = "direct", target = "direct"),
+                RuleItem(
+                    id = "r2", matchType = "OR", action = "direct", target = "direct",
+                    subRules = listOf(SubRule("DOMAIN-SUFFIX", "example.com"), SubRule("DEST-PORT", "8443")),
+                ),
+                RuleItem(
+                    id = "r3", matchType = "NOT", action = "reject", target = "REJECT",
+                    subRules = listOf(SubRule("DEST-PORT", "53")),
+                ),
+            )
+        )
+        val yaml = YamlExporter.buildYaml(state)
+        assertTrue(yaml.contains("  - DST-PORT,443,DIRECT"))
+        assertTrue(yaml.contains("  - OR,((DOMAIN-SUFFIX,example.com),(DST-PORT,8443)),DIRECT"))
+        assertTrue(yaml.contains("  - NOT,((DST-PORT,53)),REJECT"))
+        assertFalse(yaml.contains("DEST-PORT"))
+        assertEquals("DST-PORT", YamlExporter.mihomoRuleType("DEST-PORT"))
+        assertEquals("DST-PORT", YamlExporter.mihomoRuleType(" dest-port "))
+        assertEquals("DOMAIN-SUFFIX", YamlExporter.mihomoRuleType("DOMAIN-SUFFIX"))
+    }
+
+    @Test
+    fun unsupportedRuleTypesAreCommentedNotEmitted() {
+        val state = AppState().copy(
+            rules = listOf(
+                RuleItem(id = "u1", matchType = "URL-REGEX", pattern = "^https://example\\.com/", action = "reject", target = "REJECT"),
+                RuleItem(id = "u2", matchType = "USER-AGENT", pattern = "ExampleApp*", action = "direct", target = "direct"),
+                RuleItem(
+                    id = "u3", matchType = "AND", action = "direct", target = "direct",
+                    subRules = listOf(SubRule("DOMAIN-SUFFIX", "example.com"), SubRule("USER-AGENT", "ExampleApp*")),
+                ),
+                RuleItem(id = "ok", matchType = "DOMAIN-SUFFIX", pattern = "example.org", action = "direct", target = "direct"),
+            )
+        )
+        val yaml = YamlExporter.buildYaml(state)
+        val active = yaml.lines().map { it.trim() }.filter { it.startsWith("- ") }
+        assertFalse(active.any { it.startsWith("- URL-REGEX") })
+        assertFalse(active.any { it.startsWith("- USER-AGENT") })
+        assertFalse(active.any { it.startsWith("- AND,") })
+        // 注释保留留痕，不静默丢弃；正常规则不受影响
+        assertTrue(yaml.contains("# [Loon-only] mihomo 不支持此规则类型，注释保留：URL-REGEX,"))
+        assertTrue(yaml.contains("# [Loon-only] mihomo 不支持此规则类型，注释保留：USER-AGENT,ExampleApp*,DIRECT"))
+        assertTrue(yaml.contains("# [Loon-only] 含 mihomo 不支持的子规则，整条注释保留：AND,"))
+        assertTrue(yaml.contains("  - DOMAIN-SUFFIX,example.org,DIRECT"))
+        assertTrue(YamlExporter.isUnsupportedMihomoRuleType("URL-REGEX"))
+        assertTrue(YamlExporter.isUnsupportedMihomoRuleType("USER-AGENT"))
+        assertFalse(YamlExporter.isUnsupportedMihomoRuleType("DST-PORT"))
+    }
+
+    @Test
+    fun h3DnsServersDowngradeToHttpsEverywhere() {
+        assertEquals(
+            "https://dns.example.com/dns-query",
+            YamlExporter.sanitizeDnsServer("h3://dns.example.com/dns-query"),
+        )
+        assertEquals(
+            "https://dns.example.com/dns-query",
+            YamlExporter.sanitizeDnsServer("H3://dns.example.com/dns-query"),
+        )
+        assertTrue(YamlExporter.isH3DnsServer("h3://dns.example.com/dns-query"))
+        // mihomo 支持的 quic://（DoQ）与 https:// 原样保留
+        assertEquals("quic://dns.example.com", YamlExporter.sanitizeDnsServer("quic://dns.example.com"))
+        assertEquals(
+            "https://dns.example.com/dns-query",
+            YamlExporter.sanitizeDnsServer("https://dns.example.com/dns-query"),
+        )
+
+        val base = AppState()
+        val yaml = YamlExporter.buildYaml(
+            base.copy(
+                dns = base.dns.copy(
+                    doh3Server = listOf("h3://dns.example.com/dns-query"),
+                    policy = "example.com → h3://dns.example.com/dns-query",
+                )
+            )
+        )
+        assertFalse(yaml.contains("h3://"))
+        assertTrue(yaml.contains("\"https://dns.example.com/dns-query\""))
+        assertTrue(yaml.contains("'example.com': \"https://dns.example.com/dns-query\""))
+        assertTrue(yaml.contains("# DNS 降级：nameserver-policy 的 DoH3 端点已改写为 https"))
     }
 }
