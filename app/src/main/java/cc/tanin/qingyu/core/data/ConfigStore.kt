@@ -131,6 +131,23 @@ internal fun normalizeAppState(state: AppState): AppState {
     }
     if (cleanedGroups != s.groups) s = s.copy(groups = cleanedGroups)
 
+    // CFG-26：选中项不得被 normalize 误清。救回同步前，退化组在持久化状态里可能仍是
+    // DIRECT-only，而 groupSelections 里已是用户 / 内核选中的真实节点名；若按当前
+    // group.items 清理，真实选中会被清掉、界面回落 DIRECT。自定义配置下只丢空白
+    // 键值（档案切换时不在当前组的选中也保留，切回恢复）；内置配置下保留组内成员、
+    // 节点 / 组 id 与 name 及内置策略名，只清理真正失效的引用。
+    val builtinPolicies = setOf("DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL", "direct", "reject")
+    val itemsByGroupId = s.groups.associate { it.id to it.items.toSet() }
+    val cleanedSelections = s.groupSelections.filter { (groupId, pick) ->
+        groupId.isNotBlank() && pick.isNotBlank() && (
+            customConfig ||
+                pick in acceptedRefs ||
+                pick in builtinPolicies ||
+                itemsByGroupId[groupId]?.contains(pick) == true
+            )
+    }
+    if (cleanedSelections != s.groupSelections) s = s.copy(groupSelections = cleanedSelections)
+
     val fallbackGroupId = s.groups.firstOrNull()?.id ?: "direct"
     val cleanedRules = s.rules.map { r ->
         if (!customConfig && r.action == "proxy" && r.target !in acceptedRefs) {

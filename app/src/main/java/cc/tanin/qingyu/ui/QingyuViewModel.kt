@@ -328,7 +328,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                         if (activeId.isNotBlank()) ProfileManager.readYaml(qingyuApp, activeId) else CustomYaml.read(qingyuApp)
                     }.getOrDefault("")
                     if (yaml.isNotBlank()) {
-                        val synced = runCatching { parseProfileUi(yaml, next.nodes) }.getOrNull()
+                        val synced = runCatching { parseProfileUi(yaml, next) }.getOrNull()
                         if (synced != null && (synced.groupCount > 0 || synced.ruleCount > 0)) {
                             next = applySyncedProfileUi(next, synced)
                             DiagLog.add("CONFIG", "启动同步：已从当前配置档案读取策略组 ${synced.groupCount} 个 · 规则 ${synced.ruleCount} 条到界面（筛选策略组已按节点列表 ${next.nodes.size} 个展开）")
@@ -530,7 +530,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 runCatching {
                     val meta = ProfileManager.get(qingyuApp, profileId) ?: error("配置档案不存在（id=$profileId）")
                     val yaml = ProfileManager.activate(qingyuApp, profileId).getOrThrow()
-                    Triple(meta, yaml, parseProfileUi(yaml, _state.value.nodes))
+                    Triple(meta, yaml, parseProfileUi(yaml, _state.value, meta.name))
                 }
             }
             res.onSuccess { (meta, yaml, synced) ->
@@ -1880,7 +1880,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                     // H-02：外部深链 / 文件导入（autoActivate = false）只保存为未启用档案，不激活、不改当前生效配置
                     if (autoActivate) ProfileManager.activate(qingyuApp, res.meta.id).getOrThrow()
                     // v0.3.1：导入并激活后立即把 YAML 里真实的 proxy-groups / rules 同步到界面
-                    res to if (autoActivate) parseProfileUi(res.yaml, _state.value.nodes) else null
+                    res to if (autoActivate) parseProfileUi(res.yaml, _state.value, res.meta.name) else null
                 }
             }
             outcome.onSuccess { (res, synced) ->
@@ -1930,7 +1930,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 runCatching {
                     val meta = ProfileManager.get(qingyuApp, id) ?: error("配置档案不存在")
                     val yaml = ProfileManager.activate(qingyuApp, id).getOrThrow()
-                    Triple(meta, yaml, parseProfileUi(yaml, _state.value.nodes))
+                    Triple(meta, yaml, parseProfileUi(yaml, _state.value, meta.name))
                 }
             }
             res.onSuccess { (meta, _, synced) ->
@@ -1979,7 +1979,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                         next = res.remaining.firstOrNull()
                         if (next != null) {
                             val yaml = ProfileManager.activate(qingyuApp, next.id).getOrThrow()
-                            nextSynced = parseProfileUi(yaml, _state.value.nodes)
+                            nextSynced = parseProfileUi(yaml, _state.value, next.name)
                         } else {
                             CustomYaml.delete(qingyuApp)
                         }
@@ -2065,7 +2065,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                         ?: ProfileManager.list(qingyuApp).firstOrNull()
                     if (target != null) {
                         val yaml = ProfileManager.activate(qingyuApp, target.id).getOrThrow()
-                        target to parseProfileUi(yaml, _state.value.nodes)
+                        target to parseProfileUi(yaml, _state.value, target.name)
                     } else {
                         val legacy = ProfileManager.migrateLegacy(
                             qingyuApp,
@@ -2073,7 +2073,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                         )
                         if (legacy != null) {
                             val yaml = ProfileManager.activate(qingyuApp, legacy.id).getOrThrow()
-                            legacy to parseProfileUi(yaml, _state.value.nodes)
+                            legacy to parseProfileUi(yaml, _state.value, legacy.name)
                         } else null
                     }
                 }
@@ -2133,7 +2133,11 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     private fun applySyncedProfileUi(state: AppState, synced: SyncedProfileUi): AppState {
         val groups = if (synced.groups.isNotEmpty()) synced.groups else state.groups
         val rules = if (synced.rules.isNotEmpty()) synced.rules else state.rules
+        // CFG-26：保留不在当前档案里的组选中项，档案切回时恢复默认节点；当前组以有效选中优先。
         val selections = LinkedHashMap<String, String>()
+        state.groupSelections.forEach { (groupId, pick) ->
+            if (groupId.isNotBlank() && pick.isNotBlank()) selections[groupId] = pick
+        }
         groups.forEach { g ->
             val prev = state.groupSelections[g.id]
             val pick = if (prev != null && g.items.contains(prev)) prev else g.items.firstOrNull().orEmpty()
@@ -2145,11 +2149,28 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     /**
      * v0.3.8：解析配置 YAML 并按当前真实节点（订阅 / 手动添加，自动剔除内置策略与机场提示假节点）
      * 展开带 `filter:` / `use:` 的策略组，让策略页在启动 mihomo 之前就能看到实际命中的 HK/TW/JP/SG/US 节点。
+     *
+     * CFG-26：界面同步必须与 MihomoEngine 用同一份「合体 / 救回后」YAML。退化 9 组
+     * （只有 `proxies: ["DIRECT"]`、无 use/filter）只在 [SubscriptionMerger.mergeForState]
+     * 运行期补挂 use+filter；若直接解析原始档案，策略页仍显示 DIRECT-only。
+     * 这里把救回后的 YAML 传入 [ProfileUiSync]（不回写档案文件，避免把合成
+     * proxy-providers 里的真实订阅地址持久化进档案），再按真实节点展开，
+     * 冷启动、档案切换、导入激活与订阅刷新（resync）无需重启即可看到展开节点。
+     * 合体失败 / 非配置壳时回落原始 YAML，不影响既有档案切换。
      */
-    private fun parseProfileUi(yaml: String, nodes: List<NodeItem>): SyncedProfileUi {
-        val synced = ProfileUiSync.parse(yaml)
+    private fun parseProfileUi(
+        yaml: String,
+        state: AppState,
+        profileName: String = state.customYamlName,
+    ): SyncedProfileUi {
+        val effectiveYaml = runCatching {
+            SubscriptionMerger.mergeForState(yaml, state, profileName).yaml
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: yaml
+        val synced = ProfileUiSync.parse(effectiveYaml)
         if (synced.groups.isEmpty()) return synced
-        val expanded = runCatching { ProfileUiSync.expandGroupsWithNodes(synced.groups, nodes) }.getOrDefault(synced.groups)
+        val expanded = runCatching {
+            ProfileUiSync.expandGroupsWithNodes(synced.groups, state.nodes)
+        }.getOrDefault(synced.groups)
         return if (expanded === synced.groups) synced else synced.copy(groups = expanded)
     }
 
@@ -2167,7 +2188,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             }.getOrNull()
         }.orEmpty()
         if (yaml.isBlank()) return
-        val synced = runCatching { parseProfileUi(yaml, _state.value.nodes) }.getOrNull() ?: return
+        val synced = runCatching { parseProfileUi(yaml, _state.value) }.getOrNull() ?: return
         if (synced.groups.isEmpty() && synced.rules.isEmpty()) return
         val filteredGroups = synced.groups.count { it.filter.isNotBlank() }
         mutate { s -> applySyncedProfileUi(s, synced) }
@@ -2277,7 +2298,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             }
             res.onSuccess { (meta, yaml) ->
                 if (_state.value.useCustomYaml && _state.value.customYamlProfileId == meta.id) {
-                    val synced = parseProfileUi(yaml, _state.value.nodes)
+                    val synced = parseProfileUi(yaml, _state.value, meta.name)
                     mutate { s ->
                         applySyncedProfileUi(
                             s.copy(useCustomYaml = true, customYamlName = meta.name, customYamlProfileId = meta.id),
