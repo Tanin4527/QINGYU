@@ -87,7 +87,7 @@ import cc.tanin.qingyu.ui.theme.LocalQyColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-// ---- Loon / iOS 27 风格彩色图标徽章配色（竖向渐变 起→止） ----
+// ---- 彩色图标徽章配色（竖向渐变 起→止） ----
 private val BadgeBlue = Color(0xFF5AC8FA) to Color(0xFF0A84FF)
 private val BadgeIndigo = Color(0xFF7B8CFF) to Color(0xFF4F46E5)
 private val BadgeTeal = Color(0xFF40E0D0) to Color(0xFF0EA5A4)
@@ -109,7 +109,7 @@ private fun themeLabel(theme: String): String = when (theme) {
 }
 
 /**
- * 设置主页（v0.2.2）：Loon / iOS 27 分级设置架构。
+ * 设置主页：分级设置架构。
  *
  * - 顶部身份卡片 [SettingsHeroCard]：当前图标缩略图 + 轻羽 + 版本胶囊 + mihomo 版本 + 运行模式 / 远程在线胶囊，
  *   点一下进入「桌面图标」子页；
@@ -222,8 +222,8 @@ fun SettingsScreen(
             SettingsGroupRow(
                 title = "Tailscale 组网",
                 sub = if (state.tailscale.enabled) {
-                    "已启用 · hostname ${state.tailscale.hostname.ifBlank { "tsnet 默认" }} · 出站 ${cc.tanin.qingyu.core.model.TailscaleConfig.PROXY_NAME}"
-                } else "未启用 · 向运行时 YAML 注入 type: tailscale 出站（可选）",
+                    "已启用 · 设备名 ${state.tailscale.hostname.ifBlank { "默认" }}"
+                } else "未启用 · 可选的组网出站",
                 icon = Icons.Rounded.SafetyCheck,
                 iconStart = BadgeTeal.first,
                 iconEnd = BadgeTeal.second,
@@ -249,8 +249,8 @@ fun SettingsScreen(
             SettingsGroupRow(
                 title = "内核管理（热更新）",
                 sub = if (coreMeta != null) {
-                    "当前：热更内核 ${coreMeta!!.versionLabel} · ${if (coreMeta!!.channel == CoreUpdater.CHANNEL_ALPHA) "Alpha" else "Stable"} · SHA-256 ${coreMeta!!.sha256.take(10)}…"
-                } else "当前：内置构建资产 ${MihomoRuntime.BUNDLED_CORE_VERSION} · 检查并更新 Stable / Alpha 内核",
+                    "当前：热更内核 ${coreMeta!!.versionLabel} · ${if (coreMeta!!.channel == CoreUpdater.CHANNEL_ALPHA) "Alpha" else "Stable"}"
+                } else "当前：内置内核 ${MihomoRuntime.BUNDLED_CORE_VERSION} · 检查并更新内核",
                 icon = Icons.Rounded.Memory,
                 iconStart = BadgeIndigo.first,
                 iconEnd = BadgeIndigo.second,
@@ -350,9 +350,10 @@ fun SettingsScreen(
             )
             SettingsGroupRow(
                 title = "AI / MCP",
+                // enabled 只是配置开关，不代表本地服务已在运行，副标题不宣称「已启用」。
                 sub = if (state.mcp.enabled) {
-                    "MCP 已启用 · 端口 ${state.mcp.port} · 授权 Key ${if (state.mcp.authKey.isBlank()) "未生成" else "已生成"}"
-                } else "MCP 已关闭（默认）· 功能权限 / 敏感权限 / 授权 Key / 客户端接入示例",
+                    "配置已开启 · 端口 ${state.mcp.port} · 授权 Key ${if (state.mcp.authKey.isBlank()) "未生成" else "已生成"}"
+                } else "未开启（默认）· 功能权限 / 敏感权限 / 授权 Key / 客户端接入示例",
                 icon = Icons.Rounded.SmartToy,
                 iconStart = BadgeCyan.first,
                 iconEnd = BadgeCyan.second,
@@ -395,7 +396,7 @@ fun SettingsScreen(
             )
             SettingsGroupRow(
                 title = "数据与重置",
-                sub = "示例数据摘要 · 重置示例配置（危险操作）",
+                sub = "重置示例配置（危险操作）",
                 icon = Icons.Rounded.DeleteSweep,
                 iconStart = BadgeRed.first,
                 iconEnd = BadgeRed.second,
@@ -405,7 +406,7 @@ fun SettingsScreen(
             )
         }
 
-        InfoNote("轻羽 ${Defaults.APP_VERSION} · 内置 MetaCubeX/mihomo 构建资产 ${MihomoRuntime.BUNDLED_CORE_VERSION} 真内核 · 免 Root 本机混合端口 ${MihomoRuntime.MIXED_PORT} / Root 直开 /dev/tun")
+        InfoNote("轻羽 ${Defaults.APP_VERSION}")
     }
 
 }
@@ -512,7 +513,7 @@ private fun SettingsHeroCard(
                 }
                 Spacer(Modifier.height(3.dp))
                 Text(
-                    text = "mihomo $coreVersionText · 对齐 Loon 3.5.5",
+                    text = "内核 $coreVersionText",
                     color = c.text2,
                     fontSize = 12.5.sp,
                     maxLines = 1,
@@ -524,7 +525,7 @@ private fun SettingsHeroCard(
         Spacer(Modifier.height(12.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             HeroPill(
-                text = if (isRoot) "Root · 直开 /dev/tun" else "免 Root · VpnService",
+                text = if (isRoot) "Root 模式" else "免 Root 模式",
                 accent = !isRoot,
             )
             HeroPill(

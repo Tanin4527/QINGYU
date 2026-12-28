@@ -20,6 +20,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -55,6 +56,12 @@ fun GeneralScreen(
 ) {
     val c = LocalQyColors.current
     var draft by remember { mutableStateOf(state.general) }
+    // 数字框用文本草稿：允许全删暂空再重输，失焦回退到上一个有效值，保存时统一校验。
+    var testTimeoutText by remember { mutableStateOf(state.general.testTimeout.toString()) }
+    var switchNodeText by remember { mutableStateOf(state.general.switchNodeAfterFailure.toString()) }
+    var wifiHttpPortText by remember { mutableStateOf(state.general.wifiHttpPort.toString()) }
+    var wifiSocks5PortText by remember { mutableStateOf(state.general.wifiSocks5Port.toString()) }
+    var numberError by remember { mutableStateOf<String?>(null) }
 
     Column(
         modifier = Modifier
@@ -66,7 +73,7 @@ fun GeneralScreen(
     ) {
         QyTopBar(title = "通用参数", onBack = onBack)
 
-        SectionHeader(title = "[General] 通用参数")
+        SectionHeader(title = "通用参数")
         GlassGroup {
             Column(modifier = Modifier.padding(14.dp)) {
                 QyField(
@@ -107,32 +114,48 @@ fun GeneralScreen(
                 )
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    QyField(
-                        value = draft.testTimeout.toString(),
-                        onValueChange = { t -> t.toIntOrNull()?.let { draft = draft.copy(testTimeout = it) } },
-                        label = "test-timeout（秒）",
+                    NumberField(
+                        value = testTimeoutText,
+                        fallback = draft.testTimeout,
+                        label = "测速超时（秒）",
                         modifier = Modifier.weight(1f),
+                        onValueChange = { t ->
+                            testTimeoutText = t
+                            t.toIntOrNull()?.let { draft = draft.copy(testTimeout = it); numberError = null }
+                        },
                     )
-                    QyField(
-                        value = draft.switchNodeAfterFailure.toString(),
-                        onValueChange = { t -> t.toIntOrNull()?.let { draft = draft.copy(switchNodeAfterFailure = it) } },
-                        label = "失败切换次数（已弃用）",
+                    NumberField(
+                        value = switchNodeText,
+                        fallback = draft.switchNodeAfterFailure,
+                        label = "失败切换次数",
                         modifier = Modifier.weight(1f),
+                        onValueChange = { t ->
+                            switchNodeText = t
+                            t.toIntOrNull()?.let { draft = draft.copy(switchNodeAfterFailure = it); numberError = null }
+                        },
                     )
                 }
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    QyField(
-                        value = draft.wifiHttpPort.toString(),
-                        onValueChange = { t -> t.toIntOrNull()?.let { draft = draft.copy(wifiHttpPort = it) } },
+                    NumberField(
+                        value = wifiHttpPortText,
+                        fallback = draft.wifiHttpPort,
                         label = "局域网 HTTP 端口",
                         modifier = Modifier.weight(1f),
+                        onValueChange = { t ->
+                            wifiHttpPortText = t
+                            t.toIntOrNull()?.let { draft = draft.copy(wifiHttpPort = it); numberError = null }
+                        },
                     )
-                    QyField(
-                        value = draft.wifiSocks5Port.toString(),
-                        onValueChange = { t -> t.toIntOrNull()?.let { draft = draft.copy(wifiSocks5Port = it) } },
+                    NumberField(
+                        value = wifiSocks5PortText,
+                        fallback = draft.wifiSocks5Port,
                         label = "局域网 SOCKS5 端口",
                         modifier = Modifier.weight(1f),
+                        onValueChange = { t ->
+                            wifiSocks5PortText = t
+                            t.toIntOrNull()?.let { draft = draft.copy(wifiSocks5Port = it); numberError = null }
+                        },
                     )
                 }
                 Spacer(Modifier.height(10.dp))
@@ -213,7 +236,6 @@ fun GeneralScreen(
             }
         }
 
-        // v0.2.3：Loon「高级配置」真机新增项（对照 IMG_6233 / IMG_6234）
         SectionHeader(title = "高级路由与嗅探")
         GlassGroup {
             Column(modifier = Modifier.padding(14.dp)) {
@@ -252,9 +274,9 @@ fun GeneralScreen(
                         Text(text = "不作为默认路由", color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                         Text(
                             text = if (draft.tunAutoRoute) {
-                                "关闭中：内核 tun.auto-route: true（接管系统默认路由）。开启后不将 TUN 设为系统默认路由，常用于解决 HomeKit 无法实时视频流的问题；会造成一些流量内核无法获取。"
+                                "关闭中：接管系统默认路由。开启后不将 TUN 设为系统默认路由，可解决部分局域网设备无法访问的问题；代价是一些流量不会进入 TUN。"
                             } else {
-                                "已开启：内核写入 tun.auto-route: false，不接管系统默认路由（部分流量不会进入 TUN）。"
+                                "已开启：不接管系统默认路由（部分流量不会进入 TUN）。"
                             },
                             color = c.text2,
                             fontSize = 12.sp,
@@ -275,7 +297,7 @@ fun GeneralScreen(
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = "对齐 Loon TLS Fingerprint：默认不写入（mihomo 默认 chrome）；节点自身的 tls-profile 优先于全局设置。",
+                    text = "默认不写入（使用内核默认指纹）；节点自身的指纹设置优先于全局设置。",
                     color = c.text3,
                     fontSize = 12.sp,
                 )
@@ -283,14 +305,14 @@ fun GeneralScreen(
                 QyField(
                     value = draft.geoIpUrl,
                     onValueChange = { draft = draft.copy(geoIpUrl = it.trim()) },
-                    label = "GeoIP 数据库 URL（留空用 mihomo 内置 MetaCubeX）",
+                    label = "GeoIP 数据库 URL（留空使用内置数据库）",
                     placeholder = "https://…/GeoLite2-Country.mmdb",
                 )
                 Spacer(Modifier.height(10.dp))
                 QyField(
                     value = draft.asnUrl,
                     onValueChange = { draft = draft.copy(asnUrl = it.trim()) },
-                    label = "ASN 数据库 URL（留空用 mihomo 内置 MetaCubeX）",
+                    label = "ASN 数据库 URL（留空使用内置数据库）",
                     placeholder = "https://…/GeoLite2-ASN.mmdb",
                 )
                 Spacer(Modifier.height(10.dp))
@@ -310,12 +332,38 @@ fun GeneralScreen(
         }
 
         Spacer(Modifier.height(12.dp))
+        numberError?.let { err ->
+            Text(text = err, color = c.bad, fontSize = 12.5.sp)
+            Spacer(Modifier.height(8.dp))
+        }
         QyButton(
             text = "保存通用参数",
-            onClick = { onSave(draft) },
+            onClick = {
+                val timeout = testTimeoutText.toIntOrNull()
+                val switchCount = switchNodeText.toIntOrNull()
+                val httpPort = wifiHttpPortText.toIntOrNull()
+                val socks5Port = wifiSocks5PortText.toIntOrNull()
+                numberError = when {
+                    timeout == null || timeout !in 1..120 -> "测速超时需为 1–120 秒，请修正后再保存。"
+                    switchCount == null || switchCount !in 0..999 -> "失败切换次数需为 0–999，请修正后再保存。"
+                    httpPort == null || httpPort !in 1..65535 -> "局域网 HTTP 端口需为 1–65535，请修正后再保存。"
+                    socks5Port == null || socks5Port !in 1..65535 -> "局域网 SOCKS5 端口需为 1–65535，请修正后再保存。"
+                    else -> null
+                }
+                if (numberError == null) {
+                    onSave(
+                        draft.copy(
+                            testTimeout = timeout!!,
+                            switchNodeAfterFailure = switchCount!!,
+                            wifiHttpPort = httpPort!!,
+                            wifiSocks5Port = socks5Port!!,
+                        )
+                    )
+                }
+            },
             modifier = Modifier.fillMaxWidth(),
         )
-        InfoNote("通用参数修改后在仪表盘重新连接内核生效。Wi-Fi SSID 自动化已移至「设置 → 核心与网络 → Wi-Fi 自动化」。")
+        InfoNote("通用参数修改后在仪表盘重新连接内核生效。Wi-Fi 自动化在「设置 → 常用连接 → Wi-Fi 自动化」。")
     }
 }
 
@@ -340,4 +388,34 @@ private fun PickerRow(
             }
         }
     }
+}
+
+/**
+ * 数字输入框：文本草稿允许全删暂空（旧实现 value 直接绑定 Int，删空后 toIntOrNull 为 null 导致无法改写）。
+ * 只接受数字；失焦时空值回退到上一个有效值 [fallback]，非空则去掉前导零；范围校验在保存时统一做。
+ */
+@Composable
+private fun NumberField(
+    value: String,
+    fallback: Int,
+    label: String,
+    modifier: Modifier = Modifier,
+    onValueChange: (String) -> Unit,
+) {
+    var wasFocused by remember { mutableStateOf(false) }
+    QyField(
+        value = value,
+        onValueChange = { onValueChange(it.filter { ch -> ch.isDigit() }.take(5)) },
+        label = label,
+        placeholder = fallback.toString(),
+        modifier = modifier.onFocusChanged { focusState ->
+            if (focusState.isFocused) {
+                wasFocused = true
+            } else if (wasFocused) {
+                wasFocused = false
+                val parsed = value.toIntOrNull()
+                onValueChange(if (parsed == null) fallback.toString() else parsed.toString())
+            }
+        },
+    )
 }
