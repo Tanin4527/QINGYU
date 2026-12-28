@@ -33,6 +33,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import cc.tanin.qingyu.core.engine.MihomoRuntime
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.RunMode
 import cc.tanin.qingyu.core.remote.RemoteRuntime
@@ -113,7 +114,7 @@ fun RemoteControlScreen(
         GlassGroup {
             GlassRow(
                 title = "启用远程连接",
-                sub = "前台服务每 ~10 秒心跳中继：直连优先（安全 DNS · IPv4 优先 · DoH 回退），直连异常自动切本机代理 127.0.0.1:7890",
+                sub = "前台服务每 ~10 秒心跳中继：直连优先（安全 DNS · IPv4 优先 · DoH 回退），直连异常自动切本机代理 127.0.0.1:${MihomoRuntime.MIXED_PORT}（HTTP 代理端口；双端口拆分时 SOCKS5 走通用设置的 SOCKS5 端口）",
                 trailing = {
                     QySwitch(
                         checked = state.remoteEnabled,

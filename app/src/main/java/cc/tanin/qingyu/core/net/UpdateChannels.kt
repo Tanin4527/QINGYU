@@ -1,5 +1,6 @@
 package cc.tanin.qingyu.core.net
 
+import cc.tanin.qingyu.core.engine.MihomoRuntime
 import cc.tanin.qingyu.core.model.UpdateChannel
 import java.net.URI
 import java.util.Locale
@@ -111,7 +112,7 @@ object UpdateMirrors {
 
 /** 更新传输实际走过的通道类型。 */
 enum class UpdateRouteKind(val label: String) {
-    /** 本机 mihomo 混合端口 127.0.0.1:7890 */
+    /** 本机 mihomo 代理端口 127.0.0.1:<MihomoRuntime.MIXED_PORT>（HTTP/mixed 实际端口，运行时动态读取；双端口拆分时 SOCKS5 走通用设置的 SOCKS5 端口） */
     PROXY("本机代理"),
 
     /** GitHub 镜像节点（前缀 + 原 GitHub URL） */
@@ -142,7 +143,7 @@ data class UpdateRoute(
 /**
  * 纯逻辑路由规划（JVM 可单测）。
  *
- * - [UpdateChannel.PROXY]：**只**走本机代理 127.0.0.1:7890；代理未监听时返回空列表（调用方给出明确提示）；
+ * - [UpdateChannel.PROXY]：**只**走本机代理 127.0.0.1:<MihomoRuntime.MIXED_PORT>（HTTP 代理端口，运行时动态读取）；代理未监听时返回空列表（调用方给出明确提示）；
  * - [UpdateChannel.DIRECT]：**只**直连（安全 DNS）；
  * - [UpdateChannel.MIRROR]：**只**走镜像——选中具体镜像就只用它；`auto` 按测速顺序 / 默认顺序依次尝试全部镜像；
  *   选中 `custom` 只用自定义镜像（无效则为空列表）；
@@ -196,7 +197,7 @@ object UpdateRoutePlanner {
         val id = selectedMirrorId.trim().ifEmpty { UpdateMirrors.AUTO_ID }
         return when {
             channel == UpdateChannel.PROXY && !proxyReachable ->
-                "本机代理未运行（127.0.0.1:7890 未监听）：请先在仪表盘连接轻羽内核，或把下载通道改为「自动 / 镜像加速 / 直连」"
+                "本机代理未运行（127.0.0.1:${MihomoRuntime.MIXED_PORT} 未监听）：请先在仪表盘连接轻羽内核，或把下载通道改为「自动 / 镜像加速 / 直连」"
             channel == UpdateChannel.MIRROR && id == UpdateMirrors.CUSTOM_ID && customMirrorUrl.isBlank() ->
                 "已选择「自定义镜像」，请先填写镜像前缀地址（如 https://my-mirror.example.com/）"
             channel == UpdateChannel.MIRROR && id == UpdateMirrors.CUSTOM_ID && UpdateMirrors.customMirror(customMirrorUrl) == null ->
