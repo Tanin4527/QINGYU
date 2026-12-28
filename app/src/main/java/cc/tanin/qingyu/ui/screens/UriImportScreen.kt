@@ -137,9 +137,9 @@ fun UriImportScreen(
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.weight(1f),
                         )
-                        Tag(text = "真机接入", kind = "warn")
+                        Tag(text = "即将支持", kind = "warn")
                     }
-                    Text(text = "需要安卓真机相机与二维码解析接入（v0.2.0 未包含）", color = c.text3, fontSize = 11.5.sp)
+                    Text(text = "扫码功能即将推出，当前可粘贴分享链接导入", color = c.text3, fontSize = 11.5.sp)
                 }
             }
         }
