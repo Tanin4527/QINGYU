@@ -431,8 +431,12 @@ object LoonConfConverter {
                 sb.appendLine("    use: [${validProviders.joinToString(", ") { yq(it) }}]")
                 if (regex.isNotBlank()) sb.appendLine("    filter: ${ysq(regex)}")
             } else {
-                sb.appendLine("    proxies: [\"DIRECT\"]")
-                warn("[Remote Filter] 筛选「${fd.name}」没有可用订阅，已回落为仅含 DIRECT 的 select 策略组")
+                // MERGE-16：无可用订阅（如无订阅 URL 导入 iKeLee.lcf 模板）时绝不写死
+                // proxies: [\"DIRECT\"] 并丢掉 filter —— 那会让 9 个地区/全球筛选组永久退化为只有
+                // DIRECT。保留 filter: 意图（NodeSelect 无关键词则用 .* 表示全选），后续
+                // SubscriptionMerger 合入订阅时会自动补挂 use: [provider] + 原有 filter:。
+                sb.appendLine("    filter: ${ysq(regex.ifBlank { ".*" })}")
+                warn("[Remote Filter] 筛选「${fd.name}」暂无可用订阅，已保留 filter 筛选意图（未写死 DIRECT）；合入订阅后将自动补挂订阅源")
             }
             filterGroupBlocks.add(sb.toString().trimEnd('\n'))
         }

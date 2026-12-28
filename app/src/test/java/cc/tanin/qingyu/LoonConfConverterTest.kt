@@ -154,7 +154,7 @@ class LoonConfConverterTest {
         // ---------- 统计 ----------
         assertEquals(7, report.convertedProxies)           // Tailscale 不支持被跳过
         assertEquals(1, report.convertedProviders)         // DisabledSub 被跳过
-        assertEquals(6, report.convertedFilters)           // Selected/Hulu/HK/RegexSub/NoAds/NoProxy(回落 DIRECT)
+        assertEquals(6, report.convertedFilters)           // Selected/Hulu/HK/RegexSub/NoAds/NoProxy(无订阅保留 filter)
         assertEquals(8, report.convertedGroups)
         assertEquals(1, report.convertedRuleProviders)     // CN_List enabled=false 跳过
         assertEquals(4, report.convertedHosts)             // fixed/multi/alias/198.51.100.10
@@ -216,7 +216,9 @@ class LoonConfConverterTest {
         assertTrue(groups.contains("filter: '^(?!.*过期)'"))              // 负向先行保留
         assertTrue(groups.contains("- name: \"NoProxy\""))
         val noProxyBlock = groups.substringAfter("- name: \"NoProxy\"").substringBefore("- name:")
-        assertTrue(noProxyBlock.contains("proxies: [\"DIRECT\"]"))
+        // MERGE-16：无可用订阅时保留 filter 意图，不再写死 proxies: ["DIRECT"]
+        assertTrue(noProxyBlock.contains("filter: '(?i)JP'"))
+        assertFalse(noProxyBlock.contains("DIRECT"))
 
         // 策略组
         val proxyBlock = groups.substringAfter("- name: \"PROXY\"").substringBefore("- name: \"Auto\"")
@@ -366,6 +368,47 @@ class LoonConfConverterTest {
         assertTrue(rules.contains("\"MATCH,G\""))
         assertTrue(res.report.warnings.any { it.contains("NoSuchGroup") })
         assertTrue(res.report.warnings.any { it.contains("NoSuchFinal") })
+    }
+
+    @Test
+    fun remoteFilterWithoutSubscriptionKeepsFilterIntentForNineGroups() {
+        // MERGE-16：无订阅 URL 导入 iKeLee.lcf 模板时，9 个地区/全球筛选组引用的订阅不存在，
+        // 旧版写死 proxies: ["DIRECT"] 并丢掉 filter:，导致真机 9 组只有 DIRECT。
+        // 现在必须保留 filter: 意图、不写 DIRECT，后续合入订阅时自动补挂 use: [provider]。
+        val conf = """
+            [Proxy]
+            A = Shadowsocks, a.example.com, 443, aes-128-gcm, "example-pass"
+            [Remote Filter]
+            香港节点 = NameKeyword,MissingSub,FilterKey = 香港
+            台湾节点 = NameKeyword,MissingSub,FilterKey = 台湾
+            日本节点 = NameKeyword,MissingSub,FilterKey = 日本
+            韩国节点 = NameKeyword,MissingSub,FilterKey = 韩国
+            新国节点 = NameKeyword,MissingSub,FilterKey = 新加坡
+            美国节点 = NameKeyword,MissingSub,FilterKey = 美国
+            德国节点 = NameKeyword,MissingSub,FilterKey = 德国
+            游戏节点 = NameKeyword,MissingSub,FilterKey = 游戏
+            全球节点 = NodeSelect,MissingSub
+            [Proxy Group]
+            策略 = select, 香港节点, DIRECT
+            [Rule]
+            FINAL,策略
+        """.trimIndent()
+        val res = LoonConfConverter.convert(conf, "iKeLee.lcf")
+        assertEquals(9, res.report.convertedFilters)
+        assertEquals(0, res.report.convertedProviders)
+        val groups = section(res.yaml, "proxy-groups")
+        for (key in listOf("香港", "台湾", "日本", "韩国", "新加坡", "美国", "德国", "游戏")) {
+            assertTrue("应保留 filter: (?i)$key", groups.contains("filter: '(?i)$key'"))
+        }
+        // NodeSelect 全球组保留全选 filter 意图
+        val globalBlock = groups.substringAfter("- name: \"全球节点\"").substringBefore("- name:")
+        assertTrue(globalBlock.contains("filter: '.*'"))
+        // 9 个筛选组（策略组之前）不得出现写死的 DIRECT / proxies
+        val filterPart = groups.substringBefore("- name: \"策略\"")
+        assertFalse(filterPart.contains("DIRECT"))
+        assertFalse(filterPart.contains("proxies:"))
+        assertTrue(res.report.warnings.any { it.contains("保留 filter") })
+        assertTrue(LoonConfConverter.sanityCheck(res.yaml).isEmpty())
     }
 
     @Test

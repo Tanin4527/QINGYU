@@ -32,6 +32,10 @@ object SubscriptionMerger {
         val providerAttached: Boolean = false,
         val groupsUpdated: Int = 0,
         val logLine: String = "",
+        /** 本次新挂上订阅源的筛选策略组名（与 [groupsUpdated] 对应，日志明细用）。 */
+        val attachedGroupNames: List<String> = emptyList(),
+        /** 识别为筛选组但仍未挂上订阅源的组名（正常应为空，日志告警用）。 */
+        val unattachedGroupNames: List<String> = emptyList(),
     )
 
     /** 订阅池快照：当前订阅名 / URL / 过滤假节点后的真实节点。 */
@@ -146,6 +150,8 @@ object SubscriptionMerger {
         var providerAttached = false
         var groupsUpdated = 0
         var reattached = false
+        var attachedGroupNames: List<String> = emptyList()
+        var unattachedGroupNames: List<String> = emptyList()
         if (url.isNotEmpty()) {
             val baseKey = PROVIDER_PREFIX + slug(subName)
             val escapedUrl = YamlExporter.yamlStr(url)
@@ -156,8 +162,10 @@ object SubscriptionMerger {
                 // 但仍要把该 provider 补挂到缺失它的 use: 筛选策略组（旧版直接跳过 attach，导致筛选组永远是空 / 只显示 provider 占位）。
                 providerKey = existingProviderKey(lines, alreadyIdx) ?: baseKey
                 val attached = attachProviderToUseGroups(lines, providerKey)
-                lines = attached.first.toMutableList()
-                groupsUpdated = attached.second
+                lines = attached.lines.toMutableList()
+                groupsUpdated = attached.updated
+                attachedGroupNames = attached.attachedGroupNames
+                unattachedGroupNames = attached.unattachedGroupNames
                 providerAttached = groupsUpdated > 0
                 reattached = groupsUpdated > 0
             } else {
@@ -176,8 +184,10 @@ object SubscriptionMerger {
                     lines = next.toMutableList()
                     providerAttached = true
                     val attached = attachProviderToUseGroups(lines, providerKey)
-                    lines = attached.first.toMutableList()
-                    groupsUpdated = attached.second
+                    lines = attached.lines.toMutableList()
+                    groupsUpdated = attached.updated
+                    attachedGroupNames = attached.attachedGroupNames
+                    unattachedGroupNames = attached.unattachedGroupNames
                 }
             }
         }
@@ -196,6 +206,14 @@ object SubscriptionMerger {
             } else if (providerAttached) {
                 append("已将订阅「$subLabel」订阅源并入配置档案「$name」（mihomo 启动时在线拉取真实节点）")
             }
+            // MERGE-16：日志带挂载组名明细，真机一眼核对 9 个地区/全球组是否全挂上；漏挂组名单独点名。
+            if (attachedGroupNames.isNotEmpty()) {
+                append("（${attachedGroupNames.joinToString("、")}）")
+            }
+            if (unattachedGroupNames.isNotEmpty()) {
+                if (isNotEmpty()) append("；")
+                append("未挂载筛选组：${unattachedGroupNames.joinToString("、")}")
+            }
         }
         return Result(
             yaml = newYaml,
@@ -207,6 +225,8 @@ object SubscriptionMerger {
             providerAttached = providerAttached,
             groupsUpdated = groupsUpdated,
             logLine = logLine,
+            attachedGroupNames = attachedGroupNames,
+            unattachedGroupNames = unattachedGroupNames,
         )
     }
 
@@ -295,96 +315,315 @@ object SubscriptionMerger {
         return i
     }
 
+    /** [attachProviderToUseGroups] 结果：新行列表、新挂载组数、新挂载组名、仍未挂载的筛选组名。 */
+    internal data class AttachResult(
+        val lines: List<String>,
+        val updated: Int,
+        val attachedGroupNames: List<String> = emptyList(),
+        val unattachedGroupNames: List<String> = emptyList(),
+    )
+
     /**
-     * 把合成 provider 名称追加到顶层 `proxy-groups:` 里所有带 `use:` 的策略组
-     * （`iKeLee.lcf` 的 9 个 Remote Filter 过滤组：use + filter）。
-     * 返回（新行列表, 实际追加的策略组数）。块级 / 流式 / 单值 `use` 都支持；已包含则不重复添加。
+     * 把合成 provider 名称挂到顶层 `proxy-groups:` 里所有筛选策略组：
+     * 带 `use:` 的组追加 provider；只有 `filter:` 没有 `use:` 的组补一行 `use: [provider]`，
+     * 让订阅节点真正参与该组的过滤（真机只挂上 2 个组的根因之一就是其余组只有 filter 没有 use）。
+     *
+     * 兼容真机模板的各种写法（旧版只认 `- name:` 打头的组，漏掉其余形态）：
+     * - 组首键不是 name（如 `- type: url-test` 后跟 name）、`-` 独占一行、流式组 `- {name: ..., use: [...]}`；
+     * - `proxy-groups:` 行尾带注释、name/use 键带引号、组与键的缩进层级不一；
+     * - `use:` 的块级列表、行内数组（可跨行）、单值写法；已包含 provider 时不重复添加。
      */
-    internal fun attachProviderToUseGroups(lines: List<String>, providerKey: String): Pair<List<String>, Int> {
-        if (providerKey.isBlank()) return lines to 0
-        val groupKeyIdx = lines.indexOfFirst { Regex("^proxy-groups\\s*:").matches(it) }
-        if (groupKeyIdx < 0) return lines to 0
-        var groupEnd = sectionEnd(lines, groupKeyIdx)
+    /**
+     * MERGE-16 退化筛选组识别：真机已存配置里，iKeLee.lcf 的 9 个地区/全球筛选组
+     * （香港/台湾/日本/韩国/新国/美国/德国/游戏/全球）在无订阅导入时被写死成
+     * `proxies: ["DIRECT"]` 且丢了 use:/filter:。按组名映射回对应的 filter 正则，
+     * 合入订阅时补挂 use: [provider] + filter: 并清掉写死的 DIRECT。
+     * 「策略」「全局」等普通 select 组不在映射内，绝不误伤；返回 null 表示不是退化筛选组。
+     */
+    private fun degradedFilterFor(groupName: String): String? {
+        val name = groupName.trim()
+        if (name.isEmpty()) return null
+        // 普通策略组豁免：即使退化成只有 DIRECT 也不补挂
+        val exempt = listOf("策略", "全局", "兜底", "直连", "广告", "漏网", "PROXY", "Final", "FINAL", "DIRECT", "REJECT")
+        if (exempt.any { name.contains(it, ignoreCase = true) }) return null
+        val table: List<Pair<List<String>, String>> = listOf(
+            listOf("全球", "全选", "Global", "Worldwide") to ".*",
+            listOf("游戏", "Game", "Gaming") to "(?i)(游戏|Game|Gaming)",
+            listOf("香港", "Hong Kong", "HongKong") to "(?i)(香港|HK|Hong ?Kong)",
+            listOf("台湾", "台灣", "Taiwan") to "(?i)(台湾|台灣|TW|Taiwan)",
+            listOf("日本", "Japan") to "(?i)(日本|JP|Japan|东京|大阪)",
+            listOf("韩国", "韓國", "Korea") to "(?i)(韩国|韓國|KR|Korea|首尔)",
+            listOf("新加坡", "新国", "Singapore") to "(?i)(新加坡|新国|SG|Singapore)",
+            listOf("美国", "美國", "United States") to "(?i)(美国|美國|US|USA|United States|洛杉矶|纽约|硅谷)",
+            listOf("德国", "德國", "Germany") to "(?i)(德国|德國|DE|Germany|法兰克福)",
+            listOf("英国", "英國", "United Kingdom") to "(?i)(英国|英國|UK|GB|United Kingdom|伦敦)",
+            listOf("法国", "法國", "France") to "(?i)(法国|法國|FR|France|巴黎)",
+            listOf("加拿大", "Canada") to "(?i)(加拿大|CA|Canada)",
+            listOf("澳大利亚", "澳洲", "Australia") to "(?i)(澳大利亚|澳洲|AU|Australia|悉尼)",
+            listOf("印度", "India") to "(?i)(印度|IN|India|孟买)",
+            listOf("泰国", "泰國", "Thailand") to "(?i)(泰国|泰國|TH|Thailand|曼谷)",
+            listOf("越南", "Vietnam") to "(?i)(越南|VN|Vietnam)",
+            listOf("菲律宾", "Philippines") to "(?i)(菲律宾|PH|Philippines)",
+            listOf("马来西亚", "Malaysia") to "(?i)(马来西亚|MY|Malaysia|吉隆坡)",
+            listOf("印度尼西亚", "印尼", "Indonesia") to "(?i)(印度尼西亚|印尼|ID|Indonesia|雅加达)",
+            listOf("俄罗斯", "俄羅斯", "Russia") to "(?i)(俄罗斯|俄羅斯|RU|Russia|莫斯科)",
+            listOf("土耳其", "Turkey") to "(?i)(土耳其|TR|Turkey|伊斯坦布尔)",
+            listOf("巴西", "Brazil") to "(?i)(巴西|BR|Brazil)",
+            listOf("荷兰", "Netherlands") to "(?i)(荷兰|NL|Netherlands|阿姆斯特丹)",
+            listOf("瑞士", "Switzerland") to "(?i)(瑞士|CH|Switzerland)",
+            listOf("意大利", "Italy") to "(?i)(意大利|IT|Italy)",
+            listOf("西班牙", "Spain") to "(?i)(西班牙|ES|Spain)",
+            listOf("新西兰", "New Zealand") to "(?i)(新西兰|NZ|New Zealand)",
+        )
+        for ((tokens, filter) in table) {
+            if (tokens.any { name.contains(it, ignoreCase = true) }) return filter
+        }
+        return null
+    }
+
+    internal fun attachProviderToUseGroups(lines: List<String>, providerKey: String): AttachResult {
+        if (providerKey.isBlank()) return AttachResult(lines, 0)
+        val sectionRegex = Regex("^proxy-groups\\s*:(.*)$")
+        val groupKeyIdx = lines.indexOfFirst { sectionRegex.matches(it) }
+        if (groupKeyIdx < 0) return AttachResult(lines, 0)
+        val sectionRest = sectionRegex.matchEntire(lines[groupKeyIdx])?.groupValues?.get(1)?.trim().orEmpty()
+        if (sectionRest.isNotEmpty() && !sectionRest.startsWith("#")) return AttachResult(lines, 0)
+        val groupEnd = sectionEnd(lines, groupKeyIdx)
         val out = ArrayList(lines)
+
+        fun indentOf(line: String): Int =
+            line.indexOfFirst { it != ' ' && it != '\t' }.let { if (it < 0) line.length else it }
+
+        // 策略组块的起始行：列表项且内容是映射键 / 流式映射 / 独占一行的 `-`；
+        // 组内 proxies:/use: 的标量列表项（如 `- DIRECT`）不算新组。
+        val groupKeys = setOf(
+            "name", "type", "use", "filter", "proxies", "url", "interval", "tolerance", "lazy",
+            "disable-udp", "include-all", "include-all-proxies", "include-all-providers",
+            "exclude-type", "expected-status", "hidden", "icon",
+        )
+        val starts = ArrayList<Int>()
+        var firstItemIndent = -1
+        for (i in groupKeyIdx + 1 until groupEnd) {
+            val trimmed = out[i].trim()
+            if (trimmed != "-" && !trimmed.startsWith("- ")) continue
+            val indent = indentOf(out[i])
+            if (firstItemIndent < 0) firstItemIndent = indent
+            val content = trimmed.removePrefix("-").trim()
+            val key = Regex("^\"?([A-Za-z][A-Za-z0-9_-]*)\"?\\s*:").find(content)?.groupValues?.get(1)
+            val isGroupStart = content.isEmpty() || content.startsWith("{") ||
+                (key != null && (key in groupKeys || indent == firstItemIndent))
+            if (isGroupStart) starts.add(i)
+        }
+        if (starts.isEmpty()) return AttachResult(lines, 0)
+
+        val nameRegex = Regex("(?:^|[{,]\\s*|-\\s+|\\s)\"?name\"?\\s*:\\s*(\"[^\"]*\"|'[^']*'|[^,}\\n#]+)")
+        val useRegex = Regex("^(\\s*)\"?use\"?\\s*:(.*)$")
+        val filterRegex = Regex("^(\\s*)\"?filter\"?\\s*:(.*)$")
         var updated = 0
-        var i = groupKeyIdx + 1
-        var groupIndent = -1
-        while (i < groupEnd) {
-            val line = out[i]
-            val trimmed = line.trim()
-            val indent = line.indexOfFirst { it != ' ' && it != '\t' }.let { if (it < 0) 0 else it }
-            val isItemStart = trimmed.startsWith("- ") && (groupIndent < 0 || indent <= groupIndent) &&
-                Regex("^\\s*-\\s+name\\s*:").containsMatchIn(line)
-            if (isItemStart) {
-                if (groupIndent < 0) groupIndent = indent
-                // 找该组块的结尾
-                var j = i + 1
-                while (j < groupEnd) {
-                    val l2 = out[j]
-                    val t2 = l2.trim()
-                    val ind2 = l2.indexOfFirst { it != ' ' && it != '\t' }.let { if (it < 0) 0 else it }
-                    if (t2.isNotEmpty() && ind2 <= groupIndent && t2.startsWith("- ")) break
-                    j++
+        val attachedNames = ArrayList<String>()
+        val unattachedNames = ArrayList<String>()
+
+        // 倒序处理各组，插入/删除行不影响前面组的下标
+        for (blockIdx in starts.indices.reversed()) {
+            val start = starts[blockIdx]
+            val end = if (blockIdx + 1 < starts.size) starts[blockIdx + 1] else groupEnd
+            val groupName = (start until end).firstNotNullOfOrNull { idx ->
+                nameRegex.find(out[idx])?.groupValues?.get(1)?.trim()?.trim('"', '\'')?.takeIf { it.isNotBlank() }
+            } ?: "未命名策略组${blockIdx + 1}"
+            val firstTrimmed = out[start].trim()
+            var isFilterGroup = false
+            var alreadyMounted = false
+            var attachedNow = false
+
+            if (firstTrimmed.startsWith("- {")) {
+                // 流式组：- {name: 香港节点, type: url-test, use: [ikelee_1], filter: "(?i)香港"}
+                val line = out[start]
+                val hasUse = Regex("(?:^|[{,]\\s*)\"?use\"?\\s*:").containsMatchIn(line)
+                val hasFilter = Regex("(?:^|[{,]\\s*)\"?filter\"?\\s*:").containsMatchIn(line)
+                isFilterGroup = hasUse || hasFilter
+                if (isFilterGroup) {
+                    val useList = Regex("\"?use\"?\\s*:\\s*\\[([^\\]]*)\\]").find(line)
+                    val parts = useList?.groupValues?.get(1)
+                        ?.split(',')?.map { it.trim().trim('"', '\'') }?.filter { it.isNotEmpty() }
+                        ?: emptyList()
+                    alreadyMounted = providerKey in parts
+                    if (!alreadyMounted) {
+                        out[start] = when {
+                            useList != null -> {
+                                val merged = (parts + providerKey).joinToString(", ")
+                                line.replaceRange(useList.range, "use: [$merged]")
+                            }
+                            hasUse -> line.replace(
+                                Regex("(\"?use\"?\\s*:\\s*)(\"[^\"]*\"|'[^']*'|[^,}\\s]+)"),
+                                "$1[$2, $providerKey]",
+                            )
+                            else -> line.replaceFirst("{", "{use: [$providerKey], ")
+                        }
+                        attachedNow = out[start] != line
+                    }
+                } else {
+                    // MERGE-16 退化流式组：- {name: "香港节点", type: select, proxies: ["DIRECT"]}
+                    // 无 use/filter 且只有 DIRECT 的地区/全球组，补 use + 对应 filter 并清掉 DIRECT。
+                    val degradedFilter = degradedFilterFor(groupName)
+                    val proxiesList = Regex("\"?proxies\"?\\s*:\\s*\\[([^\\]]*)\\]").find(line)
+                    val members = proxiesList?.groupValues?.get(1)
+                        ?.split(',')?.map { it.trim().trim('"', '\'') }?.filter { it.isNotEmpty() }
+                        ?: emptyList()
+                    if (degradedFilter != null && proxiesList != null &&
+                        members.size == 1 && members[0].equals("DIRECT", ignoreCase = true)
+                    ) {
+                        isFilterGroup = true
+                        out[start] = line.replaceRange(
+                            proxiesList.range,
+                            "use: [$providerKey], filter: \"$degradedFilter\"",
+                        )
+                        attachedNow = out[start] != line
+                    }
                 }
-                val useIdx = (i + 1 until j).firstOrNull { idx ->
-                    Regex("^\\s+use\\s*:(.*)$").matches(out[idx])
-                }
+            } else {
+                val useIdx = (start until end).firstOrNull { useRegex.matches(out[it]) }
+                val filterIdx = (start until end).firstOrNull { filterRegex.matches(out[it]) }
+                isFilterGroup = useIdx != null || filterIdx != null
                 if (useIdx != null) {
-                    val m = Regex("^(\\s+)use\\s*:(.*)$").find(out[useIdx])!!
+                    val m = useRegex.find(out[useIdx])!!
                     val useIndent = m.groupValues[1]
                     val rest = m.groupValues[2].trim()
-                    if (rest.startsWith("[")) {
-                        val inner = rest.removePrefix("[").removeSuffix("]")
-                        val parts = inner.split(',').map { it.trim().trim('"', '\'') }.filter { it.isNotEmpty() }
-                        if (parts.none { it == providerKey }) {
-                            val merged = (parts + providerKey).joinToString(", ")
-                            out[useIdx] = "${useIndent}use: [$merged]"
-                            updated++
+                    when {
+                        rest.startsWith("[") -> {
+                            // 行内数组（可跨行）：use: [a, b] / use: [\n a,\n]
+                            var closeIdx = useIdx
+                            while (closeIdx < end && !out[closeIdx].contains(']')) closeIdx++
+                            if (closeIdx < end) {
+                                val joined = (useIdx..closeIdx).joinToString(" ") { out[it] }
+                                val inner = joined.substringAfter('[').substringBefore(']')
+                                val parts = inner.split(',')
+                                    .map { it.trim().trim('"', '\'') }
+                                    .filter { it.isNotEmpty() }
+                                alreadyMounted = providerKey in parts
+                                if (!alreadyMounted) {
+                                    val merged = (parts + providerKey).joinToString(", ")
+                                    out[useIdx] = "${useIndent}use: [$merged]"
+                                    for (d in closeIdx downTo useIdx + 1) out.removeAt(d)
+                                    attachedNow = true
+                                }
+                            }
                         }
-                    } else if (rest.isNotEmpty()) {
-                        val existing = rest.trim('"', '\'')
-                        if (existing != providerKey) {
-                            out[useIdx] = "${useIndent}use: [$existing, $providerKey]"
-                            updated++
+                        rest.isNotEmpty() && !rest.startsWith("#") -> {
+                            val existing = rest.substringBefore(" #").trim().trim('"', '\'')
+                            alreadyMounted = existing == providerKey
+                            if (!alreadyMounted) {
+                                out[useIdx] = "${useIndent}use: [$existing, $providerKey]"
+                                attachedNow = true
+                            }
                         }
-                    } else {
-                        // 块级列表：use:\n  - a\n  - b
-                        var k = useIdx + 1
-                        var itemIndent = ""
-                        var lastItem: Int = useIdx!!
-                        var found = false
-                        while (k < j) {
-                            val l3 = out[k]
-                            val t3 = l3.trim()
-                            if (t3.isEmpty()) {
+                        else -> {
+                            // 块级列表：use:\n  - a（列表项缩进可与 use 键同级或更深）
+                            var lastItem: Int = useIdx
+                            var itemIndent = ""
+                            var k = useIdx + 1
+                            while (k < end) {
+                                val t = out[k].trim()
+                                if (t.isEmpty() || t.startsWith("#")) {
+                                    k++
+                                    continue
+                                }
+                                if (t != "-" && !t.startsWith("- ")) break
+                                if (itemIndent.isEmpty()) {
+                                    itemIndent = out[k].substring(0, indentOf(out[k]))
+                                }
+                                val value = t.removePrefix("-").trim()
+                                    .substringBefore(" #").trim().trim('"', '\'')
+                                if (value == providerKey) alreadyMounted = true
+                                lastItem = k
                                 k++
-                                continue
                             }
-                            if (!t3.startsWith("- ")) break
-                            val ind3 = l3.indexOfFirst { it != ' ' && it != '\t' }
-                            if (itemIndent.isEmpty()) itemIndent = l3.substring(0, ind3)
-                            val val3 = t3.removePrefix("- ").trim().trim('"', '\'')
-                            if (val3 == providerKey) {
-                                found = true
-                                break
+                            if (!alreadyMounted) {
+                                val ins = itemIndent.ifEmpty { "$useIndent  " }
+                                out.add(lastItem + 1, "$ins- $providerKey")
+                                attachedNow = true
                             }
-                            lastItem = k
-                            k++
                         }
-                        if (!found) {
-                            val ins = itemIndent.ifEmpty { "$useIndent  " }
-                            out.add(lastItem + 1, "$ins- $providerKey")
-                            groupEnd++
-                            j++
-                            updated++
+                    }
+                } else if (filterIdx != null) {
+                    // 只有 filter 没有 use：补一行 use，让 provider 节点进入该组的过滤范围
+                    val filterIndent = filterRegex.find(out[filterIdx])!!.groupValues[1]
+                    out.add(filterIdx + 1, "${filterIndent}use: [$providerKey]")
+                    attachedNow = true
+                } else {
+                    // MERGE-16 退化组：只有 name/type/proxies: ["DIRECT"]、既无 use 也无 filter 的
+                    // 地区/全球/游戏筛选组（真机已存配置形态）。补 use + 对应 filter 并清掉写死的
+                    // DIRECT；普通 select 组（策略/全局等）不在映射内，不误伤也不静默跳过真筛选组。
+                    val degradedFilter = degradedFilterFor(groupName)
+                    val proxiesRegex = Regex("^(\\s*)\"?proxies\"?\\s*:(.*)$")
+                    val proxiesIdx = (start until end).firstOrNull { proxiesRegex.matches(out[it]) }
+                    if (degradedFilter != null && proxiesIdx != null) {
+                        val pm = proxiesRegex.find(out[proxiesIdx])!!
+                        val proxiesIndent = pm.groupValues[1]
+                        val rest = pm.groupValues[2].trim()
+                        var members: List<String> = emptyList()
+                        var lastMemberIdx: Int = proxiesIdx
+                        when {
+                            rest.startsWith("[") -> {
+                                var closeIdx = proxiesIdx
+                                while (closeIdx < end && !out[closeIdx].contains(']')) closeIdx++
+                                if (closeIdx < end) {
+                                    val joined = (proxiesIdx..closeIdx).joinToString(" ") { out[it] }
+                                    members = joined.substringAfter('[').substringBefore(']')
+                                        .split(',').map { it.trim().trim('"', '\'') }
+                                        .filter { it.isNotEmpty() }
+                                    lastMemberIdx = closeIdx
+                                } else {
+                                    members = emptyList()
+                                }
+                            }
+                            rest.isNotEmpty() && !rest.startsWith("#") -> {
+                                members = listOf(rest.substringBefore(" #").trim().trim('"', '\''))
+                            }
+                            else -> {
+                                // 块级列表：proxies:\n  - "DIRECT"
+                                val items = ArrayList<String>()
+                                var k = proxiesIdx + 1
+                                while (k < end) {
+                                    val t = out[k].trim()
+                                    if (t.isEmpty() || t.startsWith("#")) {
+                                        k++
+                                        continue
+                                    }
+                                    if (t != "-" && !t.startsWith("- ")) break
+                                    items.add(
+                                        t.removePrefix("-").trim()
+                                            .substringBefore(" #").trim().trim('"', '\'')
+                                    )
+                                    lastMemberIdx = k
+                                    k++
+                                }
+                                members = items
+                            }
+                        }
+                        if (members.size == 1 && members[0].equals("DIRECT", ignoreCase = true)) {
+                            isFilterGroup = true
+                            for (d in lastMemberIdx downTo proxiesIdx + 1) out.removeAt(d)
+                            out[proxiesIdx] = "${proxiesIndent}use: [$providerKey]"
+                            out.add(proxiesIdx + 1, "${proxiesIndent}filter: \"$degradedFilter\"")
+                            attachedNow = true
                         }
                     }
                 }
-                i = j
-            } else {
-                i++
+            }
+
+            if (!isFilterGroup) continue
+            if (attachedNow) {
+                updated++
+                attachedNames.add(groupName)
+            } else if (!alreadyMounted) {
+                unattachedNames.add(groupName)
             }
         }
-        return out.toList() to updated
+        return AttachResult(
+            lines = out.toList(),
+            updated = updated,
+            attachedGroupNames = attachedNames.reversed(),
+            unattachedGroupNames = unattachedNames.reversed(),
+        )
     }
 }
