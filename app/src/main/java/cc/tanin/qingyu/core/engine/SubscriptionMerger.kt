@@ -620,7 +620,8 @@ object SubscriptionMerger {
                                 Regex("(\"?use\"?\\s*:\\s*)(\"[^\"]*\"|'[^']*'|[^,}\\s]+)"),
                                 "$1[$2, $providerRef]",
                             )
-                            else -> line.replaceFirst("{", "{use: [$providerRef], ")
+                            // v0.3.12：只有 filter 没有 use 的流式组，若 proxies 仅含占位单个 "DIRECT" 先移除再补 use
+                            else -> stripSingleDirectFieldFromFlowLine(line).replaceFirst("{", "{use: [$providerRef], ")
                         }
                         attachedNow = out[start] != line
                     }
@@ -735,7 +736,10 @@ object SubscriptionMerger {
                 } else if (filterIdx != null) {
                     // 只有 filter 没有 use：补一行 use，让 provider 节点进入该组的过滤范围
                     val filterIndent = filterRegex.find(out[filterIdx])!!.groupValues[1]
-                    out.add(filterIdx + 1, "${filterIndent}use: [$providerRef]")
+                    // v0.3.12：组内 proxies 仅含占位单个 "DIRECT" 时原地替换为 use，避免地区/全球组残留 DIRECT
+                    if (!replaceDirectPlaceholderWithUse(out, start, end, filterIndent, providerRef)) {
+                        out.add(filterIdx + 1, "${filterIndent}use: [$providerRef]")
+                    }
                     attachedNow = true
                 } else {
                     // MERGE-16 退化组：只有 name/type/proxies: ["DIRECT"]、既无 use 也无 filter 的
@@ -817,5 +821,76 @@ object SubscriptionMerger {
             attachedGroupNames = attachedNames.reversed(),
             unattachedGroupNames = unattachedNames.reversed(),
         )
+    }
+
+    /**
+     * v0.3.12：块级「只有 filter 没有 use」的组里，若 `proxies:` 仅含占位单个 "DIRECT"
+     * （行内数组 / 单值 / 块级列表），就把它原地换成 `use: [providerRef]`，避免地区/全球组残留 DIRECT。
+     * 返回 true = 已替换（调用方不再额外补 use 行）；false = 未命中，按原逻辑补行。
+     */
+    private fun replaceDirectPlaceholderWithUse(
+        lines: MutableList<String>, start: Int, end: Int, useIndent: String, providerRef: String,
+    ): Boolean {
+        val keyRegex = Regex("^(\\s*)\"?proxies\"?\\s*:(.*)$")
+        val idx = (start until end).firstOrNull { keyRegex.matches(lines[it]) } ?: return false
+        val m = keyRegex.find(lines[idx])!!
+        val indent = m.groupValues[1]
+        val rest = m.groupValues[2].trim()
+        var singleDirect = false
+        var removeTo = idx
+        when {
+            rest.startsWith("[") -> {
+                var closeIdx = idx
+                while (closeIdx < end && !lines[closeIdx].contains(']')) closeIdx++
+                if (closeIdx >= end) return false
+                val inner = (idx..closeIdx).joinToString(" ") { lines[it] }.substringAfter('[').substringBefore(']')
+                val parts = inner.split(',').map { it.trim().trim('"', '\'') }.filter { it.isNotEmpty() }
+                singleDirect = parts.size == 1 && parts[0].equals("DIRECT", ignoreCase = true)
+                removeTo = closeIdx
+            }
+            rest.isNotEmpty() && !rest.startsWith("#") -> {
+                singleDirect = rest.substringBefore(" #").trim().trim('"', '\'').equals("DIRECT", ignoreCase = true)
+            }
+            else -> {
+                val parts = ArrayList<String>()
+                var k = idx + 1
+                while (k < end) {
+                    val t = lines[k].trim()
+                    if (t.isEmpty() || t.startsWith("#")) { k++; continue }
+                    if (t != "-" && !t.startsWith("- ")) break
+                    parts.add(t.removePrefix("-").trim().substringBefore(" #").trim().trim('"', '\''))
+                    removeTo = k
+                    k++
+                }
+                singleDirect = parts.size == 1 && parts[0].equals("DIRECT", ignoreCase = true)
+            }
+        }
+        if (!singleDirect) return false
+        for (d in removeTo downTo idx + 1) lines.removeAt(d)
+        lines[idx] = "${useIndent.ifEmpty { indent }}use: [$providerRef]"
+        return true
+    }
+
+    /**
+     * v0.3.12：流式组 `- {name: ..., proxies: ["DIRECT"], filter: ...}` 里若 proxies 仅含占位
+     * 单个 DIRECT，返回移除该字段（连同多余逗号）后的行；否则原样返回。
+     */
+    private fun stripSingleDirectFieldFromFlowLine(line: String): String {
+        val field = Regex("\"?proxies\"?\\s*:\\s*\\[\\s*[\"']?DIRECT[\"']?\\s*\\]", RegexOption.IGNORE_CASE)
+            .find(line) ?: return line
+        var s = field.range.first
+        var e = field.range.last + 1
+        var after = e
+        while (after < line.length && line[after] == ' ') after++
+        var before = s - 1
+        while (before >= 0 && line[before] == ' ') before--
+        if (after < line.length && line[after] == ',') {
+            e = after + 1
+            while (e < line.length && line[e] == ' ') e++
+        } else if (before >= 0 && line[before] == ',') {
+            s = before
+            while (s > 0 && line[s - 1] == ' ') s--
+        }
+        return line.removeRange(s, e)
     }
 }

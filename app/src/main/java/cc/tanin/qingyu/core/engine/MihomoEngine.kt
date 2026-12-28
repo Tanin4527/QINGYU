@@ -194,6 +194,9 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         if (!dir.exists() && !dir.mkdirs()) {
             return failBeforeStop("无法创建内核工作目录：${dir.absolutePath}", wasActive)
         }
+        // v0.3.12：把本次运行确定的 HTTP/mixed 端口写给 Root 守护（$APP_FILES/mihomo/proxy.port，root 可读）；
+        // 守护据此决定走本机代理兜底的端口（不再写死 7890）。尽力而为，失败绝不阻塞启动。
+        runCatching { File(dir, PROXY_PORT_NAME).writeText(ports.httpPort.toString()) }
 
         val secret = ensureSecret()
         val api = MihomoApiClient("http://${MihomoRuntime.API_HOST}:${MihomoRuntime.API_PORT}") { secret }
@@ -240,7 +243,7 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         if (candidates.isEmpty()) {
             return failBeforeStop(
                 "未找到 mihomo 内核：热更目录（${hotCoreBin.absolutePath}）与内置 ${MihomoRuntime.BIN_NAME}（${bundledBin.absolutePath}）均不存在；" +
-                    "请确认安装的是含 arm64-v8a 内核的 0.3.11 安装包",
+                    "请确认安装的是含 arm64-v8a 内核的 0.3.12 安装包",
                 wasActive,
             )
         }
@@ -843,6 +846,8 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         const val LOG_NAME = "mihomo.log"
         const val SU_LOG_NAME = "su.log"
         const val RUN_SCRIPT_NAME = "run.sh"
+        /** v0.3.12：写给 Root 守护的本机代理端口文件（守护 resolve_proxy_port 读取）。 */
+        const val PROXY_PORT_NAME = "proxy.port"
         private const val PRECHECK_TIMEOUT_MS = 10_000L
         private const val ROOT_PRECHECK_TIMEOUT_MS = 15_000L
         private const val PRECHECK_OUTPUT_LIMIT = 12_000
