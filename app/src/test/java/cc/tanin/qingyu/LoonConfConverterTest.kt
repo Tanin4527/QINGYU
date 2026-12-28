@@ -613,7 +613,7 @@ class LoonConfConverterTest {
             DEST-PORT,80,443,PROXY
             SRC-PORT,1000-1002,8443,DIRECT
             DEST-PORT,99999,PROXY
-            AND,((NETWORK,UDP),(DEST-PORT,80,443)),REJECT
+            AND,((PROTOCOL,UDP),(DEST-PORT,80,443)),REJECT
             URL-REGEX,^http://example\.com,PROXY
             FINAL,PROXY
         """.trimIndent()
