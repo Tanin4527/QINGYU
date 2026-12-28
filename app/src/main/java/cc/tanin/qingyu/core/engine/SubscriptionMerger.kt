@@ -55,12 +55,19 @@ object SubscriptionMerger {
     fun isShellConfig(audit: ConfigAudit): Boolean =
         audit.providerCount > 0 || audit.proxyCount in 1..2
 
-    /** 从应用状态取订阅池：优先当前活跃订阅的真实节点（自动剔除机场提示假节点、按名字去重）。 */
+    /**
+     * 从应用状态取订阅池：优先当前活跃订阅的真实节点（自动剔除机场提示假节点、按名字去重）。
+     * CFG-24：完全没有订阅节点时回落到手工添加的本地节点（`source == "local"`），
+     * 否则「无订阅 URL、纯手工节点」场景连合体都进不去、筛选组永远挂不上节点；
+     * 有订阅节点时不混入本地节点，避免示例 / 手工节点污染订阅池。
+     */
     fun poolOf(state: AppState): Pool {
         val activeSub = state.subs.firstOrNull { it.active } ?: state.subs.firstOrNull()
         val subNodes = state.nodes.filter { it.source == "sub" && !it.builtin }
         var picked = if (activeSub != null) subNodes.filter { it.subId == activeSub.id } else subNodes
         if (picked.isEmpty()) picked = subNodes
+        val manualOnly = picked.isEmpty()
+        if (manualOnly) picked = state.nodes.filter { it.source == "local" && !it.builtin }
         var fake = 0
         val real = ArrayList<NodeItem>()
         val seen = HashSet<String>()
@@ -74,9 +81,14 @@ object SubscriptionMerger {
             if (!seen.add(name)) continue
             real.add(n)
         }
+        val poolUrl = activeSub?.url?.trim().orEmpty()
         return Pool(
-            subName = activeSub?.name?.trim()?.ifBlank { null } ?: "订阅",
-            subUrl = activeSub?.url?.trim().orEmpty(),
+            subName = if (manualOnly && poolUrl.isEmpty() && real.isNotEmpty()) {
+                "手工节点"
+            } else {
+                activeSub?.name?.trim()?.ifBlank { null } ?: "订阅"
+            },
+            subUrl = poolUrl,
             nodes = real,
             fakeSkipped = fake,
         )
@@ -114,6 +126,7 @@ object SubscriptionMerger {
         val name = profileName.trim().ifBlank { "自定义配置" }
         val existingNames = audit.proxyNames.toSet()
         val addable = ArrayList<NodeItem>()
+        val presentNames = ArrayList<String>()
         val used = HashSet<String>()
         for (n in subNodes) {
             val nodeName = n.name.trim()
@@ -122,12 +135,16 @@ object SubscriptionMerger {
                 continue
             }
             if (nodeName.isEmpty()) continue
-            if (nodeName in existingNames) continue
+            if (nodeName in existingNames) {
+                // 节点已在配置壳 proxies: 里：无需重复并入，但筛选组可能还没挂上它（CFG-24 手工场景）。
+                if (nodeName !in presentNames) presentNames.add(nodeName)
+                continue
+            }
             if (!used.add(nodeName)) continue
             addable.add(n)
         }
         val url = subUrl.trim()
-        if (addable.isEmpty() && url.isEmpty()) {
+        if (addable.isEmpty() && url.isEmpty() && presentNames.isEmpty()) {
             return Result(text, false, subName = subLabel, skippedFakeCount = fakeSkipped)
         }
 
@@ -145,36 +162,59 @@ object SubscriptionMerger {
             }
         }
 
-        // 2) 订阅链接 → 追加一个真实的 proxy-providers 条目（并接入带 use: 的筛选策略组）
+        // 2) 订阅链接 → 追加一个真实的 proxy-providers 条目（并接入带 use: 的筛选策略组）。
+        // CFG-24：无订阅 URL 的纯手工节点场景也要 attach——节点已并入 proxies: 后，
+        // 给筛选组补 include-all-proxies: true 让本地节点参与 filter，而不是整段跳过；
+        // 已有 provider 键识别不了 / 新 provider 写不进去时同理降级本地挂载，
+        // 绝不把不存在的 qingyu-sub-* 挂到策略组上（mihomo 会报 provider not found）。
         var providerKey = ""
         var providerAttached = false
+        var localAttached = false
         var groupsUpdated = 0
         var reattached = false
         var attachedGroupNames: List<String> = emptyList()
         var unattachedGroupNames: List<String> = emptyList()
+        val localNodesAvailable = proxiesMerged || presentNames.isNotEmpty()
+
+        fun applyAttach(attached: AttachResult) {
+            lines = attached.lines.toMutableList()
+            groupsUpdated = attached.updated
+            attachedGroupNames = attached.attachedGroupNames
+            unattachedGroupNames = attached.unattachedGroupNames
+        }
+
+        fun attachLocal() {
+            if (!localNodesAvailable) return
+            applyAttach(attachLocalProxiesToFilterGroups(lines))
+            localAttached = groupsUpdated > 0
+        }
+
         if (url.isNotEmpty()) {
             val baseKey = PROVIDER_PREFIX + slug(subName)
             val escapedUrl = YamlExporter.yamlStr(url)
             val urlLine = "    url: $escapedUrl"
-            val alreadyIdx = lines.indexOfFirst { it.trim() == urlLine.trim() }
-            if (alreadyIdx >= 0) {
+            val existing = findExistingProvider(lines, urlLine.trim(), escapedUrl)
+            if (existing != null) {
                 // v0.3.8 幂等修复：同一个订阅链接已在 proxy-providers 里 → 不重复挂载 provider 条目，
                 // 但仍要把该 provider 补挂到缺失它的 use: 筛选策略组（旧版直接跳过 attach，导致筛选组永远是空 / 只显示 provider 占位）。
-                providerKey = existingProviderKey(lines, alreadyIdx) ?: baseKey
-                val attached = attachProviderToUseGroups(lines, providerKey)
-                lines = attached.lines.toMutableList()
-                groupsUpdated = attached.updated
-                attachedGroupNames = attached.attachedGroupNames
-                unattachedGroupNames = attached.unattachedGroupNames
-                providerAttached = groupsUpdated > 0
-                reattached = groupsUpdated > 0
+                // CFG-24：键名以配置里实际写的为准（含引号键 "Subs": / 'Subs': 与不同缩进）；
+                // 识别不了就降级本地挂载，绝不臆造一个不存在的 baseKey 挂上去。
+                val existingKey = existing.key
+                if (!existingKey.isNullOrBlank()) {
+                    providerKey = existingKey
+                    applyAttach(attachProviderToUseGroups(lines, providerKey))
+                    providerAttached = groupsUpdated > 0
+                    reattached = groupsUpdated > 0
+                } else {
+                    attachLocal()
+                }
             } else {
-                providerKey = uniqueProviderKey(text, baseKey)
+                val candidateKey = uniqueProviderKey(text, baseKey)
                 val block = ArrayList<String>()
-                block.add("  $providerKey:")
+                block.add("  $candidateKey:")
                 block.add("    type: http")
                 block.add(urlLine)
-                block.add("    path: ./providers/$providerKey.yaml")
+                block.add("    path: ./providers/$candidateKey.yaml")
                 block.add("    interval: 86400")
                 block.add("    header:")
                 block.add("      User-Agent:")
@@ -182,25 +222,37 @@ object SubscriptionMerger {
                 val next = appendToTopLevelBlock(lines, "proxy-providers", block)
                 if (next != null) {
                     lines = next.toMutableList()
+                    providerKey = candidateKey
                     providerAttached = true
-                    val attached = attachProviderToUseGroups(lines, providerKey)
-                    lines = attached.lines.toMutableList()
-                    groupsUpdated = attached.updated
-                    attachedGroupNames = attached.attachedGroupNames
-                    unattachedGroupNames = attached.unattachedGroupNames
+                    applyAttach(attachProviderToUseGroups(lines, providerKey))
+                } else {
+                    // proxy-providers 是内联非空写法、写不进新条目：providerKey 保持为空，
+                    // 降级把已并入的本地节点挂到筛选组，不汇报一个不存在的 provider。
+                    attachLocal()
                 }
             }
+        } else {
+            // 无订阅 URL（纯手工节点 / 只有节点没有链接）：本地节点 attach 到筛选组。
+            attachLocal()
         }
 
         val mergedNames = if (proxiesMerged) addable.map { it.name.trim() } else emptyList()
         val newYaml = lines.joinToString("\n")
         val logLine = buildString {
             if (mergedNames.isNotEmpty()) {
-                append("已将订阅「$subLabel」真实节点（${mergedNames.size} 个）并入配置档案「$name」运行")
+                if (subLabel == "手工节点") {
+                    append("已将手工节点（${mergedNames.size} 个）并入配置档案「$name」运行")
+                } else {
+                    append("已将订阅「$subLabel」真实节点（${mergedNames.size} 个）并入配置档案「$name」运行")
+                }
                 if (providerAttached) {
                     append("；订阅源 $providerKey 已挂载")
                     if (groupsUpdated > 0) append("到 $groupsUpdated 个筛选策略组")
+                } else if (localAttached) {
+                    append("；本地节点已挂载到 $groupsUpdated 个筛选策略组（include-all-proxies）")
                 }
+            } else if (localAttached) {
+                append("已将本地节点补挂到配置档案「$name」的 $groupsUpdated 个筛选策略组（include-all-proxies）")
             } else if (reattached) {
                 append("已将订阅源 $providerKey 补挂到配置档案「$name」的 $groupsUpdated 个筛选策略组")
             } else if (providerAttached) {
@@ -217,7 +269,7 @@ object SubscriptionMerger {
         }
         return Result(
             yaml = newYaml,
-            merged = mergedNames.isNotEmpty() || providerAttached,
+            merged = mergedNames.isNotEmpty() || providerAttached || groupsUpdated > 0,
             subName = subLabel,
             mergedNodeNames = mergedNames,
             skippedFakeCount = fakeSkipped,
@@ -237,19 +289,98 @@ object SubscriptionMerger {
         return s.ifBlank { "pool" }.take(24)
     }
 
-    /** 找到某行 `url:` 所属的 proxy-providers 条目名（向上找 2 空格缩进的 `name:` 行）。 */
-    private fun existingProviderKey(lines: List<String>, urlIdx: Int): String? {
-        for (i in urlIdx - 1 downTo 0) {
-            val m = Regex("^  ([A-Za-z0-9_.-]+)\\s*:\\s*$").find(lines[i]) ?: continue
-            return m.groupValues[1]
+    /** 已有 provider 查找结果：[key] 为配置里实际写的键名，识别不了时为 null（绝不臆造）。 */
+    private data class ExistingProvider(val key: String?)
+
+    /**
+     * 在顶层 `proxy-providers:` 段内找订阅 URL 对应的已有 provider。
+     * CFG-24：旧版在全文找 url 行、再向上只认 2 空格未引号键，Loon 转换器输出的
+     * `"Subs":` 引号键识别不了，于是回落到不存在的 `qingyu-sub-*` 并挂到筛选组，
+     * mihomo 启动报 provider not found。现在限定在 proxy-providers 段内查找，
+     * 键名支持双引号 / 单引号 / 未引号与任意缩进；找不到段或 URL 返回 null（走新建），
+     * 找到 URL 但键名识别不了返回 key=null（调用方降级本地挂载，不挂不存在的 provider）。
+     */
+    private fun findExistingProvider(
+        lines: List<String>,
+        urlLineTrim: String,
+        escapedUrl: String,
+    ): ExistingProvider? {
+        val sectionRegex = Regex("^proxy-providers\\s*:(.*)$")
+        val sectionIdx = lines.indexOfFirst { sectionRegex.matches(it) }
+        if (sectionIdx < 0) return null
+        val sectionRest = sectionRegex.matchEntire(lines[sectionIdx])?.groupValues?.get(1)?.trim().orEmpty()
+        if (sectionRest.isNotEmpty() && !sectionRest.startsWith("#")) {
+            // 内联流式写法 proxy-providers: {"Subs": {type: http, url: "..."}}：
+            // URL 已在里面就不重复新建；键名能从行首解析就用它，解析不了返回 key=null 降级。
+            if (!sectionRest.contains(escapedUrl)) return null
+            val flowKey = Regex(
+                "^\\{\\s*(?:\"((?:\\\\.|[^\"\\\\])*)\"|'((?:''|[^'])*)'|([^:,{}]+?))\\s*:"
+            ).find(sectionRest)
+            val key = flowKey?.let { unquoteYamlKey(it.groupValues[1], it.groupValues[2], it.groupValues[3]) }
+            return ExistingProvider(key?.takeIf { it.isNotBlank() })
+        }
+        val end = sectionEnd(lines, sectionIdx)
+        for (i in sectionIdx + 1 until end) {
+            val trimmed = lines[i].trim()
+            if (trimmed == urlLineTrim) {
+                return ExistingProvider(existingProviderKey(lines, i))
+            }
+            // 流式条目一行写完："Subs": {type: http, url: "..."}
+            if (trimmed.contains(escapedUrl) && Regex("\"?url\"?\\s*:").containsMatchIn(trimmed)) {
+                return ExistingProvider(parseProviderKeyLine(lines[i]))
+            }
         }
         return null
+    }
+
+    /**
+     * 找到某行 `url:` 所属的 proxy-providers 条目名：向上找第一行缩进比 url 行浅的
+     * 映射键（即条目键），支持双引号 / 单引号 / 未引号键与任意缩进层级
+     * （如 2 空格 `"Subs":` + 4 空格字段、4 空格 `'My Subs':` + 6 空格字段）。
+     * 碰到顶层段或非映射行就停，绝不越界认领上一个 provider / 其他段的键。
+     */
+    private fun existingProviderKey(lines: List<String>, urlIdx: Int): String? {
+        val urlIndent = lines[urlIdx].indexOfFirst { it != ' ' && it != '\t' }
+            .let { if (it < 0) lines[urlIdx].length else it }
+        for (i in urlIdx - 1 downTo 0) {
+            val line = lines[i]
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+            val indent = line.indexOfFirst { it != ' ' && it != '\t' }
+                .let { if (it < 0) line.length else it }
+            if (indent == 0) return null
+            if (indent >= urlIndent) continue
+            return parseProviderKeyLine(line)
+        }
+        return null
+    }
+
+    /** 解析一行 provider 条目键：`"Subs":` / `'My Subs':` / `Subs:`，可带行尾注释或流式 `{...}` 值。 */
+    private fun parseProviderKeyLine(line: String): String? {
+        val trimmed = line.trim()
+        if (trimmed.startsWith("- ") || trimmed == "-") return null
+        val m = Regex(
+            "^\\s+(?:\"((?:\\\\.|[^\"\\\\])*)\"|'((?:''|[^'])*)'|([^:\\s#][^:#]*?))\\s*:\\s*(?:#.*|\\{.*)?$"
+        ).find(line) ?: return null
+        return unquoteYamlKey(m.groupValues[1], m.groupValues[2], m.groupValues[3])
+            ?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    private fun unquoteYamlKey(doubleQuoted: String, singleQuoted: String, plain: String): String? = when {
+        doubleQuoted.isNotEmpty() -> doubleQuoted
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+            .replace("\\n", "\n")
+            .replace("\\t", "\t")
+        singleQuoted.isNotEmpty() -> singleQuoted.replace("''", "'")
+        plain.isNotEmpty() -> plain.trim()
+        else -> null
     }
 
     private fun uniqueProviderKey(yaml: String, baseKey: String): String {
         var key = baseKey
         var n = 2
-        while (Regex("(?m)^\\s+\"?${Regex.escape(key)}\"?\\s*:").containsMatchIn(yaml)) {
+        while (Regex("(?m)^\\s+[\"']?${Regex.escape(key)}[\"']?\\s*:").containsMatchIn(yaml)) {
             key = "${baseKey}_$n"
             n++
         }
@@ -383,6 +514,25 @@ object SubscriptionMerger {
 
     internal fun attachProviderToUseGroups(lines: List<String>, providerKey: String): AttachResult {
         if (providerKey.isBlank()) return AttachResult(lines, 0)
+        return attachToFilterGroups(lines, providerKey)
+    }
+
+    /**
+     * CFG-24 无订阅 URL 的纯手工节点 attach：节点已在 `proxies:` 里，
+     * 给筛选组补 `include-all-proxies: true` 让本地节点参与 filter，
+     * 而不是臆造一个不存在的 provider 名挂到 `use:` 上。
+     */
+    private fun attachLocalProxiesToFilterGroups(lines: List<String>): AttachResult =
+        attachToFilterGroups(lines, null)
+
+    /** [providerKey] 非空 = 挂 provider 到 use:；为 null = 本地节点模式，补 include-all-proxies。 */
+    private fun attachToFilterGroups(lines: List<String>, providerKey: String?): AttachResult {
+        // 已有 provider 名可能含空格 / 中文（引号键 "My Subs":）：写入 use: 时按需加引号，
+        // 安全字符集的名字保持原样（与既有 qingyu-sub-* 写法一致）。
+        val providerRef = providerKey?.let { key ->
+            if (Regex("^[A-Za-z0-9_.-]+$").matches(key)) key
+            else "\"" + key.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+        }.orEmpty()
         val sectionRegex = Regex("^proxy-groups\\s*:(.*)$")
         val groupKeyIdx = lines.indexOfFirst { sectionRegex.matches(it) }
         if (groupKeyIdx < 0) return AttachResult(lines, 0)
@@ -441,23 +591,36 @@ object SubscriptionMerger {
                 val hasUse = Regex("(?:^|[{,]\\s*)\"?use\"?\\s*:").containsMatchIn(line)
                 val hasFilter = Regex("(?:^|[{,]\\s*)\"?filter\"?\\s*:").containsMatchIn(line)
                 isFilterGroup = hasUse || hasFilter
-                if (isFilterGroup) {
+                if (isFilterGroup && providerKey == null) {
+                    val includeMatch = Regex("\"?include-all(?:-proxies)?\"?\\s*:\\s*(true|false)").find(line)
+                    when {
+                        includeMatch?.groupValues?.get(1) == "true" -> alreadyMounted = true
+                        includeMatch != null -> {
+                            out[start] = line.replaceRange(includeMatch.range, "include-all-proxies: true")
+                            attachedNow = out[start] != line
+                        }
+                        else -> {
+                            out[start] = line.replaceFirst("{", "{include-all-proxies: true, ")
+                            attachedNow = out[start] != line
+                        }
+                    }
+                } else if (isFilterGroup) {
                     val useList = Regex("\"?use\"?\\s*:\\s*\\[([^\\]]*)\\]").find(line)
                     val parts = useList?.groupValues?.get(1)
                         ?.split(',')?.map { it.trim().trim('"', '\'') }?.filter { it.isNotEmpty() }
                         ?: emptyList()
-                    alreadyMounted = providerKey in parts
+                    alreadyMounted = providerKey != null && providerKey in parts
                     if (!alreadyMounted) {
                         out[start] = when {
                             useList != null -> {
-                                val merged = (parts + providerKey).joinToString(", ")
+                                val merged = (parts + providerRef).joinToString(", ")
                                 line.replaceRange(useList.range, "use: [$merged]")
                             }
                             hasUse -> line.replace(
                                 Regex("(\"?use\"?\\s*:\\s*)(\"[^\"]*\"|'[^']*'|[^,}\\s]+)"),
-                                "$1[$2, $providerKey]",
+                                "$1[$2, $providerRef]",
                             )
-                            else -> line.replaceFirst("{", "{use: [$providerKey], ")
+                            else -> line.replaceFirst("{", "{use: [$providerRef], ")
                         }
                         attachedNow = out[start] != line
                     }
@@ -475,7 +638,11 @@ object SubscriptionMerger {
                         isFilterGroup = true
                         out[start] = line.replaceRange(
                             proxiesList.range,
-                            "use: [$providerKey], filter: \"$degradedFilter\"",
+                            if (providerKey != null) {
+                                "use: [$providerRef], filter: \"$degradedFilter\""
+                            } else {
+                                "include-all-proxies: true, filter: \"$degradedFilter\""
+                            },
                         )
                         attachedNow = out[start] != line
                     }
@@ -484,7 +651,28 @@ object SubscriptionMerger {
                 val useIdx = (start until end).firstOrNull { useRegex.matches(out[it]) }
                 val filterIdx = (start until end).firstOrNull { filterRegex.matches(out[it]) }
                 isFilterGroup = useIdx != null || filterIdx != null
-                if (useIdx != null) {
+                if (providerKey == null && (useIdx != null || filterIdx != null)) {
+                    // 本地节点模式：补 include-all-proxies: true（已有 true 不重复，false 翻成 true）。
+                    val includeRegex = Regex("^(\\s*)\"?include-all(?:-proxies)?\"?\\s*:\\s*(true|false)\\s*(?:#.*)?$")
+                    val includeIdx = (start until end).firstOrNull { includeRegex.matches(out[it]) }
+                    if (includeIdx != null) {
+                        val im = includeRegex.find(out[includeIdx])!!
+                        if (im.groupValues[2] == "true") {
+                            alreadyMounted = true
+                        } else {
+                            out[includeIdx] = "${im.groupValues[1]}include-all-proxies: true"
+                            attachedNow = true
+                        }
+                    } else {
+                        val anchorIdx = useIdx ?: filterIdx!!
+                        val anchorRegex = if (useIdx != null) useRegex else filterRegex
+                        val keyIndent = anchorRegex.find(out[anchorIdx])!!.groupValues[1]
+                        var insertPos = end
+                        while (insertPos > start + 1 && out[insertPos - 1].isBlank()) insertPos--
+                        out.add(insertPos, "${keyIndent}include-all-proxies: true")
+                        attachedNow = true
+                    }
+                } else if (useIdx != null) {
                     val m = useRegex.find(out[useIdx])!!
                     val useIndent = m.groupValues[1]
                     val rest = m.groupValues[2].trim()
@@ -499,9 +687,9 @@ object SubscriptionMerger {
                                 val parts = inner.split(',')
                                     .map { it.trim().trim('"', '\'') }
                                     .filter { it.isNotEmpty() }
-                                alreadyMounted = providerKey in parts
+                                alreadyMounted = providerKey != null && providerKey in parts
                                 if (!alreadyMounted) {
-                                    val merged = (parts + providerKey).joinToString(", ")
+                                    val merged = (parts + providerRef).joinToString(", ")
                                     out[useIdx] = "${useIndent}use: [$merged]"
                                     for (d in closeIdx downTo useIdx + 1) out.removeAt(d)
                                     attachedNow = true
@@ -512,7 +700,7 @@ object SubscriptionMerger {
                             val existing = rest.substringBefore(" #").trim().trim('"', '\'')
                             alreadyMounted = existing == providerKey
                             if (!alreadyMounted) {
-                                out[useIdx] = "${useIndent}use: [$existing, $providerKey]"
+                                out[useIdx] = "${useIndent}use: [$existing, $providerRef]"
                                 attachedNow = true
                             }
                         }
@@ -539,7 +727,7 @@ object SubscriptionMerger {
                             }
                             if (!alreadyMounted) {
                                 val ins = itemIndent.ifEmpty { "$useIndent  " }
-                                out.add(lastItem + 1, "$ins- $providerKey")
+                                out.add(lastItem + 1, "$ins- $providerRef")
                                 attachedNow = true
                             }
                         }
@@ -547,7 +735,7 @@ object SubscriptionMerger {
                 } else if (filterIdx != null) {
                     // 只有 filter 没有 use：补一行 use，让 provider 节点进入该组的过滤范围
                     val filterIndent = filterRegex.find(out[filterIdx])!!.groupValues[1]
-                    out.add(filterIdx + 1, "${filterIndent}use: [$providerKey]")
+                    out.add(filterIdx + 1, "${filterIndent}use: [$providerRef]")
                     attachedNow = true
                 } else {
                     // MERGE-16 退化组：只有 name/type/proxies: ["DIRECT"]、既无 use 也无 filter 的
@@ -603,7 +791,11 @@ object SubscriptionMerger {
                         if (members.size == 1 && members[0].equals("DIRECT", ignoreCase = true)) {
                             isFilterGroup = true
                             for (d in lastMemberIdx downTo proxiesIdx + 1) out.removeAt(d)
-                            out[proxiesIdx] = "${proxiesIndent}use: [$providerKey]"
+                            out[proxiesIdx] = if (providerKey != null) {
+                                "${proxiesIndent}use: [$providerRef]"
+                            } else {
+                                "${proxiesIndent}include-all-proxies: true"
+                            }
                             out.add(proxiesIdx + 1, "${proxiesIndent}filter: \"$degradedFilter\"")
                             attachedNow = true
                         }

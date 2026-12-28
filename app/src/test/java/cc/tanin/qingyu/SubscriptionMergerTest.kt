@@ -501,6 +501,291 @@ class SubscriptionMergerTest {
         assertEquals(9, again.yaml.split('\n').count { it.contains("use: [qingyu-sub-kitty]") })
     }
 
+
+    // ============================================================ CFG-24：引号 provider 键 + 手工节点 attach
+
+    @Test fun mergeRecognizesQuotedExistingProviderKeyAndDoesNotAttachNonexistentProvider() {
+        // Loon 转换器输出的引号键 "Subs": ——旧版 existingProviderKey 只认 2 空格未引号键，
+        // 识别不了就回落到不存在的 qingyu-sub-* 挂到筛选组，mihomo 报 provider not found。
+        val shell = """
+            mixed-port: 7890
+            mode: rule
+            proxies:
+              - name: "HK#1"
+                type: trojan
+                server: hk1.example.net
+                port: 443
+                password: "pw1"
+              - {name: "JP#1", type: ss, server: jp1.example.net, port: 8388, cipher: aes-128-gcm, password: "pw2"}
+            proxy-providers:
+              "Subs":
+                type: http
+                url: "https://sub.example.invalid/subs"
+                path: ./providers/subs_1.yaml
+                interval: 86400
+            proxy-groups:
+              - name: "香港节点"
+                type: url-test
+                use: ["Other"]
+                filter: "(?i)香港"
+              - name: "日本节点"
+                type: url-test
+                use:
+                  - Other
+                filter: "(?i)日本"
+              - name: "新加坡节点"
+                type: url-test
+                filter: "(?i)新加坡"
+              - name: "策略"
+                type: select
+                proxies: ["香港节点", "DIRECT"]
+            rules:
+              - MATCH,策略
+        """.trimIndent() + "\n"
+        val res = SubscriptionMerger.merge(
+            shellYaml = shell,
+            profileName = "Loon转换配置",
+            subName = "Subs",
+            subUrl = "https://sub.example.invalid/subs",
+            subNodes = kittyNodes(6),
+        )
+        assertTrue(res.merged)
+        assertEquals("Subs", res.providerKey)
+        assertTrue(res.providerAttached)
+        assertEquals(3, res.groupsUpdated)
+        assertEquals(listOf("香港节点", "日本节点", "新加坡节点"), res.attachedGroupNames)
+        // 挂的是配置里真实存在的 Subs，绝不出现不存在的 qingyu-sub-*
+        assertFalse(res.yaml.contains("qingyu-sub-"))
+        assertTrue(res.yaml.contains("use: [Other, Subs]"))
+        assertTrue(res.yaml.split('\n').any { it.trim() == "- Subs" })
+        assertTrue(res.yaml.contains("use: [Subs]"))
+        // 不重复新建 provider 条目
+        assertEquals(1, res.yaml.split('\n').count { it.trim() == "\"Subs\":" })
+
+        // 幂等：再合体一次不重复挂
+        val again = SubscriptionMerger.merge(
+            res.yaml, "Loon转换配置", "Subs", "https://sub.example.invalid/subs", kittyNodes(6),
+        )
+        assertEquals("Subs", again.providerKey)
+        assertEquals(0, again.groupsUpdated)
+        assertFalse(again.yaml.contains("qingyu-sub-"))
+    }
+
+    @Test fun mergeRecognizesSingleQuotedProviderKeyWithDifferentIndent() {
+        // 单引号键 + 含空格的名字 + 4 空格条目缩进 / 6 空格字段缩进
+        val shell = """
+            mixed-port: 7890
+            proxies:
+              - name: "HK#1"
+                type: trojan
+                server: hk1.example.net
+                port: 443
+                password: "pw1"
+            proxy-providers:
+                'My Subs':
+                  type: http
+                  url: "https://sub.example.invalid/my"
+                  path: ./providers/my_1.yaml
+            proxy-groups:
+              - name: "香港节点"
+                type: url-test
+                use: [Other]
+                filter: "(?i)香港"
+              - {name: "日本节点", type: url-test, filter: "(?i)日本"}
+            rules:
+              - MATCH,香港节点
+        """.trimIndent() + "\n"
+        val res = SubscriptionMerger.merge(
+            shellYaml = shell,
+            profileName = "Loon转换配置",
+            subName = "My Subs",
+            subUrl = "https://sub.example.invalid/my",
+            subNodes = kittyNodes(4),
+        )
+        assertEquals("My Subs", res.providerKey)
+        assertEquals(2, res.groupsUpdated)
+        assertFalse(res.yaml.contains("qingyu-sub-"))
+        // 含空格的 provider 名写入 use: 时加引号
+        assertTrue(res.yaml.contains("use: [Other, \"My Subs\"]"))
+        assertTrue(res.yaml.contains("{use: [\"My Subs\"], name: \"日本节点\""))
+    }
+
+    @Test fun mergeDoesNotAttachNonexistentProviderWhenExistingKeyUnidentifiable() {
+        // proxy-providers 内联流式且 URL 已在里面、键名解析不出时：
+        // 绝不臆造 qingyu-sub-*，降级把已并入的本地节点挂到筛选组。
+        val shell = """
+            mixed-port: 7890
+            proxies:
+              - name: "HK#1"
+                type: trojan
+                server: hk1.example.net
+                port: 443
+                password: "pw1"
+            proxy-providers: {Subs: {type: http, url: "https://sub.example.invalid/flow", path: ./providers/flow.yaml}}
+            proxy-groups:
+              - name: "香港节点"
+                type: url-test
+                filter: "(?i)香港"
+            rules:
+              - MATCH,香港节点
+        """.trimIndent() + "\n"
+        val res = SubscriptionMerger.merge(
+            shellYaml = shell,
+            profileName = "流式配置",
+            subName = "Subs",
+            subUrl = "https://sub.example.invalid/flow",
+            subNodes = kittyNodes(4),
+        )
+        assertTrue(res.merged)
+        // 能识别流式键名就挂真实的 Subs；无论哪种都不许出现不存在的 qingyu-sub-*
+        assertFalse(res.yaml.contains("qingyu-sub-"))
+        assertEquals(1, res.groupsUpdated)
+        assertTrue(
+            res.yaml.contains("use: [Subs]") || res.yaml.contains("include-all-proxies: true")
+        )
+    }
+
+    @Test fun mergeAttachesManualNodesToFilterGroupsWithoutSubscriptionUrl() {
+        // CFG-24：无订阅 URL、纯手工节点——旧版 attach 整段被 url.isNotEmpty() 跳过，
+        // 节点并入 proxies: 后筛选组仍是空的。现在补 include-all-proxies: true 参与 filter，
+        // 退化 DIRECT 组补 include-all-proxies + filter 并清掉 DIRECT，普通组不误伤。
+        val shell = """
+            mixed-port: 7890
+            proxies:
+              - name: "HK#1"
+                type: trojan
+                server: hk1.example.net
+                port: 443
+                password: "pw1"
+              - {name: "JP#1", type: ss, server: jp1.example.net, port: 8388, cipher: aes-128-gcm, password: "pw2"}
+            proxy-providers:
+              ikelee_1:
+                type: http
+                url: "https://sub.example.invalid/1"
+                path: ./providers/ikelee_1.yaml
+            proxy-groups:
+              - name: "香港节点"
+                type: url-test
+                use: [ikelee_1]
+                filter: "(?i)香港"
+              - name: "日本节点"
+                type: url-test
+                filter: "(?i)日本"
+              - {name: "台湾节点", type: url-test, filter: "(?i)台湾"}
+              - name: "韩国节点"
+                type: select
+                proxies: ["DIRECT"]
+              - name: "策略"
+                type: select
+                proxies: ["香港节点", "DIRECT"]
+            rules:
+              - MATCH,策略
+        """.trimIndent() + "\n"
+        val manualNodes = listOf(
+            NodeItem(id = "m1", code = "HK", name = "手工香港 01", proto = "VLESS", host = "hk.example.com:443", source = "local", uuid = "11111111-2222-3333-4444-555555555555", tls = true, sni = "hk.example.com"),
+            NodeItem(id = "m2", code = "JP", name = "手工日本 01", proto = "VLESS", host = "jp.example.com:443", source = "local", uuid = "11111111-2222-3333-4444-555555555555", tls = true, sni = "jp.example.com"),
+        )
+        val res = SubscriptionMerger.merge(
+            shellYaml = shell,
+            profileName = "iKeLee.lcf",
+            subName = "手工节点",
+            subUrl = "",
+            subNodes = manualNodes,
+        )
+        assertTrue(res.merged)
+        assertEquals(2, res.mergedNodeNames.size)
+        assertEquals("", res.providerKey)
+        assertFalse(res.providerAttached)
+        assertEquals(4, res.groupsUpdated)
+        assertEquals(
+            listOf("香港节点", "日本节点", "台湾节点", "韩国节点"),
+            res.attachedGroupNames,
+        )
+        assertTrue(res.unattachedGroupNames.isEmpty())
+        assertTrue(res.logLine.contains("手工节点"))
+        assertTrue(res.logLine.contains("include-all-proxies"))
+        // 4 个筛选组都补了 include-all-proxies（含流式组与退化组），没有臆造 provider
+        assertEquals(4, res.yaml.split('\n').count { it.contains("include-all-proxies: true") })
+        assertFalse(res.yaml.contains("qingyu-sub-"))
+        // 退化组清掉 DIRECT 并补上对应 filter；普通组保留 DIRECT 且不挂
+        assertTrue(res.yaml.contains("filter: \"(?i)(韩国|韓國|KR|Korea|首尔)\""))
+        assertEquals(1, res.yaml.split('\n').count { it.contains("DIRECT") })
+        val strategyBlock = res.yaml.substringAfter("- name: \"策略\"")
+        assertFalse(strategyBlock.contains("include-all-proxies"))
+        // 手工节点本身已并入 proxies:
+        assertTrue(res.yaml.contains("手工香港 01"))
+        assertTrue(res.yaml.contains("手工日本 01"))
+
+        // 幂等：再合体一次不重复补 include-all-proxies
+        val again = SubscriptionMerger.merge(res.yaml, "iKeLee.lcf", "手工节点", "", manualNodes)
+        assertEquals(0, again.groupsUpdated)
+        assertEquals(4, again.yaml.split('\n').count { it.contains("include-all-proxies: true") })
+    }
+
+    @Test fun mergeAttachesAlreadyPresentManualNodesWithoutUrl() {
+        // 手工节点已在配置壳 proxies: 里、筛选组还没挂：无 URL 也要补挂，而不是直接返回未合体。
+        val shell = """
+            mixed-port: 7890
+            proxies:
+              - name: "手工香港 01"
+                type: vless
+                server: hk.example.com
+                port: 443
+                uuid: 11111111-2222-3333-4444-555555555555
+              - name: "HK#1"
+                type: trojan
+                server: hk1.example.net
+                port: 443
+                password: "pw1"
+            proxy-groups:
+              - name: "香港节点"
+                type: url-test
+                filter: "(?i)香港"
+            rules:
+              - MATCH,香港节点
+        """.trimIndent() + "\n"
+        val manualNodes = listOf(
+            NodeItem(id = "m1", code = "HK", name = "手工香港 01", proto = "VLESS", host = "hk.example.com:443", source = "local", uuid = "11111111-2222-3333-4444-555555555555", tls = true, sni = "hk.example.com"),
+        )
+        val res = SubscriptionMerger.merge(shell, "手工配置", "手工节点", "", manualNodes)
+        assertTrue(res.merged)
+        assertEquals(0, res.mergedNodeNames.size)
+        assertEquals(1, res.groupsUpdated)
+        assertTrue(res.yaml.contains("include-all-proxies: true"))
+        assertFalse(res.yaml.contains("qingyu-sub-"))
+    }
+
+    @Test fun poolOfFallsBackToManualNodesWhenNoSubscriptionNodes() {
+        // 纯手工场景端到端：没有订阅、只有 local 节点时 poolOf 必须给出手工节点池，
+        // mergeForState 才能把它们并入配置壳并挂到筛选组。
+        val manualNodes = listOf(
+            NodeItem(id = "m1", code = "HK", name = "手工香港 01", proto = "VLESS", host = "hk.example.com:443", source = "local", uuid = "11111111-2222-3333-4444-555555555555", tls = true, sni = "hk.example.com"),
+            NodeItem(id = "m2", code = "JP", name = "手工日本 01", proto = "VLESS", host = "jp.example.com:443", source = "local", uuid = "11111111-2222-3333-4444-555555555555", tls = true, sni = "jp.example.com"),
+            NodeItem(id = "b1", code = "DIR", name = "DIRECT 直连", proto = "内置", host = "direct", source = "builtin", builtin = true),
+        )
+        val state = AppState(nodes = manualNodes, subs = emptyList())
+        val pool = SubscriptionMerger.poolOf(state)
+        assertEquals("手工节点", pool.subName)
+        assertEquals("", pool.subUrl)
+        assertEquals(listOf("手工香港 01", "手工日本 01"), pool.nodes.map { it.name })
+
+        val res = SubscriptionMerger.mergeForState(shellYaml(1), state, "iKeLee.lcf")
+        assertTrue(res.merged)
+        assertEquals(2, res.mergedNodeNames.size)
+        assertTrue(res.groupsUpdated > 0)
+        assertTrue(res.yaml.contains("include-all-proxies: true"))
+        assertFalse(res.yaml.contains("qingyu-sub-"))
+
+        // 有订阅节点时不混入本地节点
+        val withSub = AppState(
+            nodes = manualNodes + kittyNodes(4),
+            subs = listOf(SubItem(id = "sub_kitty", name = "Kitty", url = "https://sub.example.invalid/kitty", active = true)),
+        )
+        val subPool = SubscriptionMerger.poolOf(withSub)
+        assertEquals("Kitty", subPool.subName)
+        assertTrue(subPool.nodes.none { it.source == "local" })
+    }
+
     // ============================================================ fixtures
 
     /** 类似 iKeLee.lcf 转换后的配置壳：2 个本地节点 + N 个 proxy-providers + 9 个 use:+filter: 过滤组 + 11 个普通策略组 + 22 条规则。 */
