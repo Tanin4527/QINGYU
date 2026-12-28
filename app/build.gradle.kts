@@ -5,11 +5,41 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
-// 确定性签名：仓库内的 qingyu-debug.p12 与 0.1.0 调试包使用的是同一把 debug key
-// （alias=androiddebugkey / storepass=android），因此 R8 Release 包可以直接覆盖安装 0.1.0 debug，
-// 且 CI 每次构建的签名一致，后续版本可原地升级。
-val releaseKeystoreFile = rootProject.file("keystore/qingyu-debug.p12")
-val hasReleaseKeystore = releaseKeystoreFile.exists()
+// Release 签名（SIGN-43 工程化改造，不生成 / 不提交任何新私钥）：
+// 1) 正式签名：环境变量 QINGYU_KEYSTORE_PATH / QINGYU_KEYSTORE_PASSWORD /
+//    QINGYU_KEY_ALIAS / QINGYU_KEY_PASSWORD 四个齐备时，release signingConfig
+//    使用外部 keystore（路径可为绝对路径，或相对仓库根的路径；keystore 文件本身
+//    必须放在仓库外，由本地环境或 GitHub Actions Secrets 在构建时注入）。
+// 2) 兼容过渡期回落：任一环境变量缺失时，回落到仓库内公开的 debug key
+//    （keystore/qingyu-debug.p12，alias=androiddebugkey / storepass=android，与
+//    0.1.0 调试包同一把），并打印明确的 Gradle warning，不破坏现有 CI 与热修；
+//    正式发包前必须确认构建日志里没有这条回落 warning（见 CONTRIBUTING.md）。
+val externalKeystorePath = System.getenv("QINGYU_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+val externalKeystorePassword = System.getenv("QINGYU_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+val externalKeyAlias = System.getenv("QINGYU_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+val externalKeyPassword = System.getenv("QINGYU_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+val missingExternalSigningEnv = listOfNotNull(
+    "QINGYU_KEYSTORE_PATH".takeIf { externalKeystorePath == null },
+    "QINGYU_KEYSTORE_PASSWORD".takeIf { externalKeystorePassword == null },
+    "QINGYU_KEY_ALIAS".takeIf { externalKeyAlias == null },
+    "QINGYU_KEY_PASSWORD".takeIf { externalKeyPassword == null },
+)
+val hasExternalReleaseKeystore = missingExternalSigningEnv.isEmpty()
+val externalKeystoreFile = externalKeystorePath?.let { path ->
+    val file = java.io.File(path)
+    if (file.isAbsolute) file else rootProject.file(path)
+}
+val debugKeystoreFile = rootProject.file("keystore/qingyu-debug.p12")
+val hasDebugKeystore = debugKeystoreFile.exists()
+if (hasExternalReleaseKeystore) {
+    logger.lifecycle("[qingyu] Release 签名：已启用外部 keystore（QINGYU_KEYSTORE_* 环境变量齐备）。")
+} else {
+    logger.warn(
+        "[qingyu] WARNING: Release 签名未配置完整的外部 keystore 环境变量" +
+            "（缺失: ${missingExternalSigningEnv.joinToString(", ")}），" +
+            "过渡期回落仓库 debug key 签名；正式发包请按 CONTRIBUTING.md 配置四个环境变量后重打。",
+    )
+}
 
 android {
     namespace = "cc.tanin.qingyu"
@@ -35,8 +65,15 @@ android {
 
     signingConfigs {
         create("release") {
-            if (hasReleaseKeystore) {
-                storeFile = releaseKeystoreFile
+            if (hasExternalReleaseKeystore) {
+                // 正式签名：口令只来自环境变量，绝不写死 / 提交到仓库。
+                storeFile = externalKeystoreFile
+                storePassword = externalKeystorePassword
+                keyAlias = externalKeyAlias
+                keyPassword = externalKeyPassword
+            } else if (hasDebugKeystore) {
+                // 过渡期回落：仓库内公开 debug key（非机密，仅保证 CI 确定性签名）。
+                storeFile = debugKeystoreFile
                 storePassword = "android"
                 keyAlias = "androiddebugkey"
                 keyPassword = "android"
@@ -53,8 +90,9 @@ android {
             // R8 代码压缩 + 资源压缩：去掉未使用的 Compose / Material / OkHttp 代码与资源，安装包更小、启动与滚动更快。
             isMinifyEnabled = true
             isShrinkResources = true
-            // 仓库 keystore 缺失时回落到 AGP 默认 debug 签名，保证 release 包始终已签名、可直接安装。
-            signingConfig = if (hasReleaseKeystore) {
+            // 外部正式 keystore 或仓库 debug keystore 任一可用时用 release 配置；
+            // 两者都缺失时回落到 AGP 默认 debug 签名，保证 release 包始终已签名、可直接安装。
+            signingConfig = if (hasExternalReleaseKeystore || hasDebugKeystore) {
                 signingConfigs.getByName("release")
             } else {
                 signingConfigs.getByName("debug")

@@ -113,3 +113,42 @@ gradle :app:testDebugUnitTest
 - 任务状态变化：更新 [`TASK-BOARD.md`](TASK-BOARD.md) 对应行的 `Status` / `Owner`；新发现的缺陷另开一行，不要复用旧 ID。
 - 审计报告（`docs/OPEN-SOURCE-BENCHMARK.md`、`docs/OPEN-SOURCE-ISSUES-DEEPDIVE.md`）是**只读历史快照**，不要直接改内容；要修订请新增说明或新文档并在 PR 里引用。
 - 建议的 PR 检查 workflow 模板在 [`docs/pr-check.yml.example`](docs/pr-check.yml.example)（由维护者上传为 `.github/workflows/pr-check.yml`）；贡献者不要新增或修改 `.github/workflows/` 下的文件。
+
+---
+
+## 8. 正式发包签名迁移（外部 Release Keystore）
+
+`app/build.gradle.kts` 的 release 签名已支持外部 keystore（SIGN-43）：环境变量
+`QINGYU_KEYSTORE_PATH` / `QINGYU_KEYSTORE_PASSWORD` / `QINGYU_KEY_ALIAS` /
+`QINGYU_KEY_PASSWORD` **四个齐备**时走正式签名；任一缺失时过渡期回落仓库内公开的
+debug key（`keystore/qingyu-debug.p12`）并在构建日志打印明确的 Gradle warning，
+不破坏现有 CI 与热修。**严禁生成后把新私钥 / 口令提交进仓库**，keystore 文件与口令
+只能放在仓库外（本地安全位置 / GitHub Actions Secrets）。
+
+### 维护者迁移到 GitHub Actions Secrets 的步骤
+
+1. 在仓库外离线生成正式 keystore（`keytool -genkeypair`），并做离线备份；
+   生成的 `.p12` / `.jks` 文件**不要**放进仓库目录，更不要提交。
+2. 在 GitHub 仓库 Settings → Secrets and variables → Actions 新增 Secrets：
+   - `QINGYU_KEYSTORE_BASE64`：keystore 文件的 Base64 编码（仅供 CI 解码还原文件）；
+   - `QINGYU_KEYSTORE_PASSWORD`：keystore 口令；
+   - `QINGYU_KEY_ALIAS`：key 别名；
+   - `QINGYU_KEY_PASSWORD`：key 口令。
+3. 由维护者改发包 workflow（`.github/workflows/` 只由维护者修改，不在普通 PR 范围内）：
+   构建前把 `QINGYU_KEYSTORE_BASE64` 解码到 runner 临时目录（仓库工作区之外），
+   并把 `QINGYU_KEYSTORE_PATH` 设为该临时文件路径、其余三个变量从 Secrets 注入
+   环境变量；构建结束后删除临时 keystore 文件。日志中不得打印任何口令或 Base64 内容。
+4. 发包前核对构建日志：出现「已启用外部 keystore」才算正式签名；若出现回落 debug key
+   的 WARNING，说明 Secrets 未齐备，**不要**把该包当正式包发布。可用
+   `apksigner verify --print-certs <apk>` 核对证书指纹与正式 keystore 一致。
+5. 本地正式打包同理：把四个环境变量指向仓库外的 keystore 后再跑 release 构建，
+   口令不要写进脚本、Gradle 配置或 shell 历史共享文件。
+
+### 首次切换正式签名的用户提醒
+
+- 正式签名与现有 debug key 签名不同，Android **不允许**跨签名覆盖安装。
+  首次切换正式签名的版本，用户需**先卸载旧版再安装一次**（卸载会清除本地数据，
+  发布说明里要提醒用户先导出 / 备份配置）；之后正式签名版本之间可正常覆盖升级。
+- 反之，回滚到 debug key 签名的旧包同样需要卸载重装，发包计划里要预留这一说明。
+- 过渡期内不要删除仓库 debug keystore：未配置 Secrets 的 CI（PR Check / Build APK）
+  与紧急热修仍依赖它保证签名确定性；待正式签名稳定发布后再由维护者单独评估移除。
