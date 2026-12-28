@@ -71,50 +71,84 @@ object ProfileUiSync {
     }
 
     /**
-     * v0.3.8：把带 `filter:` / `use:` 的策略组按用户真实节点（订阅 / 手动添加，自动剔除内置策略与机场提示假节点）
-     * 展开成界面可直接点选的成员列表：
+     * CFG-25：`exclude-filter:` / `include-all*` 在 [ProxyGroup] 里没有对应字段（Models.kt 不在本单
+     * filesTouched 内），解析 YAML 时以内部标记存进 [ProxyGroup.useProviders]，展开时解码；
+     * 标记绝不进 items、绝不显示为成员。后续给 ProxyGroup 加正式字段时应迁移掉这套标记。
+     */
+    internal const val MARKER_EXCLUDE_FILTER = "__qingyu_exclude_filter__:"
+    internal const val MARKER_INCLUDE_ALL = "__qingyu_include_all__"
+    internal const val MARKER_INCLUDE_ALL_PROXIES = "__qingyu_include_all_proxies__"
+    internal const val MARKER_INCLUDE_ALL_PROVIDERS = "__qingyu_include_all_providers__"
+
+    /** 真实节点（展开候选池用）：保留订阅归属，`use:` 隔离靠它。 */
+    private data class RealNode(val name: String, val source: String, val subId: String)
+
+    /**
+     * v0.3.8 + CFG-25：把带 `filter:` / `use:` / `exclude-filter:` / `include-all*` 的策略组按用户真实节点
+     * （订阅 / 手动添加，自动剔除内置策略与机场提示假节点）展开成界面可直接点选的成员列表，严格对齐 mihomo：
      * - 显式 `proxies:` 成员（DIRECT / REJECT / 其他策略组名 / 精确节点名）保持在最上方，顺序不变；
-     * - `use:` 声明的 proxy-providers 占位名替换为匹配 `filter:` 正则的真实节点名（按节点顺序，去重）；
-     * - 正则大小写不敏感，兼容 Go/mihomo 的 `(?i)` 前缀（先剥离再统一忽略大小写）；非法正则时原样保留该组，绝不崩溃；
+     * - 候选池只来自组声明的来源：`use:` 的 provider 节点、`include-all-proxies` 的本地节点、
+     *   `include-all-providers` 的全部订阅节点、`include-all` 的全部真实节点（取并集、按节点顺序、同名去重）；
+     * - `use:` 归属按节点 [NodeItem.subId]（或 source）与 provider 名匹配，多订阅互不串组；
+     *   旧数据里 subId 与 provider 名对不上、归属完全未知时回落到全部真实节点，避免界面变空组（兼容回落，非 mihomo 语义）；
+     * - 只有 `filter:`、没有 `use:` / `include-all*` 的组不拉任何节点（mihomo 里 filter 只过滤 use/include-all* 的成员）；
+     *   旧持久化状态丢了 useProviders、只剩 provider 占位名时，按旧行为回落全部真实节点；
+     * - `filter:` 命中且不被 `exclude-filter:` 命中才入组；两者都大小写敏感，仅正则显式写 `(?i)` 才忽略大小写；
+     * - 非法正则（filter 或 exclude-filter）时原样保留该组，绝不崩溃；
      * - 没有任何命中节点时保留原成员（provider 占位名），界面不会变成空组；
-     * - 组本身没有 `filter:` 但有 `use:` 时，展开为全部真实节点；
      * - 幂等：对展开结果再次调用不会重复追加节点。
      */
     fun expandGroupsWithNodes(groups: List<ProxyGroup>, nodes: List<NodeItem>): List<ProxyGroup> {
         if (groups.isEmpty() || nodes.isEmpty()) return groups
         val groupNames = groups.mapTo(HashSet()) { it.name.trim() }
-        val realNodeNames = ArrayList<String>()
-        val seenNodes = HashSet<String>()
+        val realNodes = ArrayList<RealNode>()
         for (n in nodes) {
             if (n.builtin || n.source == "builtin") continue
             val nodeName = n.name.trim()
             if (nodeName.isEmpty()) continue
             if (UniversalResourceParser.isFakeInfoNodeName(nodeName)) continue
-            if (!seenNodes.add(nodeName)) continue
-            realNodeNames.add(nodeName)
+            realNodes.add(RealNode(nodeName, n.source.trim(), n.subId.trim()))
         }
-        if (realNodeNames.isEmpty()) return groups
-        val nodeNameSet = realNodeNames.toHashSet()
+        if (realNodes.isEmpty()) return groups
+        val nodeNameSet = realNodes.mapTo(HashSet()) { it.name }
         var changedAny = false
         val out = ArrayList<ProxyGroup>(groups.size)
         for (g in groups) {
+            val declaredUse = g.useProviders.map { it.trim() }
+                .filter { it.isNotEmpty() && !isGroupMarker(it) }
+            val excludeFilter = g.useProviders.firstOrNull { it.startsWith(MARKER_EXCLUDE_FILTER) }
+                ?.removePrefix(MARKER_EXCLUDE_FILTER)?.trim().orEmpty()
+            val includeAll = MARKER_INCLUDE_ALL in g.useProviders
+            val includeAllProxies = MARKER_INCLUDE_ALL_PROXIES in g.useProviders
+            val includeAllProviders = MARKER_INCLUDE_ALL_PROVIDERS in g.useProviders
             val providers = providerPlaceholders(g, groupNames, nodeNameSet)
             val filter = g.filter.trim()
-            if (providers.isEmpty() && filter.isEmpty()) {
+            val hasSource = declaredUse.isNotEmpty() || includeAll || includeAllProxies ||
+                includeAllProviders || providers.isNotEmpty()
+            if (!hasSource) {
+                // mihomo 语义：filter/exclude-filter 只过滤 use/include-all* 的成员，单独出现不拉节点
                 out.add(g)
                 continue
+            }
+            val candidates = candidateNodeNames(
+                realNodes, declaredUse, includeAll, includeAllProxies, includeAllProviders,
+                legacyPlaceholderOnly = declaredUse.isEmpty() && !includeAll && !includeAllProxies && !includeAllProviders,
+            )
+            val filterRegex = if (filter.isEmpty()) null else compileNodeFilter(filter)
+            if (filter.isNotEmpty() && filterRegex == null) {
+                out.add(g)
+                continue
+            }
+            val excludeRegex = if (excludeFilter.isEmpty()) null else compileNodeFilter(excludeFilter)
+            if (excludeFilter.isNotEmpty() && excludeRegex == null) {
+                out.add(g)
+                continue
+            }
+            val matched = candidates.filter { name ->
+                (filterRegex == null || runCatching { filterRegex.containsMatchIn(name) }.getOrDefault(false)) &&
+                    (excludeRegex == null || !runCatching { excludeRegex.containsMatchIn(name) }.getOrDefault(false))
             }
             val explicit = g.items.filter { it !in providers }.distinct()
-            val matched: List<String>? = if (filter.isEmpty()) {
-                realNodeNames
-            } else {
-                matchNodeNames(realNodeNames, filter)
-            }
-            if (matched == null) {
-                // 非法正则：优雅回落，原样保留该组
-                out.add(g)
-                continue
-            }
             val matchedNew = matched.filter { it !in explicit }
             val nextItems = when {
                 matchedNew.isNotEmpty() -> (explicit + matchedNew).distinct()
@@ -133,13 +167,56 @@ object ProfileUiSync {
         return if (changedAny) out else groups
     }
 
+    private fun isGroupMarker(entry: String): Boolean =
+        entry.startsWith(MARKER_EXCLUDE_FILTER) || entry == MARKER_INCLUDE_ALL ||
+            entry == MARKER_INCLUDE_ALL_PROXIES || entry == MARKER_INCLUDE_ALL_PROVIDERS
+
+    /** 节点是否属于某个 `use:` provider：subId / source 与 provider 名一致，或 provider 是合成名 `qingyu-sub-<subId>`。 */
+    private fun belongsToProvider(node: RealNode, providers: List<String>): Boolean =
+        providers.any { p ->
+            p == node.subId || p == node.source ||
+                (p.startsWith("qingyu-sub-") && p.removePrefix("qingyu-sub-") == node.subId)
+        }
+
+    /**
+     * CFG-25 候选池：`use:` 归属节点 ∪ include-all* 节点，按原节点顺序、同名只留第一个。
+     * `use:` 归属完全未知（旧数据 subId 对不上 provider 名）时回落全部真实节点，避免空组。
+     */
+    private fun candidateNodeNames(
+        realNodes: List<RealNode>,
+        declaredUse: List<String>,
+        includeAll: Boolean,
+        includeAllProxies: Boolean,
+        includeAllProviders: Boolean,
+        legacyPlaceholderOnly: Boolean,
+    ): List<String> {
+        val useAttributed = if (declaredUse.isEmpty()) emptyList()
+            else realNodes.filter { belongsToProvider(it, declaredUse) }
+        val usePool: Set<RealNode> = when {
+            declaredUse.isEmpty() -> emptySet()
+            useAttributed.isNotEmpty() -> useAttributed.toSet()
+            else -> realNodes.toSet() // 归属未知：兼容回落
+        }
+        val seen = HashSet<String>()
+        val out = ArrayList<String>()
+        for (node in realNodes) {
+            val inPool = legacyPlaceholderOnly || includeAll || node in usePool ||
+                (includeAllProxies && node.source != "sub") ||
+                (includeAllProviders && node.source == "sub")
+            if (inPool && seen.add(node.name)) out.add(node.name)
+        }
+        return out
+    }
+
     /**
      * 识别组里的 provider 占位名：优先用 [ProxyGroup.useProviders]（解析 YAML 时记录的 `use:` 列表）；
      * 旧持久化状态没有该字段时，对带 filter 的组回落到「既不是组名 / 内置策略 / 真实节点」的成员。
      */
     private fun providerPlaceholders(g: ProxyGroup, groupNames: Set<String>, nodeNames: Set<String>): Set<String> {
-        val declared = g.useProviders.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        val declared = g.useProviders.map { it.trim() }.filter { it.isNotEmpty() && !isGroupMarker(it) }.toSet()
         if (declared.isNotEmpty()) return declared
+        // 带 CFG-25 标记的组来源已明确，不再把显式成员误判成 provider 占位名
+        if (g.useProviders.any { isGroupMarker(it.trim()) }) return emptySet()
         if (g.filter.isBlank()) return emptySet()
         val out = HashSet<String>()
         for (item in g.items) {
@@ -152,21 +229,14 @@ object ProfileUiSync {
     }
 
     /**
-     * 编译节点过滤正则：统一大小写不敏感；兼容 Go/mihomo 的全组内联标志 `(?i)` 与命名分组 `(?P<name>...)`；
-     * 非法正则返回 null（调用方原样保留策略组，绝不崩溃）。
+     * 编译节点过滤正则（CFG-25）：与 mihomo regexp2 一致，默认大小写敏感，
+     * 仅正则显式含 `(?i)`（含 `(?i:...)` 作用域写法）时忽略大小写，不再无条件 IGNORE_CASE；
+     * 兼容命名分组 `(?P<name>...)`；非法正则返回 null（调用方原样保留策略组，绝不崩溃）。
      */
     internal fun compileNodeFilter(raw: String): Regex? {
-        var pattern = raw.trim()
+        val pattern = raw.trim().replace("(?P<", "(?<")
         if (pattern.isEmpty()) return null
-        while (pattern.startsWith("(?i)")) pattern = pattern.removePrefix("(?i)").trimStart()
-        pattern = pattern.replace("(?P<", "(?<")
-        if (pattern.isEmpty()) return null
-        return runCatching { Regex(pattern, RegexOption.IGNORE_CASE) }.getOrNull()
-    }
-
-    private fun matchNodeNames(nodeNames: List<String>, rawFilter: String): List<String>? {
-        val regex = compileNodeFilter(rawFilter) ?: return null
-        return nodeNames.filter { name -> runCatching { regex.containsMatchIn(name) }.getOrDefault(false) }
+        return runCatching { Regex(pattern) }.getOrNull()
     }
 
     // ============================================================ 内部结构
@@ -426,13 +496,22 @@ object ProfileUiSync {
             ?: m.scalars["algorithm"]?.trim()?.ifBlank { null }
             ?: "PCC"
         val filter = m.scalars["filter"]?.trim().orEmpty()
+        // CFG-25：exclude-filter / include-all* 无模型字段，以内部标记存 useProviders（不进 items）
+        val markers = ArrayList<String>()
+        val excludeFilter = m.scalars["exclude-filter"]?.trim().orEmpty()
+        if (excludeFilter.isNotEmpty()) markers.add(MARKER_EXCLUDE_FILTER + excludeFilter)
+        fun yamlBool(key: String): Boolean =
+            m.scalars[key]?.trim()?.lowercase(Locale.US) in setOf("true", "yes", "on", "1")
+        if (yamlBool("include-all")) markers.add(MARKER_INCLUDE_ALL)
+        if (yamlBool("include-all-proxies")) markers.add(MARKER_INCLUDE_ALL_PROXIES)
+        if (yamlBool("include-all-providers")) markers.add(MARKER_INCLUDE_ALL_PROVIDERS)
         return ProxyGroup(
             id = name,
             name = name,
             type = type,
             filter = filter,
             items = items,
-            useProviders = use,
+            useProviders = use + markers,
             url = url,
             interval = interval,
             tolerance = tolerance,
