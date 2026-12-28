@@ -46,20 +46,39 @@ import (
 )
 
 var (
-	mu        sync.Mutex
-	protectFn C.qingyu_protect_fn
-	running   bool
-	lastCfg   *config.Config
+	mu            sync.Mutex
+	protectFn     C.qingyu_protect_fn
+	running       bool
+	hookInstalled bool
+	lastCfg       *config.Config
 )
 
-// installHook assigns dialer.DefaultSocketHook. Caller holds mu.
+// installHook assigns dialer.DefaultSocketHook exactly once. Caller holds mu.
+//
+// mihomo reads DefaultSocketHook on every dial without any synchronization,
+// so reassigning it (including clearing it to nil in qingyu_stop) races with
+// in-flight dialers reading the variable. Instead the hook stays installed
+// for the life of the process and gates on running/protectFn under mu: a
+// dial that arrives while stopped, or with no protect callback, fails closed
+// with an error rather than dereferencing a nil hook or calling into a
+// destroyed VpnService. The closure reads protectFn dynamically, so a later
+// qingyu_core_init can swap the callback without touching the hook.
 func installHook() {
+	if hookInstalled {
+		return
+	}
+	hookInstalled = true
 	dialer.DefaultSocketHook = func(network, address string, conn syscall.RawConn) error {
 		var protectErr error
 		ctrlErr := conn.Control(func(fd uintptr) {
 			mu.Lock()
 			fn := protectFn
+			active := running
 			mu.Unlock()
+			if !active || fn == nil {
+				protectErr = fmt.Errorf("protect(%d) refused for %s %s: core stopped or no protect callback", fd, network, address)
+				return
+			}
 			if C.qingyu_call_protect(fn, C.int(fd)) == 0 {
 				protectErr = fmt.Errorf("protect(%d) failed for %s %s", fd, network, address)
 			}
@@ -135,16 +154,21 @@ func qingyu_start() C.int {
 	return 0
 }
 
-// qingyu_stop detaches the protect hook first (so no dial can call into a
-// destroyed VpnService), then applies an empty config to close listeners.
-// It is idempotent and safe to call when never started.
+// qingyu_stop flips running off first (so the stable hook fails closed and
+// no new dial can call into a destroyed VpnService), then applies an empty
+// config to close listeners. It deliberately does NOT clear
+// dialer.DefaultSocketHook to nil: mihomo reads that variable unsynchronized
+// on every dial, so writing nil here would race with in-flight dialers.
+// A dial already past the running check when stop lands is covered on the
+// C side, where protect_socket holds a local ref to the callback (see
+// jni_bridge.c). Idempotent and safe to call when never started; a later
+// qingyu_start reuses the retained protectFn and the same hook.
 //
 //export qingyu_stop
 func qingyu_stop() {
 	mu.Lock()
 	wasRunning := running
 	running = false
-	dialer.DefaultSocketHook = nil
 	mu.Unlock()
 
 	if wasRunning {
