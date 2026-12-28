@@ -7,10 +7,11 @@ plugins {
 
 // Release 签名（SIGN-43 工程化改造，不生成 / 不提交任何新私钥）：
 // 1) 正式签名：环境变量 QINGYU_KEYSTORE_PATH / QINGYU_KEYSTORE_PASSWORD /
-//    QINGYU_KEY_ALIAS / QINGYU_KEY_PASSWORD 四个齐备时，release signingConfig
+//    QINGYU_KEY_ALIAS / QINGYU_KEY_PASSWORD 四个齐备、且 QINGYU_KEYSTORE_PATH
+//    指向的文件真实存在（isFile）时，release signingConfig
 //    使用外部 keystore（路径可为绝对路径，或相对仓库根的路径；keystore 文件本身
 //    必须放在仓库外，由本地环境或 GitHub Actions Secrets 在构建时注入）。
-// 2) 兼容过渡期回落：任一环境变量缺失时，回落到仓库内公开的 debug key
+// 2) 兼容过渡期回落：任一环境变量缺失、或路径写错 / 文件不存在时，回落到仓库内公开的 debug key
 //    （keystore/qingyu-debug.p12，alias=androiddebugkey / storepass=android，与
 //    0.1.0 调试包同一把），并打印明确的 Gradle warning，不破坏现有 CI 与热修；
 //    正式发包前必须确认构建日志里没有这条回落 warning（见 CONTRIBUTING.md）。
@@ -24,16 +25,26 @@ val missingExternalSigningEnv = listOfNotNull(
     "QINGYU_KEY_ALIAS".takeIf { externalKeyAlias == null },
     "QINGYU_KEY_PASSWORD".takeIf { externalKeyPassword == null },
 )
-val hasExternalReleaseKeystore = missingExternalSigningEnv.isEmpty()
 // rootProject.file 对绝对路径原样使用、相对路径按仓库根解析。
 val externalKeystoreFile = externalKeystorePath?.let { path -> rootProject.file(path) }
+// SIGN-47：四个环境变量齐备但路径写错 / 文件不存在时，不能仍走 release
+// signingConfig 直到打包阶段才报错；文件必须是真实存在的普通文件才算可用。
+val hasExternalReleaseKeystore =
+    missingExternalSigningEnv.isEmpty() && externalKeystoreFile?.isFile == true
 val debugKeystoreFile = rootProject.file("keystore/qingyu-debug.p12")
 val hasDebugKeystore = debugKeystoreFile.exists()
 // release signingConfig 是否可用：外部正式 keystore 或仓库 debug key 任一可用。
 // 变量名 hasReleaseKeystore 为 tools/sanity_check.py 的硬性断言字面量，勿改名。
 val hasReleaseKeystore = hasExternalReleaseKeystore || hasDebugKeystore
 if (hasExternalReleaseKeystore) {
-    logger.lifecycle("[qingyu] Release 签名：已启用外部 keystore（QINGYU_KEYSTORE_* 环境变量齐备）。")
+    logger.lifecycle("[qingyu] Release 签名：已启用外部 keystore（QINGYU_KEYSTORE_* 环境变量齐备且 keystore 文件存在）。")
+} else if (missingExternalSigningEnv.isEmpty()) {
+    // 环境变量齐备但文件校验未通过：明确指出路径问题，避免误以为已正式签名。
+    logger.warn(
+        "[qingyu] WARNING: QINGYU_KEYSTORE_* 环境变量齐备，但 QINGYU_KEYSTORE_PATH " +
+            "指向的文件不存在或不是普通文件（${externalKeystoreFile?.path}），" +
+            "过渡期回落仓库 debug key 签名；正式发包请修正路径后重打。",
+    )
 } else {
     logger.warn(
         "[qingyu] WARNING: Release 签名未配置完整的外部 keystore 环境变量" +
