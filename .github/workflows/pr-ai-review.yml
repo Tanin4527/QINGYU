@@ -1,0 +1,169 @@
+name: PR AI Review (Read-only)
+
+on:
+  pull_request:
+    types: [opened, ready_for_review, labeled]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "PR number to review"
+        required: true
+        type: string
+
+concurrency:
+  group: pr-ai-review-${{ github.event.pull_request.number || inputs.pr_number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  ai-review:
+    name: Gemini read-only security & architecture review
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      github.event.action != 'labeled' ||
+      github.event.label.name == 'ai-review'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+
+    steps:
+      - name: Run Gemini read-only review & report to qingyu-office
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OFFICE_URL: ${{ secrets.QINGYU_OFFICE_URL }}
+          OFFICE_TOKEN: ${{ secrets.QINGYU_OFFICE_ADVISOR_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+        run: |
+          python3 - <<'EOF'
+          import os, json, re, urllib.request, urllib.error
+
+          repo = os.environ["REPO"]
+          pr = os.environ["PR_NUMBER"]
+          gkey = os.environ.get("GEMINI_API_KEY", "").strip()
+          office_url = os.environ.get("OFFICE_URL", "").strip().rstrip("/")
+          office_tok = os.environ.get("OFFICE_TOKEN", "").strip()
+          gh_tok = os.environ.get("GH_TOKEN", "").strip()
+
+          if not gkey:
+              print("GEMINI_API_KEY not set; skipping.")
+              raise SystemExit(0)
+
+          def gh_api(path, accept="application/vnd.github+json", method="GET", body=None):
+              headers = {
+                  "Authorization": f"Bearer {gh_tok}",
+                  "Accept": accept,
+                  "User-Agent": "QingyuAIReview/1.0",
+              }
+              data = None
+              if body is not None:
+                  headers["Content-Type"] = "application/json"
+                  data = json.dumps(body).encode("utf-8")
+              req = urllib.request.Request(f"https://api.github.com{path}", data=data, headers=headers, method=method)
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  raw = r.read().decode("utf-8", errors="replace")
+                  return raw if "diff" in accept else (json.loads(raw) if raw else {})
+
+          meta = gh_api(f"/repos/{repo}/pulls/{pr}")
+          raw_diff = gh_api(f"/repos/{repo}/pulls/{pr}", accept="application/vnd.github.v3.diff")
+
+          skip_re = re.compile(r"(^docs/|\.md$|\.so$|\.p12$|\.keystore$|\.png$|\.jpe?g$|\.webp$|\.lock$|go\.sum$)", re.I)
+          kept, cur_file, skip_cur = [], "", False
+          for line in raw_diff.splitlines():
+              if line.startswith("diff --git "):
+                  parts = line.split(" b/", 1)
+                  cur_file = parts[1].strip() if len(parts) > 1 else ""
+                  skip_cur = bool(skip_re.search(cur_file))
+              if not skip_cur:
+                  kept.append(line)
+
+          filtered = "\n".join(kept).strip()
+          if not filtered:
+              print("No reviewable code diff after filtering.")
+              raise SystemExit(0)
+
+          truncated = len(filtered) > 35000
+          diff_payload = filtered[:35000]
+
+          prompt = (
+              "你是 Tanin4527/QINGYU（Android 代理软件）的只读安全与架构审查顾问。\n"
+              "请只针对下面 PR diff 里真实存在的问题输出严格 JSON（不要 markdown 代码块，不要空泛建议）。\n"
+              "重点盯：密钥泄漏、allow-lan/鉴权/回环绕行、Root 守护注入与物理网卡绕行、JNI 空指针/并发/16KB 对齐、Gradle Kotlin DSL 与无订阅配置退化。\n"
+              "JSON 格式：\n"
+              '{"summary":"一句中文总结","findings":[{"severity":"P0|P1|P2","file":"路径","line":0,"title":"短标题","detail":"具体问题","suggestion":"最小修复"}]}\n\n'
+              f"PR #{pr}: {meta.get('title', '')}\n"
+              f"DIFF (shown {len(diff_payload)}/{len(filtered)} bytes, truncated={truncated}):\n"
+              f"{diff_payload}\n"
+          )
+
+          def call_gemini(model):
+              url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gkey}"
+              body = json.dumps({
+                  "contents": [{"parts": [{"text": prompt}]}],
+                  "generationConfig": {"responseMimeType": "application/json", "maxOutputTokens": 2048},
+              }).encode("utf-8")
+              req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  d = json.loads(r.read().decode("utf-8"))
+                  return "".join(p.get("text", "") for p in d["candidates"][0]["content"]["parts"]).strip()
+
+          used_model = "gemini-3.5-flash-lite"
+          try:
+              text = call_gemini(used_model)
+          except urllib.error.HTTPError as e:
+              print(f"{used_model} HTTP {e.code}")
+              raise SystemExit(0)
+
+          parsed = json.loads(text)
+          summary = str(parsed.get("summary", "")).strip()[:500]
+          findings = parsed.get("findings") or []
+
+          if office_url and office_tok:
+              try:
+                  payload = {
+                      "source": f"github-actions:{used_model}",
+                      "pr": int(pr),
+                      "summary": f"[PR #{pr}] {summary}",
+                      "findings": findings[:20],
+                  }
+                  req = urllib.request.Request(
+                      f"{office_url}/v1/advisor/finding",
+                      data=json.dumps(payload).encode("utf-8"),
+                      headers={
+                          "Authorization": f"Bearer {office_tok}",
+                          "Content-Type": "application/json",
+                          "User-Agent": "QingyuAIReview/1.0",
+                      },
+                      method="POST",
+                  )
+                  with urllib.request.urlopen(req, timeout=20) as r:
+                      print("OFFICE_POST:", r.status)
+              except Exception as e:
+                  print("OFFICE_POST_ERR:", e)
+
+          lines = [f"### 🤖 Gemini 自动只读初审（`{used_model}`）", f"> {summary}"]
+          if not findings:
+              lines.append("\n未发现明显的 P0 / P1 / P2 安全与架构缺陷。")
+          else:
+              lines.append("")
+              for f in findings[:12]:
+                  sev = f.get("severity", "P2")
+                  loc = f.get("file", "")
+                  if f.get("line"):
+                      loc = f"{loc}:{f['line']}"
+                  lines.append(f"- **[{sev}]** `{loc}` {f.get('title','')}: {f.get('detail','')}")
+                  if f.get("suggestion"):
+                      lines.append(f"  - 建议：{f['suggestion']}")
+          if truncated:
+              lines.append("\n_注：diff 超过 35 KB 已截断，建议拆分 PR 或人工终审。_")
+
+          try:
+              gh_api(f"/repos/{repo}/issues/{pr}/comments", method="POST", body={"body": "\n".join(lines)})
+              print("PR_COMMENT: OK")
+          except Exception as e:
+              print("PR_COMMENT_ERR:", e)
+          EOF
