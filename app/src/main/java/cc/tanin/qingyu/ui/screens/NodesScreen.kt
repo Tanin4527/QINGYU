@@ -34,9 +34,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -81,6 +83,15 @@ private fun matchesNode(n: NodeItem, q: String): Boolean =
         n.proto.lowercase().contains(q) || n.host.lowercase().contains(q)
 
 private val SubIntervals = listOf("6h", "12h", "24h", "手动")
+
+/**
+ * UI-32：折叠状态 Set<String> 的保存器——以 List<String> 存入 savedInstanceState，
+ * 配置变更 / 后台杀进程重建后恢复，避免折叠态丢失全部展开。
+ */
+private val StringSetSaver = listSaver<MutableState<Set<String>>, String>(
+    save = { it.value.toList() },
+    restore = { mutableStateOf(it.toSet()) },
+)
 
 /**
  * UI-20：节点页高级分层——订阅源 / 本地为一级折叠，地区（NodeItem.code）为二级折叠。
@@ -181,9 +192,14 @@ fun NodesScreen(
     var showFilters by remember { mutableStateOf(false) }
     var showChains by remember { mutableStateOf(false) }
     // UI-20 分层折叠状态：一级=订阅源 / 本地，二级=地区。搜索时强制展开，保证匹配节点可见。
-    var collapsedSubIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    // UI-32：折叠集合用 rememberSaveable + StringSetSaver，配置变更 / 进程重建后保留。
+    var collapsedSubIds by rememberSaveable(stateSaver = StringSetSaver) {
+        mutableStateOf<Set<String>>(emptySet())
+    }
     var subCollapseInitialized by rememberSaveable { mutableStateOf(false) }
-    var collapsedRegionKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var collapsedRegionKeys by rememberSaveable(stateSaver = StringSetSaver) {
+        mutableStateOf<Set<String>>(emptySet())
+    }
     var localExpanded by rememberSaveable { mutableStateOf(true) }
     var localExpansionInitialized by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(state.subs) {
