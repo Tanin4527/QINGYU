@@ -167,7 +167,7 @@ class RelayDnsTest {
     }
 
     @Test fun safeDnsWorkersDevFallsBackToFilteredSystemDnsWhenDohFailsOrReturnsPoison() {
-        val system = {
+        val system: (String) -> List<InetAddress> = {
             listOf(
                 InetAddress.getByName("199.59.148.247"),
                 InetAddress.getByName("104.21.51.58"),
