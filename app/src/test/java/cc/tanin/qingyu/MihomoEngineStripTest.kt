@@ -1,17 +1,30 @@
 package cc.tanin.qingyu
 
 import cc.tanin.qingyu.core.engine.DiagLog
+import cc.tanin.qingyu.core.engine.MihomoApiClient
+import cc.tanin.qingyu.core.engine.MihomoConfigsPorts
+import cc.tanin.qingyu.core.engine.MihomoRuntime
+import cc.tanin.qingyu.core.engine.controllerFingerprintMatches
 import cc.tanin.qingyu.core.engine.injectTailscaleProxyYaml
+import cc.tanin.qingyu.core.engine.isControllerPortFree
 import cc.tanin.qingyu.core.engine.lanAuthenticationYamlLines
+import cc.tanin.qingyu.core.engine.pickControllerPort
 import cc.tanin.qingyu.core.engine.runtimePorts
 import cc.tanin.qingyu.core.engine.stripManagedTopLevelKeys
 import cc.tanin.qingyu.core.model.GeneralConfig
 import cc.tanin.qingyu.core.model.TailscaleConfig
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.File
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.nio.file.Files
 
 /**
  * S-03：自定义 YAML 托管顶层键剥离扩容。
@@ -25,6 +38,12 @@ class MihomoEngineStripTest {
     @Before
     fun clearDiagLog() {
         DiagLog.clear()
+    }
+
+    @After
+    fun restoreApiPort() {
+        // CTRL-56：pickControllerPort 会改进程级 API_PORT，测后恢复默认，避免用例间串扰
+        MihomoRuntime.setApiPort(MihomoRuntime.DEFAULT_API_PORT)
     }
 
     @Test
@@ -397,5 +416,154 @@ class MihomoEngineStripTest {
         val stripped = stripManagedTopLevelKeys("profile:\n  tracing: true\nproxies: []\n")
         assertFalse(Regex("(?m)^profile:").containsMatchIn(stripped))
         assertFalse(stripped.contains("tracing"))
+    }
+
+    // ------------------------------------------------------------ CTRL-56 控制器端口冲突自动切换
+
+    @Test
+    fun apiPortDefaultsTo9090AndSetterUpdatesIt() {
+        assertEquals(9090, MihomoRuntime.DEFAULT_API_PORT)
+        MihomoRuntime.setApiPort(19090)
+        assertEquals(19090, MihomoRuntime.API_PORT)
+    }
+
+    @Test
+    fun pickControllerPortUsesPreferredWhenFreeAndPersistsIt() {
+        val dir = Files.createTempDirectory("qingyu-ctrl56").toFile()
+        val portFile = File(dir, "api.port")
+        val chosen = pickControllerPort(
+            preferred = 9090,
+            portFile = portFile,
+            isPortFree = { true },
+            allocateFreePort = { error("首选端口空闲时不应分配新端口") },
+        )
+        assertEquals(9090, chosen)
+        assertEquals(9090, MihomoRuntime.API_PORT)
+        assertEquals("9090", portFile.readText())
+        assertTrue(DiagLog.lines.value.joinToString("\n").contains("控制器端口选定 127.0.0.1:9090"))
+    }
+
+    @Test
+    fun pickControllerPortSwitchesToFreePortWhenPreferredOccupied() {
+        val dir = Files.createTempDirectory("qingyu-ctrl56").toFile()
+        val portFile = File(dir, "mihomo/api.port")
+        val chosen = pickControllerPort(
+            preferred = 9090,
+            portFile = portFile,
+            reservedPorts = setOf(7890),
+            isPortFree = { false },
+            allocateFreePort = { 18080 },
+        )
+        assertEquals(18080, chosen)
+        assertEquals(18080, MihomoRuntime.API_PORT)
+        // 落盘到 filesDir/mihomo/api.port（父目录不存在时自动创建）
+        assertEquals("18080", portFile.readText())
+        val log = DiagLog.lines.value.joinToString("\n")
+        assertTrue(log.contains("已被占用"))
+        assertTrue(log.contains("自动切换到空闲端口 127.0.0.1:18080"))
+    }
+
+    @Test
+    fun pickControllerPortSkipsReservedAndPreferredAllocations() {
+        val candidates = ArrayDeque(listOf(7890, 9090, 18081))
+        val chosen = pickControllerPort(
+            preferred = 9090,
+            reservedPorts = setOf(7890),
+            isPortFree = { false },
+            allocateFreePort = { candidates.removeFirst() },
+        )
+        assertEquals(18081, chosen)
+    }
+
+    @Test
+    fun pickControllerPortAllocatesWhenPreferredCollidesWithProxyPort() {
+        // 用户把代理端口设成 9090：即使 9090 当前空闲，控制器也不能和自家代理抢同一端口
+        val chosen = pickControllerPort(
+            preferred = 9090,
+            reservedPorts = setOf(9090),
+            isPortFree = { true },
+            allocateFreePort = { 18082 },
+        )
+        assertEquals(18082, chosen)
+    }
+
+    @Test
+    fun pickControllerPortReusesOwnPortOnReconnect() {
+        // 重连时首选端口正被自家旧内核占用：复用同一端口，不探测空闲、不分配新端口
+        val chosen = pickControllerPort(
+            preferred = 18083,
+            assumePreferredOurs = true,
+            isPortFree = { error("复用自家端口时不应探测空闲") },
+            allocateFreePort = { error("复用自家端口时不应分配新端口") },
+        )
+        assertEquals(18083, chosen)
+        assertEquals(18083, MihomoRuntime.API_PORT)
+    }
+
+    @Test
+    fun pickControllerPortFallsBackToPreferredWhenAllocationFails() {
+        val chosen = pickControllerPort(
+            preferred = 9090,
+            isPortFree = { false },
+            allocateFreePort = { error("example allocation failure") },
+        )
+        assertEquals(9090, chosen)
+        assertTrue(DiagLog.lines.value.joinToString("\n").contains("回落首选端口"))
+    }
+
+    @Test
+    fun pickControllerPortWithRealSocketsAvoidsOccupiedPort() {
+        ServerSocket().use { occupied ->
+            occupied.reuseAddress = false
+            occupied.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0))
+            val occupiedPort = occupied.localPort
+            assertFalse(isControllerPortFree(occupiedPort))
+            val dir = Files.createTempDirectory("qingyu-ctrl56").toFile()
+            val portFile = File(dir, "api.port")
+            val chosen = pickControllerPort(preferred = occupiedPort, portFile = portFile)
+            assertNotEquals(occupiedPort, chosen)
+            assertTrue(chosen in 1..65535)
+            assertEquals(chosen.toString(), portFile.readText())
+            assertTrue(isControllerPortFree(chosen))
+        }
+    }
+
+    // ------------------------------------------------------------ CTRL-56 /configs 端口指纹
+
+    @Test
+    fun parseConfigsPortsReadsPortSocksPortAndMixedPort() {
+        val client = MihomoApiClient("http://127.0.0.1:9090") { "example-secret" }
+        assertEquals(
+            MihomoConfigsPorts(port = 0, socksPort = 0, mixedPort = 7890),
+            client.parseConfigsPorts("""{"port":0,"socks-port":0,"mixed-port":7890,"mode":"rule"}"""),
+        )
+        assertEquals(
+            MihomoConfigsPorts(port = 7222, socksPort = 7221, mixedPort = 0),
+            client.parseConfigsPorts("""{"port":7222,"socks-port":7221,"mixed-port":0}"""),
+        )
+        // 缺失 / 非法字段按 0 处理，不抛异常
+        assertEquals(MihomoConfigsPorts(), client.parseConfigsPorts("""{"mode":"rule"}"""))
+        assertEquals(MihomoConfigsPorts(), client.parseConfigsPorts("not json"))
+        assertEquals(
+            MihomoConfigsPorts(port = 0, socksPort = 0, mixedPort = 7890),
+            client.parseConfigsPorts("""{"port":"7890","mixed-port":7890}"""),
+        )
+    }
+
+    @Test
+    fun fingerprintMatchesMixedAndSplitExpectations() {
+        val mixed = runtimePorts(7890, 7890)
+        assertEquals(7890, mixed.socksPort)
+        assertTrue(controllerFingerprintMatches(MihomoConfigsPorts(mixedPort = 7890), mixed))
+        // 对方实例（如 Box for Root）mixed-port 不同：不匹配，绝不误判就绪
+        assertFalse(controllerFingerprintMatches(MihomoConfigsPorts(mixedPort = 1080), mixed))
+        assertFalse(controllerFingerprintMatches(MihomoConfigsPorts(port = 7890, socksPort = 7891), mixed))
+        assertFalse(controllerFingerprintMatches(MihomoConfigsPorts(), mixed))
+
+        val split = runtimePorts(7222, 7221)
+        assertEquals(7221, split.socksPort)
+        assertTrue(controllerFingerprintMatches(MihomoConfigsPorts(port = 7222, socksPort = 7221), split))
+        assertFalse(controllerFingerprintMatches(MihomoConfigsPorts(port = 7222, socksPort = 7222), split))
+        assertFalse(controllerFingerprintMatches(MihomoConfigsPorts(mixedPort = 7222), split))
     }
 }

@@ -11,6 +11,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import okhttp3.Call
 import java.io.File
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
 import java.security.SecureRandom
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -28,7 +31,18 @@ import java.util.concurrent.TimeUnit
  */
 object MihomoRuntime {
     const val API_HOST = "127.0.0.1"
-    const val API_PORT = 9090
+    /** 首选控制器端口；被其它 mihomo 实例（如 Box for Root）占住时启动会切到空闲端口（CTRL-56）。 */
+    const val DEFAULT_API_PORT = 9090
+
+    /** 本次运行实际使用的控制器端口，默认 [DEFAULT_API_PORT]，由 [pickControllerPort] 在启动时选定。 */
+    @Volatile
+    var API_PORT: Int = DEFAULT_API_PORT
+        private set
+
+    internal fun setApiPort(port: Int) {
+        API_PORT = port
+    }
+
     /** 默认本机代理端口；启动时按通用设置 wifiHttpPort/wifiSocks5Port 更新为实际 HTTP/mixed 端口。 */
     const val DEFAULT_MIXED_PORT = 7890
 
@@ -114,10 +128,12 @@ object MihomoRuntime {
  *   `tun.enable: true`（`stack: mixed`、`auto-route: true`、`auto-detect-interface: true`、`dns-hijack: ["any:53"]`），
  *   由 mihomo 自己直开 `/dev/tun`，不占用 Android VPN 槽位；PID 写入 `filesDir/mihomo/mihomo.pid`，断开按 PID 停止。
  * - **免 Root 模式**：以应用进程运行 `libmihomo.so -d <workdir> -f config.yaml`，开启本机
- *   `mixed-port: 7890` 与本地控制器 `127.0.0.1:9090`。官方 Android 二进制在非 Root 下无法读取
+ *   `mixed-port: 7890` 与本地控制器 `127.0.0.1:<API_PORT>`（默认 9090，被占时切空闲端口，CTRL-56）。
+ *   官方 Android 二进制在非 Root 下无法读取
  *   `/data/system/packages.xml` 构建 TUN 规则，因此免 Root 不启用 mihomo 自己的 TUN；系统级流量接管需要 Root 模式。
  * - **启动校验**：启动后轮询 `GET /version`（免 Root 5 秒 / Root 8 秒，含授权弹窗时间），
- *   只有真实拿到版本号才把状态切为已连接；任何失败（二进制缺失、不可执行、su 被拒、配置错误、超时）
+ *   并校验 `GET /configs` 的代理端口指纹与本次预期一致（防操控到别人的 mihomo 实例），
+ *   两者都通过才把状态切为已连接；任何失败（二进制缺失、不可执行、su 被拒、配置错误、超时、指纹不匹配）
  *   都会把真实错误写入诊断日志并返回 false。
  */
 class MihomoEngine(private val context: Context) : CoreEngine {
@@ -198,6 +214,16 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         // v0.3.12：把本次运行确定的 HTTP/mixed 端口写给 Root 守护（$APP_FILES/mihomo/proxy.port，root 可读）；
         // 守护据此决定走本机代理兜底的端口（不再写死 7890）。尽力而为，失败绝不阻塞启动。
         runCatching { File(dir, PROXY_PORT_NAME).writeText(ports.httpPort.toString()) }
+
+        // CTRL-56：选定本次控制器端口。旧隧道在跑时复用它正在用的端口（停旧隧道后由新内核接管，
+        // 预检失败也不会动旧隧道）；冷启动首选 9090，被 Box for Root 等占住则切空闲端口，
+        // 避免配置写死 9090 导致 bind 失败、却把别人的 /version 应答误判为自己就绪。
+        pickControllerPort(
+            preferred = if (wasActive) MihomoRuntime.API_PORT else MihomoRuntime.DEFAULT_API_PORT,
+            portFile = File(dir, API_PORT_NAME),
+            reservedPorts = setOf(ports.httpPort, ports.socksPort),
+            assumePreferredOurs = wasActive,
+        )
 
         val secret = ensureSecret()
         val api = MihomoApiClient("http://${MihomoRuntime.API_HOST}:${MihomoRuntime.API_PORT}") { secret }
@@ -320,7 +346,7 @@ class MihomoEngine(private val context: Context) : CoreEngine {
             if (!launched) {
                 lastError = MihomoRuntime.lastError.value.ifBlank { "内核进程启动失败（$label）" }
                 stopInternal(keepError = true)
-            } else if (waitUntilReady(api, root, dir, modeLabel, label)) {
+            } else if (waitUntilReady(api, root, dir, modeLabel, label, ports)) {
                 activeBinaryLabel = label
                 return true
             } else {
@@ -465,7 +491,14 @@ class MihomoEngine(private val context: Context) : CoreEngine {
 
     // ------------------------------------------------------------ 启动校验（/version）
 
-    private fun waitUntilReady(api: MihomoApiClient, root: Boolean, dir: File, modeLabel: String, sourceLabel: String): Boolean {
+    private fun waitUntilReady(
+        api: MihomoApiClient,
+        root: Boolean,
+        dir: File,
+        modeLabel: String,
+        sourceLabel: String,
+        expectedPorts: RuntimePorts,
+    ): Boolean {
         val timeoutMs = if (root) 8000L else 5000L
         val deadline = System.currentTimeMillis() + timeoutMs
         var lastProbe = "connection refused"
@@ -477,10 +510,28 @@ class MihomoEngine(private val context: Context) : CoreEngine {
             }
             val probe = api.fetchVersion()
             if (probe.isSuccess) {
-                version = probe.getOrThrow()
-                break
+                // CTRL-56：/version 有应答不等于应答的是自己的内核——控制器端口若被
+                // Box for Root 等其它 mihomo 实例占住（或选端口后被抢占），无 secret 的
+                // 对方实例也会对带 Bearer 的请求回 200。必须再核对 /configs 的代理端口
+                // 指纹与本次预期一致才判定就绪；不匹配立即报错，绝不误判、绝不操控对方。
+                val configs = api.fetchConfigsPorts()
+                if (configs.isSuccess) {
+                    val actual = configs.getOrThrow()
+                    if (controllerFingerprintMatches(actual, expectedPorts)) {
+                        version = probe.getOrThrow()
+                    } else {
+                        lastProbe = "控制器端口指纹不匹配：预期代理端口 ${expectedPorts.fingerprintLabel()}，" +
+                            "但 127.0.0.1:${MihomoRuntime.API_PORT} 的 /configs 应答 " +
+                            "port=${actual.port} / socks-port=${actual.socksPort} / mixed-port=${actual.mixedPort}，" +
+                            "疑似串台到其它 mihomo 实例（如 Box for Root），拒绝判定就绪"
+                    }
+                    break
+                }
+                // /version 通但 /configs 读不到：指纹未经校验同样不能判定就绪，继续轮询到超时。
+                lastProbe = "/configs 端口指纹校验失败：${configs.exceptionOrNull()?.message ?: "无响应"}"
+            } else {
+                lastProbe = probe.exceptionOrNull()?.message ?: "无响应"
             }
-            lastProbe = probe.exceptionOrNull()?.message ?: "无响应"
             try {
                 Thread.sleep(250)
             } catch (e: InterruptedException) {
@@ -508,7 +559,7 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         } else ""
         DiagLog.add(
             "ENGINE",
-            "mihomo 内核已就绪：$version · $modeLabel · 来源 [$sourceLabel]$versionNote · GET /version 校验通过（控制器 127.0.0.1:${MihomoRuntime.API_PORT}）"
+            "mihomo 内核已就绪：$version · $modeLabel · 来源 [$sourceLabel]$versionNote · GET /version + /configs 端口指纹校验通过（控制器 127.0.0.1:${MihomoRuntime.API_PORT}，代理端口指纹 ${expectedPorts.fingerprintLabel()}）"
         )
         startStreaming(api)
         startWatch(api)
@@ -863,6 +914,8 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         const val RUN_SCRIPT_NAME = "run.sh"
         /** v0.3.12：写给 Root 守护的本机代理端口文件（守护 resolve_proxy_port 读取）。 */
         const val PROXY_PORT_NAME = "proxy.port"
+        /** CTRL-56：本次实际控制器端口落盘文件（filesDir/mihomo/api.port，默认 9090、冲突时为切换后的空闲端口）。 */
+        const val API_PORT_NAME = "api.port"
         private const val PRECHECK_TIMEOUT_MS = 10_000L
         private const val ROOT_PRECHECK_TIMEOUT_MS = 15_000L
         private const val PRECHECK_OUTPUT_LIMIT = 12_000
@@ -1006,8 +1059,20 @@ internal fun stripManagedTopLevelKeys(yaml: String, extraManaged: Set<String> = 
     return out.joinToString("\n")
 }
 
-/** CFG-27：运行时端口注入结果。[httpPort] 为本机 HTTP/mixed 实际端口（回写 MihomoRuntime.MIXED_PORT）。 */
-internal data class RuntimePorts(val httpPort: Int, val yamlLines: List<String>, val label: String)
+/**
+ * CFG-27：运行时端口注入结果。[httpPort] 为本机 HTTP/mixed 实际端口（回写 MihomoRuntime.MIXED_PORT）；
+ * [socksPort] 为 SOCKS5 实际端口（双端口拆分时与 [httpPort] 不同，mixed 时与之相同，CTRL-56 指纹校验用）。
+ */
+internal data class RuntimePorts(
+    val httpPort: Int,
+    val yamlLines: List<String>,
+    val label: String,
+    val socksPort: Int = httpPort,
+) {
+    /** CTRL-56：本次预期在 /configs 里看到的代理端口指纹（双端口拆分看 port/socks-port，mixed 看 mixed-port）。 */
+    fun fingerprintLabel(): String =
+        if (httpPort != socksPort) "port=$httpPort / socks-port=$socksPort" else "mixed-port=$httpPort"
+}
 
 /**
  * CFG-27：按通用设置 wifiHttpPort / wifiSocks5Port 生成运行时端口行，不再写死 7890。
@@ -1023,6 +1088,7 @@ internal fun runtimePorts(wifiHttpPort: Int, wifiSocks5Port: Int): RuntimePorts 
             httpPort = http,
             yamlLines = listOf("port: $http", "socks-port: $socks"),
             label = "HTTP $http / SOCKS5 $socks",
+            socksPort = socks,
         )
         http != null || socks != null -> {
             val port = http ?: socks!!
@@ -1035,6 +1101,103 @@ internal fun runtimePorts(wifiHttpPort: Int, wifiSocks5Port: Int): RuntimePorts 
         )
     }
 }
+
+/**
+ * CTRL-56：选定本次运行的控制器端口并回写 [MihomoRuntime.API_PORT]。
+ *
+ * - [preferred]（默认 9090）空闲且不与本次代理端口 [reservedPorts] 冲突时直接用它，
+ *   9090 空闲时的默认行为不变；
+ * - [preferred] 被占（如 Box for Root 等其它 mihomo 实例已监听 9090）或与代理端口冲突时，
+ *   改用 `ServerSocket(0)` 分配的空闲端口（跳过 [reservedPorts] 与 [preferred] 本身），
+ *   写诊断日志，并把实际端口落盘 [portFile]（filesDir/mihomo/api.port）；
+ * - [assumePreferredOurs] 为 true 时（重连、旧隧道还在跑）[preferred] 正被自家旧内核占用，
+ *   直接复用，不做空闲探测——新内核在停旧隧道后接管同一端口，候选配置预检失败也不惊动旧隧道；
+ * - 空闲端口分配异常时回落 [preferred] 并写日志，靠 waitUntilReady 的 /configs 指纹校验
+ *   兜底防串台，绝不因选端口失败而崩溃启动流程。
+ *
+ * [isPortFree] / [allocateFreePort] 可注入以便单测；默认实现真实绑定 127.0.0.1 探测 / 分配。
+ */
+internal fun pickControllerPort(
+    preferred: Int = MihomoRuntime.DEFAULT_API_PORT,
+    portFile: File? = null,
+    reservedPorts: Set<Int> = emptySet(),
+    assumePreferredOurs: Boolean = false,
+    isPortFree: (Int) -> Boolean = ::isControllerPortFree,
+    allocateFreePort: () -> Int = ::allocateFreeControllerPort,
+): Int {
+    val preferredUsable = preferred in 1..65535 && preferred !in reservedPorts &&
+        (assumePreferredOurs || runCatching { isPortFree(preferred) }.getOrDefault(false))
+    var chosen: Int? = if (preferredUsable) preferred else null
+    if (chosen == null) {
+        var attempts = 0
+        while (chosen == null && attempts < 16) {
+            attempts++
+            val candidate = runCatching { allocateFreePort() }.getOrNull() ?: break
+            if (candidate in 1..65535 && candidate != preferred && candidate !in reservedPorts) {
+                chosen = candidate
+            }
+        }
+        if (chosen == null) {
+            DiagLog.add(
+                "ENGINE",
+                "控制器空闲端口分配失败，回落首选端口 127.0.0.1:$preferred；" +
+                    "就绪判定仍会校验 /configs 端口指纹，串台时拒绝判定就绪",
+            )
+            chosen = preferred
+        }
+    }
+    val port = chosen ?: preferred
+    MihomoRuntime.setApiPort(port)
+    if (port != preferred) {
+        DiagLog.add(
+            "ENGINE",
+            "控制器首选端口 127.0.0.1:$preferred 已被占用或与代理端口冲突（疑似 Box for Root 等其它 mihomo 实例），" +
+                "已自动切换到空闲端口 127.0.0.1:$port，避免串台操控对方实例",
+        )
+    } else {
+        DiagLog.add("ENGINE", "控制器端口选定 127.0.0.1:$port（首选端口可用）")
+    }
+    if (portFile != null) {
+        runCatching {
+            portFile.parentFile?.mkdirs()
+            portFile.writeText(port.toString())
+        }.onFailure { e ->
+            DiagLog.add("ENGINE", "控制器端口落盘 ${portFile.name} 失败：${e.message ?: e.javaClass.simpleName}（实际端口 $port 不受影响）")
+        }
+    }
+    return port
+}
+
+/** CTRL-56：真实绑定 127.0.0.1:[port] 探测是否空闲（绑上立即释放；对方绑 0.0.0.0 同端口也会探测为占用）。 */
+internal fun isControllerPortFree(port: Int): Boolean = runCatching {
+    ServerSocket().use { socket ->
+        socket.reuseAddress = false
+        socket.bind(InetSocketAddress(InetAddress.getByName(MihomoRuntime.API_HOST), port))
+    }
+    true
+}.getOrDefault(false)
+
+/** CTRL-56：用 `ServerSocket(0)` 在 127.0.0.1 上分配一个当前空闲端口（绑上取号后立即释放给 mihomo）。 */
+internal fun allocateFreeControllerPort(): Int =
+    ServerSocket().use { socket ->
+        socket.reuseAddress = false
+        socket.bind(InetSocketAddress(InetAddress.getByName(MihomoRuntime.API_HOST), 0))
+        socket.localPort
+    }
+
+/**
+ * CTRL-56：/configs 应答的代理端口指纹是否与本次预期一致（纯函数，可单测）。
+ *
+ * 双端口拆分（HTTP/SOCKS5 不同）要求 port 与 socks-port 都对上；mixed 模式要求
+ * mixed-port 对上。不要求其余字段为 0，避免不同内核版本对未设置端口的回报差异误杀自家实例；
+ * 对方实例只要代理端口配置不同（如 Box for Root 的 mixed-port 与本次预期不同）即判不匹配。
+ */
+internal fun controllerFingerprintMatches(actual: MihomoConfigsPorts, expected: RuntimePorts): Boolean =
+    if (expected.httpPort != expected.socksPort) {
+        actual.port == expected.httpPort && actual.socksPort == expected.socksPort
+    } else {
+        actual.mixedPort == expected.httpPort
+    }
 
 /**
  * CFG-27：向基础 YAML 注入 `type: tailscale` 出站（名称 [TailscaleConfig.PROXY_NAME]）。
