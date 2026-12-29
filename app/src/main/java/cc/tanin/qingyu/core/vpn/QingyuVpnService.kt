@@ -7,11 +7,15 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
 import android.net.VpnService
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
@@ -28,8 +32,10 @@ import cc.tanin.qingyu.core.model.RunMode
 import cc.tanin.qingyu.core.root.RootManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -61,6 +67,8 @@ class QingyuVpnService : VpnService() {
         const val EXTRA_VERSION = "engine_version"
         const val EXTRA_MESSAGE = "message"
 
+        private const val NETWORK_RECONNECT_DEBOUNCE_MS = 1_000L
+        private const val NETWORK_EVENT_SUPPRESS_MS = 2_000L
         private const val CHANNEL_ID = "qingyu_vpn"
         private const val NOTIFICATION_ID = 1001
 
@@ -107,6 +115,52 @@ class QingyuVpnService : VpnService() {
     @Volatile
     private var currentRunMode: RunMode = RunMode.VPN
 
+    // VPN-59：默认网络切换（Wi-Fi/蜂窝）时防抖重连，避免内核 TUN 接口丢失后
+    // 内核自行退出而界面仍显示已连接。回调只在连接态注册，停止/销毁时注销。
+    private val networkCallbackRegistered = AtomicBoolean(false)
+    private val networkReconnectRunning = AtomicBoolean(false)
+
+    @Volatile
+    private var networkDebounceJob: Job? = null
+
+    @Volatile
+    private var lastDefaultNetwork: Network? = null
+
+    @Volatile
+    private var lastLinkSignature: String? = null
+
+    /** 注册/重连刚完成时的网络事件多为自身 TUN 变化引起的，短暂抑制防自触发循环。 */
+    @Volatile
+    private var networkEventsSuppressedUntilMs: Long = 0L
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            if (!connected || stopping.get()) return
+            val previous = lastDefaultNetwork
+            if (previous == network) return
+            lastDefaultNetwork = network
+            // previous == null 表示此前无默认网络（离线后恢复）或基线未建立；
+            // 注册时已用 activeNetwork 建立基线，故这里视为真实网络切换/恢复。
+            scheduleNetworkReconnect("默认网络变更")
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            if (!connected || stopping.get()) return
+            if (network != lastDefaultNetwork) return
+            val signature = linkSignature(linkProperties)
+            if (signature == lastLinkSignature) return
+            lastLinkSignature = signature
+            scheduleNetworkReconnect("链路属性变更")
+        }
+
+        override fun onLost(network: Network) {
+            if (network == lastDefaultNetwork) {
+                lastDefaultNetwork = null
+                lastLinkSignature = null
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         instance = this
@@ -117,6 +171,7 @@ class QingyuVpnService : VpnService() {
                     connected = false
                     runCatching { tunInterface?.close() }
                     tunInterface = null
+                    unregisterNetworkCallback()
                     DiagLog.add("VPN", "mihomo 内核已退出，连接断开")
                     broadcastStatus(message = "mihomo 内核已退出，连接已断开")
                     updateNotification()
@@ -191,6 +246,7 @@ class QingyuVpnService : VpnService() {
      */
     private fun stopSelfAfterFailure(message: String) {
         connected = false
+        unregisterNetworkCallback()
         mainHandler.post {
             broadcastStatus(message = message)
             updateNotification()
@@ -206,6 +262,7 @@ class QingyuVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        unregisterNetworkCallback()
         runCatching { engine.stop() }
         runCatching { tunInterface?.close() }
         tunInterface = null
@@ -225,22 +282,109 @@ class QingyuVpnService : VpnService() {
         startForegroundCompat()
         serviceScope.launch {
             lifecycleMutex.withLock {
-                runCatching { startInternal(runMode) }.onFailure { e ->
-                    DiagLog.add("VPN", "启动异常：${e.message ?: e.javaClass.simpleName}")
-                    if (engine.isRunning()) {
-                        // VPN-54：启动异常但旧内核仍在线时保留旧 TUN 与连接状态，
-                        // 不停内核、不自退出，避免 connected=true && tunInterface==null。
-                        connected = true
-                        mainHandler.post {
-                            broadcastStatus(message = "启动异常，旧隧道保持运行：${e.message ?: "未知错误"}")
-                            updateNotification()
-                        }
-                    } else {
-                        connected = false
-                        runCatching { engine.stop() }
-                        // H-12：异常也要自退出，不残留前台通知。
-                        stopSelfAfterFailure("启动失败：${e.message ?: "未知错误"}")
-                    }
+                runCatching { startInternal(runMode) }.onFailure { e -> handleStartFailure(e) }
+                // VPN-59：连接建立（含旧隧道保留）后才注册网络回调；
+                // 已注册时 registerNetworkCallback 内部直接返回，不重复注册。
+                if (connected && !stopping.get()) registerNetworkCallback()
+            }
+        }
+    }
+
+    private fun handleStartFailure(e: Throwable) {
+        DiagLog.add("VPN", "启动异常：${e.message ?: e.javaClass.simpleName}")
+        if (engine.isRunning()) {
+            // VPN-54：启动异常但旧内核仍在线时保留旧 TUN 与连接状态，
+            // 不停内核、不自退出，避免 connected=true && tunInterface==null。
+            connected = true
+            mainHandler.post {
+                broadcastStatus(message = "启动异常，旧隧道保持运行：${e.message ?: "未知错误"}")
+                updateNotification()
+            }
+        } else {
+            connected = false
+            runCatching { engine.stop() }
+            // H-12：异常也要自退出，不残留前台通知。
+            stopSelfAfterFailure("启动失败：${e.message ?: "未知错误"}")
+        }
+    }
+
+    // ------------------------------------------------------------ VPN-59 网络切换重连
+
+    private fun linkSignature(linkProperties: LinkProperties): String =
+        buildString {
+            append(linkProperties.interfaceName ?: "")
+            append('|')
+            append(linkProperties.dnsServers.joinToString(","))
+            append('|')
+            append(linkProperties.routes.joinToString(",") { "${it.destination}/${it.gateway}" })
+        }
+
+    /** 以当前默认网络为基线，避免注册时立刻回调的 onAvailable 误触发重连。 */
+    private fun refreshNetworkBaseline() {
+        val manager = getSystemService(ConnectivityManager::class.java) ?: return
+        val active = runCatching { manager.activeNetwork }.getOrNull()
+        lastDefaultNetwork = active
+        lastLinkSignature = active
+            ?.let { runCatching { manager.getLinkProperties(it) }.getOrNull() }
+            ?.let { linkSignature(it) }
+        networkEventsSuppressedUntilMs = SystemClock.elapsedRealtime() + NETWORK_EVENT_SUPPRESS_MS
+    }
+
+    private fun registerNetworkCallback() {
+        if (!networkCallbackRegistered.compareAndSet(false, true)) return
+        val manager = getSystemService(ConnectivityManager::class.java)
+        if (manager == null) {
+            networkCallbackRegistered.set(false)
+            return
+        }
+        refreshNetworkBaseline()
+        runCatching {
+            manager.registerDefaultNetworkCallback(networkCallback, mainHandler)
+        }.onFailure { e ->
+            networkCallbackRegistered.set(false)
+            DiagLog.add("VPN", "网络回调注册失败：${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        networkDebounceJob?.cancel()
+        networkDebounceJob = null
+        if (!networkCallbackRegistered.compareAndSet(true, false)) return
+        val manager = getSystemService(ConnectivityManager::class.java) ?: return
+        runCatching { manager.unregisterNetworkCallback(networkCallback) }
+    }
+
+    /**
+     * 防抖 ~1s 后重连：窗口内连续事件只保留最后一次；
+     * 已有重连在跑时直接忽略，避免并发重复重启内核。
+     */
+    private fun scheduleNetworkReconnect(reason: String) {
+        if (!connected || stopping.get()) return
+        if (SystemClock.elapsedRealtime() < networkEventsSuppressedUntilMs) return
+        if (networkReconnectRunning.get()) return
+        networkDebounceJob?.cancel()
+        networkDebounceJob = serviceScope.launch {
+            delay(NETWORK_RECONNECT_DEBOUNCE_MS)
+            // 进入实际重连后不再让 unregister 取消本协程：
+            // 停止指令会经 lifecycleMutex 串行排在重连之后执行。
+            networkDebounceJob = null
+            if (!connected || stopping.get()) return@launch
+            if (!networkReconnectRunning.compareAndSet(false, true)) return@launch
+            try {
+                lifecycleMutex.withLock {
+                    // 锁内复查：等待期间可能已收到停止指令或连接已断开。
+                    if (!connected || stopping.get()) return@withLock
+                    DiagLog.add("VPN", "网络切换触发内核重连（$reason）")
+                    runCatching { startInternal(currentRunMode) }
+                        .onFailure { e -> handleStartFailure(e) }
+                }
+            } finally {
+                networkReconnectRunning.set(false)
+                // 重连本身会改变 TUN/默认网络，刷新基线并短暂抑制，
+                // 防止自身引起的网络事件再次触发重连形成循环。
+                if (connected && !stopping.get()) {
+                    refreshNetworkBaseline()
+                    registerNetworkCallback()
                 }
             }
         }
@@ -378,6 +522,7 @@ class QingyuVpnService : VpnService() {
 
     private fun stopVpnAsync(stopSelfAfter: Boolean) {
         if (!stopping.compareAndSet(false, true)) return
+        unregisterNetworkCallback()
         serviceScope.launch {
             try {
                 lifecycleMutex.withLock {
