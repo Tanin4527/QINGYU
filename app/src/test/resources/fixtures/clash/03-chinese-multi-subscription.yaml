@@ -1,0 +1,111 @@
+# Golden fixture 03: 纯中文节点名/策略组名 + 多订阅（多个 proxy-providers）
+# 全部脱敏：example.com / 假 UUID / 假密码。节点名、组名、注释均为中文，
+# 用于验证 UTF-8 中文在解析、合并、导出全链路不乱码、不被过滤。
+混合端口说明: 本行是中文键名样本，解析器应忽略未知顶层键
+mixed-port: 7890
+mode: rule
+log-level: info
+
+proxy-providers:
+  订阅甲:
+    type: http
+    url: "https://example.com/subscription/jia.yaml"
+    interval: 3600
+    path: ./providers/jia.yaml
+    health-check:
+      enable: true
+      interval: 600
+      url: https://www.gstatic.com/generate_204
+  订阅乙:
+    type: http
+    url: "https://example.com/subscription/yi.yaml"
+    interval: 3600
+    path: ./providers/yi.yaml
+    health-check:
+      enable: true
+      interval: 600
+      url: https://www.gstatic.com/generate_204
+  订阅丙:
+    type: http
+    url: "https://example.com/subscription/bing.yaml"
+    interval: 7200
+    path: ./providers/bing.yaml
+    health-check:
+      enable: false
+
+proxies:
+  - name: "香港中转甲线"
+    type: vmess
+    server: xianggang.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000002
+    alterId: 0
+    cipher: auto
+    tls: true
+  - name: "东京直连乙线"
+    type: trojan
+    server: dongjing.example.com
+    port: 443
+    password: fake-pass
+    sni: dongjing.example.com
+  - name: "新加坡丙线（备用）"
+    type: ss
+    server: xinjiapo.example.com
+    port: 8388
+    cipher: aes-256-gcm
+    password: fake-pass
+    udp: true
+  - name: "洛杉矶丁线 · 晚高峰优化"
+    type: hysteria2
+    server: luoshanji.example.com
+    port: 443
+    password: fake-pass
+    sni: luoshanji.example.com
+
+proxy-groups:
+  - name: "手动选择"
+    type: select
+    use:
+      - 订阅甲
+      - 订阅乙
+      - 订阅丙
+    proxies:
+      - "香港中转甲线"
+      - "东京直连乙线"
+      - "新加坡丙线（备用）"
+      - "洛杉矶丁线 · 晚高峰优化"
+      - "自动测速"
+      - "故障转移"
+      - DIRECT
+  - name: "自动测速"
+    type: url-test
+    use:
+      - 订阅甲
+      - 订阅乙
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    tolerance: 80
+  - name: "故障转移"
+    type: fallback
+    use:
+      - 订阅丙
+    proxies:
+      - "新加坡丙线（备用）"
+    url: https://www.gstatic.com/generate_204
+    interval: 180
+  - name: "国内直连"
+    type: select
+    proxies:
+      - DIRECT
+      - "手动选择"
+  - name: "漏网之鱼"
+    type: select
+    proxies:
+      - "手动选择"
+      - "自动测速"
+      - DIRECT
+
+rules:
+  - DOMAIN-SUFFIX,example.cn,国内直连
+  - GEOIP,CN,国内直连
+  - MATCH,漏网之鱼

@@ -1,0 +1,107 @@
+# Golden fixture 04: 嵌套策略组（组引用组，三层嵌套）
+# 全部脱敏：example.com / 假 UUID / 假密码。
+# 嵌套结构：总选择 -> 地区组 -> 测速/转移子组 -> 具体节点。
+mixed-port: 7890
+mode: rule
+log-level: info
+
+proxies:
+  - name: "HK-01"
+    type: vmess
+    server: hk01.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000003
+    alterId: 0
+    cipher: auto
+    tls: true
+  - name: "HK-02"
+    type: vmess
+    server: hk02.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000004
+    alterId: 0
+    cipher: auto
+    tls: true
+  - name: "JP-01"
+    type: trojan
+    server: jp01.example.com
+    port: 443
+    password: fake-pass
+    sni: jp01.example.com
+  - name: "JP-02"
+    type: trojan
+    server: jp02.example.com
+    port: 443
+    password: fake-pass
+    sni: jp02.example.com
+  - name: "US-01"
+    type: ss
+    server: us01.example.com
+    port: 8388
+    cipher: aes-128-gcm
+    password: fake-pass
+    udp: true
+  - name: "US-02"
+    type: ss
+    server: us02.example.com
+    port: 8388
+    cipher: aes-128-gcm
+    password: fake-pass
+    udp: true
+
+proxy-groups:
+  # 第三层：叶子测速/转移组，只引用具体节点
+  - name: "HK-AUTO"
+    type: url-test
+    proxies: ["HK-01", "HK-02"]
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+  - name: "JP-AUTO"
+    type: url-test
+    proxies: ["JP-01", "JP-02"]
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+  - name: "US-FALLBACK"
+    type: fallback
+    proxies: ["US-01", "US-02"]
+    url: https://www.gstatic.com/generate_204
+    interval: 180
+  - name: "LOAD-BALANCE"
+    type: load-balance
+    proxies: ["HK-01", "JP-01", "US-01"]
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    strategy: consistent-hashing
+  # 第二层：地区组，引用第三层子组与本地区节点
+  - name: "亚洲"
+    type: select
+    proxies:
+      - "HK-AUTO"
+      - "JP-AUTO"
+      - "HK-01"
+      - "JP-01"
+  - name: "美洲"
+    type: select
+    proxies:
+      - "US-FALLBACK"
+      - "US-01"
+      - "US-02"
+  # 第一层：总选择，引用第二层地区组与负载均衡组
+  - name: "🚀 总选择"
+    type: select
+    proxies:
+      - "亚洲"
+      - "美洲"
+      - "LOAD-BALANCE"
+      - DIRECT
+  - name: "🎬 流媒体"
+    type: select
+    proxies:
+      - "🚀 总选择"
+      - "亚洲"
+      - "美洲"
+
+rules:
+  - DOMAIN-SUFFIX,streaming.example.com,🎬 流媒体
+  - GEOIP,CN,DIRECT
+  - MATCH,🚀 总选择
