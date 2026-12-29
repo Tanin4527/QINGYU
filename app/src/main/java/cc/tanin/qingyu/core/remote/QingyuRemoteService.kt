@@ -42,6 +42,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
@@ -86,6 +90,15 @@ class QingyuRemoteService : Service() {
         const val HEARTBEAT_ONLINE_MS = 10_000L
         /** 失败退避：3s → 5s → 15s → 30s（封顶 30s） */
         private val BACKOFF_MS = longArrayOf(3_000L, 5_000L, 15_000L, 30_000L)
+
+        /** REMOTE-71 / S5：单次心跳最多执行指令条数，超出部分丢弃（防中继异常批量刷指令）。 */
+        private const val MAX_COMMANDS_PER_HEARTBEAT = 20
+
+        /** REMOTE-71 / S5：持久化保留的最近已处理指令 id 上限（防重启后重放）。 */
+        private const val MAX_PROCESSED_IDS = 200
+
+        private const val PROCESSED_IDS_PREFS = "qingyu_remote_processed"
+        private const val PROCESSED_IDS_KEY = "processed_command_ids"
 
         @Volatile
         private var instance: QingyuRemoteService? = null
@@ -154,8 +167,12 @@ class QingyuRemoteService : Service() {
     /** v0.3.16 · DEV-49：本机稳定 deviceId，只算一次，随每次心跳上报做多机隔离。 */
     private val deviceId by lazy { RemoteController.deviceId(applicationContext) }
 
-    /** 已处理过的指令 id（防止中继重复投递时重复执行；只保留最近 200 个）。 */
+    /**
+     * 已处理过的指令 id（防止中继重复投递 / 服务重启后重放时重复执行；只保留最近 200 个）。
+     * REMOTE-71 / S5：从 SharedPreferences 持久化恢复，新增时同步落盘（执行前先记账，at-most-once）。
+     */
     private val processedIds = LinkedHashSet<String>()
+    private var processedIdsLoaded = false
 
     override fun onCreate() {
         super.onCreate()
@@ -292,7 +309,10 @@ class QingyuRemoteService : Service() {
         val commands: List<JsonElement> = root?.get("commands")?.let { el ->
             runCatching { el.jsonArray }.getOrNull()
         } ?: emptyList()
-        for (el in commands) {
+        if (commands.size > MAX_COMMANDS_PER_HEARTBEAT) {
+            DiagLog.add("REMOTE", "单次心跳指令 ${commands.size} 条超过上限 $MAX_COMMANDS_PER_HEARTBEAT，仅执行前 $MAX_COMMANDS_PER_HEARTBEAT 条，其余丢弃")
+        }
+        for (el in commands.take(MAX_COMMANDS_PER_HEARTBEAT)) {
             val obj: JsonObject = runCatching { el.jsonObject }.getOrNull() ?: continue
             runCatching { handleCommand(state, obj) }.onFailure { e ->
                 DiagLog.add("REMOTE", "处理远程指令异常：${e.message ?: e.javaClass.simpleName}")
@@ -302,14 +322,19 @@ class QingyuRemoteService : Service() {
     }
 
     private suspend fun handleCommand(state: AppState, cmd: JsonObject) {
-        val id = cmd.strOf("id")
+        val id = cmd.strOf("id").trim()
         val type = cmd.strOf("type")
-        if (id.isNotBlank()) {
-            synchronized(processedIds) {
-                if (processedIds.contains(id)) return
-                processedIds.add(id)
-                while (processedIds.size > 200) processedIds.remove(processedIds.first())
-            }
+        // REMOTE-71 / S5：空 id 无法去重、也无法可靠回执，直接拒绝执行，不让空 id 绕过去重。
+        if (id.isBlank()) {
+            DiagLog.add("REMOTE", "拒绝执行无 id 的远程指令（type=${type.ifBlank { "?" }}）：空 id 无法去重")
+            return
+        }
+        synchronized(processedIds) {
+            ensureProcessedIdsLoadedLocked()
+            if (processedIds.contains(id)) return
+            processedIds.add(id)
+            while (processedIds.size > MAX_PROCESSED_IDS) processedIds.remove(processedIds.first())
+            persistProcessedIdsLocked()
         }
         val ack = executor.execute(cmd)
         val summary = "${type.ifBlank { "?" }} → ${ack.status}${if (ack.message.isNotBlank()) " · ${ack.message.take(80)}" else ""}"
@@ -322,6 +347,34 @@ class QingyuRemoteService : Service() {
         }
         DiagLog.add("REMOTE", "执行远程指令 $summary")
         postAck(state, ack)
+    }
+
+    /** 首次使用时从 SharedPreferences 恢复最近已处理 id（调用方须持有 processedIds 锁）。 */
+    private fun ensureProcessedIdsLoadedLocked() {
+        if (processedIdsLoaded) return
+        processedIdsLoaded = true
+        val raw = runCatching {
+            getSharedPreferences(PROCESSED_IDS_PREFS, Context.MODE_PRIVATE)
+                .getString(PROCESSED_IDS_KEY, null)
+        }.getOrNull() ?: return
+        val ids = runCatching {
+            json.parseToJsonElement(raw).jsonArray.mapNotNull { el ->
+                runCatching { el.jsonPrimitive.contentOrNull }.getOrNull()?.trim()?.takeIf { it.isNotBlank() }
+            }
+        }.getOrDefault(emptyList())
+        // 只保留最近 MAX_PROCESSED_IDS 条，并保持原顺序做 FIFO 淘汰。
+        processedIds.addAll(ids.takeLast(MAX_PROCESSED_IDS))
+    }
+
+    /** 同步落盘已处理 id（调用方须持有 processedIds 锁）；commit 保证进程被杀前已记账。 */
+    private fun persistProcessedIdsLocked() {
+        val encoded = buildJsonArray { processedIds.forEach { add(JsonPrimitive(it)) } }.toString()
+        runCatching {
+            getSharedPreferences(PROCESSED_IDS_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putString(PROCESSED_IDS_KEY, encoded)
+                .commit()
+        }.onFailure { DiagLog.add("REMOTE", "已处理指令 id 持久化失败：${it.message ?: it.javaClass.simpleName}") }
     }
 
     private suspend fun postAck(state: AppState, ack: RemoteCommandExecutor.Ack) {
