@@ -3,6 +3,8 @@ package cc.tanin.qingyu.core.net
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
@@ -31,6 +33,7 @@ import java.net.Proxy
 import java.net.SocketTimeoutException
 import java.net.URLDecoder
 import java.net.UnknownHostException
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
@@ -54,7 +57,8 @@ import java.util.concurrent.TimeUnit
  *   完全卡死的连接；单条通道失败最多重试 3 次；
  * - [probeMirrors]：并发探测 5 大镜像 + 自定义镜像（`Range: bytes=0-65535`、6 秒超时、跟随重定向），返回真实延迟；
  * - [savePendingUpdate] / [findPendingDownloadedUpdate] / [clearPendingUpdate]：已下载待安装元数据（`pending.json`）跨进程恢复；
- * - [installViaSystem] / [installViaRoot]：免 Root 系统安装器 / Root `su -c pm install -r` 静默安装。
+ * - [installViaSystem] / [installViaRoot]：免 Root 系统安装器 / Root `su -c pm install -r` 静默安装；
+ *   两条路径安装前都先经 [verifyApkBeforeInstall] 校验包名与签名证书 SHA-256 指纹与当前已安装版本一致，不匹配直接拒绝。
  */
 
 @Serializable
@@ -144,6 +148,26 @@ object UpdateManager {
         val started: Boolean,
         val message: String,
     )
+
+    /** 安装前包名 / 签名证书校验结果：ok=false 时 message 为可直接展示的拒绝原因。 */
+    data class ApkSignatureVerifyResult(
+        val ok: Boolean,
+        val message: String,
+    )
+
+    /**
+     * 最近一次带 Context 入口（下载 / 待安装恢复 / 系统安装）缓存的 applicationContext。
+     *
+     * 旧的无 Context Root 入口 [installViaRoot]（File 版）靠它做安装前签名校验；只缓存
+     * applicationContext，不持有 Activity，不会泄漏界面。缓存为空时 Root 安装直接拒绝（fail-closed），
+     * 绝不跳过校验。新代码应优先调用带 Context 的 [installViaRoot] 重载。
+     */
+    @Volatile
+    private var cachedAppContext: Context? = null
+
+    private fun rememberContext(context: Context) {
+        cachedAppContext = context.applicationContext ?: context
+    }
 
     /**
      * 下载客户端（v0.3.6）：Proxy.NO_PROXY + 安全 DNS（IPv4 优先 / 过滤污染 / DoH 回退）。
@@ -589,6 +613,7 @@ object UpdateManager {
      * 记录 tag / assetName / expectedSize（实际文件长度）以及还原 Release 对话框所需的说明信息。
      */
     fun savePendingUpdate(context: Context, release: GithubRelease, asset: GithubAsset, file: File) {
+        rememberContext(context)
         runCatching {
             val dir = updatesDir(context)
             dir.mkdirs()
@@ -624,6 +649,7 @@ object UpdateManager {
      * - 否则返回 (file, release)，调用方无需联网即可直接进入 ReadyToInstall。
      */
     fun findPendingDownloadedUpdate(context: Context, currentVersion: String = Defaults.APP_VERSION): PendingUpdate? {
+        rememberContext(context)
         val dir = updatesDir(context)
         val metaFile = pendingMetaFile(context)
         if (!metaFile.exists()) {
@@ -705,6 +731,7 @@ object UpdateManager {
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
         onSpeed: (bytesPerSecond: Long) -> Unit = {},
     ): Result<File> = withContext(Dispatchers.IO) {
+        rememberContext(context)
         val safeName = sanitizeFileName(asset.name)
         val dir = File(context.cacheDir, "updates")
         val target = File(dir, safeName)
@@ -908,6 +935,110 @@ object UpdateManager {
         return cleaned.ifBlank { "qingyu-update.apk" }
     }
 
+    // ------------------------------------------------------------ 安装前校验（包名 + 签名证书 SHA-256）
+
+    /**
+     * 规范化签名证书 SHA-256 指纹：去掉冒号 / 连字符 / 空白并转大写。
+     * 不是 64 位十六进制（SHA-256 的固定长度）一律返回空串，表示指纹无效 / 缺失，校验时按拒绝处理。
+     */
+    fun normalizeCertificateFingerprint(raw: String): String {
+        val cleaned = raw.filterNot { it == ':' || it == '-' || it.isWhitespace() }.uppercase()
+        if (cleaned.length != 64 || cleaned.any { it !in '0'..'9' && it !in 'A'..'F' }) return ""
+        return cleaned
+    }
+
+    /** 证书原始字节的 SHA-256 指纹（64 位大写十六进制）；空字节返回空串。 */
+    fun certificateSha256Hex(certificateBytes: ByteArray): String {
+        if (certificateBytes.isEmpty()) return ""
+        return MessageDigest.getInstance("SHA-256").digest(certificateBytes)
+            .joinToString("") { byte -> "%02X".format(byte.toInt() and 0xFF) }
+    }
+
+    /**
+     * 纯函数校验（可单测）：更新包的包名必须与当前应用一致，且签名证书 SHA-256 指纹集合
+     * 必须与当前已安装版本完全一致（多签名者时集合须相等，多一个 / 少一个都拒绝）。
+     * 任一侧指纹为空或无效直接拒绝，绝不因「读不到指纹」而放行。
+     */
+    fun verifyApkSignatureMatch(
+        expectedPackageName: String,
+        archivePackageName: String?,
+        installedFingerprints: Collection<String>,
+        archiveFingerprints: Collection<String>,
+    ): ApkSignatureVerifyResult {
+        val expected = expectedPackageName.trim()
+        val archive = archivePackageName?.trim().orEmpty()
+        if (expected.isEmpty() || archive.isEmpty() || archive != expected) {
+            return ApkSignatureVerifyResult(
+                ok = false,
+                message = "更新包包名不匹配（期望 $expected，实际 ${archive.ifEmpty { "未知" }}），已拒绝安装",
+            )
+        }
+        val installed = installedFingerprints.map { normalizeCertificateFingerprint(it) }.filter { it.isNotEmpty() }.toSet()
+        val incoming = archiveFingerprints.map { normalizeCertificateFingerprint(it) }.filter { it.isNotEmpty() }.toSet()
+        if (installed.isEmpty() || incoming.isEmpty()) {
+            return ApkSignatureVerifyResult(
+                ok = false,
+                message = "无法读取${if (installed.isEmpty()) "当前版本" else "更新包"}的签名证书指纹，已拒绝安装",
+            )
+        }
+        if (installed != incoming) {
+            return ApkSignatureVerifyResult(
+                ok = false,
+                message = "更新包签名证书与当前版本不一致，已拒绝安装，请重新下载官方更新包",
+            )
+        }
+        return ApkSignatureVerifyResult(ok = true, message = "包名与签名证书 SHA-256 校验通过")
+    }
+
+    /** 读取 PackageInfo 的签名证书 SHA-256 指纹集合：API 28+ 用 signingInfo，旧 API 回落 signatures。 */
+    private fun signingCertificateFingerprints(info: PackageInfo): Set<String> {
+        val signatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            info.signingInfo?.apkContentsSigners?.toList().orEmpty()
+        } else {
+            @Suppress("DEPRECATION")
+            info.signatures?.toList().orEmpty()
+        }
+        return signatures.map { certificateSha256Hex(it.toByteArray()) }.filter { it.isNotEmpty() }.toSet()
+    }
+
+    private fun signingInfoFlags(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            @Suppress("DEPRECATION")
+            PackageManager.GET_SIGNATURES
+        }
+
+    /**
+     * 安装前校验入口：解析更新包的包名与签名证书指纹，并与当前已安装版本比对。
+     * 解析失败 / 包名不符 / 指纹为空或不一致都返回 ok=false，调用方必须拒绝安装。
+     */
+    fun verifyApkBeforeInstall(context: Context, apk: File): ApkSignatureVerifyResult {
+        rememberContext(context)
+        if (!apk.isFile || apk.length() <= 0L) {
+            return ApkSignatureVerifyResult(ok = false, message = "安装包不存在，请重新下载")
+        }
+        val pm = context.packageManager
+        val flags = signingInfoFlags()
+        val archiveInfo = runCatching { pm.getPackageArchiveInfo(apk.absolutePath, flags) }.getOrNull()
+            ?: return ApkSignatureVerifyResult(ok = false, message = "无法解析更新包，已拒绝安装，请重新下载")
+        // 部分机型读归档签名需要 sourceDir 指向 APK 本身
+        archiveInfo.applicationInfo?.apply {
+            sourceDir = apk.absolutePath
+            publicSourceDir = apk.absolutePath
+        }
+        val installedInfo = runCatching { pm.getPackageInfo(context.packageName, flags) }.getOrNull()
+            ?: return ApkSignatureVerifyResult(ok = false, message = "无法读取当前版本的签名信息，已拒绝安装")
+        val result = verifyApkSignatureMatch(
+            expectedPackageName = context.packageName,
+            archivePackageName = archiveInfo.packageName,
+            installedFingerprints = signingCertificateFingerprints(installedInfo),
+            archiveFingerprints = signingCertificateFingerprints(archiveInfo),
+        )
+        DiagLog.add("UPDATE", "安装前校验 ${apk.name}：${result.message}")
+        return result
+    }
+
     // ------------------------------------------------------------ 安装（免 Root）
 
     /** Android 8.0+ 是否已允许本应用安装未知来源应用。 */
@@ -923,6 +1054,10 @@ object UpdateManager {
     fun installViaSystem(context: Context, apk: File): InstallOutcome {
         if (!apk.exists() || apk.length() <= 0L) {
             return InstallOutcome(false, "安装包不存在，请重新下载")
+        }
+        val verify = verifyApkBeforeInstall(context, apk)
+        if (!verify.ok) {
+            return InstallOutcome(false, verify.message)
         }
         if (!canInstallPackages(context)) {
             val opened = runCatching {
@@ -955,12 +1090,38 @@ object UpdateManager {
     // ------------------------------------------------------------ 安装（Root 静默）
 
     /**
-     * Root 静默安装：`su -c pm install -r "<apkPath>"`，60 秒超时，捕获退出码与输出。
+     * Root 静默安装（带 Context，推荐入口）：先校验包名与签名证书 SHA-256 指纹，
+     * 不匹配直接拒绝，绝不执行 `pm install`；校验通过后走 [installViaRootVerified]。
+     */
+    suspend fun installViaRoot(context: Context, apk: File): InstallOutcome {
+        if (!apk.exists() || apk.length() <= 0L) {
+            return InstallOutcome(false, "安装包不存在，请重新下载")
+        }
+        val verify = verifyApkBeforeInstall(context, apk)
+        if (!verify.ok) {
+            return InstallOutcome(false, verify.message)
+        }
+        return installViaRootVerified(apk)
+    }
+
+    /**
+     * Root 静默安装（旧入口，兼容现有调用方）：用此前下载 / 待安装恢复时缓存的
+     * applicationContext 做同样的安装前校验；缓存为空（无法校验）时直接拒绝，不跳过校验。
+     */
+    suspend fun installViaRoot(apk: File): InstallOutcome {
+        val context = cachedAppContext
+            ?: return InstallOutcome(false, "无法校验更新包签名（缺少应用上下文），已拒绝 Root 安装，请重新下载后再试")
+        return installViaRoot(context, apk)
+    }
+
+    /**
+     * Root 静默安装本体：`su -c pm install -r "<apkPath>"`，60 秒超时，捕获退出码与输出。
+     * 只允许在 [verifyApkBeforeInstall] 通过后调用。
      *
      * 注意：`pm install -r` 覆盖安装本应用时，系统通常会结束当前进程并用新版本重启，
      * 调用方应在执行前先写诊断日志（本函数入口也会记录一条）。
      */
-    suspend fun installViaRoot(apk: File): InstallOutcome = withContext(Dispatchers.IO) {
+    private suspend fun installViaRootVerified(apk: File): InstallOutcome = withContext(Dispatchers.IO) {
         if (!apk.exists() || apk.length() <= 0L) {
             return@withContext InstallOutcome(false, "安装包不存在，请重新下载")
         }
