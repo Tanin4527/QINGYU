@@ -2,6 +2,7 @@ package cc.tanin.qingyu.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.HorizontalDivider
@@ -22,6 +24,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -41,6 +44,7 @@ import cc.tanin.qingyu.ui.components.ConfirmDialog
 import cc.tanin.qingyu.ui.components.EmptyState
 import cc.tanin.qingyu.ui.components.GlassGroup
 import cc.tanin.qingyu.ui.components.InfoNote
+import cc.tanin.qingyu.ui.components.PillChip
 import cc.tanin.qingyu.ui.components.QySwitch
 import cc.tanin.qingyu.ui.components.QyTopBar
 import cc.tanin.qingyu.ui.components.SectionHeader
@@ -49,6 +53,7 @@ import cc.tanin.qingyu.ui.components.TopActionButton
 import cc.tanin.qingyu.ui.components.glassGroupItem
 import cc.tanin.qingyu.ui.theme.LocalQyColors
 import cc.tanin.qingyu.ui.theme.QyColors
+import kotlinx.coroutines.launch
 
 @Composable
 fun ExtensionsScreen(
@@ -68,8 +73,16 @@ fun ExtensionsScreen(
     val hintShape = RoundedCornerShape(14.dp)
     // 待确认删除的扩展项：(类型, id, 名称)
     var pendingDelete by remember { mutableStateOf<Triple<String, String, String>?>(null) }
+    // UI-91：四入口定位对应段（按各段实际条数计算 LazyColumn 下标，空段占 1 项）
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val rewriteHeaderIndex = 1
+    val scriptHeaderIndex = rewriteHeaderIndex + 1 + maxOf(1, state.rewrites.size)
+    val pluginHeaderIndex = scriptHeaderIndex + 1 + maxOf(1, state.scripts.size) + 1
+    val deeplinkHeaderIndex = pluginHeaderIndex + 1 + maxOf(1, state.plugins.size) + 1
 
     LazyColumn(
+        state = listState,
         modifier = Modifier
             .fillMaxSize()
             .background(c.bg),
@@ -94,6 +107,13 @@ fun ExtensionsScreen(
                         .background(if (isRoot) c.warnSoft else c.accentSoft)
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                 )
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PillChip(text = "复写规则", selected = false, onClick = { scope.launch { listState.animateScrollToItem(rewriteHeaderIndex) } })
+                    PillChip(text = "脚本", selected = false, onClick = { scope.launch { listState.animateScrollToItem(scriptHeaderIndex) } })
+                    PillChip(text = "插件", selected = false, onClick = { scope.launch { listState.animateScrollToItem(pluginHeaderIndex) } })
+                    PillChip(text = "快捷指令", selected = false, onClick = { scope.launch { listState.animateScrollToItem(deeplinkHeaderIndex) } })
+                }
             }
         }
 
@@ -319,6 +339,8 @@ private fun ExtensionRow(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
                     )
+                    Spacer(Modifier.width(6.dp))
+                    Tag(text = "示例 / 规划中", kind = "warn")
                     if (!checked) {
                         Spacer(Modifier.width(6.dp))
                         Tag(text = "停用", kind = "muted")
@@ -336,6 +358,8 @@ private fun ExtensionRow(
                 }
             }
             QySwitch(checked = checked, onCheckedChange = { onToggle() })
+            // UI-91：开关与删除 × 区隔 ≥16dp，避免误触危险操作（删除另有确认弹窗）
+            Spacer(Modifier.width(16.dp))
             Text(
                 text = "✕",
                 color = c.bad,
