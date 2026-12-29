@@ -61,6 +61,22 @@ exit 7
 MOCK
 chmod +x "$BIN/curl"
 
+# ---------------------------------------------------------------- mock ip（DAEMON-50 分表路由回退）
+# 输出由 $MOCK_DIR/ip_route_default_all / ip_route_get 文件控制；文件不存在则失败（无路由）。
+cat > "$BIN/ip" <<'MOCK'
+#!/bin/sh
+MOCK_DIR="${MOCK_DIR:?}"
+printf 'ip %s\n' "$*" >> "$MOCK_DIR/ip_calls.log"
+case "$*" in
+  "route show default table all") _f="$MOCK_DIR/ip_route_default_all" ;;
+  "route get 223.5.5.5") _f="$MOCK_DIR/ip_route_get" ;;
+  *) exit 1 ;;
+esac
+[ -f "$_f" ] || exit 1
+cat "$_f"
+MOCK
+chmod +x "$BIN/ip"
+
 export PATH="$BIN:$PATH"
 export QINGYU_DAEMON_LIB=1
 export QINGYU_BASE="$TMP/base"
@@ -77,7 +93,8 @@ mkdir -p "$QINGYU_BASE" "$QINGYU_APP_FILES/mihomo" "$QINGYU_NET_CLASS_DIR"
 reset_mock() {
   rm -f "$MOCK_DIR/calls.log" "$MOCK_DIR/http_rules" "$MOCK_DIR/doh_223" "$MOCK_DIR/doh_223.rc" \
         "$MOCK_DIR/doh_cf" "$MOCK_DIR/doh_cf.rc" "$IP_CACHE" "$DOH_OUT" "$TMP/doh.out" "$TMP/body.out" \
-        "$BASE/proxy.port" "$MIX_DIR/proxy.port" "$BASE/auth.hdr"
+        "$BASE/proxy.port" "$MIX_DIR/proxy.port" "$BASE/auth.hdr" \
+        "$MOCK_DIR/ip_calls.log" "$MOCK_DIR/ip_route_default_all" "$MOCK_DIR/ip_route_get"
   rm -rf "$QINGYU_NET_CLASS_DIR"
   mkdir -p "$QINGYU_NET_CLASS_DIR"
   PHYS_IFACE=""
@@ -387,6 +404,45 @@ printf 'Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWind
 mock_iface tun0 up; mock_default_route tun0 0
 if detect_physical_iface >/dev/null 2>&1; then bad "detect no physical iface fails"; else ok; fi
 eq "detect no physical iface empty" "" "$PHYS_IFACE"
+
+# DAEMON-50 回归 1：蜂窝 rmnet_data0 operstate=unknown 视为可用；lo/tun*/dummy* 即使 unknown 仍排除
+reset_mock
+printf 'Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n' > "$QINGYU_PROC_NET_ROUTE"
+mock_iface tun0 unknown;       mock_default_route tun0 0
+mock_iface lo unknown;         mock_default_route lo 0
+mock_iface dummy0 unknown;     mock_default_route dummy0 0
+mock_iface rmnet_data0 unknown; mock_default_route rmnet_data0 10
+detect_physical_iface >/dev/null 2>&1
+eq "DAEMON-50 rmnet_data0 unknown detected" "rmnet_data0" "$PHYS_IFACE"
+if iface_is_up rmnet_data0; then ok; else bad "iface_is_up accepts unknown rmnet_data0"; fi
+if iface_is_up tun0; then bad "iface_is_up excludes tun0 unknown"; else ok; fi
+if iface_is_up lo; then bad "iface_is_up excludes lo unknown"; else ok; fi
+if iface_is_up dummy0; then bad "iface_is_up excludes dummy0 unknown"; else ok; fi
+
+# DAEMON-50 回归 2：空 /proc/net/route（Android 分表路由）回退 ip route show default table all，
+# 过滤 tun/lo、跳过 unreachable 行，在物理网卡里取 metric 最小者
+reset_mock
+: > "$QINGYU_PROC_NET_ROUTE"
+mock_iface tun0 up
+mock_iface lo up
+mock_iface rmnet_data0 unknown
+mock_iface wlan0 up
+cat > "$MOCK_DIR/ip_route_default_all" <<'ROUTES'
+default dev tun0 table 100 proto static metric 0
+default via 10.0.0.1 dev rmnet_data0 table 123 proto static metric 100
+default via 192.168.1.1 dev wlan0 table main proto dhcp metric 600
+unreachable default dev wlan0 table main proto static metric 0
+ROUTES
+detect_physical_iface >/dev/null 2>&1
+eq "DAEMON-50 empty proc route falls back to ip route table all" "rmnet_data0" "$PHYS_IFACE"
+if grep -q "^ip route show default table all$" "$MOCK_DIR/ip_calls.log"; then ok; else bad "fallback calls ip route show default table all"; fi
+
+# DAEMON-50：table all 也无物理默认路由时，再回退 ip route get 223.5.5.5 的 dev
+rm -f "$MOCK_DIR/ip_route_default_all"
+printf '223.5.5.5 via 10.0.0.1 dev rmnet_data0 src 10.0.0.2 uid 0\n' > "$MOCK_DIR/ip_route_get"
+detect_physical_iface >/dev/null 2>&1
+eq "DAEMON-50 falls back to ip route get dev" "rmnet_data0" "$PHYS_IFACE"
+if grep -q "^ip route get 223.5.5.5$" "$MOCK_DIR/ip_calls.log"; then ok; else bad "fallback calls ip route get 223.5.5.5"; fi
 
 # DoH + pin 直连均带 --interface phys7；token 只进 auth.hdr（600），不进 curl 命令行
 setup_phys_ifaces

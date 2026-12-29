@@ -6,6 +6,9 @@
 #   DEVICE_TOKEN 改走 chmod 600 的 $BASE/auth.hdr（curl -H @file），不进 curl 命令行；
 #   remote.env 改逐行白名单解析（仅 RELAY_URL/DEVICE_TOKEN/PKG，绝不执行文件内容）；
 #   响应临时文件回落改用 mktemp，不再用可预测的固定路径。
+# DAEMON-50：4G/5G 蜂窝网卡 operstate 常为 unknown（rmnet_data* 等），iface_is_up 接受 up/unknown
+#   （仍排除 lo/tun*/dummy*）；/proc/net/route 无默认物理网卡时（Android 分表路由）回退
+#   ip route show default table all，再回退 ip route get 223.5.5.5 探测出口网卡。
 # v0.3.12 动态端口：本机代理端口不再写死 127.0.0.1:7890（CFG-27 后默认监听 HTTP 7222 / SOCKS5 7221）：
 #   - PROXY_PORT 优先读取 $BASE/proxy.port（仅接受 1..65535 纯数字），其次 $MIX_DIR/proxy.port（App 引擎启动时写入的实际 HTTP/mixed 端口），
 #     再探测 7222（wifiHttpPort 默认值）是否在监听，最后回落 7890；
@@ -290,12 +293,15 @@ is_physical_iface_name() {
 }
 
 iface_is_up() {
+  # DAEMON-50：蜂窝网卡（rmnet_data* 等）operstate 常为 unknown 而非 up，同样视为可用；
+  # lo / tun* / dummy* 即使 up/unknown 也排除（与 is_physical_iface_name 口径一致）。
+  is_physical_iface_name "$1" || return 1
   _iu_state=$(cat "$NET_CLASS_DIR/$1/operstate" 2>/dev/null | tr -d ' \r\n')
-  [ "$_iu_state" = "up" ]
+  [ "$_iu_state" = "up" ] || [ "$_iu_state" = "unknown" ]
 }
 
 consider_default_iface() {
-  # consider_default_iface <iface> <metric>：候选须为物理网卡且 up，保留 metric 最小者
+  # consider_default_iface <iface> <metric>：候选须为物理网卡且 up/unknown，保留 metric 最小者
   is_physical_iface_name "$1" || return 0
   iface_is_up "$1" || return 0
   case "$2" in ''|*[!0-9]*) _cd_metric=0 ;; *) _cd_metric="$2" ;; esac
@@ -305,9 +311,35 @@ consider_default_iface() {
   fi
 }
 
+consider_ip_route_line() {
+  # consider_ip_route_line <line> [default]：从 ip route 输出一行里取 dev/metric 喂 consider_default_iface。
+  # 带 default 参数时只接受以 default 开头的行（跳过 unreachable default 等）；ip route get 的首行不带。
+  _ci_dev=""
+  _ci_metric=0
+  _ci_prev=""
+  _ci_first=1
+  for _ci_tok in $1; do
+    if [ "$_ci_first" = "1" ]; then
+      _ci_first=0
+      if [ "${2:-}" = "default" ] && [ "$_ci_tok" != "default" ]; then
+        return 0
+      fi
+    fi
+    case "$_ci_prev" in
+      dev) _ci_dev="$_ci_tok" ;;
+      metric) _ci_metric="$_ci_tok" ;;
+    esac
+    _ci_prev="$_ci_tok"
+  done
+  [ -n "$_ci_dev" ] && consider_default_iface "$_ci_dev" "$_ci_metric"
+  return 0
+}
+
 detect_physical_iface() {
   # DAEMON-45：动态探测物理默认出口网卡（不写死具体网卡名）：默认路由里挑物理、up、metric 最小者。
-  # 优先读 /proc/net/route（Destination=00000000 为默认路由），不可读时回退 ip route show default。
+  # DAEMON-50：operstate 接受 up/unknown（蜂窝）；优先读 /proc/net/route（Destination=00000000
+  # 为默认路由），未找到默认物理网卡时（Android 分表路由下 /proc 可能为空/无默认行）继续回退
+  # ip route show default table all（过滤非 tun/lo），仍无则 ip route get 223.5.5.5 探测。
   # 结果写入 PHYS_IFACE 并输出；无可用物理网卡时 PHYS_IFACE 为空（调用方走无 --interface 兜底）。
   PHYS_IFACE=""
   _cd_best_metric=999999
@@ -318,26 +350,18 @@ detect_physical_iface() {
       [ "${2:-}" = "00000000" ] || continue
       consider_default_iface "$1" "${7:-0}"
     done < "$PROC_NET_ROUTE"
-  elif command -v ip >/dev/null 2>&1; then
-    ip route show default 2>/dev/null | while IFS= read -r _di_line || [ -n "$_di_line" ]; do
-      _di_dev=""
-      _di_metric=0
-      _di_prev=""
-      for _di_tok in $_di_line; do
-        case "$_di_prev" in
-          dev) _di_dev="$_di_tok" ;;
-          metric) _di_metric="$_di_tok" ;;
-        esac
-        _di_prev="$_di_tok"
-      done
-      [ -n "$_di_dev" ] && consider_default_iface "$_di_dev" "$_di_metric"
-      # 子 shell 里无法回写 PHYS_IFACE，输出候选供外层收集
-      [ -n "$PHYS_IFACE" ] && echo "$_cd_best_metric $PHYS_IFACE"
-    done > "$BASE/.phys-iface.tmp" 2>/dev/null
-    if [ -s "$BASE/.phys-iface.tmp" ]; then
-      PHYS_IFACE=$(sort -n "$BASE/.phys-iface.tmp" 2>/dev/null | head -n 1 | cut -d' ' -f2)
-    fi
-    rm -f "$BASE/.phys-iface.tmp" 2>/dev/null || true
+  fi
+  if [ -z "$PHYS_IFACE" ] && command -v ip >/dev/null 2>&1; then
+    _di_routes=$(ip route show default table all 2>/dev/null)
+    while IFS= read -r _di_line || [ -n "$_di_line" ]; do
+      [ -n "$_di_line" ] && consider_ip_route_line "$_di_line" default
+    done <<EOF
+$_di_routes
+EOF
+  fi
+  if [ -z "$PHYS_IFACE" ] && command -v ip >/dev/null 2>&1; then
+    _di_get=$(ip route get 223.5.5.5 2>/dev/null | head -n 1)
+    [ -n "$_di_get" ] && consider_ip_route_line "$_di_get"
   fi
   [ -n "$PHYS_IFACE" ] && echo "$PHYS_IFACE"
   [ -n "$PHYS_IFACE" ]
