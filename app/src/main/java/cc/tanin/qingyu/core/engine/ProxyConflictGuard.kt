@@ -19,13 +19,16 @@ data class ProxyTakeoverResult(
 )
 
 /**
- * TAKEOVER-61：Root 独占接管——启动前扫描 `/proc/[pid]/cmdline` 识别其它代理内核
- * （如 Box for Root 的 mihomo），默认自动结束它们并短暂轮询等待其退出（端口/TUN 随之释放），
- * 避免与本应用内核抢控制器端口（9090）/ TUN 而串台。
+ * TAKEOVER-61/70：Root 独占接管——启动前扫描 `/proc/[pid]/cmdline` 识别其它代理内核
+ * （如 Box for Root 的 mihomo）；仅当用户显式开启 exclusiveTakeover（默认关）时才自动
+ * 结束它们并短暂轮询等待其退出（端口/TUN 随之释放），避免与本应用内核抢控制器
+ * 端口（9090）/ TUN 而串台。
  *
  * 安全边界：
  * - 严格排除本应用：cmdline 含 `cc.tanin.qingyu`（应用进程、自身 libmihomo.so 路径、
  *   filesDir/mihomo 工作目录）的进程一律不识别、不结束；自身 pid（/proc/self）同样排除。
+ * - 发信号前（尤其 SIGKILL 前）再次读取 `/proc/<pid>/cmdline` 与扫描时的原目标核对：
+ *   内核名一致才结束；读不到、已退出或身份已变化（疑似 PID 复用）一律跳过，防误杀。
  * - 只按可执行文件名精确匹配已知内核名，不做子串匹配，避免误杀编辑器/grep 等
  *   仅在参数里提到 mihomo 的进程。
  * - 日志只写 pid 与内核名，不写完整 cmdline（参数可能含配置路径等敏感信息）。
@@ -134,10 +137,20 @@ object ProxyConflictGuard {
             return ProxyTakeoverResult(enabled = false, found = found, remaining = found)
         }
         DiagLog.add("ENGINE", "独占接管（TAKEOVER-61）：发现其它代理内核 $summary，自动结束并等待端口/TUN 释放")
-        runCatching { killPids(found.map { it.pid }, false) }
+        val originalByPid = found.associateBy { it.pid }
+        val termTargets = reverifiedTargets(procDir, found, "SIGTERM")
+        if (termTargets.isNotEmpty()) {
+            runCatching { killPids(termTargets.map { it.pid }, false) }
+        }
         var remaining = waitUntilGone(procDir, found.map { it.pid }.toSet(), pollIntervalMs, termWaitMs)
         if (remaining.isNotEmpty()) {
-            runCatching { killPids(remaining.map { it.pid }, true) }
+            // TAKEOVER-70：SIGKILL 前按扫描时的原目标（pid + 内核名）再次复核 cmdline，
+            // 防止等待期间原进程已退出、pid 被无关进程复用时误杀；核对不一致/不可读不杀。
+            val killCandidates = remaining.map { originalByPid[it.pid] ?: it }
+            val killTargets = reverifiedTargets(procDir, killCandidates, "SIGKILL")
+            if (killTargets.isNotEmpty()) {
+                runCatching { killPids(killTargets.map { it.pid }, true) }
+            }
             remaining = waitUntilGone(procDir, remaining.map { it.pid }.toSet(), pollIntervalMs, killWaitMs)
         }
         if (remaining.isEmpty()) {
@@ -150,6 +163,35 @@ object ProxyConflictGuard {
             )
         }
         return ProxyTakeoverResult(enabled = true, found = found, remaining = remaining)
+    }
+
+    /**
+     * TAKEOVER-70：发信号前身份复核——逐个重读 `/proc/<pid>/cmdline` 重新识别内核，
+     * 只有与扫描时原目标 [OtherProxyKernel.kernel] 一致的才返回（可结束）；读不到、
+     * cmdline 为空或识别结果不一致（已退出 / PID 被复用 / 变成其它进程）一律跳过并
+     * 写诊断日志（只写 pid 与原内核名，不写 cmdline）。fail-closed：宁可不杀，不误杀。
+     */
+    internal fun reverifiedTargets(
+        procDir: File,
+        targets: List<OtherProxyKernel>,
+        signalLabel: String,
+    ): List<OtherProxyKernel> {
+        val verified = ArrayList<OtherProxyKernel>()
+        for (target in targets) {
+            val cmdline = runCatching { File(File(procDir, target.pid.toString()), "cmdline").readBytes() }
+                .getOrNull()
+            val currentKernel = cmdline?.takeIf { it.isNotEmpty() }?.let { identifyKernel(it) }
+            if (currentKernel == target.kernel) {
+                verified.add(target)
+            } else {
+                DiagLog.add(
+                    "ENGINE",
+                    "独占接管 $signalLabel 前身份复核未通过：跳过 ${target.kernel}(pid=${target.pid})" +
+                        "（cmdline 不可读或身份已变化，疑似已退出/PID 复用，防误杀）",
+                )
+            }
+        }
+        return verified
     }
 
     /** 轮询重扫直到目标 pid 全部消失或超时；返回仍存活的目标进程。 */
