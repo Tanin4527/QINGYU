@@ -6,7 +6,7 @@ package cc.tanin.qingyu.core.model
  */
 object Defaults {
 
-    const val APP_VERSION = "0.3.16"
+    const val APP_VERSION = "0.3.17"
 
     /** Loon 内置策略（12 项，含 NO-DROP 变体）；mihomo 只认 DIRECT / REJECT / REJECT-DROP，导出时折叠。 */
     val rejectPolicies = listOf(
