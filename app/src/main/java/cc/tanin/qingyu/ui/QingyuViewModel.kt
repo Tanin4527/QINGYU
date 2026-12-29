@@ -430,14 +430,58 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     fun addLog(tag: String, message: String) = DiagLog.add(tag, message)
     fun navigateTo(route: String) { _routeRequests.tryEmit(route) }
 
+    /**
+     * VM-55：内核未运行时 estimateLatency 只是本地估算（假延迟），只允许进内存状态供界面展示，
+     * 绝不能持久化进 DataStore。这里记录 nodeId → (估算前的真实/原有 ms, 估算 ms)，
+     * 落盘快照统一把估算值还原为原有 ms；后续任何无关 mutate 也不会把假延迟顺带写盘。
+     */
+    private val transientEstimatedMs = mutableMapOf<String, Pair<Int, Int>>()
+
+    /** 把估算延迟写进内存状态（不发 saveRequests、不更新可持久化的 latestState）。 */
+    private fun applyEstimatedLatency(estimates: Map<String, Int>) {
+        if (estimates.isEmpty()) return
+        val current = _state.value
+        estimates.forEach { (id, ms) ->
+            val node = current.nodes.firstOrNull { it.id == id } ?: return@forEach
+            val baseline = transientEstimatedMs[id]?.first ?: node.ms
+            transientEstimatedMs[id] = baseline to ms
+        }
+        val next = current.copy(
+            nodes = current.nodes.map { n -> estimates[n.id]?.let { n.copy(ms = it) } ?: n },
+        )
+        if (next == current) return
+        _state.value = next
+    }
+
+    /** 生成可落盘快照：仍显示估算值的节点还原为估算前 ms；ms 已被真实测速等改掉的节点清除估算记录。 */
+    private fun snapshotForPersist(state: AppState): AppState {
+        if (transientEstimatedMs.isEmpty()) return state
+        transientEstimatedMs.keys.retainAll(state.nodes.mapTo(HashSet()) { it.id })
+        if (transientEstimatedMs.isEmpty()) return state
+        var changed = false
+        val nodes = state.nodes.map { n ->
+            val entry = transientEstimatedMs[n.id] ?: return@map n
+            if (n.ms != entry.second) {
+                transientEstimatedMs.remove(n.id)
+                n
+            } else {
+                changed = true
+                n.copy(ms = entry.first)
+            }
+        }
+        return if (changed) state.copy(nodes = nodes) else state
+    }
+
     private fun mutate(transform: (AppState) -> AppState) {
         val current = _state.value
         val next = transform(current)
         // 避免「点了没变化」也生成新状态对象、触发整屏重组与写盘。
         if (next == current) return
         _state.value = next
-        qingyuApp.updateState(next)
-        saveRequests.trySend(next)
+        // VM-55：latestState 与 DataStore 只接收剥离了估算假延迟的快照。
+        val persistable = snapshotForPersist(next)
+        qingyuApp.updateState(persistable)
+        saveRequests.trySend(persistable)
         // v0.3.4：切换配置档案时清掉旧的诚实测速提示（避免下文提示还在说上一个档案，和上方横幅打架）
         if (next.useCustomYaml != current.useCustomYaml ||
             next.customYamlProfileId != current.customYamlProfileId ||
@@ -793,6 +837,8 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         val group = _state.value.groups.firstOrNull { it.id == groupId }
             ?: _state.value.groups.firstOrNull { it.name == groupId }
             ?: return
+        // VM-55：先记录切换前的选择，内核 selectProxy 失败时回滚，避免界面与内核实际选择不一致。
+        val prevSelection = _state.value.groupSelections[group.id]
         mutate { it.copy(groupSelections = it.groupSelections + (group.id to itemId)) }
         val label = YamlExporter.itemLabel(_state.value, itemId)
         addLog("POLICY", "${group.name} → $label")
@@ -813,21 +859,46 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
             }.onFailure { e ->
-                addLog("POLICY", "mihomo 控制器切换失败：${e.message ?: "控制器无响应"}")
-                showToast("内核切换失败：${e.message ?: "控制器无响应"}")
+                // VM-55：回滚到 prevSelection（无旧选择则移除该组选择键）；
+                // 若等待期间用户已改选其他成员，不覆盖更新的选择。
+                if (_state.value.groupSelections[group.id] == itemId) {
+                    mutate { s ->
+                        s.copy(
+                            groupSelections = if (prevSelection == null) {
+                                s.groupSelections - group.id
+                            } else {
+                                s.groupSelections + (group.id to prevSelection)
+                            },
+                        )
+                    }
+                }
+                addLog("POLICY", "mihomo 控制器切换失败：${e.message ?: "控制器无响应"}，已回滚 ${group.name} 的选择")
+                showToast("内核切换失败，已回滚选择：${e.message ?: "控制器无响应"}")
             }
         }
     }
 
     fun selectNode(id: String) {
         val state = _state.value
-        val target = state.nodes.firstOrNull { it.id == id } ?: state.groups.firstOrNull { it.id == id }
-        if (target == null) {
+        val targetName = state.nodes.firstOrNull { it.id == id }?.name
+            ?: state.groups.firstOrNull { it.id == id }?.name
+        if (targetName == null) {
             showToast("未找到节点或策略组：$id")
             return
         }
-        val firstGroup = state.groups.firstOrNull() ?: return
-        selectGroupItem(firstGroup.id, id)
+        // VM-55：不再写死切第一个组；主 select 组口径与 PoliciesScreen.preferredMainGroupId 一致——
+        // 优先名称含「主策略 / 节点选择 / 手动选择 / Proxy / Select」的组，其次第一个 select 组，最后第一个组。
+        val keywords = listOf("主策略", "节点选择", "手动选择", "proxy", "select")
+        val mainGroup = state.groups.firstOrNull { g -> keywords.any { k -> g.name.lowercase().contains(k) } }
+            ?: state.groups.firstOrNull { it.type == "select" }
+            ?: state.groups.firstOrNull()
+            ?: return
+        // VM-55：优先写入与 group.items 匹配的键。同步来的组 items 可能是真实成员名而非内部 id，
+        // 内置策略还可能是 DIRECT / REJECT 等 mihomo 名称；都不匹配时才回落内部 id。
+        val itemKey = listOf(id, targetName, YamlExporter.groupItemLabel(state, id))
+            .firstOrNull { it in mainGroup.items }
+            ?: id
+        selectGroupItem(mainGroup.id, itemKey)
     }
 
     fun addGroup(name: String, type: String) {
@@ -1088,8 +1159,9 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         val api = MihomoRuntime.activeApi()
         if (api == null) {
             val ms = UriParser.estimateLatency(node.code, node.name + System.currentTimeMillis())
-            mutate { s -> s.copy(nodes = s.nodes.map { if (it.id == nodeId) it.copy(ms = ms) else it }) }
-            addLog("TEST", "内核未运行：${node.name} 使用本地估算 ${ms}ms（非真实测速）")
+            // VM-55：估算假延迟只进内存展示，不持久化写入 DataStore。
+            applyEstimatedLatency(mapOf(nodeId to ms))
+            addLog("TEST", "内核未运行：${node.name} 使用本地估算 ${ms}ms（非真实测速，未持久化）")
             showToast("${node.name} ${ms} ms（本地估算，连接后才是真实延迟）")
             return
         }
@@ -1117,11 +1189,14 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             }
             val result = withContext(Dispatchers.IO) { api.testDelay(node.name, url, timeoutMs) }
             result.onSuccess { ms ->
+                // VM-55：真实测速结果取代此前估算，清除估算记录后正常持久化。
+                transientEstimatedMs.remove(nodeId)
                 mutate { s -> s.copy(nodes = s.nodes.map { if (it.id == nodeId) it.copy(ms = ms) else it }) }
                 addLog("TEST", "${node.name} → ${ms}ms（mihomo 实测）")
                 showToast("${node.name} ${ms} ms")
             }.onFailure { e ->
                 val msg = e.message ?: "超时"
+                transientEstimatedMs.remove(nodeId)
                 mutate { s -> s.copy(nodes = s.nodes.map { if (it.id == nodeId) it.copy(ms = 0) else it }) }
                 addLog("TEST", "${node.name} 实测失败：$msg")
                 showToast("${node.name} 测速失败：$msg")
@@ -1135,12 +1210,11 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         val api = MihomoRuntime.activeApi()
         if (api == null) {
             val now = System.currentTimeMillis()
-            mutate { s ->
-                s.copy(nodes = s.nodes.map { n ->
-                    if (n.builtin) n else n.copy(ms = UriParser.estimateLatency(n.code, n.name + now))
-                })
-            }
-            addLog("TEST", "内核未运行：全部节点使用本地估算（非真实测速；连接后才是 mihomo 实测延迟）")
+            // VM-55：估算假延迟只进内存展示，不持久化写入 DataStore。
+            applyEstimatedLatency(
+                nodes.associate { n -> n.id to UriParser.estimateLatency(n.code, n.name + now) },
+            )
+            addLog("TEST", "内核未运行：全部节点使用本地估算（非真实测速，未持久化；连接后才是 mihomo 实测延迟）")
             showToast("已完成本地估算测速（连接后才是真实延迟）")
             return
         }
@@ -1198,11 +1272,13 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 val msById = results.toMap()
                 val missingIds = missing.map { it.id }.toSet()
                 val okCount = msById.values.count { it != null }
+                // VM-55：已实测节点清除估算记录；missing 节点未测速，保留原有延迟，不再清零成 ms=0。
+                msById.keys.forEach { transientEstimatedMs.remove(it) }
                 mutate { s ->
                     s.copy(nodes = s.nodes.map { n ->
                         when {
                             n.builtin -> n
-                            n.id in missingIds -> n.copy(ms = 0)
+                            n.id in missingIds -> n
                             msById.containsKey(n.id) -> n.copy(ms = msById[n.id] ?: 0)
                             else -> n
                         }
