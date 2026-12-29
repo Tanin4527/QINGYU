@@ -987,7 +987,7 @@ for needle in ["builtinPolicies", "tlsFingerprints", "TAB_ROUTES", "TAB_LABELS",
 
 policies_src = (screens_dir / "PoliciesScreen.kt").read_text(encoding="utf-8")
 for needle in [
-    "KeyboardArrowDown", "animateFloatAsState", "expandedId by remember { mutableStateOf<String?>(null) }",
+    "KeyboardArrowDown", "animateFloatAsState", "expandedId by rememberSaveable { mutableStateOf<String?>(null) }",
     "GroupEditScreen", "PolicyMemberPicker", "收起全部", "排序", "编辑策略组", "buildGroupConfigText",
 ]:
     if needle not in policies_src:
