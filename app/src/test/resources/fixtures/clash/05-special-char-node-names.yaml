@@ -1,0 +1,85 @@
+# Golden fixture 05: 特殊字符节点名（emoji / 括号 / 引号 / 竖线 / 井号 / 冒号空格等）
+# 全部脱敏：example.com / 假 UUID / 假密码。
+# 节点名全部用双引号包裹，验证 YAML 引号、转义与组内引用按原文精确匹配。
+mixed-port: 7890
+mode: rule
+log-level: info
+
+proxies:
+  - name: "🇭🇰 香港 | IEPL 专线 x2"
+    type: vmess
+    server: hk-special.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000005
+    alterId: 0
+    cipher: auto
+    tls: true
+  - name: "[备用] 日本 (东京) #3"
+    type: trojan
+    server: jp-special.example.com
+    port: 443
+    password: fake-pass
+    sni: jp-special.example.com
+  - name: "Node: Colon & Ampersand *Star*"
+    type: ss
+    server: colon.example.com
+    port: 8388
+    cipher: aes-128-gcm
+    password: fake-pass
+  - name: "带\"双引号\"的节点"
+    type: ss
+    server: quote.example.com
+    port: 8388
+    cipher: aes-128-gcm
+    password: fake-pass
+  - name: "it's a single-quote node"
+    type: socks5
+    server: single.example.com
+    port: 1080
+    username: fake-user
+    password: fake-pass
+  - name: "🚀✈️ emoji-only-🎉-node"
+    type: http
+    server: emoji.example.com
+    port: 8080
+    username: fake-user
+    password: fake-pass
+  - name: "  前后空格节点  "
+    type: http
+    server: spaces.example.com
+    port: 8080
+  - name: "a,b,c 逗号分隔名"
+    type: socks5
+    server: comma.example.com
+    port: 1080
+  - name: "{花括号} 与 [方括号] 混排"
+    type: trojan
+    server: braces.example.com
+    port: 443
+    password: fake-pass
+    sni: braces.example.com
+  - name: "100% 折扣 · 剩余 50GB/月"
+    type: ss
+    server: percent.example.com
+    port: 8388
+    cipher: aes-256-gcm
+    password: fake-pass
+
+proxy-groups:
+  - name: "特殊字符组 | Group #1"
+    type: select
+    proxies:
+      - "🇭🇰 香港 | IEPL 专线 x2"
+      - "[备用] 日本 (东京) #3"
+      - "Node: Colon & Ampersand *Star*"
+      - "带\"双引号\"的节点"
+      - "it's a single-quote node"
+      - "🚀✈️ emoji-only-🎉-node"
+      - "  前后空格节点  "
+      - "a,b,c 逗号分隔名"
+      - "{花括号} 与 [方括号] 混排"
+      - "100% 折扣 · 剩余 50GB/月"
+      - DIRECT
+
+rules:
+  - MATCH,特殊字符组 | Group #1

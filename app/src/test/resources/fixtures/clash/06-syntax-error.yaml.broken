@@ -1,0 +1,36 @@
+# Golden fixture 06: 故意写坏的语法错误样本（预期解析失败）
+#
+# 用途：验证解析器对坏 YAML 的报错路径——应明确报错/拒绝导入，
+#       绝不静默吞掉、绝不半解析后拿残缺配置去连接。
+# 预期：任何标准 YAML 解析器加载本文件都必须抛错。
+#
+# 为什么后缀是 .yaml.broken 而不是 .yaml：
+#   tools/sanity_check.py 会解析仓库内全部 *.yaml/*.yml，
+#   本文件若以 .yaml 结尾会让 sanity 与 CI 必然变红。
+#   测试代码应按文本资源路径 /fixtures/clash/06-syntax-error.yaml.broken 读取。
+#
+# 全部脱敏：example.com / 假密码。以下错误是故意埋的，勿"修复"：
+#   1. proxies 列表项缩进不一致（tab 与空格混排）
+#   2. 未闭合的双引号
+#   3. flow 映射缺少右花括号
+#   4. 同一映射内重复键且值类型冲突后跟非法冒号行
+mixed-port: 7890
+mode: rule
+proxies:
+  - name: "坏样本节点一
+    type: vmess
+    server: broken.example.com
+	port: 443
+    uuid: 00000000-0000-4000-8000-000000000006
+  - name: 坏样本节点二
+    type: trojan
+    server: broken2.example.com
+    port: [443, 8443
+    password: fake-pass
+proxy-groups:
+  - name: "坏组"
+    type: select
+    proxies: ["坏样本节点一", "坏样本节点二"
+rules:
+  - MATCH,坏组
+::: 这行不是合法 YAML :::

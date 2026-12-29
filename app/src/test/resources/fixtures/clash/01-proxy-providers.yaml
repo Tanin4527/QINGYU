@@ -1,0 +1,67 @@
+# Golden fixture 01: proxy-providers（http + file 两种来源）
+# 全部脱敏：example.com / 假 UUID / 假密码，仅供解析与合并逻辑的黄金样本测试。
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: info
+external-controller: 127.0.0.1:9090
+
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+
+proxy-providers:
+  provider-http:
+    type: http
+    url: "https://example.com/subscription/provider-http.yaml"
+    interval: 3600
+    path: ./providers/provider-http.yaml
+    health-check:
+      enable: true
+      interval: 600
+      url: https://www.gstatic.com/generate_204
+    override:
+      udp: true
+      skip-cert-verify: false
+  provider-file:
+    type: file
+    path: ./providers/provider-file.yaml
+    health-check:
+      enable: true
+      interval: 300
+      url: https://www.gstatic.com/generate_204
+
+proxies:
+  - name: "本地直连占位节点"
+    type: socks5
+    server: socks.example.com
+    port: 1080
+    username: fake-user
+    password: fake-pass
+    udp: true
+
+proxy-groups:
+  - name: "🚀 节点选择"
+    type: select
+    use:
+      - provider-http
+      - provider-file
+    proxies:
+      - "本地直连占位节点"
+      - DIRECT
+  - name: "♻️ 自动选择"
+    type: url-test
+    use:
+      - provider-http
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    tolerance: 50
+
+rules:
+  - DOMAIN-SUFFIX,example.com,DIRECT
+  - GEOIP,CN,DIRECT
+  - MATCH,🚀 节点选择
