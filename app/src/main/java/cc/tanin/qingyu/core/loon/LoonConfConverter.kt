@@ -493,7 +493,8 @@ object LoonConfConverter {
                     }
                 }
                 rawGroups.add(RawGroup(name, "ssid", members, params, idx + 1))
-                warn("[Proxy Group] 策略组「$name」为 ssid 类型（按 Wi-Fi / 蜂窝切换）；mihomo 无对应类型，已近似转换为 select（可手动选择），按网络自动切换请用轻羽「Wi-Fi 自动化」")
+                // POL-92A：不在此逐组刷屏提醒；待重名/冲突过滤后，对实际落地的 ssid 组
+                // 合并输出一条汇总提醒（见下方 acceptedGroups 之后），并在渲染时逐组写注释标记。
                 continue
             }
             val parsed = parseAssignments(tokens.drop(1), GROUP_PARAM_KEYS)
@@ -522,6 +523,18 @@ object LoonConfConverter {
             acceptedGroupNames.add(rg.name)
         }
 
+        // POL-92A：ssid 场景组降级合并提示——只统计实际落地（未被重名/冲突跳过）的组，
+        // 一条汇总代替逐组警告；组名与成员保持不变，规则引用不受影响。
+        val ssidDowngradedGroups = acceptedGroups.filter { it.type == "ssid" }
+        if (ssidDowngradedGroups.isNotEmpty()) {
+            warn(
+                "[Proxy Group] ${ssidDowngradedGroups.size} 个 ssid 场景组已降级为普通手动组" +
+                    "（select）：${ssidDowngradedGroups.joinToString("、") { "「${it.name}」" }}；" +
+                    "mihomo 无 ssid 类型（按 Wi-Fi / 蜂窝切换），已在 proxy-groups 中逐组注释标记，" +
+                    "组名不变、规则引用保持完整，按网络自动切换请用轻羽「Wi-Fi 自动化」",
+            )
+        }
+
         val allPolicyNames = HashSet<String>()
         allPolicyNames.addAll(proxyNames)
         allPolicyNames.addAll(acceptedGroupNames)
@@ -540,6 +553,7 @@ object LoonConfConverter {
             val interval: Int,
             val tolerance: Int,
             val strategy: String,
+            val fromSsid: Boolean,
         )
         val groupBuilds = ArrayList<GroupBuild>()
         var anyMaxTimeout = false
@@ -589,9 +603,7 @@ object LoonConfConverter {
                 }
             }
             if (rg.params.containsKey("max-timeout")) anyMaxTimeout = true
-            if (rg.type == "ssid") {
-                // 已在上方给出 ssid 近似警告
-            }
+            // POL-92A：ssid 降级已在上方合并汇总提醒，渲染时再逐组写注释标记。
             val url = rg.params["url"]?.trim()?.takeIf { it.isNotBlank() } ?: defaultTestUrl
             val interval = (rg.params["interval"]?.toIntOrNull() ?: 600).coerceAtLeast(10)
             val tolerance = (rg.params["tolerance"]?.toIntOrNull() ?: 50).coerceAtLeast(0)
@@ -611,7 +623,9 @@ object LoonConfConverter {
                     }
                 }
             }
-            groupBuilds.add(GroupBuild(rg.name, type, proxies, use, filter, url, interval, tolerance, strategy))
+            groupBuilds.add(
+                GroupBuild(rg.name, type, proxies, use, filter, url, interval, tolerance, strategy, rg.type == "ssid"),
+            )
         }
         if (anyMaxTimeout) {
             warn("[Proxy Group] max-timeout 参数在 mihomo 策略组中无对应（已忽略；由 url / interval 决定健康检查）")
@@ -653,6 +667,10 @@ object LoonConfConverter {
             }
             val finalProxies = if (proxies.isEmpty() && use.isEmpty()) listOf("DIRECT") else proxies
             val sb = StringBuilder()
+            if (g.fromSsid) {
+                // POL-92A：明确标记 ssid 降级来源；仅注释，不改组名/成员，规则引用不破。
+                sb.appendLine("  # ssid 降级标记：原 Loon ssid 场景组，mihomo 无对应类型，已降级为普通手动组（select）")
+            }
             sb.appendLine("  - name: ${yq(g.name)}")
             sb.appendLine("    type: ${g.type}")
             if (finalProxies.isNotEmpty()) {
