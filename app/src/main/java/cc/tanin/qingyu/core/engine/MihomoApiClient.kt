@@ -44,6 +44,38 @@ data class MihomoConnections(
     val memory: Long = 0,
 )
 
+/** GET /providers/rules 里单个 rule-provider 的健康摘要（RULE-64 静默失效检测用）。 */
+data class MihomoRuleProvider(
+    val name: String = "",
+    /** 内核实际加载的规则条数；缺失 / 非数字 / 负数一律按 0 处理（即视为未加载）。 */
+    val ruleCount: Int = 0,
+    val vehicleType: String = "",
+    val behavior: String = "",
+    val updatedAt: String = "",
+)
+
+/**
+ * GET /providers/rules 健康摘要：各 provider 的 ruleCount + 零规则名单。
+ *
+ * 远程规则集若拉到的是 HTML 挑战页 / 空文件，内核往往不报错、只是 ruleCount 静默为 0，
+ * 分流随之失效；[zeroRuleProviders] 就是给诊断与界面告警直接用的名单。
+ */
+data class RuleProvidersSummary(
+    val providers: List<MihomoRuleProvider> = emptyList(),
+) {
+    /** ruleCount 为 0（未加载到任何规则）的 provider 名称，按名称排序。 */
+    val zeroRuleProviders: List<String>
+        get() = providers.filter { it.ruleCount <= 0 }.map { it.name }
+
+    /** 全部 provider 的规则总数。 */
+    val totalRuleCount: Int
+        get() = providers.sumOf { it.ruleCount.coerceAtLeast(0) }
+
+    /** 是否所有 provider 都零规则（无 provider 时为 false，避免把「未配置」误报成「全失效」）。 */
+    val isAllZero: Boolean
+        get() = providers.isNotEmpty() && zeroRuleProviders.size == providers.size
+}
+
 /** GET /configs 应答的代理端口指纹（CTRL-56 防串台校验用，未设置的端口为 0）。 */
 data class MihomoConfigsPorts(
     /** `port`（HTTP 代理端口，双端口拆分时生效）。 */
@@ -63,6 +95,7 @@ data class MihomoConfigsPorts(
  * - [fetchConfigsPorts]：GET /configs → 代理端口指纹（port / socks-port / mixed-port）；
  * - [fetchTrafficOnce] / [openTrafficStream]：GET /traffic（每秒一行 JSON）→ 实时上下行速率；
  * - [fetchConnections]：GET /connections → 活跃连接（Connections 页面）；
+ * - [fetchRuleProviders]：GET /providers/rules → 各 rule-provider 的 ruleCount 与零规则名单（RULE-64）；
  * - [selectProxy]：PUT /proxies/{group} {"name": node} → 连接状态下切换策略组成员；
  * - [testDelay]：GET /proxies/{node}/delay?url=&timeout= → mihomo 实测延迟；
  * - [updateMode]：PATCH /configs {"mode": ...} → 连接状态下切换分流模式。
@@ -160,6 +193,120 @@ class MihomoApiClient(
             socksPort = portOf("socks-port"),
             mixedPort = portOf("mixed-port"),
         )
+    }
+
+    // ------------------------------------------------------------ /providers/rules（RULE-64）
+
+    /**
+     * 读取 GET /providers/rules 的健康摘要：各 rule-provider 实际加载的 ruleCount
+     * 与零规则名单。远程规则集静默失效（拉到挑战页 / 空文件）时 ruleCount 为 0，
+     * 调用方据此告警，而不是等分流失效后靠猜。
+     */
+    fun fetchRuleProviders(): Result<RuleProvidersSummary> = runCatching {
+        val request = authed("${base()}/providers/rules").get().build()
+        fastHttp.newCall(request).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) error("HTTP ${resp.code}")
+            if (isLikelyHtmlChallenge(body)) error("响应是 HTML 页面而非 /providers/rules JSON")
+            parseRuleProvidersSummary(body)
+        }
+    }
+
+    /**
+     * 解析 /providers/rules 响应体：`{"providers": {"<name>": {"ruleCount": N, ...}}}`。
+     *
+     * 容错：providers 为数组、或根对象本身就是 provider 映射时也尽量解析；
+     * ruleCount 缺失 / 非 JSON 数字 / 负数按 0 处理（进入 zeroRuleProviders 名单），
+     * 整体不是 JSON 时返回空摘要，不抛异常。结果按 provider 名称排序，保证输出稳定。
+     */
+    fun parseRuleProvidersSummary(body: String): RuleProvidersSummary {
+        val root = runCatching { json.parseToJsonElement(body) }.getOrNull()
+            ?: return RuleProvidersSummary()
+        val entries = ArrayList<Pair<String, JsonObject>>()
+        val providersEl = runCatching { root.jsonObject["providers"] }.getOrNull()
+        when {
+            providersEl != null -> collectRuleProviderEntries(providersEl, entries)
+            else -> collectRuleProviderEntries(root, entries)
+        }
+        val providers = entries.mapNotNull { (key, obj) ->
+            val name = key.ifBlank { obj.str("name") }.trim()
+            if (name.isBlank()) return@mapNotNull null
+            MihomoRuleProvider(
+                name = name,
+                ruleCount = ruleCountOf(obj),
+                vehicleType = obj.str("vehicleType"),
+                behavior = obj.str("behavior"),
+                updatedAt = obj.str("updatedAt"),
+            )
+        }.sortedBy { it.name }
+        return RuleProvidersSummary(providers = providers)
+    }
+
+    private fun collectRuleProviderEntries(
+        element: kotlinx.serialization.json.JsonElement,
+        out: MutableList<Pair<String, JsonObject>>,
+    ) {
+        runCatching { element.jsonObject }.getOrNull()?.let { map ->
+            for ((name, value) in map) {
+                val obj = runCatching { value.jsonObject }.getOrNull() ?: continue
+                out.add(name to obj)
+            }
+            return
+        }
+        runCatching { element.jsonArray }.getOrNull()?.forEach { item ->
+            val obj = runCatching { item.jsonObject }.getOrNull() ?: return@forEach
+            out.add(obj.str("name") to obj)
+        }
+    }
+
+    private fun ruleCountOf(obj: JsonObject): Int {
+        // 只认 JSON 数字：字符串 "12" 视为字段异常，按 0 进入零规则告警名单
+        val primitive = runCatching { obj["ruleCount"]?.jsonPrimitive }.getOrNull() ?: return 0
+        if (primitive.isString) return 0
+        return primitive.intOrNull?.coerceAtLeast(0) ?: 0
+    }
+
+    /**
+     * 判断响应体是否疑似 Cloudflare / HTML 挑战页（而非预期的规则集 YAML / 文本 / JSON）。
+     *
+     * 远程规则集 URL 若被 Cloudflare 拦截，拉回的是一整页 HTML，内核解析不出规则却不报错，
+     * 最终表现为 ruleCount 静默为 0；下载 / 诊断路径可用本函数提前识别并告警。
+     *
+     * 判定（纯函数，无副作用）：
+     * - 强标记：正文头部出现 cf-challenge / challenge-platform / _cf_chl_opt 等 Cloudflare 挑战特征；
+     * - HTML 页：去掉 BOM 与前导空白后以 `<!DOCTYPE html` / `<html` / `<head` 开头，
+     *   或以 `<` 开头且头部含 `<html` 与 `<title` / `</html>`。
+     * 合法 YAML（payload: ...）、文本规则列表、JSON 均不命中；正文中间偶然出现
+     * `<html>` 字样（如规则注释）不误报。
+     */
+    fun isLikelyHtmlChallenge(body: String?): Boolean {
+        if (body.isNullOrBlank()) return false
+        val head = body.take(8192).lowercase()
+        val strongMarkers = listOf(
+            "cf-challenge",
+            "challenge-platform",
+            "cdn-cgi/challenge",
+            "_cf_chl_opt",
+            "cf_chl_",
+            "just a moment...",
+            "attention required! | cloudflare",
+            "checking your browser before accessing",
+        )
+        if (strongMarkers.any { it in head }) return true
+        val trimmed = head.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+        if (trimmed.startsWith("<!doctype html") ||
+            trimmed.startsWith("<html") ||
+            trimmed.startsWith("<head")
+        ) {
+            return true
+        }
+        // 以标签开头且头部同时有 <html 与标题 / 闭合标签：整页 HTML，而非规则文本
+        if (trimmed.startsWith("<") && "<html" in head.take(1024) &&
+            ("<title" in head || "</html>" in head)
+        ) {
+            return true
+        }
+        return false
     }
 
     // ------------------------------------------------------------ /traffic
