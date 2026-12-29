@@ -27,7 +27,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -36,6 +38,7 @@ import androidx.compose.ui.unit.sp
 import cc.tanin.qingyu.core.engine.MihomoRuntime
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.RunMode
+import cc.tanin.qingyu.core.remote.RemoteController
 import cc.tanin.qingyu.core.remote.RemoteRuntime
 import cc.tanin.qingyu.core.remote.RootDaemonInstaller
 import cc.tanin.qingyu.ui.components.GlassGroup
@@ -77,6 +80,8 @@ fun RemoteControlScreen(
 ) {
     val c = LocalQyColors.current
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    val deviceId = remember(context) { RemoteController.deviceId(context) }
 
     var relayUrl by remember(state.remoteRelayUrl) { mutableStateOf(state.remoteRelayUrl) }
     var token by remember(state.remoteDeviceToken) { mutableStateOf(state.remoteDeviceToken) }
@@ -129,10 +134,22 @@ fun RemoteControlScreen(
                 } else {
                     "尚未成功心跳"
                 },
-                showDivider = false,
                 trailing = { StatusPill(text = label, active = online) },
             )
+            GlassRow(
+                title = "本机设备标识（deviceId）",
+                sub = "$deviceId · 心跳时自动上报，同一令牌下的多台设备互不覆盖",
+                showDivider = false,
+                trailing = {
+                    TopActionButton(
+                        text = "复制",
+                        onClick = { clipboard.setText(AnnotatedString(deviceId)) },
+                    )
+                },
+            )
         }
+        Spacer(Modifier.height(4.dp))
+        InfoNote("建议使用自定义域名替代 *.workers.dev 作为中继地址，避免部分运营商 DNS 污染导致心跳或更新不稳定。")
         if (remoteState.lastError.isNotBlank()) {
             Spacer(Modifier.height(6.dp))
             Text(

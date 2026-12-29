@@ -19,19 +19,21 @@ import kotlinx.serialization.json.put
  *
  * 字段：appVersion / runMode / mihomoRunning / mihomoVersion / mode / traffic / activeConnectionsCount /
  * connections（仅 host·network·rule·rulePayload·chains·速率，不含 id / 进程 / 凭据）/ groups（name·type·now）/
- * daemonInstalled / diagLogs（最新 100 条脱敏日志）。
+ * daemonInstalled / diagLogs（最新 100 条脱敏日志）/ deviceId（v0.3.16 可选，多机隔离）。
  */
 object RemoteSnapshot {
 
     fun sanitizedLogs(limit: Int = 100): List<String> = RemoteSanitizer.sanitizeLogs(DiagLog.lines.value, limit)
 
-    fun build(state: AppState, nowMap: Map<String, String>? = null): JsonObject {
+    fun build(state: AppState, nowMap: Map<String, String>? = null, deviceId: String? = null): JsonObject {
         val traffic = MihomoRuntime.traffic.value
         val conns = MihomoRuntime.connections.value
         val logs = sanitizedLogs(100)
         return buildJsonObject {
             put("source", "app")
             put("appVersion", Defaults.APP_VERSION)
+            // v0.3.16 · DEV-49：多机隔离用的稳定 deviceId；旧版中继忽略未知字段，旧调用方不传则不写入
+            if (!deviceId.isNullOrBlank()) put("deviceId", deviceId)
             put("runMode", state.runMode.storageKey)
             put("connected", state.connected && MihomoRuntime.running.value)
             put("mihomoRunning", MihomoRuntime.running.value)

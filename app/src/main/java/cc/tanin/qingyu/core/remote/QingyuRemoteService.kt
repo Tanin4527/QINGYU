@@ -151,6 +151,9 @@ class QingyuRemoteService : Service() {
     private val store by lazy { (application as QingyuApp).configStore }
     private val executor by lazy { RemoteCommandExecutor(applicationContext) }
 
+    /** v0.3.16 · DEV-49：本机稳定 deviceId，只算一次，随每次心跳上报做多机隔离。 */
+    private val deviceId by lazy { RemoteController.deviceId(applicationContext) }
+
     /** 已处理过的指令 id（防止中继重复投递时重复执行；只保留最近 200 个）。 */
     private val processedIds = LinkedHashSet<String>()
 
@@ -248,7 +251,7 @@ class QingyuRemoteService : Service() {
         val nowMap = MihomoRuntime.activeApi()?.let { api ->
             runCatching { api.fetchProxiesNow().getOrNull() }.getOrNull()
         }
-        val payload = RemoteSnapshot.build(state, nowMap)
+        val payload = RemoteSnapshot.build(state, nowMap, deviceId)
         val url = "$base/v1/device/heartbeat"
         val request = Request.Builder()
             .url(url)
