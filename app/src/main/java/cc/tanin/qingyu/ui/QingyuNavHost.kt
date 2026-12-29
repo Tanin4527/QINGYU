@@ -1,8 +1,10 @@
 package cc.tanin.qingyu.ui
 
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
@@ -22,9 +24,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -475,13 +482,67 @@ fun QingyuNavHost(
             // ------------------------------------------------ v0.3.0：AI / MCP · Tailscale 组网 · 内核管理（热更新）
             composable("ai_mcp") {
                 val state by viewModel.state.collectAsState()
-                McpScreen(
-                    state = state,
-                    onBack = { navController.popBackStack() },
-                    onSave = { viewModel.setMcp(it) },
-                    onRotateKey = { viewModel.rotateMcpKey() },
-                    onToast = { viewModel.showToast(it) },
-                )
+                // NAV-102：「MCP 接入」是 McpScreen 内部子页、不是 Nav 目的地，
+                // NavController 的系统返回会把整个 ai_mcp 弹出、跳过 MCP 主页直达设置。
+                // NavHost 无法感知内部子页状态，故在目的地层做分层返回：
+                // 首次系统返回重建 McpScreen 回到 MCP 主页（内部页状态随之复位），
+                // 再次系统返回才真正弹出到上一级（设置 / 仪表盘）。
+                // 重建后只要点按屏幕（可能再次打开「MCP 接入」子页）就解除武装，
+                // 保证重开子页后返回仍先回 MCP 主页、不会跳过；
+                // 顶栏返回仍走 onBack 一次弹出，不受影响。弹窗由弹窗窗口先消费返回，
+                // 其余二级页均为真实 Nav 目的地、逐层弹出。
+                val mcpBackArmed = remember { mutableStateOf(false) }
+                val mcpResetKey = remember { mutableIntStateOf(0) }
+                Box(
+                    modifier = Modifier.pointerInput(Unit) {
+                        // 只观测不消费：小位移短按（点按，如点开「MCP 接入」行）才解除武装；
+                        // 边缘滑动返回 / 滚动拖动位移大，不解除，避免手势返回被反复拦截无法退出
+                        awaitPointerEventScope {
+                            var downId: Long? = null
+                            var downX = 0f
+                            var downY = 0f
+                            var downAt = 0L
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                for (change in event.changes) {
+                                    if (change.pressed && !change.previousPressed) {
+                                        downId = change.id.value
+                                        downX = change.position.x
+                                        downY = change.position.y
+                                        downAt = change.uptimeMillis
+                                    } else if (!change.pressed && change.previousPressed &&
+                                        change.id.value == downId
+                                    ) {
+                                        val dx = change.position.x - downX
+                                        val dy = change.position.y - downY
+                                        val slop = viewConfiguration.touchSlop
+                                        if (change.uptimeMillis - downAt < 600 &&
+                                            dx * dx + dy * dy < slop * slop
+                                        ) {
+                                            mcpBackArmed.value = false
+                                        }
+                                        downId = null
+                                    }
+                                }
+                            }
+                        }
+                    },
+                ) {
+                    key(mcpResetKey.intValue) {
+                        McpScreen(
+                            state = state,
+                            onBack = { navController.popBackStack() },
+                            onSave = { viewModel.setMcp(it) },
+                            onRotateKey = { viewModel.rotateMcpKey() },
+                            onToast = { viewModel.showToast(it) },
+                        )
+                    }
+                }
+                // 放在 McpScreen 之后注册，确保本层分层返回优先于 NavController 的整页弹出
+                BackHandler(enabled = !mcpBackArmed.value) {
+                    mcpBackArmed.value = true
+                    mcpResetKey.intValue++
+                }
             }
             composable("tailscale") {
                 val state by viewModel.state.collectAsState()
