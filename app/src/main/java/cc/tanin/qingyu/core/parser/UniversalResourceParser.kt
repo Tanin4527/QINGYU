@@ -99,7 +99,7 @@ object UniversalResourceParser {
     )
 
     /** mihomo 能导出的节点类型（其余类型解析进 skippedProxies，不会写出半残 YAML）。 */
-    private val EXPORTABLE_TYPES = setOf("ss", "vmess", "vless", "trojan", "hysteria2", "hysteria", "anytls", "socks5", "http")
+    private val EXPORTABLE_TYPES = setOf("ss", "vmess", "vless", "trojan", "hysteria2", "hysteria", "anytls", "tuic", "socks5", "http")
 
     private val CLASH_TOP_KEY = Regex(
         "(?m)^\\s*(proxies|proxy-groups|proxy-providers|rules|rule-providers|mixed-port|port|socks-port|dns|hosts|tun)\\s*:"
