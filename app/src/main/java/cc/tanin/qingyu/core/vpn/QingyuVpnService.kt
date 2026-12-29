@@ -22,6 +22,7 @@ import cc.tanin.qingyu.R
 import cc.tanin.qingyu.core.engine.DiagLog
 import cc.tanin.qingyu.core.engine.MihomoEngine
 import cc.tanin.qingyu.core.engine.MihomoRuntime
+import cc.tanin.qingyu.core.engine.runtimePorts
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.RunMode
 import cc.tanin.qingyu.core.root.RootManager
@@ -226,10 +227,20 @@ class QingyuVpnService : VpnService() {
             lifecycleMutex.withLock {
                 runCatching { startInternal(runMode) }.onFailure { e ->
                     DiagLog.add("VPN", "启动异常：${e.message ?: e.javaClass.simpleName}")
-                    connected = false
-                    runCatching { engine.stop() }
-                    // H-12：异常也要自退出，不残留前台通知。
-                    stopSelfAfterFailure("启动失败：${e.message ?: "未知错误"}")
+                    if (engine.isRunning()) {
+                        // VPN-54：启动异常但旧内核仍在线时保留旧 TUN 与连接状态，
+                        // 不停内核、不自退出，避免 connected=true && tunInterface==null。
+                        connected = true
+                        mainHandler.post {
+                            broadcastStatus(message = "启动异常，旧隧道保持运行：${e.message ?: "未知错误"}")
+                            updateNotification()
+                        }
+                    } else {
+                        connected = false
+                        runCatching { engine.stop() }
+                        // H-12：异常也要自退出，不残留前台通知。
+                        stopSelfAfterFailure("启动失败：${e.message ?: "未知错误"}")
+                    }
                 }
             }
         }
@@ -252,21 +263,34 @@ class QingyuVpnService : VpnService() {
                 app?.latestState ?: AppState()
             }
         }
+        // VPN-54：冷启动时 MihomoRuntime.MIXED_PORT 还是过期默认值（7890），
+        // engine.start() 尚未回写；按 state.general 现算本次实际混合/HTTP 端口再打日志。
+        val runtimeHttpPort = runtimePorts(state.general.wifiHttpPort, state.general.wifiSocks5Port).httpPort
         DiagLog.add(
             "VPN",
-            "开始连接：${if (runMode == RunMode.ROOT) "Root 模式（mihomo 直开 /dev/tun）" else "免 Root 模式（mihomo 本机混合端口 ${MihomoRuntime.MIXED_PORT}）"}"
+            "开始连接：${if (runMode == RunMode.ROOT) "Root 模式（mihomo 直开 /dev/tun）" else "免 Root 模式（mihomo 本机混合端口 $runtimeHttpPort）"}"
         )
 
         // v0.3.7（S-03 收尾）：不再在 engine.start() 之前提前 engine.stop()——
         // 由 MihomoEngine.start() 先对候选配置跑 mihomo -t 预检，预检失败时旧隧道保持运行。
-        runCatching { tunInterface?.close() }
-        tunInterface = null
-        connected = false
+        // VPN-54：旧 tunInterface 同理不在这里关——仅在 engine.start() 返回 true 后
+        // 才关闭旧 TUN 并替换新 pfd；预检/启动失败且旧内核仍在线时保留旧 TUN，
+        // connected 也保持旧隧道的真实状态，不提前置 false。
 
         if (runMode == RunMode.ROOT) {
             val root = RootManager.requestRoot()
             mainHandler.post { broadcastStatus(message = root.detail) }
             if (!root.available) {
+                if (engine.isRunning()) {
+                    // VPN-54：Root 预检失败但旧内核仍在线——保留旧 TUN，不自退出。
+                    DiagLog.add("VPN", "Root 模式连接中止，旧隧道保持运行：${root.detail}")
+                    connected = true
+                    mainHandler.post {
+                        broadcastStatus(message = "Root 模式连接中止，旧隧道保持运行：${root.detail}")
+                        updateNotification()
+                    }
+                    return
+                }
                 DiagLog.add("VPN", "Root 模式连接中止：${root.detail}")
                 connected = false
                 // H-12：Root 不可用也要自退出，不残留前台通知。
@@ -281,7 +305,7 @@ class QingyuVpnService : VpnService() {
             if (pfd != null) {
                 DiagLog.add(
                     "VPN",
-                    "免 Root：VpnService TUN 占位接口已建立（172.19.0.1/30，不添加路由、不接管流量）；mihomo 以应用进程运行于 127.0.0.1:${MihomoRuntime.MIXED_PORT}"
+                    "免 Root：VpnService TUN 占位接口已建立（172.19.0.1/30，不添加路由、不接管流量）；mihomo 以应用进程运行于 127.0.0.1:$runtimeHttpPort"
                 )
             } else {
                 DiagLog.add("VPN", "VpnService TUN 占位接口建立失败；mihomo 仍会尝试以本机混合端口运行")
@@ -290,10 +314,12 @@ class QingyuVpnService : VpnService() {
 
         val ok = engine.start(state, pfd?.fd)
         if (!ok) {
-            runCatching { pfd?.close() }
+            // VPN-54：失败只关本次新建的 pfd，绝不碰旧 tunInterface。
+            if (pfd != null && pfd !== tunInterface) runCatching { pfd.close() }
             val err = MihomoRuntime.lastError.value.ifBlank { "mihomo 内核启动失败" }
             if (engine.isRunning()) {
-                // v0.3.7：新配置预检失败但旧隧道仍在运行（S-03）——保留旧隧道，不 stopSelf、不停内核
+                // v0.3.7：新配置预检失败但旧隧道仍在运行（S-03）——保留旧隧道，不 stopSelf、不停内核。
+                // VPN-54：旧 tunInterface 原样保留，避免 connected=true && tunInterface==null。
                 DiagLog.add("VPN", "新配置未生效，旧隧道保持运行：$err")
                 connected = true
                 mainHandler.post {
@@ -303,15 +329,23 @@ class QingyuVpnService : VpnService() {
                 return
             }
             DiagLog.add("VPN", "连接失败：$err")
+            // 旧内核也不在线时才清理旧 TUN（成功/保留路径都不会走到这里）。
+            runCatching { tunInterface?.close() }
+            tunInterface = null
             connected = false
             // H-12：内核启动失败也要自退出，不残留前台通知。
             stopSelfAfterFailure(err)
             return
         }
+        // VPN-54：engine.start() 成功后才替换并关闭旧 TUN（先赋值再关旧的，无 null 窗口）。
+        val oldTunInterface = tunInterface
         tunInterface = pfd
+        if (oldTunInterface != null && oldTunInterface !== pfd) {
+            runCatching { oldTunInterface.close() }
+        }
         connected = true
         val ver = MihomoRuntime.version.value.ifBlank { "?" }
-        val modeText = if (runMode == RunMode.ROOT) "Root 直开 /dev/tun" else "本机混合端口 ${MihomoRuntime.MIXED_PORT}"
+        val modeText = if (runMode == RunMode.ROOT) "Root 直开 /dev/tun" else "本机混合端口 $runtimeHttpPort"
         DiagLog.add("VPN", "连接成功：mihomo $ver · $modeText")
         mainHandler.post {
             broadcastStatus(message = "已连接 · mihomo $ver · $modeText")
