@@ -341,25 +341,32 @@ private fun McpMainPage(
 
         SectionHeader(title = "功能权限")
         GlassGroup {
+            // MCP-68：总开关关闭时子权限一律灰置不可切换，避免蓝色开启态误导为已生效
             PermissionRow(
                 title = "读取配置文件",
                 desc = "查看配置原文，可能包含节点密码、订阅链接和私钥。",
                 checked = cfg.featureReadConfig,
+                enabled = cfg.enabled,
                 onChange = { onSave(cfg.copy(featureReadConfig = it)) },
             )
             PermissionRow(
                 title = "网络诊断",
                 desc = "查看日志、调整日志等级，查看和清理 DNS 缓存，开启请求记录保留，分析和导出请求。记录可能包含访问过的域名和登录凭证。",
                 checked = cfg.featureNetworkDiag,
+                enabled = cfg.enabled,
                 onChange = { onSave(cfg.copy(featureNetworkDiag = it)) },
             )
             PermissionRow(
                 title = "配置管理",
                 desc = "创建或导入配置，管理节点、订阅、筛选、策略组、规则、Host、复写和插件。可开关复写，切换直连、分流或全局代理模式。",
                 checked = cfg.featureConfigManage,
+                enabled = cfg.enabled,
                 onChange = { onSave(cfg.copy(featureConfigManage = it)) },
                 showDivider = false,
             )
+        }
+        if (!cfg.enabled) {
+            InfoNote("MCP 授权总开关已关闭：上方功能权限当前不生效，开启总开关后生效。")
         }
 
         McpCollapsibleHeader(
@@ -457,6 +464,8 @@ private fun PermissionRow(
     onChange: (Boolean) -> Unit,
     showDivider: Boolean = true,
     planned: Boolean = false,
+    // MCP-68：总开关关闭时传 false，整行弱化且 Switch 灰置不可切换
+    enabled: Boolean = true,
 ) {
     val c = LocalQyColors.current
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -468,17 +477,17 @@ private fun PermissionRow(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(text = title, color = c.text, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    Text(text = title, color = if (enabled) c.text else c.text3, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                     if (planned) {
                         Spacer(Modifier.width(6.dp))
                         Tag(text = "规划中", kind = "warn")
                     }
                 }
                 Spacer(Modifier.height(2.dp))
-                Text(text = desc, color = c.text2, fontSize = 12.sp, lineHeight = 17.sp)
+                Text(text = desc, color = if (enabled) c.text2 else c.text3, fontSize = 12.sp, lineHeight = 17.sp)
             }
             Spacer(Modifier.width(8.dp))
-            QySwitch(checked = checked, onCheckedChange = onChange)
+            QySwitch(checked = checked, onCheckedChange = onChange, enabled = enabled)
         }
         if (showDivider) {
             Box(

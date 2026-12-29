@@ -111,7 +111,7 @@ private fun themeLabel(theme: String): String = when (theme) {
 /**
  * 设置主页：分级设置架构。
  *
- * - 顶部身份卡片 [SettingsHeroCard]：当前图标缩略图 + 轻羽 + 版本胶囊 + mihomo 版本 + 运行模式 / 远程在线胶囊，
+ * - 顶部身份卡片 [SettingsHeroCard]：当前图标缩略图 + 轻羽 + 版本胶囊 + mihomo 版本 + 运行模式 / 应用远程状态胶囊，
  *   点一下进入「桌面图标」子页；
  * - UI-21 减法重组：原「核心与网络」拆为 常用连接 / 网络与 DNS / 内核与 Root，
  *   加 外观与体验 / 扩展与自动化（低频，默认折叠）/ 远程与诊断 / 关于与更新；全部入口保留；
@@ -343,17 +343,18 @@ fun SettingsScreen(
                 iconStart = BadgeGreen.first,
                 iconEnd = BadgeGreen.second,
                 showChevron = true,
+                // MCP-68：已安装 ≠ 在线，守护存活状态在远程连接页探测显示，这里只标安装事实
                 trailing = if (state.remoteDaemonInstalled) {
-                    { Tag(text = "Root 守护", kind = "ok") }
+                    { Tag(text = "守护已安装", kind = "ok") }
                 } else null,
                 onClick = { onOpenRoute("remote_control") },
             )
             SettingsGroupRow(
                 title = "AI / MCP",
-                // enabled 只是配置开关，不代表本地服务已在运行，副标题不宣称「已启用」。
+                // enabled 只是 MCP 授权配置开关，与顶栏「应用远程」是两回事，副标题标明主体防同屏矛盾。
                 sub = if (state.mcp.enabled) {
-                    "配置已开启 · 端口 ${state.mcp.port} · 授权 Key ${if (state.mcp.authKey.isBlank()) "未生成" else "已生成"}"
-                } else "未开启（默认）· 功能权限 / 敏感权限 / 授权 Key / 客户端接入示例",
+                    "MCP 授权配置已开启 · 端口 ${state.mcp.port} · 授权 Key ${if (state.mcp.authKey.isBlank()) "未生成" else "已生成"}"
+                } else "MCP 授权未开启（默认）· 功能权限 / 敏感权限 / 授权 Key / 客户端接入示例",
                 icon = Icons.Rounded.SmartToy,
                 iconStart = BadgeCyan.first,
                 iconEnd = BadgeCyan.second,
@@ -528,15 +529,20 @@ private fun SettingsHeroCard(
                 text = if (isRoot) "Root 模式" else "免 Root 模式",
                 accent = !isRoot,
             )
+            // MCP-68：顶栏只报「应用远程」（remoteEnabled + 心跳），与守护存活、MCP 授权开关分开标主体
             HeroPill(
                 text = when {
-                    remoteOnline -> "远程在线"
-                    state.remoteEnabled -> "远程连接中"
-                    else -> "远程未开启"
+                    remoteOnline -> "应用远程已开启 · 在线"
+                    state.remoteEnabled && !RemoteRuntime.isConfigured(state) -> "应用远程已开启 · 未配置"
+                    state.remoteEnabled -> "应用远程已开启 · 连接中"
+                    else -> "应用远程未开启"
                 },
                 dot = true,
                 ok = remoteOnline,
             )
+            if (state.remoteDaemonInstalled) {
+                HeroPill(text = "守护已安装")
+            }
         }
     }
 }
@@ -575,9 +581,9 @@ private fun HeroPill(
 }
 
 internal fun remoteSubtitle(state: AppState, rs: RemoteRuntime.State): String = when {
-    !state.remoteEnabled -> "已关闭（默认）· 需自行填写中继与 Token"
-    !RemoteRuntime.isConfigured(state) -> "未配置 · 请填写 Relay URL 与 Device Token"
-    else -> RemoteRuntime.statusLabel(state, rs)
+    !state.remoteEnabled -> "应用远程已关闭（默认）· 需自行填写中继与 Token"
+    !RemoteRuntime.isConfigured(state) -> "应用远程已开启 · 未配置，请填写 Relay URL 与 Device Token"
+    else -> "应用远程已开启 · ${RemoteRuntime.statusLabel(state, rs)}"
 }
 
 internal fun updateSubtitle(state: UpdateUiState): String = when (state) {
