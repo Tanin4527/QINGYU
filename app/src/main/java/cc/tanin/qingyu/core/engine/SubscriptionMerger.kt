@@ -4,6 +4,7 @@ import cc.tanin.qingyu.core.loon.YamlExporter
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.NodeItem
 import cc.tanin.qingyu.core.parser.UniversalResourceParser
+import java.security.MessageDigest
 import java.util.Locale
 
 /**
@@ -286,10 +287,27 @@ object SubscriptionMerger {
 
     // ============================================================ YAML 小工具
 
+    /**
+     * SUB-53：订阅名 slug，与 [ProfileUiSync.providerNameForSubscriptionName] 完全一致：
+     * 小写、非 `[a-z0-9_-]` 折叠为 `-`、去首尾 `-`、截断 24 字符；非空订阅名若清洗后
+     * 为空（纯中文 / 纯符号等无 ASCII 字符），改用原名（trim 后）SHA-256 前 8 位拼
+     * `pool-<hash>`，不同纯中文订阅互不冲突且与列表顺序无关；空名仍回落 `pool`。
+     */
     private fun slug(raw: String): String {
-        val s = raw.trim().lowercase(Locale.US).replace(Regex("[^a-z0-9_-]+"), "-").trim('-')
-        return s.ifBlank { "pool" }.take(24)
+        val trimmed = raw.trim()
+        val s = trimmed.lowercase(Locale.US).replace(Regex("[^a-z0-9_-]+"), "-").trim('-')
+        return when {
+            s.isNotEmpty() -> s.take(24)
+            trimmed.isEmpty() -> "pool"
+            else -> "pool-" + shortHash(trimmed)
+        }
     }
+
+    /** SUB-53：确定性短哈希（SHA-256 前 8 位 hex），与 [ProfileUiSync] 完全一致。 */
+    private fun shortHash(value: String): String =
+        MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            .take(8)
 
     /** 已有 provider 查找结果：[key] 为配置里实际写的键名，识别不了时为 null（绝不臆造）。 */
     private data class ExistingProvider(val key: String?)
