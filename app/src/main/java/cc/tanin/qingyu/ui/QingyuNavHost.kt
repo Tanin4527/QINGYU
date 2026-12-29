@@ -235,6 +235,7 @@ fun QingyuNavHost(
                     onAddNode = { viewModel.addNode(it) },
                     onUpdateNode = { viewModel.updateNode(it) },
                     onDeleteNode = { viewModel.deleteNode(it) },
+                    onSelectNode = { viewModel.selectNode(it) },
                     onTestLatency = { viewModel.testLatency(it) },
                     onTestAll = { viewModel.testAllLatency() },
                     coreProfileInfo = coreProfileInfo,
