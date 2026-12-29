@@ -1,0 +1,16 @@
+ss://YWVzLTEyOC1nY206ZmFrZS1zcy1sZWdhY3ktcGFzc3dvcmRAc3MtbGVnYWN5LmV4YW1wbGUuY29tOjgzODg=#SS-Legacy-Example
+ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpmYWtlLXNzLXBsdWdpbi1wYXNzd29yZA@ss-plugin.example.com:8388?plugin=obfs-local%3Bobfs%3Dhttp%3Bobfs-host%3Dcdn.example.com#SS-Plugin-Example
+ss://YWVzLTI1Ni1nY206ZmFrZS1zcy12MnJheS1wYXNzd29yZA@ss-v2ray.example.com:8388?plugin=v2ray-plugin;mode=websocket;host=cdn.example.com;path=/ss;tls#SS-V2RayPlugin-Example
+ss://YWVzLTI1Ni1nY206ZmFrZS1zcy1pcHY2LXBhc3N3b3Jk@[2001:db8::1]:8388#SS-IPv6-Example
+vmess://eyJ2IjoiMiIsInBzIjoiVk1lc3MtVENQLUV4YW1wbGUiLCJhZGQiOiJ2bWVzcy10Y3AuZXhhbXBsZS5jb20iLCJwb3J0IjoiMTAwODYiLCJpZCI6IjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMSIsImFpZCI6IjAiLCJzY3kiOiJhdXRvIiwibmV0IjoidGNwIiwidHlwZSI6Im5vbmUiLCJob3N0IjoiIiwicGF0aCI6IiIsInRscyI6IiIsInNuaSI6IiIsImFscG4iOiIiLCJmcCI6IiJ9
+vmess://eyJ2IjoiMiIsInBzIjoiVk1lc3MtZ1JQQy1FeGFtcGxlIiwiYWRkIjoidm1lc3MtZ3JwYy5leGFtcGxlLmNvbSIsInBvcnQiOiI0NDMiLCJpZCI6IjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMSIsImFpZCI6IjAiLCJzY3kiOiJhdXRvIiwibmV0IjoiZ3JwYyIsInR5cGUiOiJub25lIiwiaG9zdCI6IiIsInBhdGgiOiJmYWtlLWdycGMtc2VydmljZSIsInRscyI6InRscyIsInNuaSI6InZtZXNzLWdycGMuZXhhbXBsZS5jb20iLCJhbHBuIjoiaDIsaHR0cC8xLjEiLCJmcCI6ImNocm9tZSJ9
+vless://22222222-2222-4222-8222-222222222222@vless-ws.example.com:443?encryption=none&security=tls&sni=vless-ws.example.com&type=ws&host=cdn.example.com&path=%2Fvless#VLESS-WS-Example
+vless://22222222-2222-4222-8222-222222222222@vless-grpc.example.com:443?encryption=none&security=tls&sni=vless-grpc.example.com&type=grpc&serviceName=fake-grpc-service&fp=firefox&allowInsecure=1#VLESS-gRPC-Example
+vless://22222222-2222-4222-8222-222222222222@vless.example.com:8443?encryption=none&security=reality&sni=www.example.com&fp=chrome&pbk=ZmFrZS1yZWFsaXR5LXB1YmxpYy1rZXktMDAwMDAwMDE&sid=abcd0123&type=tcp&flow=xtls-rprx-vision#VLESS-%E7%A4%BA%E4%BE%8B
+vless://22222222-2222-4222-8222-222222222222@vless.example.com:443?encryption=none&security=tls&sni=vless.example.com&type=tcp&unknownParam=fake-value#VLESS-UnknownParam-Example
+trojan://fake-trojan-ws-password@trojan-ws.example.com:443?security=tls&sni=trojan-ws.example.com&type=ws&host=cdn.example.com&path=%2Ftrojan#Trojan-WS-Example
+hy2://fake-hy2-alias-password@hy2-alias.example.com:8443?sni=hy2-alias.example.com&insecure=1#Hy2-Alias-Example
+tuic://fake-tuic-only-password@tuic-only.example.com:443?congestion_control=cubic&alpn=h3&sni=tuic-only.example.com#TUIC-PasswordOnly-Example
+socks://socks-noauth.example.com:1080#SOCKS-NoAuth-Example
+https://fake-user:fake-https-password@https.example.com:8443#HTTPS-Example
+http://http-noauth.example.com:8080#HTTP-NoAuth-Example
