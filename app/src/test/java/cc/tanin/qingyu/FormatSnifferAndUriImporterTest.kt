@@ -236,7 +236,7 @@ class FormatSnifferAndUriImporterTest {
         assertTrue(result.isSuccess)
         assertEquals("base64-subscription", result.sourceFormat)
         assertEquals("airport-a", result.config!!.metadata.name)
-        assertEquals(2, result.config.proxies.size)
+        assertEquals(2, result.config!!.proxies.size)
         assertTrue(importer.canImport(b64(plain)))
     }
 
@@ -268,7 +268,7 @@ class FormatSnifferAndUriImporterTest {
         assertNotNull(result.config)
         // ss + SSR(Unknown 保留) + TUIC(近似导入)；anytls / 缺 uuid / 缺 cipher 被丢弃并记录。
         assertEquals(3, result.config!!.proxies.size)
-        val unknown = result.config.proxies.filterIsInstance<ProxySpec.Unknown>().single()
+        val unknown = result.config!!.proxies.filterIsInstance<ProxySpec.Unknown>().single()
         assertEquals("shadowsocksr", unknown.type)
 
         val codes = result.lossReport.items.map { it.code }
