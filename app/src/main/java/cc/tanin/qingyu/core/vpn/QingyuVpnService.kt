@@ -382,10 +382,8 @@ class QingyuVpnService : VpnService() {
                 networkReconnectRunning.set(false)
                 // 重连本身会改变 TUN/默认网络，刷新基线并短暂抑制，
                 // 防止自身引起的网络事件再次触发重连形成循环。
-                if (connected && !stopping.get()) {
-                    refreshNetworkBaseline()
-                    registerNetworkCallback()
-                }
+                // 回调在整个重连期间保持注册，不在此重复注册。
+                if (connected && !stopping.get()) refreshNetworkBaseline()
             }
         }
     }
