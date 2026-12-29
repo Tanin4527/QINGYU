@@ -44,11 +44,23 @@ data class MihomoConnections(
     val memory: Long = 0,
 )
 
+/** GET /configs 应答的代理端口指纹（CTRL-56 防串台校验用，未设置的端口为 0）。 */
+data class MihomoConfigsPorts(
+    /** `port`（HTTP 代理端口，双端口拆分时生效）。 */
+    val port: Int = 0,
+    /** `socks-port`（SOCKS5 代理端口，双端口拆分时生效）。 */
+    val socksPort: Int = 0,
+    /** `mixed-port`（HTTP/SOCKS5 混合端口）。 */
+    val mixedPort: Int = 0,
+)
+
 /**
- * mihomo 本地 REST 控制器客户端（`http://127.0.0.1:9090`，每次请求带 `Authorization: Bearer <secret>`）。
+ * mihomo 本地 REST 控制器客户端（`http://127.0.0.1:<API_PORT>`，默认 9090、冲突时动态切换，
+ * 每次请求带 `Authorization: Bearer <secret>`）。
  *
  * 所有方法都在调用线程同步执行，调用方请放到 IO 线程。
  * - [fetchVersion]：GET /version → 内核真实版本号；
+ * - [fetchConfigsPorts]：GET /configs → 代理端口指纹（port / socks-port / mixed-port）；
  * - [fetchTrafficOnce] / [openTrafficStream]：GET /traffic（每秒一行 JSON）→ 实时上下行速率；
  * - [fetchConnections]：GET /connections → 活跃连接（Connections 页面）；
  * - [selectProxy]：PUT /proxies/{group} {"name": node} → 连接状态下切换策略组成员；
@@ -114,6 +126,36 @@ class MihomoApiClient(
             }.getOrNull()
             version?.takeIf { it.isNotBlank() } ?: error("响应缺少 version 字段")
         }
+    }
+
+    // ------------------------------------------------------------ /configs 端口指纹（CTRL-56）
+
+    /**
+     * 读取 GET /configs 的代理端口指纹（port / socks-port / mixed-port）。
+     *
+     * 启动就绪判定用它核对应答的到底是不是自家内核：控制器端口若被其它 mihomo 实例
+     * 占住，对方 /version 也会回 200，但其代理端口指纹通常与本次预期不同。
+     */
+    fun fetchConfigsPorts(): Result<MihomoConfigsPorts> = runCatching {
+        val request = authed("${base()}/configs").get().build()
+        fastHttp.newCall(request).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) error("HTTP ${resp.code}")
+            parseConfigsPorts(body)
+        }
+    }
+
+    /** 解析 /configs 响应体里的 port / socks-port / mixed-port；缺失或非数字字段按 0 处理。 */
+    fun parseConfigsPorts(body: String): MihomoConfigsPorts {
+        val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
+            ?: return MihomoConfigsPorts()
+        fun portOf(key: String): Int =
+            runCatching { root[key]?.jsonPrimitive?.intOrNull }.getOrNull()?.takeIf { it in 0..65535 } ?: 0
+        return MihomoConfigsPorts(
+            port = portOf("port"),
+            socksPort = portOf("socks-port"),
+            mixedPort = portOf("mixed-port"),
+        )
     }
 
     // ------------------------------------------------------------ /traffic
