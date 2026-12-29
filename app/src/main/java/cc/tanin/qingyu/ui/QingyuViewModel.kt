@@ -2,7 +2,11 @@ package cc.tanin.qingyu.ui
 
 import android.app.Application
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.provider.OpenableColumns
+import android.widget.Toast
 import androidx.compose.runtime.Stable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -220,8 +224,24 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     /** mihomo 实时连接（/connections 每 2 秒刷新）。 */
     val connections: StateFlow<MihomoConnections> = MihomoRuntime.connections
 
+    /**
+     * TOAST-66：保留给现有 UI 收集的兼容流。实际 Toast 由 [showToast] 统一入口直接弹出
+     * （持有引用、cancel 上一条、重复文案节流），不再经此流转发，避免 NavHost 逐条排队
+     * 触发系统 Toast 限流（queued 5 toasts）后反馈全部丢失。
+     */
     private val _toast = MutableStateFlow<String?>(null)
     val toast: StateFlow<String?> = _toast.asStateFlow()
+
+    /** TOAST-66：最新一条 Toast 引用（仅主线程访问），弹出下一条前先 cancel，避免系统队列堆积。 */
+    private var latestToast: Toast? = null
+    private var lastToastMessage: String? = null
+    private var lastToastAtMs: Long = 0L
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private companion object {
+        /** TOAST-66：相同 Toast 文案去重节流窗口。 */
+        const val TOAST_DEDUP_WINDOW_MS = 1_200L
+    }
 
     private val _rootStatus = MutableStateFlow<RootManager.RootStatus?>(null)
     val rootStatus: StateFlow<RootManager.RootStatus?> = _rootStatus.asStateFlow()
@@ -425,8 +445,53 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun uid(prefix: String): String = prefix + "_" + (100000 + Random.nextInt(900000))
 
-    fun showToast(message: String) { _toast.value = message }
-    fun clearToast() { _toast.value = null }
+    /**
+     * TOAST-66：统一 Toast 输出入口（防系统限流）。
+     * - 保留最新 Toast 引用，弹出新一条前先 cancel() 上一条，队列里永远至多一条；
+     * - 相同文案在 [TOAST_DEDUP_WINDOW_MS]（约 1.2s）内重复触发直接丢弃，不重复排队；
+     * - 不同文案立即顶替上一条（最新反馈优先），错误 / 预检 / 切换提示不再被旧 Toast 挤掉；
+     * - 可从任意线程调用，实际弹出切回主线程。
+     */
+    fun showToast(message: String) {
+        val text = message.trim()
+        if (text.isEmpty()) return
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            showToastOnMain(text)
+        } else {
+            mainHandler.post { showToastOnMain(text) }
+        }
+    }
+
+    private fun showToastOnMain(text: String) {
+        val now = SystemClock.elapsedRealtime()
+        if (text == lastToastMessage && now - lastToastAtMs < TOAST_DEDUP_WINDOW_MS) return
+        lastToastMessage = text
+        lastToastAtMs = now
+        latestToast?.cancel()
+        latestToast = Toast.makeText(qingyuApp, text, Toast.LENGTH_SHORT).also { it.show() }
+    }
+
+    fun clearToast() {
+        _toast.value = null
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            latestToast?.cancel()
+            latestToast = null
+            lastToastMessage = null
+        } else {
+            mainHandler.post {
+                latestToast?.cancel()
+                latestToast = null
+                lastToastMessage = null
+            }
+        }
+    }
+
+    override fun onCleared() {
+        latestToast?.cancel()
+        latestToast = null
+        super.onCleared()
+    }
+
     fun addLog(tag: String, message: String) = DiagLog.add(tag, message)
     fun navigateTo(route: String) { _routeRequests.tryEmit(route) }
 
@@ -537,11 +602,14 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
      */
     fun requestConnectPreflight() {
         viewModelScope.launch {
-            val decision = withContext(Dispatchers.IO) {
+            val preflight = withContext(Dispatchers.IO) {
                 runCatching { computePreflightDecision(_state.value) }.getOrNull()
             }
+            val decision = preflight?.first
             if (decision == null) {
                 _preflight.value = null
+                // TOAST-66：零规则 / 规则集空加载为非阻塞提示——先 Toast 提醒（已节流去重），再照常启动
+                preflight?.second?.let { showToast(it) }
                 _connectApproved.tryEmit(Unit)
             } else {
                 addLog("PREFLIGHT", "启动前防呆拦截（${decision.reason}）：${decision.title} · ${decision.message.replace('\n', ' ')}")
@@ -633,7 +701,8 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         return if (s.useCustomYaml) s.customYamlName.ifBlank { "自定义配置" } else "内置示例配置"
     }
 
-    private fun computePreflightDecision(state: AppState): PreflightDecision? {
+    /** 返回（拦截决策，零规则 / 规则集空加载的非阻塞告警）；决策为 null 时告警以 Toast 提示后照常启动。 */
+    private fun computePreflightDecision(state: AppState): Pair<PreflightDecision?, String?> {
         val (activeName, activeYaml, builtIn) = activeConfigSnapshot(state)
         val audit = RuntimeGuardrails.auditConfig(activeYaml)
         val pool = SubscriptionMerger.poolOf(state)
@@ -660,14 +729,18 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                     "——两者不一致，测速只会对当前内核里真实存在的节点生效"
             )
         }
-        DiagLog.add("PREFLIGHT", "启动前预检：mihomo 将加载「$activeName」（${audit.summary}，proxy-providers ${audit.providerCount} 个）")
+        DiagLog.add("PREFLIGHT", "启动前预检：mihomo 将加载「$activeName」（${audit.summary}，proxy-providers ${audit.providerCount} 个，rules ${audit.ruleCount} 条，rule-providers ${audit.ruleProviderCount} 个）")
+        val emptyRulesWarning = RuntimeGuardrails.emptyRulesWarning(activeName, audit)
+        if (emptyRulesWarning != null) {
+            DiagLog.add("PREFLIGHT", "规则集空加载风险：$emptyRulesWarning")
+        }
         val alternatives = ProfileManager.list(qingyuApp)
             .filter { !(state.useCustomYaml && it.id == state.customYamlProfileId) }
             .mapNotNull { meta ->
                 val y = ProfileManager.readYaml(qingyuApp, meta.id)
                 if (y.isBlank()) null else ProfileCandidate(meta.id, meta.name, RuntimeGuardrails.auditConfig(y))
             }
-        return RuntimeGuardrails.preflightDecision(activeName, audit, alternatives, hasSubscriptionPool = hasPool)
+        return RuntimeGuardrails.preflightDecision(activeName, audit, alternatives, hasSubscriptionPool = hasPool) to emptyRulesWarning
     }
 
     /** 重新计算「当前内核档案」横幅（在 IO 线程读档案 / 请求 `/proxies`）。 */
@@ -2759,7 +2832,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             DiagLog.add("APP", "已重置示例配置（保留主题与图表偏好）")
             if (cur.remoteDaemonInstalled) DiagLog.add("REMOTE", "重置：已卸载 Root 开机常驻守护")
             if (hadCustomYaml) DiagLog.add("CONFIG", "重置：已删除全部配置档案与自定义 YAML")
-            _toast.value = "已重置示例配置"
+            showToast("已重置示例配置")
         }
     }
 }
