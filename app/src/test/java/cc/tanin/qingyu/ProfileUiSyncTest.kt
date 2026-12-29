@@ -1,6 +1,7 @@
 package cc.tanin.qingyu
 
 import cc.tanin.qingyu.core.engine.ProfileUiSync
+import cc.tanin.qingyu.core.engine.SubscriptionMerger
 import cc.tanin.qingyu.core.loon.DefaultTemplate
 import cc.tanin.qingyu.core.loon.LoonConfConverter
 import cc.tanin.qingyu.core.model.NodeItem
@@ -8,6 +9,7 @@ import cc.tanin.qingyu.core.model.ProxyGroup
 import cc.tanin.qingyu.core.model.SubItem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -953,6 +955,56 @@ class ProfileUiSyncTest {
             mapping,
         )
         assertEquals("qingyu-sub-kitty", ProfileUiSync.providerNameForSubscriptionName("Kitty"))
+    }
+
+    @Test
+    fun sub53PureCjkSubscriptionNamesMapToStableDistinctProvidersRegardlessOfOrder() {
+        val primary = SubItem(id = "sub_111111", name = "主力机场")
+        val backup = SubItem(id = "sub_222222", name = "备用机场")
+        val forward = ProfileUiSync.subscriptionProviderMap(listOf(primary, backup))
+        val reversed = ProfileUiSync.subscriptionProviderMap(listOf(backup, primary))
+
+        // 任意顺序映射完全一致，且不再退化成 pool / pool_2 串组
+        assertEquals(forward, reversed)
+        assertEquals("qingyu-sub-pool-2ffb6876", forward.getValue("sub_111111"))
+        assertEquals("qingyu-sub-pool-18e8b797", forward.getValue("sub_222222"))
+        assertNotEquals(forward.getValue("sub_111111"), forward.getValue("sub_222222"))
+
+        // 单名推导与映射一致；首尾空白不影响；空名仍 pool；纯符号名也不与 pool 串组
+        assertEquals(
+            forward.getValue("sub_111111"),
+            ProfileUiSync.providerNameForSubscriptionName(" 主力机场 "),
+        )
+        assertEquals("qingyu-sub-pool", ProfileUiSync.providerNameForSubscriptionName(""))
+        assertNotEquals("qingyu-sub-pool", ProfileUiSync.providerNameForSubscriptionName("!!!"))
+
+        // SubscriptionMerger 生成的 provider 键与 ProfileUiSync 推导完全一致
+        val shell = """
+            proxies:
+              - {name: "HK#1", type: ss, server: hk.example.com, port: 443, cipher: aes-128-gcm, password: "pw"}
+            proxy-providers:
+              existing:
+                type: http
+                url: "https://example.com/existing.yaml"
+                path: ./providers/existing.yaml
+            proxy-groups:
+              - name: "香港节点"
+                type: url-test
+                use: ["existing"]
+                filter: "(?i)HK"
+            rules:
+              - MATCH,DIRECT
+        """.trimIndent()
+        for (sub in listOf(primary, backup)) {
+            val merged = SubscriptionMerger.merge(
+                shellYaml = shell,
+                profileName = "shell",
+                subName = sub.name,
+                subUrl = "https://example.com/${sub.id}.yaml",
+                subNodes = emptyList(),
+            )
+            assertEquals(forward.getValue(sub.id), merged.providerKey)
+        }
     }
 
     @Test

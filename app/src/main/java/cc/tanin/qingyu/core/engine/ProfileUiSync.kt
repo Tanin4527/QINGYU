@@ -5,6 +5,7 @@ import cc.tanin.qingyu.core.model.ProxyGroup
 import cc.tanin.qingyu.core.model.RuleItem
 import cc.tanin.qingyu.core.model.SubItem
 import cc.tanin.qingyu.core.parser.UniversalResourceParser
+import java.security.MessageDigest
 import java.util.Locale
 
 /**
@@ -88,18 +89,31 @@ object ProfileUiSync {
     private const val PROVIDER_PREFIX = "qingyu-sub-"
 
     /**
-     * MAP-30：订阅名 → 合成 provider 名，与 [SubscriptionMerger] 的 slug 规则保持一致
-     * （小写、非 `[a-z0-9_-]` 折叠为 `-`、去首尾 `-`、空名回落 `pool`、截断 24 字符）。
-     * 注意真实 provider 名还可能因 YAML 里已有同名条目被追加 `_2` 等后缀，或复用配置里
-     * 已有的 provider 键名；调用方拿到 [SubscriptionMerger.Result.providerKey] 时应以它为准
-     * 覆盖映射里的对应项，本函数只是无实际键名时的确定性推导。
+     * MAP-30 / SUB-53：订阅名 → 合成 provider 名，与 [SubscriptionMerger] 的 slug 规则保持一致
+     * （小写、非 `[a-z0-9_-]` 折叠为 `-`、去首尾 `-`、截断 24 字符）。非空订阅名若清洗后
+     * 为空（纯中文 / 纯符号等无 ASCII 字符），改用原名（trim 后）SHA-256 前 8 位拼
+     * `pool-<hash>`：不同纯中文订阅互不冲突且与订阅列表顺序无关，不再退化成
+     * `pool` / `pool_2` 串组；空名仍回落 `pool`。注意真实 provider 名还可能因 YAML 里
+     * 已有同名条目被追加 `_2` 等后缀，或复用配置里已有的 provider 键名；调用方拿到
+     * [SubscriptionMerger.Result.providerKey] 时应以它为准覆盖映射里的对应项，
+     * 本函数只是无实际键名时的确定性推导。
      */
     fun providerNameForSubscriptionName(subscriptionName: String): String {
-        val slug = subscriptionName.trim().lowercase(Locale.US)
+        val trimmed = subscriptionName.trim()
+        val slug = trimmed.lowercase(Locale.US)
             .replace(Regex("[^a-z0-9_-]+"), "-").trim('-')
-            .ifBlank { "pool" }.take(24)
-        return PROVIDER_PREFIX + slug
+        return PROVIDER_PREFIX + when {
+            slug.isNotEmpty() -> slug.take(24)
+            trimmed.isEmpty() -> "pool"
+            else -> "pool-" + shortHash(trimmed)
+        }
     }
+
+    /** SUB-53：确定性短哈希（SHA-256 前 8 位 hex），与 [SubscriptionMerger] 完全一致。 */
+    private fun shortHash(value: String): String =
+        MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            .take(8)
 
     /**
      * MAP-30：由订阅列表构建 [expandGroupsWithNodes] 的 `subscriptionProviders` 映射
