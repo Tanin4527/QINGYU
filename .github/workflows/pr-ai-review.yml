@@ -101,12 +101,21 @@ jobs:
           )
 
           def call_gemini(model):
-              url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gkey}"
+              # CI-74：API 密钥不再拼进 URL（避免出现在访问日志 / 报错 URL 中），改用 x-goog-api-key 请求头传递
+              url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
               body = json.dumps({
                   "contents": [{"parts": [{"text": prompt}]}],
                   "generationConfig": {"responseMimeType": "application/json", "maxOutputTokens": 2048},
               }).encode("utf-8")
-              req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+              req = urllib.request.Request(
+                  url,
+                  data=body,
+                  headers={
+                      "Content-Type": "application/json",
+                      "x-goog-api-key": gkey,
+                  },
+                  method="POST",
+              )
               with urllib.request.urlopen(req, timeout=60) as r:
                   d = json.loads(r.read().decode("utf-8"))
                   return "".join(p.get("text", "") for p in d["candidates"][0]["content"]["parts"]).strip()
