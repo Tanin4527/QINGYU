@@ -734,7 +734,7 @@ else:
     for needle in [
         "fun AppIconScreen", "fun AppearanceThemeScreen", "fun NetworkSwitchesScreen",
         "fun PerAppScreen", "fun WifiAutoScreen", "fun SoftwareUpdateScreen", "fun DataResetScreen",
-        "确认重置示例配置", "UpdateDialog", "AppIconPicker", "SoftwareUpdateScreen",
+        "确认重置全部数据与配置", "UpdateDialog", "AppIconPicker", "SoftwareUpdateScreen",
     ]:
         if needle not in sp_text:
             errors.append(f"SettingsSubpages.kt 缺少：{needle}")

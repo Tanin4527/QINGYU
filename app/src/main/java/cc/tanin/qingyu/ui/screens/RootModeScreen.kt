@@ -47,6 +47,10 @@ fun RootModeScreen(
     val c = LocalQyColors.current
     val isRoot = state.runMode == RunMode.ROOT
     val o = state.rootOpts
+    // COPY-67：显示实际配置端口（通用设置），不显示运行时变量的过期默认值
+    val configuredPort = state.general.wifiHttpPort.takeIf { it in 1..65535 }
+        ?: state.general.wifiSocks5Port.takeIf { it in 1..65535 }
+        ?: MihomoRuntime.DEFAULT_MIXED_PORT
 
     Column(
         modifier = Modifier
@@ -66,7 +70,7 @@ fun RootModeScreen(
         )
         Spacer(Modifier.height(6.dp))
         Text(
-            text = if (isRoot) "当前：Root 模式 · 不占用系统 VPN" else "当前：免 Root 模式 · 本机代理端口 ${MihomoRuntime.MIXED_PORT}",
+            text = if (isRoot) "当前：Root 模式 · 不占用系统 VPN" else "当前：免 Root 模式（占位/受限）· 本机代理端口 $configuredPort",
             color = c.text3,
             fontSize = 12.sp,
             modifier = Modifier.padding(start = 4.dp),
@@ -77,7 +81,7 @@ fun RootModeScreen(
             Column(modifier = Modifier.padding(14.dp)) {
                 CapabilityRow(
                     title = "免 Root（默认）",
-                    desc = "通过系统 VPN 转发流量，本机代理端口为 ${MihomoRuntime.MIXED_PORT}。此模式不包含 HTTPS 解密、系统证书与透明代理等高级功能。",
+                    desc = "占位/受限模式：仅建立无路由的系统 VPN 占位接口，不添加默认路由、不接管或转发全部流量；内核以应用进程提供本机代理端口 $configuredPort，需手动指向该端口的应用才会走代理。此模式不包含 HTTPS 解密、系统证书与透明代理等高级功能。",
                     current = !isRoot,
                 )
                 Spacer(Modifier.height(10.dp))

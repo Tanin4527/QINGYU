@@ -268,6 +268,11 @@ fun NetworkSwitchesScreen(
     onSetWifiAuth: (enabled: Boolean, user: String, pass: String) -> Unit = { _, _, _ -> },
 ) {
     val c = LocalQyColors.current
+    // COPY-67：显示实际配置端口（通用设置 wifiHttpPort，次选 wifiSocks5Port），
+    // 不用运行时变量 MihomoRuntime.MIXED_PORT 的过期默认值（未连接时仍为默认端口）。
+    val configuredPort = state.general.wifiHttpPort.takeIf { it in 1..65535 }
+        ?: state.general.wifiSocks5Port.takeIf { it in 1..65535 }
+        ?: MihomoRuntime.DEFAULT_MIXED_PORT
     var wifiAuthEnabled by remember { mutableStateOf(state.general.wifiAuthEnabled) }
     var wifiAuthUser by remember { mutableStateOf(state.general.wifiAuthUser) }
     var wifiAuthPass by remember { mutableStateOf(state.general.wifiAuthPass) }
@@ -284,7 +289,7 @@ fun NetworkSwitchesScreen(
         GlassGroup {
             SettingsGroupRow(
                 title = "局域网共享",
-                sub = "允许同 Wi-Fi 设备走本机代理（allow-lan · 端口 ${MihomoRuntime.MIXED_PORT}）",
+                sub = "允许同 Wi-Fi 设备走本机代理（allow-lan · 配置端口 $configuredPort）",
                 icon = Icons.Rounded.Wifi,
                 iconStart = SubBadgeGreen.first,
                 iconEnd = SubBadgeGreen.second,
@@ -360,11 +365,11 @@ fun NetworkSwitchesScreen(
         InfoNote(
             when {
                 !state.general.allowWifiAccess ->
-                    "局域网共享未开启：本机代理端口 127.0.0.1:${MihomoRuntime.MIXED_PORT}（HTTP/mixed 实际端口；双端口拆分时 SOCKS5 为通用设置的 SOCKS5 端口）只对本机开放。开启后同 Wi-Fi 设备可走本机代理；绕过私有地址会把内网网段写入 bypass-tun（Root 模式同时写入 tun.route-exclude-address）。修改后在仪表盘重新连接内核生效。"
+                    "局域网共享未开启：本机代理配置端口 127.0.0.1:$configuredPort（通用设置的 HTTP/mixed 配置端口；双端口拆分时 SOCKS5 为通用设置的 SOCKS5 端口）只对本机开放。开启后同 Wi-Fi 设备可走本机代理；绕过私有地址会把内网网段写入 bypass-tun（Root 模式同时写入 tun.route-exclude-address）。修改后在仪表盘重新连接内核生效。"
                 wifiAuthEnabled && wifiAuthUser.isNotBlank() && wifiAuthPass.isNotBlank() ->
-                    "安全提示：局域网共享已开启且鉴权已设置，同 Wi-Fi 设备需输入账号密码才能使用本机代理（端口 ${MihomoRuntime.MIXED_PORT}）。密码只保存在本机配置里，不会写进日志；请勿与重要账号共用同一密码。修改后在仪表盘重新连接内核生效。"
+                    "安全提示：局域网共享已开启且鉴权已设置，同 Wi-Fi 设备需输入账号密码才能使用本机代理（配置端口 $configuredPort）。密码只保存在本机配置里，不会写进日志；请勿与重要账号共用同一密码。修改后在仪表盘重新连接内核生效。"
                 else ->
-                    "⚠ 安全风险：局域网共享已开启但未开启鉴权（或账号密码未填齐），同一 Wi-Fi 下的任何设备都可直接使用本机代理（端口 ${MihomoRuntime.MIXED_PORT}），无需账号密码。在公共 / 合租 Wi-Fi 下尤其危险，建议开启上方「局域网代理鉴权」并设置密码，或关闭局域网共享。修改后在仪表盘重新连接内核生效。"
+                    "⚠ 安全风险：局域网共享已开启但未开启鉴权（或账号密码未填齐），同一 Wi-Fi 下的任何设备都可直接使用本机代理（配置端口 $configuredPort），无需账号密码。在公共 / 合租 Wi-Fi 下尤其危险，建议开启上方「局域网代理鉴权」并设置密码，或关闭局域网共享。修改后在仪表盘重新连接内核生效。"
             },
         )
     }
@@ -1160,8 +1165,8 @@ fun DataResetScreen(
         GlassGroup {
             if (!armed) {
                 SettingsGroupRow(
-                    title = "重置示例配置",
-                    sub = "恢复默认全部数据（保留主题与图表偏好）",
+                    title = "重置全部数据与配置",
+                    sub = "删除订阅、节点与远程凭证等全部数据（仅保留主题、图表与自动检查更新偏好）",
                     titleColor = c.bad,
                     icon = Icons.Rounded.DeleteSweep,
                     iconStart = SubBadgeRed.first,
@@ -1172,10 +1177,10 @@ fun DataResetScreen(
                 )
             } else {
                 Column(modifier = Modifier.padding(15.dp)) {
-                    Text(text = "确认重置示例配置？", color = c.bad, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    Text(text = "确认重置全部数据与配置？", color = c.bad, fontSize = 15.sp, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        text = "会清空当前全部节点、策略组、规则、订阅、扩展配置与已导入的自定义 Clash YAML，并恢复默认示例数据；远程连接与 Root 守护也会一并关闭 / 卸载。",
+                        text = "会删除全部订阅、节点、策略组、规则、扩展配置、已保存的配置档案与 custom_config.yaml，并清空远程凭证（中继地址与设备令牌）、关闭远程连接、卸载 Root 守护、清空诊断日志，恢复默认数据；仅保留外观主题、图表类型与启动自动检查更新偏好。此操作不可撤销。",
                         color = c.text2,
                         fontSize = 12.5.sp,
                         lineHeight = 18.sp,
@@ -1200,7 +1205,7 @@ fun DataResetScreen(
                 }
             }
         }
-        InfoNote("重置会删除 filesDir/mihomo/custom_config.yaml，并把运行模式、DNS、通用参数、网络开关与分应用代理恢复默认；仅保留外观主题、图表类型与启动自动检查更新偏好。")
+        InfoNote("重置会删除 filesDir/mihomo/custom_config.yaml 与全部配置档案，清空订阅、节点、策略组、规则、扩展配置与远程凭证（中继地址与设备令牌），并把运行模式、DNS、通用参数、网络开关与分应用代理恢复默认；仅保留外观主题、图表类型与启动自动检查更新偏好。")
     }
 }
 
