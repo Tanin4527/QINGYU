@@ -397,6 +397,104 @@ class GuardrailsTest {
         assertEquals(guardedCustom, RuntimeGuardrails.applyRuntimeGuardrails(guardedCustom, self, ""))
     }
 
+    // ============================================================ GUARD-58 rule-providers format: text
+
+    @Test fun addsTextFormatToRuleProvidersMissingFormat() {
+        val yaml = """
+            rule-providers:
+              # 文本规则集注释保留
+              lsr-set:
+                type: http
+                behavior: classical
+                url: "https://rules.example.com/a.lsr" # 行尾注释保留
+                path: ./ruleset/a.yaml
+                interval: 86400
+              list-set:
+                type: http
+                behavior: classical
+                url: https://rules.example.com/b.list?token=example
+                path: ./ruleset/b.yaml
+              snippet-set: {type: http, behavior: classical, url: "https://rules.example.com/c.snippet", path: ./ruleset/c.yaml}
+              txt-set:
+                type: http
+                url: 'https://rules.example.com/d.txt?x=1'
+            rules:
+              - RULE-SET,lsr-set,PROXY
+              - MATCH,DIRECT
+        """.trimIndent()
+        val out = RuntimeGuardrails.ensureRuleProviderTextFormat(yaml)
+        // 块式条目：format: text 紧跟 url 行、沿用字段缩进
+        assertTrue(out.contains("url: \"https://rules.example.com/a.lsr\" # 行尾注释保留\n    format: text\n    path:"))
+        assertTrue(out.contains("url: https://rules.example.com/b.list?token=example\n    format: text"))
+        assertTrue(out.contains("url: 'https://rules.example.com/d.txt?x=1'\n    format: text"))
+        // 流式条目：在闭合 } 前补入
+        assertTrue(out.contains("path: ./ruleset/c.yaml, format: text}"))
+        assertEquals(4, Regex("(?m)format: text").findAll(out).count())
+        // 注释与其它段保持原样；幂等
+        assertTrue(out.contains("# 文本规则集注释保留"))
+        assertTrue(out.contains("- RULE-SET,lsr-set,PROXY"))
+        assertEquals(out, RuntimeGuardrails.ensureRuleProviderTextFormat(out))
+    }
+
+    @Test fun keepsExistingFormatAndNonTextRuleProvidersUntouched() {
+        val yaml = """
+            proxy-providers:
+              sub:
+                type: http
+                url: "https://sub.example.com/nodes.txt"
+            rule-providers:
+              already-yaml:
+                type: http
+                behavior: classical
+                format: yaml
+                url: "https://rules.example.com/a.txt"
+              already-text:
+                type: http
+                format: text
+                url: "https://rules.example.com/b.lsr"
+              yaml-set:
+                type: http
+                behavior: classical
+                url: "https://rules.example.com/c.yaml?x=1"
+              mrs-set:
+                type: http
+                behavior: domain
+                url: "https://rules.example.com/d.mrs"
+              nested-header:
+                type: http
+                behavior: classical
+                url: "https://rules.example.com/e.yaml"
+                header:
+                  format: text
+                  url: "https://rules.example.com/nested.txt"
+            rules:
+              - MATCH,DIRECT
+        """.trimIndent()
+        // 已有 format / .yaml / .mrs / proxy-providers / 嵌套 header 里的 url 都不触发补齐 → 原样返回
+        assertEquals(yaml, RuntimeGuardrails.ensureRuleProviderTextFormat(yaml))
+        // 无 rule-providers 段 → 原样返回
+        val noSection = "mixed-port: 7890\nrules:\n  - MATCH,DIRECT\n"
+        assertEquals(noSection, RuntimeGuardrails.ensureRuleProviderTextFormat(noSection))
+    }
+
+    @Test fun applyRuntimeGuardrailsAddsTextFormatForCustomYaml() {
+        val yaml = """
+            mixed-port: 7890
+            rule-providers:
+              custom:
+                type: http
+                behavior: classical
+                url: "https://rules.example.com/custom.list"
+            rules:
+              - MATCH,DIRECT
+        """.trimIndent()
+        val out = RuntimeGuardrails.applyRuntimeGuardrails(yaml, self, "")
+        assertTrue(out.contains("url: \"https://rules.example.com/custom.list\"\n    format: text"))
+        assertTrue(out.contains("- \"$self\""))
+        assertTrue(out.contains("- $relayRule"))
+        assertEquals(out, RuntimeGuardrails.applyRuntimeGuardrails(out, self, ""))
+    }
+
     // ============================================================ fixtures
 
     /** 生成 n 个真实节点的 Kitty 风格 YAML（流式 + 块级混合）；可选带 tun / rules / proxy-providers。 */
