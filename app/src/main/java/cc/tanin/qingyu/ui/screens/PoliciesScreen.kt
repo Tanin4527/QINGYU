@@ -56,6 +56,7 @@ import androidx.compose.ui.window.DialogProperties
 import cc.tanin.qingyu.core.loon.YamlExporter
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.Defaults
+import cc.tanin.qingyu.core.model.NodeItem
 import cc.tanin.qingyu.core.model.ProxyGroup
 import cc.tanin.qingyu.core.policy.PolicyDisplay
 import cc.tanin.qingyu.ui.buildItemLabels
@@ -63,6 +64,7 @@ import cc.tanin.qingyu.ui.components.ConfirmDialog
 import cc.tanin.qingyu.ui.components.EmptyState
 import cc.tanin.qingyu.ui.components.GlassGroup
 import cc.tanin.qingyu.ui.components.InfoNote
+import cc.tanin.qingyu.ui.components.LatencyBadge
 import cc.tanin.qingyu.ui.components.ModePill
 import cc.tanin.qingyu.ui.components.PillChip
 import cc.tanin.qingyu.ui.components.PolicyMemberPicker
@@ -70,6 +72,7 @@ import cc.tanin.qingyu.ui.components.QyButton
 import cc.tanin.qingyu.ui.components.QyField
 import cc.tanin.qingyu.ui.components.QyPullRefreshBox
 import cc.tanin.qingyu.ui.components.QyTopBar
+import cc.tanin.qingyu.ui.components.Tag
 import cc.tanin.qingyu.ui.components.TopActionButton
 import cc.tanin.qingyu.ui.components.buildMemberOptions
 import cc.tanin.qingyu.ui.components.rememberQyHaptics
@@ -137,8 +140,18 @@ fun PoliciesScreen(
         }
     }
     val editing = editingId?.let { id -> state.groups.firstOrNull { it.id == id } }
-    // UI-20：节点延迟查表（头行状态点 / 延迟文案 / 嵌套穿透末端延迟），只在节点变化时重建
-    val nodeMsById = remember(state.nodes) { state.nodes.associate { it.id to it.ms } }
+    // UI-89：节点查表（头行状态点 / 成员协议+延迟徽标 / 嵌套穿透末端），只在节点变化时重建。
+    // 同时按 id 与 name 建键：YAML 同步出来的策略组成员存的是节点名而非 id。
+    val nodesByKey = remember(state.nodes) {
+        HashMap<String, NodeItem>(state.nodes.size * 2).apply {
+            state.nodes.forEach { n ->
+                put(n.id, n)
+                if (n.name.isNotBlank()) putIfAbsent(n.name, n)
+            }
+        }
+    }
+    // UI-89：内核未连接时界面上的延迟是本地估算（VM-55），徽标必须标「估」不得冒充实测。
+    val latencyEstimated = !state.connected
     // v0.3.13：展开嵌套策略组并滚到对应卡片（切换 expandedId，清空搜索后定位 item 下标）。
     // LazyColumn 前 3 个 item 固定是 topbar / search_bar / summary，策略组从下标 3 开始。
     fun jumpToGroup(targetId: String) {
@@ -281,7 +294,8 @@ fun PoliciesScreen(
                 group = group,
                 groupsById = groupsById,
                 groupSelections = state.groupSelections,
-                nodeMsById = nodeMsById,
+                nodesByKey = nodesByKey,
+                latencyEstimated = latencyEstimated,
                 expanded = expandedId == group.id,
                 selected = selectedId,
                 sortMode = sortMode,
@@ -364,7 +378,8 @@ private fun GroupCard(
     group: ProxyGroup,
     groupsById: Map<String, ProxyGroup>,
     groupSelections: Map<String, String>,
-    nodeMsById: Map<String, Int>,
+    nodesByKey: Map<String, NodeItem>,
+    latencyEstimated: Boolean,
     expanded: Boolean,
     selected: String,
     sortMode: Boolean,
@@ -389,9 +404,9 @@ private fun GroupCard(
         PolicyDisplay.resolveEffectiveTarget(group, groupsById, groupSelections, labels)
     }
     val selectedLabel = PolicyDisplay.memberLabel(selected, group, labels)
-    val selectedMs = nodeMsById[selected]
+    val selectedMs = nodesByKey[selected]?.ms
     val nestedSelected = groupsById[selected]?.takeIf { it.id != group.id && it.name != group.name }
-    val effectiveMs = resolved.leafId?.let { nodeMsById[it] }
+    val effectiveMs = resolved.leafId?.let { nodesByKey[it]?.ms }
     val shownMs = when {
         allPlaceholder || resolved.unresolved -> null
         nestedSelected != null -> effectiveMs
@@ -413,12 +428,14 @@ private fun GroupCard(
         allPlaceholder -> "无匹配节点"
         group.items.isEmpty() -> "暂无成员"
         resolved.unresolved -> "无匹配节点"
-        nestedSelected != null -> shownMs?.let { "$it ms" } ?: "嵌套组"
+        nestedSelected != null -> shownMs?.let { latencyText(it, latencyEstimated) } ?: "嵌套组"
         shownMs == null -> "嵌套 / 内置"
         shownMs <= 0 -> "未测"
-        else -> "$shownMs ms"
+        else -> latencyText(shownMs, latencyEstimated)
     }
     val summaryCurrent = if (allPlaceholder) PolicyDisplay.UNMATCHED_DETAIL else resolved.display
+    // UI-89：删除收进「⋯ 更多」菜单，不再裸露紧贴编辑按钮（点选后仍走确认弹窗）。
+    var moreOpen by remember { mutableStateOf(false) }
     // v0.3.0：圆角箭头 180° 平滑旋转
     val chevronRotation by animateFloatAsState(
         targetValue = if (expanded) 180f else 0f,
@@ -462,12 +479,20 @@ private fun GroupCard(
                     ModePill(text = typeShort, isRoot = group.type == "fallback")
                 }
                 Spacer(Modifier.height(3.dp))
-                // UI-20 折叠头行：当前选中 + 成员数 + 状态，一行扫完不用展开
+                // UI-89 摘要拆两行：第一行当前选中（含嵌套穿透链路，最多两行不截断），
+                // 第二行精简为成员数 + 状态，避免长链路把延迟挤出省略号。
                 Text(
-                    text = "当前：$summaryCurrent · ${group.items.size} 个成员 · $statusText",
+                    text = "当前：$summaryCurrent",
                     color = c.text2,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "${group.items.size} 个成员 · $statusText",
+                    color = c.text3,
+                    fontSize = 12.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -498,7 +523,7 @@ private fun GroupCard(
                     text = "${PolicyDisplay.groupHint(group.type)} · 已选「$selectedLabel」",
                     color = c.text3,
                     fontSize = 12.sp,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Spacer(Modifier.height(8.dp))
@@ -511,41 +536,73 @@ private fun GroupCard(
                         lineHeight = 17.sp,
                     )
                 } else {
-                    group.items.chunked(2).forEach { pair ->
-                        Row(
+                    // UI-89：成员整行展示——名称（最多两行）+ 协议标签 + 延迟徽标（估算标「估」）；
+                    // 嵌套策略组成员穿透显示最终落点节点 + 其延迟，不再只有光秃秃的名称 chip。
+                    group.items.forEach { memberId ->
+                        val placeholder = PolicyDisplay.isInternalProviderPlaceholder(memberId, group)
+                        val nestedMember = groupsById[memberId]?.takeIf { it.id != group.id && it.name != group.name }
+                        val node = if (nestedMember == null) nodesByKey[memberId] else null
+                        val nestedTarget = nestedMember?.let {
+                            PolicyDisplay.resolveEffectiveTarget(it, groupsById, groupSelections, labels)
+                        }
+                        val leafNode = nestedTarget?.leafId?.let { nodesByKey[it] }
+                        val leafLabel = nestedTarget?.let { t ->
+                            when {
+                                t.cycle -> PolicyDisplay.CYCLE_LABEL
+                                t.unresolved -> PolicyDisplay.UNMATCHED_SHORT
+                                else -> t.leafId?.let { labels[it]?.takeIf { n -> n.isNotBlank() } ?: it }
+                                    ?: t.display
+                            }
+                        }
+                        MemberChip(
+                            label = PolicyDisplay.memberLabel(memberId, group, labels),
+                            subtitle = nestedMember?.let {
+                                "落点：${leafLabel.orEmpty()}" +
+                                    (leafNode?.proto?.takeIf { proto -> proto.isNotBlank() && !leafNode.builtin }
+                                        ?.let { proto -> " · $proto" } ?: "")
+                            },
+                            protoLabel = when {
+                                placeholder -> null
+                                nestedMember != null -> Defaults.groupTypeLabels[nestedMember.type]
+                                    ?.substringBefore(" ·") ?: nestedMember.type
+                                node != null -> node.proto.takeIf { it.isNotBlank() }
+                                else -> null
+                            },
+                            ms = when {
+                                placeholder -> null
+                                nestedMember != null -> leafNode?.takeIf { !it.builtin }?.ms
+                                node != null && !node.builtin -> node.ms
+                                else -> null
+                            },
+                            showUntested = !placeholder &&
+                                ((nestedMember != null && leafNode != null && !leafNode.builtin) ||
+                                    (node != null && !node.builtin)),
+                            estimated = latencyEstimated,
+                            selected = memberId == selected,
+                            enabled = !placeholder,
+                            trailingOpen = nestedMember?.let { { onOpenGroup(memberId) } },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(bottom = 6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            pair.forEach { memberId ->
-                                val placeholder = PolicyDisplay.isInternalProviderPlaceholder(memberId, group)
-                                val nestedMember = groupsById[memberId]?.takeIf { it.id != group.id && it.name != group.name }
-                                MemberChip(
-                                    label = PolicyDisplay.memberLabel(memberId, group, labels),
-                                    selected = memberId == selected,
-                                    enabled = !placeholder,
-                                    trailingOpen = nestedMember?.let { { onOpenGroup(memberId) } },
-                                    modifier = Modifier.weight(1f),
-                                    onClick = {
-                                        haptics.confirm()
-                                        onSelectItem(group.id, memberId)
-                                    },
-                                )
-                            }
-                            if (pair.size == 1) Spacer(Modifier.weight(1f))
-                        }
+                            onClick = {
+                                haptics.confirm()
+                                onSelectItem(group.id, memberId)
+                            },
+                        )
                     }
                 }
 
                 // v0.3.13：嵌套策略组轻量跳转——展开目标组并滚到对应卡片
                 if (nestedSelected != null) {
                     Text(
-                        text = "嵌套策略组 · 展开「${nestedSelected.name.ifBlank { selectedLabel }}」›",
+                        // UI-89：嵌套摘要带穿透落点 + 延迟（估算标「估」），两行完整展示不截断
+                        text = "嵌套策略组 · 落点「${resolved.leafId?.let { labels[it]?.takeIf { n -> n.isNotBlank() } ?: it } ?: resolved.display}」" +
+                            (effectiveMs?.takeIf { it > 0 }?.let { " · ${latencyText(it, latencyEstimated)}" } ?: "") +
+                            " · 展开「${nestedSelected.name.ifBlank { selectedLabel }}」›",
                         color = c.accent,
                         fontSize = 12.5.sp,
                         fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
@@ -561,25 +618,65 @@ private fun GroupCard(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     TopActionButton(text = "编辑策略组", onClick = onEdit)
                     Spacer(Modifier.weight(1f))
-                    Text(
-                        text = "删除策略组",
-                        color = c.bad,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable { onDelete() }
-                            .padding(horizontal = 6.dp, vertical = 4.dp),
-                    )
+                    // UI-89：删除区隔——收进「⋯ 更多」菜单，与编辑按钮拉开距离防误触；
+                    // 菜单里点「删除策略组」后仍弹确认弹窗（pendingDelete），不会直接删。
+                    Box {
+                        Text(
+                            text = "⋯ 更多",
+                            color = c.text2,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    haptics.tick()
+                                    moreOpen = true
+                                }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        )
+                        DropdownMenu(
+                            expanded = moreOpen,
+                            onDismissRequest = { moreOpen = false },
+                            containerColor = c.surface,
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text(text = "删除策略组", color = c.bad, fontSize = 14.sp) },
+                                onClick = {
+                                    moreOpen = false
+                                    onDelete()
+                                },
+                            )
+                        }
+                    }
                 }
             }
         }
     }
 }
 
+/** UI-89：延迟文案——估算值带「估」前缀，与实测明确区分。 */
+private fun latencyText(ms: Int, estimated: Boolean): String =
+    if (estimated) "估 $ms ms" else "$ms ms"
+
+/** UI-89：成员行延迟徽标——复用全仓 LatencyBadge（估算标「估」、未测为灰），无延迟信息时不占位。 */
+@Composable
+private fun MemberLatencyBadge(ms: Int?, estimated: Boolean, showUntested: Boolean) {
+    if ((ms == null || ms <= 0) && !showUntested) return
+    LatencyBadge(ms = ms ?: 0, isEstimated = estimated)
+}
+
+/**
+ * UI-89 成员行：名称（最多两行）+ 嵌套落点副标题 + 协议标签 + 延迟徽标；
+ * 成员是嵌套策略组时右侧「›」跳转展开该组（v0.3.13）。
+ */
 @Composable
 private fun MemberChip(
     label: String,
+    subtitle: String? = null,
+    protoLabel: String? = null,
+    ms: Int? = null,
+    showUntested: Boolean = false,
+    estimated: Boolean = false,
     selected: Boolean,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
@@ -592,15 +689,13 @@ private fun MemberChip(
         modifier = modifier
             .clip(shape)
             .background(if (selected) c.accentSoft else c.surface2)
-            .border(0.5.dp, if (selected) c.accent else c.line, shape),
+            .border(0.5.dp, if (selected) c.accent else c.line, shape)
+            // 整行可点选（含徽标区）；嵌套「›」为内层 clickable，优先于整行
+            .then(if (enabled) Modifier.clickable { onClick() } else Modifier)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .then(if (enabled) Modifier.clickable { onClick() } else Modifier)
-                .padding(horizontal = 10.dp, vertical = 9.dp),
-        ) {
+        Column(modifier = Modifier.weight(1f)) {
             Text(
                 // UI-20：选中成员带 ✓，展开态里选中状态不只靠颜色区分
                 text = if (selected) "✓ $label" else label,
@@ -611,10 +706,26 @@ private fun MemberChip(
                 },
                 fontSize = 13.sp,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
+            if (!subtitle.isNullOrBlank()) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = subtitle,
+                    color = c.text2,
+                    fontSize = 11.5.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
+        if (!protoLabel.isNullOrBlank()) {
+            Spacer(Modifier.width(6.dp))
+            Tag(text = protoLabel)
+        }
+        Spacer(Modifier.width(6.dp))
+        MemberLatencyBadge(ms = ms, estimated = estimated, showUntested = showUntested)
         // v0.3.13：成员是嵌套策略组时，右侧轻量「›」跳转按钮（点击展开并滚到该组）
         if (trailingOpen != null) {
             Text(
@@ -623,9 +734,9 @@ private fun MemberChip(
                 fontSize = 16.sp,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier
-                    .clip(RoundedCornerShape(topEnd = 12.dp, bottomEnd = 12.dp))
+                    .clip(RoundedCornerShape(8.dp))
                     .clickable { trailingOpen() }
-                    .padding(horizontal = 9.dp, vertical = 6.dp),
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
             )
         }
     }
