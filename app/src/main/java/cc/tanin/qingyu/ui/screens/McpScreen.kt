@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.os.Build
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
@@ -211,6 +212,8 @@ fun McpScreen(
     onToast: (String) -> Unit,
 ) {
     var page by remember { mutableStateOf(0) } // 0 主页 / 1 MCP 接入
+    // UI-87：接入子页按系统返回先回 MCP 主页，不跳过上级页直接退出本页
+    BackHandler(enabled = page == 1) { page = 0 }
     if (page == 1) {
         McpAccessPage(
             state = state,
@@ -487,7 +490,9 @@ private fun PermissionRow(
                 Text(text = desc, color = if (enabled) c.text2 else c.text3, fontSize = 12.sp, lineHeight = 17.sp)
             }
             Spacer(Modifier.width(8.dp))
-            QySwitch(checked = checked, onCheckedChange = onChange, enabled = enabled)
+            // UI-87：禁用时旋钮视觉回左并灰置——已保存的开启态不展示，
+            // 避免总开关关闭时子权限仍呈开启外观误导为已生效（保存值不变，开启总开关后恢复）
+            QySwitch(checked = checked && enabled, onCheckedChange = onChange, enabled = enabled)
         }
         if (showDivider) {
             Box(
@@ -498,6 +503,35 @@ private fun PermissionRow(
                     .background(c.line),
             )
         }
+    }
+}
+
+/**
+ * UI-87：授权 Key 操作按钮。TopActionButton 无 enabled 参数，故禁用态在本文件内
+ * 以同款胶囊灰置呈现且不挂 clickable（真禁用，非仅视觉弱化）。
+ */
+@Composable
+private fun McpKeyActionButton(text: String, enabled: Boolean, onClick: () -> Unit) {
+    if (enabled) {
+        TopActionButton(text = text, onClick = onClick)
+        return
+    }
+    val c = LocalQyColors.current
+    val shape = RoundedCornerShape(999.dp)
+    Box(
+        modifier = Modifier
+            .clip(shape)
+            .background(c.surface)
+            .border(0.5.dp, c.line, shape)
+            .padding(horizontal = 13.dp, vertical = 8.dp),
+    ) {
+        Text(
+            text = text,
+            color = c.text3,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+        )
     }
 }
 
@@ -586,15 +620,19 @@ private fun McpAccessPage(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    TopActionButton(
+                    // UI-87：authKey 为空时复制 / 重置禁用（灰置且不可点），
+                    // 不再以可点按钮 + Toast 冒充可用操作
+                    McpKeyActionButton(
                         text = "复制",
-                        onClick = {
-                            if (cfg.authKey.isBlank()) onToast("请先启用 MCP 生成授权 Key")
-                            else copyAndAutoClear("授权 Key", cfg.authKey)
-                        },
+                        enabled = cfg.authKey.isNotBlank(),
+                        onClick = { copyAndAutoClear("授权 Key", cfg.authKey) },
                     )
                     Spacer(Modifier.width(6.dp))
-                    TopActionButton(text = "重置", onClick = { confirmReset = true })
+                    McpKeyActionButton(
+                        text = "重置",
+                        enabled = cfg.authKey.isNotBlank(),
+                        onClick = { confirmReset = true },
+                    )
                 }
                 Spacer(Modifier.height(6.dp))
                 Text(text = "有效期（本机服务推出后生效，暂仅保存配置）", color = c.text3, fontSize = 11.5.sp)
