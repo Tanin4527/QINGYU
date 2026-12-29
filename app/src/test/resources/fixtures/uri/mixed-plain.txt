@@ -1,0 +1,10 @@
+ss://YWVzLTI1Ni1nY206ZmFrZS1zcy1wYXNzd29yZA@ss.example.com:8388#SS-Example
+
+  trojan://fake-trojan-password@trojan.example.com:443?security=tls&sni=trojan.example.com&type=tcp&allowInsecure=0#Trojan-Example  
+ss://YWVzLTI1Ni1nY206ZmFrZS1zcy1wYXNzd29yZA@ss.example.com:8388#SS-Example
+# comment line, not a node
+vless://not-a-uuid@vless.example.com:443#Mixed-BadUuid
+hysteria2://fake-hy2-password@hy2.example.com:443?sni=hy2.example.com&insecure=0&obfs=salamander&obfs-password=fake-obfs-password#Hy2-Example
+ss://YWVzLTI1Ni1nY206ZmFrZS1ub3RpY2UtcGFzc3dvcmQ@notice.example.com:8388#%E5%89%A9%E4%BD%99%E6%B5%81%E9%87%8F%EF%BC%9A100GB
+unknown://fake@example.com:443#Mixed-Unknown
+socks5://fake-user:fake-socks-password@socks.example.com:1080#SOCKS5-Example

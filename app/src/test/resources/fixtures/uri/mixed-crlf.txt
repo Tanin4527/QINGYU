@@ -1,0 +1,4 @@
+ss://YWVzLTI1Ni1nY206ZmFrZS1zcy1wYXNzd29yZA@ss.example.com:8388#SS-Example
+trojan://fake-trojan-password@trojan.example.com:443?security=tls&sni=trojan.example.com&type=tcp&allowInsecure=0#Trojan-Example
+not a uri
+hysteria2://fake-hy2-password@hy2.example.com:443?sni=hy2.example.com&insecure=0&obfs=salamander&obfs-password=fake-obfs-password#Hy2-Example
