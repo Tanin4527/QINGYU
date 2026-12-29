@@ -1,7 +1,10 @@
 package cc.tanin.qingyu.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -270,11 +273,12 @@ fun NodesScreen(
             collapsedSubIds = state.subs.map { it.id }.filter { it != keepId }.toSet()
             subCollapseInitialized = true
         }
-    }
-    LaunchedEffect(Unit) {
-        // 有订阅时本地节点默认折叠（头行显示数量，点按展开）；无订阅时默认展开
-        if (!localExpansionInitialized) {
-            localExpanded = state.subs.isEmpty()
+        // UI-98：本地节点默认展开/折叠也等真实订阅加载后再初始化——冷启动首帧
+        // state.subs 往往还是空列表（DataStore 未读完），若用 LaunchedEffect(Unit)
+        // 在首帧就按「无订阅」锁死展开，订阅随后到达也不会再折叠。
+        // 无订阅时保持默认展开且不锁死；用户手动切换过则已标记初始化，不再覆盖。
+        if (!localExpansionInitialized && state.subs.isNotEmpty()) {
+            localExpanded = false
             localExpansionInitialized = true
         }
     }
@@ -560,7 +564,11 @@ fun NodesScreen(
                     .border(0.5.dp, c.line, RoundedCornerShape(16.dp))
                     .clickable {
                         haptics.tick()
-                        if (q.isEmpty()) localExpanded = !localExpanded
+                        if (q.isEmpty()) {
+                            localExpanded = !localExpanded
+                            // UI-98：手动切换即视为已初始化，订阅随后加载不再覆盖用户选择
+                            localExpansionInitialized = true
+                        }
                     }
                     .padding(start = 14.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1041,8 +1049,15 @@ private fun SubCardHeader(
                         Tag(text = "当前", kind = "sub")
                     }
                 }
-                if (expanded) {
-                    Spacer(Modifier.height(2.dp))
+                // UI-98：订阅卡展开区（URL / 流量详情）用 AnimatedVisibility 过渡，
+                // 节点行仍是 LazyColumn 分项以保留回收，不整卡塞进单个 item。
+                AnimatedVisibility(
+                    visible = expanded,
+                    enter = expandVertically(),
+                    exit = shrinkVertically(),
+                ) {
+                    Column {
+                        Spacer(Modifier.height(2.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             text = if (urlRevealed) sub.url else maskedSubUrl(sub.url),
@@ -1069,6 +1084,7 @@ private fun SubCardHeader(
                                 .padding(horizontal = 4.dp, vertical = 2.dp),
                         )
                     }
+                    }
                 }
             }
             TopActionButton(text = "更新", onClick = onUpdate)
@@ -1094,8 +1110,13 @@ private fun SubCardHeader(
                     .rotate(chevronRotation),
             )
         }
-        if (expanded) {
-            Spacer(Modifier.height(10.dp))
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically(),
+            exit = shrinkVertically(),
+        ) {
+            Column {
+                Spacer(Modifier.height(10.dp))
             if (sub.totalGb > 0) {
                 QyProgress(fraction = (sub.usedGb / sub.totalGb).toFloat().coerceIn(0f, 1f))
                 Spacer(Modifier.height(6.dp))
@@ -1118,18 +1139,26 @@ private fun SubCardHeader(
                     fontSize = 12.sp,
                 )
             }
+            }
         }
         Spacer(Modifier.height(4.dp))
         Text(
-            text = "自动更新 · ${sub.interval} · $totalNodeCount 个节点" +
-                (if (searchActive) "（匹配 $matchCount 个）" else "") +
-                (if (connected) " · 已测 $testedCount" else "") +
-                " · " + bestLatencyLabel(bestMs, connected) +
-                if (!expanded) " · 已折叠" else "",
+            // UI-98：折叠态摘要精简为「N 节点 · 已用 X/Y GB」（流量未知如实写未知），
+            // 不再塞自动更新/已测/最快延迟一长串被 maxLines=1 硬截断；允许换行完整显示。
+            text = if (!expanded) {
+                "$totalNodeCount 个节点 · " + if (sub.totalGb > 0) {
+                    "已用 ${"%.1f".format(sub.usedGb)} / ${"%.0f".format(sub.totalGb)} GB"
+                } else {
+                    "流量未知"
+                }
+            } else {
+                "自动更新 · ${sub.interval} · $totalNodeCount 个节点" +
+                    (if (searchActive) "（匹配 $matchCount 个）" else "") +
+                    (if (connected) " · 已测 $testedCount" else "") +
+                    " · " + bestLatencyLabel(bestMs, connected)
+            },
             color = c.text3,
             fontSize = 11.5.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
         )
     }
 }
