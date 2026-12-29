@@ -443,11 +443,12 @@ data class GeneralConfig(
     /** 不作为默认路由（Loon: 不将 Loon Tunnel 设为系统默认路由，常用于 HomeKit 实时视频流）→ mihomo `tun.auto-route` */
     val tunAutoRoute: Boolean = true,
     /**
-     * TAKEOVER-61：独占接管开关（默认开，旧 JSON 缺字段回落 true）。开启时启动前自动结束
-     * 其它代理内核（Box for Root 的 mihomo 等，严格排除本应用 cc.tanin.qingyu）并等待端口/TUN 释放；
-     * 关闭时仅记录日志，控制器端口走 CTRL-56 动态空闲端口避让。
+     * TAKEOVER-61/70：独占接管开关（默认关，旧 JSON 缺字段回落 false；已显式保存的
+     * true/false 按原值保留）。避免启动时无提示强杀 Box for Root 等其它内核；用户显式
+     * 开启时启动前才自动结束其它代理内核（严格排除本应用 cc.tanin.qingyu）并等待
+     * 端口/TUN 释放；关闭时仅记录日志，控制器端口走 CTRL-56 动态空闲端口避让。
      */
-    val exclusiveTakeover: Boolean = true,
+    val exclusiveTakeover: Boolean = false,
 ) {
     companion object {
         const val DEFAULT_BYPASS_TUN =

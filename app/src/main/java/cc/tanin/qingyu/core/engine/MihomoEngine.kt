@@ -234,8 +234,9 @@ class MihomoEngine(private val context: Context) : CoreEngine {
             }
         }
 
-        // TAKEOVER-61：选控制器端口前先独占接管——默认自动结束其它代理内核（如 Box for Root 的
-        // mihomo，严格排除本应用 cc.tanin.qingyu）并等待端口/TUN 释放；关闭时仅记录日志，
+        // TAKEOVER-61/70：选控制器端口前先独占接管——仅用户显式开启时（默认关）才自动结束
+        // 其它代理内核（如 Box for Root 的 mihomo，严格排除本应用 cc.tanin.qingyu）并等待
+        // 端口/TUN 释放；关闭时仅记录日志，
         // 由下方 CTRL-56 动态空闲端口避让。Root 模式经 su 结束 root 内核，失败不阻塞启动。
         ProxyConflictGuard.takeoverOtherProxies(state.general.exclusiveTakeover, useRoot = root)
 
@@ -537,10 +538,12 @@ class MihomoEngine(private val context: Context) : CoreEngine {
             }
             val probe = api.fetchVersion()
             if (probe.isSuccess) {
-                // CTRL-56：/version 有应答不等于应答的是自己的内核——控制器端口若被
-                // Box for Root 等其它 mihomo 实例占住（或选端口后被抢占），无 secret 的
-                // 对方实例也会对带 Bearer 的请求回 200。必须再核对 /configs 的代理端口
-                // 指纹与本次预期一致才判定就绪；不匹配立即报错，绝不误判、绝不操控对方。
+                // CTRL-56/TAKEOVER-70：/version 有应答不等于应答的是自己的内核——控制器
+                // 端口若被 Box for Root 等其它 mihomo 实例占住（或选端口后被抢占），无 secret
+                // 的对方实例也会对带 Bearer 的请求回 200：自家 secret 只能防别人操控自家
+                // 内核，不能证明应答者身份。必须再核对 /configs 的代理端口指纹与本次预期
+                // 一致才判定就绪；指纹不匹配立即报错、/configs 读不到（身份不明）轮询到
+                // 超时仍不就绪——fail-closed，绝不误判、绝不操控对方。
                 val configs = api.fetchConfigsPorts()
                 if (configs.isSuccess) {
                     val actual = configs.getOrThrow()
@@ -854,6 +857,12 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         sb.append("# ===== 轻羽运行时注入：控制器 / 本地端口 / TUN（mihomo 内核实际生效） =====\n")
         sb.append("external-controller: ${MihomoRuntime.API_HOST}:${MihomoRuntime.API_PORT}\n")
         sb.append("secret: ${YamlExporter.yamlStr(secret)}\n")
+        // TAKEOVER-70：external-controller-cors 已纳入托管剥离（自定义 YAML 不得放宽），
+        // 这里回注锁定值；不写时 mihomo 默认 allow-origins: ['*'] + allow-private-network: true，
+        // 剥离后不回注反而会放宽控制器 CORS。
+        sb.append("external-controller-cors:\n")
+        sb.append("  allow-origins: []\n")
+        sb.append("  allow-private-network: false\n")
         val ports = runtimePorts(state.general.wifiHttpPort, state.general.wifiSocks5Port)
         ports.yamlLines.forEach { sb.append(it).append('\n') }
         DiagLog.add("ENGINE", "运行时端口已按通用设置注入：${ports.label}（wifiHttpPort=${state.general.wifiHttpPort} / wifiSocks5Port=${state.general.wifiSocks5Port}）")
@@ -1011,10 +1020,12 @@ internal fun lanAuthenticationYamlLines(general: GeneralConfig): List<String> {
  * 托管集合除原有的 tun / 端口 / 控制器 / allow-lan / sniffer 外，扩容覆盖
  * listeners、external-doh-server、external-ui、external-ui-url、external-ui-name、
  * tunnels、authentication、skip-auth-prefixes、lan-allowed-ips、lan-disallowed-ips、
- * interface-name、routing-mark、experimental；profile 按 CFG-27 策略仅保留 store-selected/store-fake-ip；[extraManaged] 再叠加
+ * interface-name、routing-mark、experimental；TAKEOVER-70 再纳入
+ * external-controller-cors，避免自定义 YAML 放宽控制器 CORS（运行时回注锁定值，
+ * 见 buildRuntimeYaml）；profile 按 CFG-27 策略仅保留 store-selected/store-fake-ip；[extraManaged] 再叠加
  * 调用方按状态决定的键（如 geox-url、global-client-fingerprint）。
  *
- * 只按顶层键名精确匹配：external-controller-cors、hosts、proxies、dns、rules
+ * 只按顶层键名精确匹配：hosts、proxies、dns、rules
  * 等用户配置一律保留，嵌套的同名键也不受影响。被剥掉的键（去重、按出现顺序）
  * 写进 [DiagLog]，方便诊断页核对自定义 YAML 到底被托管了什么。
  */
@@ -1022,6 +1033,7 @@ internal fun stripManagedTopLevelKeys(yaml: String, extraManaged: Set<String> = 
     val managed = setOf(
         "tun", "external-controller", "secret", "mixed-port", "allow-lan", "bind-address", "tproxy-port",
         "port", "socks-port", "redir-port", "external-controller-tls", "external-controller-unix", "external-controller-pipe",
+        "external-controller-cors",
         "sniffer",
         "listeners", "external-doh-server", "external-ui", "external-ui-url", "external-ui-name",
         "tunnels", "authentication", "skip-auth-prefixes", "lan-allowed-ips", "lan-disallowed-ips",

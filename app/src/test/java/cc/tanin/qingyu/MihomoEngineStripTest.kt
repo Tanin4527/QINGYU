@@ -34,7 +34,8 @@ import java.nio.file.Files
  *
  * listeners / external-ui* / tunnels / authentication / lan-* / profile 等
  * 由轻羽运行时统一管理的键必须被剥掉并写进 DiagLog；
- * external-controller-cors / hosts / proxies / dns / rules 等用户配置必须保留。
+ * TAKEOVER-70：external-controller-cors 一并纳入托管剥离（运行时回注锁定值），
+ * hosts / proxies / dns / rules 等用户配置必须保留。
  */
 class MihomoEngineStripTest {
 
@@ -76,8 +77,8 @@ class MihomoEngineStripTest {
             profile:
               store-selected: true
             external-controller-cors:
-              allow-origins: []
-              allow-private-network: false
+              allow-origins: ['*']
+              allow-private-network: true
             hosts:
               example.com: 1.2.3.4
             proxies:
@@ -99,7 +100,7 @@ class MihomoEngineStripTest {
         val managed = listOf(
             "listeners", "external-doh-server", "external-ui", "external-ui-url", "external-ui-name",
             "tunnels", "authentication", "skip-auth-prefixes", "lan-allowed-ips", "lan-disallowed-ips",
-            "interface-name", "routing-mark", "experimental",
+            "interface-name", "routing-mark", "experimental", "external-controller-cors",
         )
         for (key in managed) {
             assertFalse("顶层键 $key 应被剥离", Regex("(?m)^$key:").containsMatchIn(stripped))
@@ -112,9 +113,10 @@ class MihomoEngineStripTest {
         assertTrue(stripped.contains("store-selected: true"))
         assertFalse(stripped.contains("wlan0"))
 
-        // 用户配置保留，external-controller-cors 不被误剥，嵌套同名键不受影响
-        assertTrue(stripped.contains("external-controller-cors:"))
-        assertTrue(stripped.contains("allow-private-network: false"))
+        // TAKEOVER-70：自定义 YAML 放宽的 CORS 必须整段剥掉（含子键值），运行时再回注锁定值
+        assertFalse(stripped.contains("allow-origins"))
+        assertFalse(stripped.contains("allow-private-network"))
+        // 用户配置保留，嵌套同名键不受影响
         assertTrue(stripped.contains("hosts:"))
         assertTrue(stripped.contains("proxies:"))
         assertTrue(stripped.contains("HK 01"))
@@ -136,7 +138,7 @@ class MihomoEngineStripTest {
             profile:
               store-fake-ip: true
             external-controller-cors:
-              allow-origins: []
+              allow-origins: ['*']
             proxies: []
         """.trimIndent()
 
@@ -146,10 +148,9 @@ class MihomoEngineStripTest {
         assertTrue(log.contains("托管顶层键已剥离"))
         assertTrue(log.contains("listeners"))
         assertTrue(log.contains("profile"))
-        // 重复出现的键只记一次（剥离清单里 listeners、profile 各一次）
-        assertTrue(log.contains("listeners、profile"))
-        // 没被剥的键不进日志
-        assertFalse(log.contains("external-controller-cors"))
+        // 重复出现的键只记一次（剥离清单里 listeners、profile 各一次）；
+        // TAKEOVER-70：external-controller-cors 已托管剥离，须进日志
+        assertTrue(log.contains("listeners、profile、external-controller-cors"))
     }
 
     @Test
@@ -202,8 +203,8 @@ class MihomoEngineStripTest {
     @Test
     fun yamlWithoutManagedKeysIsUnchangedAndLogsNothing() {
         val yaml = """
-            external-controller-cors:
-              allow-origins: []
+            hosts:
+              example.com: 1.2.3.4
             proxies:
               - name: HK 01
                 type: ss
@@ -213,6 +214,20 @@ class MihomoEngineStripTest {
 
         assertEquals(yaml, stripManagedTopLevelKeys(yaml))
         assertTrue(DiagLog.lines.value.isEmpty())
+    }
+
+    @Test
+    fun stripsFlowStyleExternalControllerCors() {
+        // TAKEOVER-70：流式写法的放宽 CORS 同样剥离，不能绕过托管
+        val yaml = """
+            external-controller-cors: {allow-origins: ['*'], allow-private-network: true}
+            proxies: []
+        """.trimIndent()
+
+        val stripped = stripManagedTopLevelKeys(yaml)
+
+        assertEquals("proxies: []", stripped)
+        assertTrue(DiagLog.lines.value.any { it.contains("external-controller-cors") })
     }
 
     // ------------------------------------------------------------ CFG-27 端口
