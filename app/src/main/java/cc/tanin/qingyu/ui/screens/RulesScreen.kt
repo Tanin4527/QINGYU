@@ -1,5 +1,9 @@
 package cc.tanin.qingyu.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -17,27 +21,41 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -49,6 +67,7 @@ import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.Defaults
 import cc.tanin.qingyu.core.model.RuleItem
 import cc.tanin.qingyu.core.model.RuleSetItem
+import cc.tanin.qingyu.core.model.SubRule
 import cc.tanin.qingyu.ui.buildItemLabels
 import cc.tanin.qingyu.ui.components.AvailablePoliciesSheet
 import cc.tanin.qingyu.ui.components.ConfirmDialog
@@ -67,6 +86,8 @@ import cc.tanin.qingyu.ui.components.TopActionButton
 import cc.tanin.qingyu.ui.components.glassGroupItem
 import cc.tanin.qingyu.ui.components.rememberQyHaptics
 import cc.tanin.qingyu.ui.theme.LocalQyColors
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 private val RuleSubTabs = listOf("分流规则", "远程规则集")
 private val RuleFilterChips = listOf("all" to "全部", "proxy" to "代理", "direct" to "直连", "reject" to "拦截")
@@ -135,11 +156,14 @@ fun RulesScreen(
     }
     val finalRule = remember(state.rules) { state.rules.firstOrNull { it.on && it.matchType == "FINAL" } }
 
+    // UI-101：imePadding 让列表随键盘收缩，底部「路由命中测试」不再被键盘盖死；
+    // 底部留足安全间距，获焦时再由 RouteTesterBox 主动滚至可见。
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .background(c.bg),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
+            .background(c.bg)
+            .imePadding(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 48.dp),
     ) {
         item(key = "topbar", contentType = "header") {
             QyTopBar(
@@ -235,11 +259,35 @@ fun RulesScreen(
 
             item(key = "search", contentType = "header") {
                 Column {
-                    QyField(
+                    // UI-101：搜索框补放大镜；标签/占位/图标改用 text2（原 text3 深色下对比不足）。
+                    OutlinedTextField(
                         value = search,
                         onValueChange = { search = it },
-                        label = "搜索规则名称 / 域名 / 类型",
-                        placeholder = "如 openai、DOMAIN-SUFFIX、REJECT",
+                        label = { Text(text = "搜索规则名称 / 域名 / 类型", fontSize = 12.sp) },
+                        placeholder = { Text(text = "如 openai、DOMAIN-SUFFIX、REJECT", color = c.text2, fontSize = 13.sp) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = "搜索",
+                                tint = c.text2,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        },
+                        singleLine = true,
+                        textStyle = TextStyle(fontSize = 14.sp, color = c.text),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = c.accent,
+                            unfocusedBorderColor = c.lineStrong,
+                            focusedLabelColor = c.accent,
+                            unfocusedLabelColor = c.text2,
+                            cursorColor = c.accent,
+                            focusedContainerColor = c.surface2,
+                            unfocusedContainerColor = c.surface2,
+                            focusedLeadingIconColor = c.accent,
+                            unfocusedLeadingIconColor = c.text2,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
                     )
                     Spacer(Modifier.height(8.dp))
                 }
@@ -314,11 +362,18 @@ fun RulesScreen(
                                     fontWeight = FontWeight.SemiBold,
                                     modifier = Modifier.weight(1f),
                                 )
-                                Text(text = if (showTester) "收起 ⌃" else "展开 ⌄", color = c.accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                Text(text = if (showTester) "收起" else "展开", color = c.text2, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                AccordionChevron(expanded = showTester)
                             }
-                            if (showTester) {
-                                Spacer(Modifier.height(8.dp))
-                                RouteTesterBox(state = state)
+                            AnimatedVisibility(
+                                visible = showTester,
+                                enter = expandVertically(),
+                                exit = shrinkVertically(),
+                            ) {
+                                Column {
+                                    Spacer(Modifier.height(8.dp))
+                                    RouteTesterBox(state = state)
+                                }
                             }
                         }
                     }
@@ -508,6 +563,65 @@ private fun MenuActionRow(text: String, danger: Boolean = false, onClick: () -> 
     )
 }
 
+/**
+ * UI-101 统一折叠箭头：KeyboardArrowDown + 0°→180° 旋转，
+ * 与 Dashboard / Settings / Policies 的折叠规范一致，不再用蓝字 ⌄/▾。
+ */
+@Composable
+private fun AccordionChevron(expanded: Boolean) {
+    val c = LocalQyColors.current
+    val rotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        label = "rulesAccordionChevron",
+    )
+    Icon(
+        imageVector = Icons.Rounded.KeyboardArrowDown,
+        contentDescription = if (expanded) "收起" else "展开",
+        tint = if (expanded) c.accent else c.text2,
+        modifier = Modifier
+            .size(22.dp)
+            .rotate(rotation),
+    )
+}
+
+/** UI-101：子条件类型 → 中文友好名，摘要里不再裸露 (TYPE,pattern) 括号表达式。 */
+private fun subRuleTypeLabel(type: String): String = when (type.uppercase()) {
+    "DOMAIN" -> "域名"
+    "DOMAIN-SUFFIX" -> "域名后缀"
+    "DOMAIN-KEYWORD" -> "域名关键词"
+    "DOMAIN-WILDCARD" -> "域名通配"
+    "IP-CIDR", "IP-CIDR6" -> "IP 段"
+    "GEOIP" -> "地区"
+    "IP-ASN" -> "ASN"
+    "SRC-PORT" -> "来源端口"
+    "DEST-PORT", "DST-PORT" -> "目标端口"
+    "PROTOCOL" -> "协议"
+    "PROCESS-NAME" -> "应用"
+    "USER-AGENT" -> "UA"
+    "URL-REGEX" -> "URL 正则"
+    "RULE-SET" -> "规则集"
+    else -> type
+}
+
+/**
+ * UI-101：AND / OR / NOT 逻辑规则友好摘要。
+ * 例：AND + (DOMAIN-SUFFIX,cn)(DST-PORT,443) →「全部满足：域名后缀 cn 且 目标端口 443」。
+ */
+private fun logicRuleSummary(matchType: String, subRules: List<SubRule>): String {
+    if (subRules.isEmpty()) return "$matchType · 无子条件"
+    val parts = subRules.map { sub ->
+        val label = subRuleTypeLabel(sub.type)
+        if (sub.pattern.isBlank()) label else "$label ${sub.pattern}"
+    }
+    return when (matchType.uppercase()) {
+        "AND" -> "全部满足：" + parts.joinToString(" 且 ")
+        "OR" -> "任一满足：" + parts.joinToString(" 或 ")
+        "NOT" -> "不满足：" + parts.joinToString("、")
+        else -> parts.joinToString("、")
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun RouteTesterBox(state: AppState) {
     val c = LocalQyColors.current
@@ -517,14 +631,30 @@ private fun RouteTesterBox(state: AppState) {
     var ua by remember { mutableStateOf("") }
     var showAdv by remember { mutableStateOf(false) }
     var outcome by remember { mutableStateOf<RouteTester.Outcome?>(null) }
+    // UI-101：获焦后等键盘动画与 imePadding 收缩完成，再把输入行滚至键盘上方可见区。
+    val scope = rememberCoroutineScope()
+    val inputRequester = remember { BringIntoViewRequester() }
+    val appRequester = remember { BringIntoViewRequester() }
+    val uaRequester = remember { BringIntoViewRequester() }
+    fun scrollIntoView(requester: BringIntoViewRequester) {
+        scope.launch {
+            delay(300)
+            requester.bringIntoView()
+        }
+    }
 
-    Row(verticalAlignment = Alignment.CenterVertically) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.bringIntoViewRequester(inputRequester),
+    ) {
         QyField(
             value = input,
             onValueChange = { input = it },
             label = "域名 / IP / URL / host:port",
             placeholder = "如 openai.com:443",
-            modifier = Modifier.weight(1f),
+            modifier = Modifier
+                .weight(1f)
+                .onFocusChanged { if (it.isFocused) scrollIntoView(inputRequester) },
         )
         Spacer(Modifier.width(8.dp))
         QyButton(
@@ -534,18 +664,30 @@ private fun RouteTesterBox(state: AppState) {
         )
     }
     Spacer(Modifier.height(4.dp))
-    Text(
-        text = if (showAdv) "更多条件 ▴" else "更多条件（协议 / 应用 / UA）▾",
-        color = c.accent,
-        fontSize = 12.5.sp,
-        fontWeight = FontWeight.SemiBold,
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
+            .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
             .clickable { showAdv = !showAdv }
             .padding(vertical = 6.dp, horizontal = 2.dp),
-    )
-    if (showAdv) {
-        Spacer(Modifier.height(4.dp))
+    ) {
+        Text(
+            text = "更多条件（协议 / 应用 / UA）",
+            color = c.text,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.weight(1f),
+        )
+        AccordionChevron(expanded = showAdv)
+    }
+    AnimatedVisibility(
+        visible = showAdv,
+        enter = expandVertically(),
+        exit = shrinkVertically(),
+    ) {
+        Column {
+            Spacer(Modifier.height(4.dp))
         Text(text = "协议", color = c.text2, fontSize = 12.sp)
         Spacer(Modifier.height(5.dp))
         Row(
@@ -555,9 +697,26 @@ private fun RouteTesterBox(state: AppState) {
             RouteProtoOptions.forEach { p -> PillChip(text = p, selected = proto == p, onClick = { proto = p }) }
         }
         Spacer(Modifier.height(8.dp))
-        QyField(value = app, onValueChange = { app = it }, label = "来源应用包名（可选）", placeholder = "如 com.tencent.mm")
+        QyField(
+            value = app,
+            onValueChange = { app = it },
+            label = "来源应用包名（可选）",
+            placeholder = "如 com.tencent.mm",
+            modifier = Modifier
+                .bringIntoViewRequester(appRequester)
+                .onFocusChanged { if (it.isFocused) scrollIntoView(appRequester) },
+        )
         Spacer(Modifier.height(8.dp))
-        QyField(value = ua, onValueChange = { ua = it }, label = "User-Agent（可选）", placeholder = "如 Apple*")
+        QyField(
+            value = ua,
+            onValueChange = { ua = it },
+            label = "User-Agent（可选）",
+            placeholder = "如 Apple*",
+            modifier = Modifier
+                .bringIntoViewRequester(uaRequester)
+                .onFocusChanged { if (it.isFocused) scrollIntoView(uaRequester) },
+        )
+        }
     }
     outcome?.let { o ->
         Spacer(Modifier.height(10.dp))
@@ -611,15 +770,17 @@ private fun RuleRow(
             else -> labels[rule.target] ?: rule.target.ifBlank { "-" }
         }
     }
+    val isLogic = rule.matchType in Defaults.logicTypes
     val patternText = remember(rule.matchType, rule.pattern, rule.subRules) {
-        if (rule.matchType in Defaults.logicTypes && rule.subRules.isNotEmpty()) {
-            rule.subRules.joinToString(" ") { "(${it.type},${it.pattern})" }
+        if (isLogic) {
+            // UI-101：AND/OR/NOT 显示友好摘要，不再裸露括号表达式。
+            logicRuleSummary(rule.matchType, rule.subRules)
         } else if (rule.pattern.isBlank()) "" else rule.pattern
     }
-    val summary = if (rule.matchType == "FINAL" || patternText.isBlank()) {
-        rule.matchType
-    } else {
-        "${rule.matchType} · $patternText"
+    val summary = when {
+        isLogic -> patternText
+        rule.matchType == "FINAL" || patternText.isBlank() -> rule.matchType
+        else -> "${rule.matchType} · $patternText"
     }
 
     Box(modifier = Modifier.fillMaxWidth()) {
@@ -657,7 +818,8 @@ private fun RuleRow(
                     text = summary + if (rule.noResolve) " · no-resolve" else "",
                     color = if (rule.on) c.text2 else c.text3,
                     fontSize = 12.sp,
-                    maxLines = 1,
+                    // UI-101：逻辑摘要允许两行，避免「全部满足：…」被单行截断看不全。
+                    maxLines = if (isLogic) 2 else 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -904,8 +1066,13 @@ private fun RuleEditorDialog(
                         } else if (isLogic) {
                             Spacer(Modifier.height(12.dp))
                             Text(
-                                text = "逻辑规则子条件：" + draft.subRules.joinToString(" ") { "(${it.type},${it.pattern})" }.ifBlank { "（空，请在规则页重新建立）" },
-                                color = c.text3,
+                                text = if (draft.subRules.isEmpty()) {
+                                    "逻辑规则子条件：（空，请在规则页重新建立）"
+                                } else {
+                                    // UI-101：编辑页与列表一致，用友好摘要而非括号表达式。
+                                    "逻辑规则子条件：" + logicRuleSummary(draft.matchType, draft.subRules)
+                                },
+                                color = c.text2,
                                 fontSize = 12.sp,
                             )
                         } else {
