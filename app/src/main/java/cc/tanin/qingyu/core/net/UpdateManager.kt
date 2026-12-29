@@ -139,6 +139,14 @@ object UpdateManager {
     /** 单条通道（同一镜像 / 代理 / 直连）最多重试次数。 */
     const val MAX_ATTEMPTS = 3
 
+    /**
+     * STORE-73：APK 流式下载的绝对大小上限（128 MB）。
+     *
+     * 无论远端声明大小、镜像返回的 Content-Length、断点续传已有 .part 还是未知长度的分块响应，
+     * 只要目标 / 已下载字节超过该上限，立即取消连接、删除 .part 临时文件并报错（不重试、不切换其它通道）。
+     */
+    const val MAX_APK_BYTES = 128L * 1024L * 1024L
+
     /** cacheDir/updates/ 下的待安装元数据文件名 / 更新包命名模板。 */
     const val PENDING_META_NAME = "pending.json"
     const val RELEASE_APK_NAME_TEMPLATE = "qingyu-release-%s.apk"
@@ -704,6 +712,13 @@ object UpdateManager {
     /** 下载返回非 2xx 时抛出（只有 408 / 429 / 5xx 才值得重试，其余 4xx 直接失败并切换下一条通道）。 */
     private class DownloadHttpError(val code: Int, message: String) : Exception(message)
 
+    /**
+     * STORE-73：APK 超过 [MAX_APK_BYTES] 绝对上限时抛出。
+     * 调用方必须删除 .part 并直接向上抛（不重试、不切换其它通道）。
+     */
+    private class ApkSizeCapExceededException(limit: Long) :
+        Exception("安装包超过大小上限（${limit / (1024L * 1024L)} MB），已取消下载")
+
     /** 各通道对应的状态文案（同时写入界面状态行与诊断日志）。 */
     private fun statusFor(route: UpdateRoute, label: String): String = when (route.kind) {
         UpdateRouteKind.PROXY -> "正在通过本机代理下载 $label…"
@@ -720,7 +735,9 @@ object UpdateManager {
      *   下一条通道用 `Range: bytes=N-` 续传（服务器返回 206 追加；返回 200 忽略 Range 才从 0 重写）；
      * - **无总时长上限**：下载客户端 `callTimeout = 0`，`connectTimeout = 15s` / `readTimeout = 60s` 只用来发现死连接；
      * - 先写 `<assetName>.part`，全部写完且字节数与 `asset.size`（或 Content-Length）精确一致才原子重命名；
-     *   字节数不符时删掉 `.part` 并切换下一条通道。
+     *   字节数不符时删掉 `.part` 并切换下一条通道；
+     * - **STORE-73 绝对大小上限**：声明大小 / 断点续传 `.part` / 流式累计字节任一超过 [MAX_APK_BYTES]（128 MB）
+     *   立即取消连接、删除 `.part` 并报错，不再重试也不切换其它通道。
      */
     suspend fun downloadApk(
         context: Context,
@@ -755,6 +772,16 @@ object UpdateManager {
 
         runCatching {
             dir.mkdirs()
+            // STORE-73：绝对大小上限 fail-closed。远端声明大小或已有 .part 超限时，先删临时文件再报错，
+            // 不进入任何通道（避免借镜像 / 断点续传把超大文件写满存储）。
+            if (asset.size > MAX_APK_BYTES) {
+                runCatching { tmp.delete() }
+                throw ApkSizeCapExceededException(MAX_APK_BYTES)
+            }
+            if (tmp.exists() && tmp.length() > MAX_APK_BYTES) {
+                runCatching { tmp.delete() }
+                throw ApkSizeCapExceededException(MAX_APK_BYTES)
+            }
             // 跨通道 / 跨镜像断点续传：已有 .part 且还没达到目标大小时保留，后续用 Range 续传；
             // 只有 .part 已经 >= asset.size（旧残留 / 上次完整但未重命名）才删掉重下。
             if (tmp.exists() && asset.size > 0L && tmp.length() >= asset.size) tmp.delete()
@@ -799,6 +826,11 @@ object UpdateManager {
                         if (!target.exists() || target.length() <= 0L) error("下载失败：无法写入更新包")
                         DiagLog.add("UPDATE", "下载完成（通道=${route.label}）：${target.name}（${target.length()} 字节）")
                         return@runCatching target
+                    } catch (e: ApkSizeCapExceededException) {
+                        // STORE-73：超限立即取消，删掉临时文件并直接向上抛（不重试 / 不切换通道）
+                        runCatching { tmp.delete() }
+                        DiagLog.add("UPDATE", "下载已取消（${e.message}，${route.label}），已删除临时文件 .part")
+                        throw e
                     } catch (e: DownloadHttpError) {
                         if (e.code in intArrayOf(408, 429, 500, 502, 503, 504)) {
                             routeError = "HTTP ${e.code}"
@@ -850,6 +882,11 @@ object UpdateManager {
         meter: SpeedMeter,
     ): Long {
         val existing = if (tmp.isFile) tmp.length() else 0L
+        // STORE-73：已有 .part 超限直接删掉并拒绝续传
+        if (existing > MAX_APK_BYTES) {
+            runCatching { tmp.delete() }
+            throw ApkSizeCapExceededException(MAX_APK_BYTES)
+        }
         val builder = Request.Builder()
             .url(url)
             .header("Accept", "application/octet-stream")
@@ -877,27 +914,40 @@ object UpdateManager {
                 contentLength > 0L -> contentLength
                 else -> asset.size
             }
+            // STORE-73：响应声明 / 推算出的总大小超限 → 不读正文，直接关流取消连接并删除 .part
+            if (total > MAX_APK_BYTES) {
+                runCatching { tmp.delete() }
+                throw ApkSizeCapExceededException(MAX_APK_BYTES)
+            }
             var downloaded = if (append) existing else 0L
             var lastTick = 0L
             meter.reset()
             onSpeed(0L)
-            body.byteStream().use { input ->
-                FileOutputStream(tmp, append).use { output ->
-                    val buffer = ByteArray(16 * 1024)
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        output.write(buffer, 0, read)
-                        downloaded += read
-                        val now = SystemClock.uptimeMillis()
-                        if (now - lastTick >= 120L) {
-                            lastTick = now
-                            onProgress(downloaded, total)
-                            onSpeed(meter.onProgress(downloaded))
+            try {
+                body.byteStream().use { input ->
+                    FileOutputStream(tmp, append).use { output ->
+                        val buffer = ByteArray(16 * 1024)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            output.write(buffer, 0, read)
+                            downloaded += read
+                            // STORE-73：累计字节超过绝对上限立即中止（抛异常 → use{} 关闭流并取消未读完的响应体）
+                            if (downloaded > MAX_APK_BYTES) throw ApkSizeCapExceededException(MAX_APK_BYTES)
+                            val now = SystemClock.uptimeMillis()
+                            if (now - lastTick >= 120L) {
+                                lastTick = now
+                                onProgress(downloaded, total)
+                                onSpeed(meter.onProgress(downloaded))
+                            }
                         }
+                        output.flush()
                     }
-                    output.flush()
                 }
+            } catch (e: ApkSizeCapExceededException) {
+                // 流已关闭后再删临时文件，避免继续占用存储
+                runCatching { tmp.delete() }
+                throw e
             }
             onProgress(downloaded, total)
             onSpeed(meter.onProgress(downloaded))
