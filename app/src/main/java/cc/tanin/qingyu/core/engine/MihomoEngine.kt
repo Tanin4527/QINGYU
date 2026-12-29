@@ -215,6 +215,25 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         // 守护据此决定走本机代理兜底的端口（不再写死 7890）。尽力而为，失败绝不阻塞启动。
         runCatching { File(dir, PROXY_PORT_NAME).writeText(ports.httpPort.toString()) }
 
+        // PROC-65：冷启动（本实例未在跑）先回收自家残留 libmihomo.so——反复连接/断开或
+        // App 重启后可能残留多个自家内核占着 7221/7222/9090 与 Meta TUN。必须在选控制器
+        // 端口前回收，否则残留占住 9090 会误触发 CTRL-56 切端口、且新实例与残留叠加。
+        // wasActive（重连）时不提前回收：旧隧道要等候选配置预检通过后才停（S-03），
+        // 届时 stopInternal() 会做同样的全量回收。Root 残留经 su 结束（pid 文件存在即
+        // 说明上次是 Root 启动，即使本次切回免 Root 也要清掉 Root 残留的 TUN）。
+        if (!wasActive) {
+            val reaped = reapOwnMihomoProcesses(
+                dataDir = dir.absolutePath,
+                pidFile = File(dir, PID_NAME),
+                apiPortFile = File(dir, API_PORT_NAME),
+                useRoot = root || readPid() > 0,
+            )
+            if (reaped.found.isNotEmpty()) {
+                MihomoRuntime.setRunning(false)
+                MihomoRuntime.setApi(null)
+            }
+        }
+
         // TAKEOVER-61：选控制器端口前先独占接管——默认自动结束其它代理内核（如 Box for Root 的
         // mihomo，严格排除本应用 cc.tanin.qingyu）并等待端口/TUN 释放；关闭时仅记录日志，
         // 由下方 CTRL-56 动态空闲端口避让。Root 模式经 su 结束 root 内核，失败不阻塞启动。
@@ -368,15 +387,18 @@ class MihomoEngine(private val context: Context) : CoreEngine {
 
     @Synchronized
     override fun stop() {
-        if (!active && appProcess == null && rootProcess == null) {
-            MihomoRuntime.setRunning(false)
-            MihomoRuntime.setApi(null)
-            return
-        }
+        // PROC-65：即使本实例没有活动进程引用（App 重启、界面已显示未连接），也可能有
+        // 自家 libmihomo.so 残留在跑（端口仍监听、Meta TUN 仍 UP）。stop() 必须照样走
+        // stopInternal() 做 PID 文件 + /proc 全量回收，绝不能因内存标记为空就直接返回。
         stopInternal()
     }
 
-    override fun isRunning(): Boolean = active || MihomoRuntime.running.value
+    /**
+     * PROC-65：运行态以真实进程存活为准，不信陈旧内存标记——[active] / MihomoRuntime.running
+     * 为 true 但内核进程已死（watch 线程还没察觉）时返回 false；反之只有残留进程、
+     * 本实例未启动时也不冒充已连接（残留由 stop()/start() 回收）。
+     */
+    override fun isRunning(): Boolean = active && isProcessAlive()
 
     override fun queryTraffic(): TrafficSnapshot = MihomoRuntime.traffic.value
 
@@ -552,6 +574,9 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         }
         active = true
         lastTrafficAt = 0L
+        // PROC-65：候选内核回落路径的 stopInternal() 会清理 api.port，成功就绪时把
+        // 本次实际控制器端口重新落盘，保证运行期间 api.port 与真实监听一致。
+        runCatching { File(dir, API_PORT_NAME).writeText(MihomoRuntime.API_PORT.toString()) }
         MihomoRuntime.setRunning(true)
         MihomoRuntime.setVersion(version)
         // v0.3.2 诚实版本显示：以二进制 /version 自报为准；与内置构建资产标签不一致时单独标注「构建资产」
@@ -618,7 +643,15 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         DiagLog.add("ENGINE", msg)
         appProcess = null
         rootProcess = null
-        runCatching { File(workDir, PID_NAME).delete() }
+        // PROC-65：主进程已退出时顺带回收可能残留的其它自家实例并清理 pid/api.port，
+        // 避免界面显示未连接但端口/TUN 仍被残留占着。watch 线程里不升级 su 授权弹窗。
+        reapOwnMihomoProcesses(
+            dataDir = workDir.absolutePath,
+            pidFile = File(workDir, PID_NAME),
+            apiPortFile = File(workDir, API_PORT_NAME),
+            useRoot = readPid() > 0,
+            escalateToRoot = false,
+        )
         MihomoRuntime.setRunning(false)
         MihomoRuntime.setApi(null)
         MihomoRuntime.setError(msg)
@@ -665,29 +698,47 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         trafficCall?.cancel()
         trafficCall = null
 
+        // PROC-65：全量回收自家 libmihomo.so——不止本实例引用的那一个进程，还包括
+        // PID 文件指向的 Root 内核与 /proc 扫描到的全部自家残留（反复连接/断开后
+        // 可残留多个）。先对应用进程发 destroy（SIGTERM），再由回收逻辑对全部目标
+        // TERM → 等待 → KILL（Root 经 su；免 Root 杀不掉的残留升级 su 再试），
+        // 回收干净后清理 mihomo.pid 与过期 api.port；仍有残留时保留 pid 文件，
+        // 下次 stop()/start() 还能凭它重试，绝不假装已停干净。
+        val pidFilePid = readPid()
+        val app = appProcess
+        if (app != null) runCatching { app.destroy() }
+        val reaped = reapOwnMihomoProcesses(
+            dataDir = workDir.absolutePath,
+            pidFile = File(workDir, PID_NAME),
+            apiPortFile = File(workDir, API_PORT_NAME),
+            useRoot = rootProcess != null || pidFilePid > 0,
+        )
         val root = rootProcess
         if (root != null) {
-            val pid = readPid()
-            if (pid > 0) runSuQuiet("kill $pid")
-            val exited = runCatching { root.waitFor(1200, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+            // run.sh 以 wait 等待内核子进程：内核被回收后 su 包装进程应自行退出。
+            val exited = runCatching { root.waitFor(800, TimeUnit.MILLISECONDS) }.getOrDefault(false)
             if (!exited) {
-                if (pid > 0) runSuQuiet("kill -9 $pid")
+                if (pidFilePid > 0) runSuQuiet("kill -9 $pidFilePid")
                 runCatching { root.destroy() }
             }
             rootProcess = null
         }
-        val app = appProcess
         if (app != null) {
-            runCatching { app.destroy() }
             val exited = runCatching { app.waitFor(1000, TimeUnit.MILLISECONDS) }.getOrDefault(false)
             if (!exited) runCatching { app.destroyForcibly() }
             appProcess = null
         }
-        runCatching { File(workDir, PID_NAME).delete() }
+        if (reaped.remaining.isNotEmpty()) {
+            DiagLog.add(
+                "ENGINE",
+                "PROC-65：仍有自家 libmihomo.so 残留未回收（pid=${reaped.remaining.joinToString(",")}），" +
+                    "端口/TUN 可能仍被占用；已保留 mihomo.pid，下次停止/启动将重试回收",
+            )
+        }
         MihomoRuntime.setApi(null)
         MihomoRuntime.setRunning(false)
         if (!keepError) MihomoRuntime.setError("")
-        if (wasRunning) DiagLog.add("ENGINE", "mihomo 内核已停止")
+        if (wasRunning && reaped.remaining.isEmpty()) DiagLog.add("ENGINE", "mihomo 内核已停止")
     }
 
     private fun readPid(): Int = runCatching {
@@ -1323,4 +1374,222 @@ internal fun splitFlowItems(inner: String): List<String> {
     val last = cur.toString().trim()
     if (last.isNotEmpty()) items.add(last.replace(Regex("\\s*\n\\s*"), " "))
     return items
+}
+
+/**
+ * PROC-65：一次自家残留进程回收的结果，供诊断日志与单测核对。
+ * [found] 为回收前锁定的全部自家目标 pid（PID 文件 + /proc 扫描，去重排序）；
+ * [remaining] 为 TERM/KILL（及可能的 su 升级）后仍可观测存活的目标 pid。
+ */
+internal data class OwnMihomoReapResult(
+    val found: List<Int>,
+    val remaining: List<Int>,
+)
+
+/**
+ * PROC-65：判断一段 /proc cmdline 是否为**本应用自己**的 mihomo 内核进程（纯函数，可单测）。
+ *
+ * 精确匹配三件套，缺一不可，绝不做子串误判：
+ * 1. argv0 的 basename 必须是 `libmihomo.so`（内置内核）或 `mihomo`（热更内核），
+ *    且 argv0 路径含本应用包名段 `cc.tanin.qingyu`（含 `cc.tanin.qingyu-…` 安装目录段）；
+ * 2. `-d` 参数必须精确等于 [dataDir]（本应用 filesDir/mihomo 工作目录）；
+ * 3. `-f` 参数必须精确等于 `[dataDir]/config.yaml`（正式配置；`-t` 预检用的是
+ *    candidate 文件，天然被排除，不会误杀正在预检的进程）。
+ *
+ * 因此 Box for Root 等第三方内核（可执行路径不含本包名、`-d` 指向它自己的目录）
+ * 以及仅在参数里提到 libmihomo.so 的 grep/编辑器进程都不会匹配。
+ * cmdline 可为 NUL 分隔（/proc 原始格式）或空格拼接（个别 ROM / 单测）。
+ */
+internal fun matchesOwnMihomoCmdline(cmdline: String, dataDir: String): Boolean {
+    val dir = dataDir.trim().trimEnd('/')
+    if (dir.isEmpty()) return false
+    val nulTokens = cmdline.split('\u0000').map { it.trim() }.filter { it.isNotEmpty() }
+    if (nulTokens.isEmpty()) return false
+    val tokens = if (nulTokens.size == 1 && nulTokens[0].contains(' ')) {
+        nulTokens[0].split(Regex("\\s+")).filter { it.isNotEmpty() }
+    } else {
+        nulTokens
+    }
+    val argv0 = tokens[0].trim('"', '\'')
+    val baseName = argv0.substringAfterLast('/').lowercase(Locale.US)
+    if (baseName != MihomoRuntime.BIN_NAME && baseName != "mihomo") return false
+    val ownPackageSegment = argv0.split('/').any { segment ->
+        segment == "cc.tanin.qingyu" || segment.startsWith("cc.tanin.qingyu-")
+    }
+    if (!ownPackageSegment) return false
+    var workDirArg: String? = null
+    var configArg: String? = null
+    var i = 1
+    while (i < tokens.size) {
+        val token = tokens[i]
+        when {
+            token == "-d" && i + 1 < tokens.size -> { workDirArg = tokens[i + 1]; i += 2 }
+            token.startsWith("-d=") -> { workDirArg = token.removePrefix("-d="); i++ }
+            token == "-f" && i + 1 < tokens.size -> { configArg = tokens[i + 1]; i += 2 }
+            token.startsWith("-f=") -> { configArg = token.removePrefix("-f="); i++ }
+            else -> i++
+        }
+    }
+    return workDirArg?.trim()?.trimEnd('/') == dir &&
+        configArg?.trim()?.trimEnd('/') == "$dir/${MihomoEngine.CONFIG_NAME}"
+}
+
+/** PROC-65：[matchesOwnMihomoCmdline] 的 /proc 原始字节版本。 */
+internal fun matchesOwnMihomoCmdline(cmdline: ByteArray, dataDir: String): Boolean =
+    matchesOwnMihomoCmdline(String(cmdline, Charsets.UTF_8), dataDir)
+
+/**
+ * PROC-65：扫描 [procDir]（默认 /proc，单测可注入临时目录）下数字 pid 目录，
+ * 返回 cmdline 精确匹配本应用内核的全部 pid（排序、排除自身 pid 与 pid<=1）。
+ * 读不到 cmdline 的进程（已退出 / 无权限 / hidepid）直接跳过——Root 残留由
+ * PID 文件兜底锁定（见 [reapOwnMihomoProcesses]）。
+ */
+internal fun findOwnMihomoPids(procDir: File, dataDir: String): List<Int> {
+    val ownPid = runCatching { File(procDir, "self").canonicalFile.name.toIntOrNull() }.getOrNull() ?: -1
+    val entries = runCatching { procDir.listFiles() }.getOrNull() ?: return emptyList()
+    val found = ArrayList<Int>()
+    for (entry in entries) {
+        val pid = entry.name.toIntOrNull() ?: continue
+        if (pid <= 1 || pid == ownPid) continue
+        val cmdline = runCatching { File(entry, "cmdline").readBytes() }.getOrNull() ?: continue
+        if (cmdline.isEmpty()) continue
+        if (matchesOwnMihomoCmdline(cmdline, dataDir)) found.add(pid)
+    }
+    return found.sorted()
+}
+
+/**
+ * PROC-65：回收全部自家 libmihomo.so 残留进程（stop 与冷启动 start 共用）。
+ *
+ * 目标锁定 = [findOwnMihomoPids] 扫描结果 ∪ [pidFile] 指向的 pid：
+ * - PID 文件是 Root 内核的唯一可靠句柄（hidepid 下应用 uid 可能看不到 root 进程）；
+ *   但若该 pid 的 cmdline 可读且明确不是自家内核，说明 pid 已被复用，绝不误杀。
+ * - 信号顺序：TERM → 短暂等待 → 对残留 KILL → 再等待；[useRoot]=true 时全程经 su；
+ *   免 Root 杀不掉（上次 Root 残留、pid 文件已被删等）且 [escalateToRoot]=true 时
+ *   升级 su 再 TERM/KILL 一轮。任何失败都不抛异常、不阻塞调用方太久。
+ * - 回收干净（[OwnMihomoReapResult.remaining] 为空）后清理 [pidFile] 与过期
+ *   [apiPortFile]；仍有残留时保留两者，下次停止/启动可凭 pid 文件重试，
+ *   且 api.port 仍与真实监听一致，不制造假状态。
+ *
+ * [killPids] 可注入以便单测：参数依次为 (pids, force=KILL, useRoot)。
+ */
+internal fun reapOwnMihomoProcesses(
+    dataDir: String,
+    procDir: File = File("/proc"),
+    pidFile: File? = null,
+    apiPortFile: File? = null,
+    useRoot: Boolean = false,
+    escalateToRoot: Boolean = true,
+    killPids: (pids: List<Int>, force: Boolean, useRoot: Boolean) -> Unit = { pids, force, root ->
+        defaultKillOwnMihomo(pids, force, root)
+    },
+    pollIntervalMs: Long = 100L,
+    termWaitMs: Long = 800L,
+    killWaitMs: Long = 600L,
+): OwnMihomoReapResult {
+    val pidFilePid = pidFile?.let { file ->
+        runCatching { file.readText().trim().toIntOrNull() }.getOrNull()
+    } ?: 0
+    val targets = ownMihomoTargetPids(procDir, dataDir, pidFilePid)
+    if (targets.isEmpty()) {
+        // 无残留：顺手清掉过期的 pid/api.port，避免下次误判运行态。
+        cleanStaleRuntimeFiles(pidFile, apiPortFile)
+        return OwnMihomoReapResult(found = emptyList(), remaining = emptyList())
+    }
+    DiagLog.add(
+        "ENGINE",
+        "PROC-65：发现自家 libmihomo.so 进程 ${targets.size} 个（pid=${targets.joinToString(",")}），" +
+            "开始回收${if (useRoot) "（经 su）" else ""}",
+    )
+    var remaining = signalAndWait(targets, false, useRoot, procDir, dataDir, killPids, pollIntervalMs, termWaitMs)
+    if (remaining.isNotEmpty()) {
+        remaining = signalAndWait(remaining, true, useRoot, procDir, dataDir, killPids, pollIntervalMs, killWaitMs)
+    }
+    if (remaining.isNotEmpty() && !useRoot && escalateToRoot) {
+        DiagLog.add(
+            "ENGINE",
+            "PROC-65：免 Root 未能回收残留（pid=${remaining.joinToString(",")}，疑似上次 Root 内核），升级 su 重试",
+        )
+        remaining = signalAndWait(remaining, false, true, procDir, dataDir, killPids, pollIntervalMs, termWaitMs)
+        if (remaining.isNotEmpty()) {
+            remaining = signalAndWait(remaining, true, true, procDir, dataDir, killPids, pollIntervalMs, killWaitMs)
+        }
+    }
+    if (remaining.isEmpty()) {
+        cleanStaleRuntimeFiles(pidFile, apiPortFile)
+        DiagLog.add("ENGINE", "PROC-65：自家 libmihomo.so 残留已全部回收，端口/TUN 应已释放，mihomo.pid 与 api.port 已清理")
+    }
+    return OwnMihomoReapResult(found = targets, remaining = remaining)
+}
+
+/** PROC-65：目标 pid = /proc 扫描匹配 ∪ PID 文件 pid（cmdline 可读且非自家时排除，防 pid 复用误杀）。 */
+private fun ownMihomoTargetPids(procDir: File, dataDir: String, pidFilePid: Int): List<Int> {
+    val targets = findOwnMihomoPids(procDir, dataDir).toMutableSet()
+    if (pidFilePid > 1 && pidFilePid !in targets) {
+        val cmdline = runCatching { File(File(procDir, pidFilePid.toString()), "cmdline").readBytes() }.getOrNull()
+        val readable = cmdline != null && cmdline.isNotEmpty()
+        if (!readable || matchesOwnMihomoCmdline(cmdline!!, dataDir)) {
+            targets.add(pidFilePid)
+        } else {
+            DiagLog.add("ENGINE", "PROC-65：mihomo.pid 指向的 pid=$pidFilePid 已不是自家内核（pid 复用），不结束该进程")
+        }
+    }
+    return targets.sorted()
+}
+
+/** PROC-65：对 [pids] 发信号并轮询等待其消失，返回仍可观测存活的 pid。 */
+private fun signalAndWait(
+    pids: List<Int>,
+    force: Boolean,
+    useRoot: Boolean,
+    procDir: File,
+    dataDir: String,
+    killPids: (List<Int>, Boolean, Boolean) -> Unit,
+    pollIntervalMs: Long,
+    waitMs: Long,
+): List<Int> {
+    runCatching { killPids(pids, force, useRoot) }
+    var remaining = pids.filter { pid -> ownMihomoPidAlive(procDir, dataDir, pid) }
+    var waited = 0L
+    while (remaining.isNotEmpty() && waited < waitMs) {
+        runCatching { Thread.sleep(pollIntervalMs) }
+        waited += pollIntervalMs
+        remaining = pids.filter { pid -> ownMihomoPidAlive(procDir, dataDir, pid) }
+    }
+    return remaining
+}
+
+/**
+ * PROC-65：目标 pid 是否仍可观测存活。cmdline 可读时以是否仍匹配自家内核为准
+ * （pid 被复用即视为已回收）；cmdline 不可读时以 /proc/<pid> 目录是否可见为准
+ * （hidepid 下不可见的 Root 进程发完信号后无法观测，按已回收处理，
+ * su 包装进程的退出由 stopInternal 另行等待确认）。
+ */
+private fun ownMihomoPidAlive(procDir: File, dataDir: String, pid: Int): Boolean {
+    val pidDir = File(procDir, pid.toString())
+    val cmdline = runCatching { File(pidDir, "cmdline").readBytes() }.getOrNull()
+    if (cmdline != null && cmdline.isNotEmpty()) {
+        return matchesOwnMihomoCmdline(cmdline, dataDir)
+    }
+    return runCatching { pidDir.exists() }.getOrDefault(false)
+}
+
+private fun cleanStaleRuntimeFiles(pidFile: File?, apiPortFile: File?) {
+    if (pidFile != null) runCatching { pidFile.delete() }
+    if (apiPortFile != null) runCatching { apiPortFile.delete() }
+}
+
+/** PROC-65：默认结束实现：Root 批量 `su -c kill`（一次授权），免 Root 用普通 kill；尽力而为。 */
+internal fun defaultKillOwnMihomo(pids: List<Int>, force: Boolean, useRoot: Boolean) {
+    if (pids.isEmpty()) return
+    val signal = if (force) "-9" else "-TERM"
+    val command = if (useRoot) {
+        listOf("su", "-c", "kill $signal ${pids.joinToString(" ")}")
+    } else {
+        listOf("kill", signal) + pids.map { it.toString() }
+    }
+    runCatching {
+        val process = ProcessBuilder(command).redirectErrorStream(true).start()
+        if (!process.waitFor(3, TimeUnit.SECONDS)) process.destroy()
+    }
 }

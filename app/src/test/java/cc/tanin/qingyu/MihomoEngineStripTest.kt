@@ -6,8 +6,11 @@ import cc.tanin.qingyu.core.engine.MihomoConfigsPorts
 import cc.tanin.qingyu.core.engine.MihomoRuntime
 import cc.tanin.qingyu.core.engine.controllerFingerprintMatches
 import cc.tanin.qingyu.core.engine.injectTailscaleProxyYaml
+import cc.tanin.qingyu.core.engine.findOwnMihomoPids
 import cc.tanin.qingyu.core.engine.isControllerPortFree
 import cc.tanin.qingyu.core.engine.lanAuthenticationYamlLines
+import cc.tanin.qingyu.core.engine.matchesOwnMihomoCmdline
+import cc.tanin.qingyu.core.engine.reapOwnMihomoProcesses
 import cc.tanin.qingyu.core.engine.pickControllerPort
 import cc.tanin.qingyu.core.engine.runtimePorts
 import cc.tanin.qingyu.core.engine.stripManagedTopLevelKeys
@@ -565,5 +568,214 @@ class MihomoEngineStripTest {
         assertTrue(controllerFingerprintMatches(MihomoConfigsPorts(port = 7222, socksPort = 7221), split))
         assertFalse(controllerFingerprintMatches(MihomoConfigsPorts(port = 7222, socksPort = 7222), split))
         assertFalse(controllerFingerprintMatches(MihomoConfigsPorts(mixedPort = 7222), split))
+    }
+    // ------------------------------------------------------------ PROC-65 残留进程回收
+
+    private val ownDataDir = "/data/user/0/cc.tanin.qingyu/files/mihomo"
+    private val ownBundledCmdline =
+        "/data/app/~~example/cc.tanin.qingyu-example==/lib/arm64/libmihomo.so" +
+            "\u0000-d\u0000$ownDataDir\u0000-f\u0000$ownDataDir/config.yaml\u0000"
+
+    @Test
+    fun matchesOwnBundledAndHotCoreCmdline() {
+        // 内置内核：nativeLibraryDir 下的 libmihomo.so + 自家工作目录/正式配置
+        assertTrue(matchesOwnMihomoCmdline(ownBundledCmdline, ownDataDir))
+        assertTrue(matchesOwnMihomoCmdline(ownBundledCmdline.toByteArray(Charsets.UTF_8), ownDataDir))
+        // 热更内核：filesDir/mihomo/core/mihomo（basename 为 mihomo）
+        val hotCore = "$ownDataDir/core/mihomo -d $ownDataDir -f $ownDataDir/config.yaml"
+        assertTrue(matchesOwnMihomoCmdline(hotCore, ownDataDir))
+        // -d=/-f= 形式与 dataDir 尾斜杠同样匹配
+        val eqForm = "$ownDataDir/core/mihomo\u0000-d=$ownDataDir\u0000-f=$ownDataDir/config.yaml"
+        assertTrue(matchesOwnMihomoCmdline(eqForm, "$ownDataDir/"))
+    }
+
+    @Test
+    fun matchesOwnRejectsThirdPartyAndLookalikes() {
+        // Box for Root 等第三方内核：路径不含本包名、工作目录也不是自家的
+        val boxForRoot = "/data/adb/box/bin/mihomo\u0000-d\u0000/data/adb/box\u0000-f\u0000/data/adb/box/config.yaml"
+        assertFalse(matchesOwnMihomoCmdline(boxForRoot, ownDataDir))
+        // 第三方内核即使 -d 指向自家目录，argv0 不含本包名也不匹配（防冒充/误杀）
+        val impostor = "/data/adb/box/bin/libmihomo.so -d $ownDataDir -f $ownDataDir/config.yaml"
+        assertFalse(matchesOwnMihomoCmdline(impostor, ownDataDir))
+        // 自家二进制但工作目录不同（其它实例/其它用户）不匹配
+        val otherDir = "/data/app/cc.tanin.qingyu-x/lib/arm64/libmihomo.so" +
+            " -d /data/user/10/cc.tanin.qingyu/files/mihomo" +
+            " -f /data/user/10/cc.tanin.qingyu/files/mihomo/config.yaml"
+        assertFalse(matchesOwnMihomoCmdline(otherDir, ownDataDir))
+        // -t 预检进程用 candidate 配置，绝不匹配（不会误杀正在预检的进程）
+        val precheck = "/data/app/cc.tanin.qingyu-x/lib/arm64/libmihomo.so" +
+            " -t -d $ownDataDir -f $ownDataDir/config.yaml.candidate"
+        assertFalse(matchesOwnMihomoCmdline(precheck, ownDataDir))
+        // 仅在参数里提到 libmihomo.so 的 grep 不匹配；空 cmdline 不匹配
+        assertFalse(matchesOwnMihomoCmdline("grep\u0000libmihomo.so\u0000-d\u0000$ownDataDir", ownDataDir))
+        assertFalse(matchesOwnMihomoCmdline("", ownDataDir))
+        assertFalse(matchesOwnMihomoCmdline(ownBundledCmdline, ""))
+    }
+
+    private fun fakeProc(procDir: File, pid: Int, cmdline: String?) {
+        val dir = File(procDir, pid.toString())
+        dir.mkdirs()
+        if (cmdline != null) File(dir, "cmdline").writeBytes(cmdline.toByteArray(Charsets.UTF_8))
+    }
+
+    @Test
+    fun findOwnMihomoPidsScansOnlyOwnProcesses() {
+        val procDir = Files.createTempDirectory("qingyu-proc65-proc").toFile()
+        fakeProc(procDir, 4101, ownBundledCmdline)
+        fakeProc(procDir, 4102, "$ownDataDir/core/mihomo -d $ownDataDir -f $ownDataDir/config.yaml")
+        fakeProc(procDir, 4103, "/data/adb/box/bin/mihomo -d /data/adb/box -f /data/adb/box/config.yaml")
+        fakeProc(procDir, 4104, "cc.tanin.qingyu")
+        fakeProc(procDir, 1, ownBundledCmdline)
+        File(procDir, "not-a-pid").mkdirs()
+        assertEquals(listOf(4101, 4102), findOwnMihomoPids(procDir, ownDataDir))
+    }
+
+    @Test
+    fun reapTermsThenKillsRemainingAndCleansRuntimeFiles() {
+        val root = Files.createTempDirectory("qingyu-proc65-reap").toFile()
+        val procDir = File(root, "proc").apply { mkdirs() }
+        val workDir = File(root, "work").apply { mkdirs() }
+        fakeProc(procDir, 4201, ownBundledCmdline)
+        fakeProc(procDir, 4202, ownBundledCmdline)
+        fakeProc(procDir, 4203, "/data/adb/box/bin/mihomo -d /data/adb/box -f /data/adb/box/config.yaml")
+        val pidFile = File(workDir, "mihomo.pid").apply { writeText("4202") }
+        val apiPortFile = File(workDir, "api.port").apply { writeText("9090") }
+        val signals = ArrayList<Triple<List<Int>, Boolean, Boolean>>()
+        val result = reapOwnMihomoProcesses(
+            dataDir = ownDataDir,
+            procDir = procDir,
+            pidFile = pidFile,
+            apiPortFile = apiPortFile,
+            useRoot = true,
+            killPids = { pids, force, useRoot ->
+                signals.add(Triple(pids, force, useRoot))
+                // TERM 只带走 4201，4202 顽固存活到 KILL 才退出；第三方 4203 永不被信号
+                val gone = if (force) pids else pids.filter { it == 4201 }
+                gone.forEach { File(procDir, it.toString()).deleteRecursively() }
+            },
+            pollIntervalMs = 1,
+            termWaitMs = 5,
+            killWaitMs = 5,
+        )
+        assertEquals(listOf(4201, 4202), result.found)
+        assertTrue(result.remaining.isEmpty())
+        assertEquals(
+            listOf(
+                Triple(listOf(4201, 4202), false, true),
+                Triple(listOf(4202), true, true),
+            ),
+            signals,
+        )
+        assertTrue("第三方内核进程不得被回收", File(procDir, "4203").exists())
+        assertFalse("回收干净后清理 mihomo.pid", pidFile.exists())
+        assertFalse("回收干净后清理过期 api.port", apiPortFile.exists())
+        assertTrue(DiagLog.lines.value.joinToString("\n").contains("PROC-65"))
+    }
+
+    @Test
+    fun reapIncludesPidFilePidWhenCmdlineUnreadable() {
+        // Root 内核在 hidepid 下 cmdline 不可读：靠 PID 文件锁定，目录消失即视为回收
+        val root = Files.createTempDirectory("qingyu-proc65-pidfile").toFile()
+        val procDir = File(root, "proc").apply { mkdirs() }
+        fakeProc(procDir, 4301, null)
+        val pidFile = File(root, "mihomo.pid").apply { writeText("4301") }
+        val apiPortFile = File(root, "api.port").apply { writeText("18080") }
+        val result = reapOwnMihomoProcesses(
+            dataDir = ownDataDir,
+            procDir = procDir,
+            pidFile = pidFile,
+            apiPortFile = apiPortFile,
+            useRoot = true,
+            killPids = { pids, _, _ -> pids.forEach { File(procDir, it.toString()).deleteRecursively() } },
+            pollIntervalMs = 1,
+            termWaitMs = 5,
+            killWaitMs = 5,
+        )
+        assertEquals(listOf(4301), result.found)
+        assertTrue(result.remaining.isEmpty())
+        assertFalse(pidFile.exists())
+        assertFalse(apiPortFile.exists())
+    }
+
+    @Test
+    fun reapNeverKillsReusedPidFromStalePidFile() {
+        // pid 文件过期且 pid 已被其它进程复用：cmdline 可读且非自家内核，绝不误杀
+        val root = Files.createTempDirectory("qingyu-proc65-reuse").toFile()
+        val procDir = File(root, "proc").apply { mkdirs() }
+        fakeProc(procDir, 4401, "com.example.other\u0000--flag")
+        val pidFile = File(root, "mihomo.pid").apply { writeText("4401") }
+        val apiPortFile = File(root, "api.port").apply { writeText("9090") }
+        var killCalled = false
+        val result = reapOwnMihomoProcesses(
+            dataDir = ownDataDir,
+            procDir = procDir,
+            pidFile = pidFile,
+            apiPortFile = apiPortFile,
+            killPids = { _, _, _ -> killCalled = true },
+            pollIntervalMs = 1,
+            termWaitMs = 5,
+            killWaitMs = 5,
+        )
+        assertTrue(result.found.isEmpty())
+        assertFalse(killCalled)
+        assertTrue(File(procDir, "4401").exists())
+        // 无自家残留时过期 pid/api.port 被清理
+        assertFalse(pidFile.exists())
+        assertFalse(apiPortFile.exists())
+    }
+
+    @Test
+    fun reapEscalatesToRootWhenAppKillCannotReap() {
+        // 上次 Root 残留、pid 文件已删：免 Root TERM/KILL 无效后升级 su 回收
+        val root = Files.createTempDirectory("qingyu-proc65-escalate").toFile()
+        val procDir = File(root, "proc").apply { mkdirs() }
+        fakeProc(procDir, 4501, ownBundledCmdline)
+        val signals = ArrayList<Triple<List<Int>, Boolean, Boolean>>()
+        val result = reapOwnMihomoProcesses(
+            dataDir = ownDataDir,
+            procDir = procDir,
+            useRoot = false,
+            killPids = { pids, force, useRoot ->
+                signals.add(Triple(pids, force, useRoot))
+                if (useRoot) pids.forEach { File(procDir, it.toString()).deleteRecursively() }
+            },
+            pollIntervalMs = 1,
+            termWaitMs = 5,
+            killWaitMs = 5,
+        )
+        assertEquals(listOf(4501), result.found)
+        assertTrue(result.remaining.isEmpty())
+        assertEquals(
+            listOf(
+                Triple(listOf(4501), false, false),
+                Triple(listOf(4501), true, false),
+                Triple(listOf(4501), false, true),
+            ),
+            signals,
+        )
+    }
+
+    @Test
+    fun reapKeepsPidAndApiPortFilesWhenStillRemaining() {
+        // 始终杀不掉：保留 mihomo.pid/api.port 供下次重试，不制造假状态
+        val root = Files.createTempDirectory("qingyu-proc65-stuck").toFile()
+        val procDir = File(root, "proc").apply { mkdirs() }
+        fakeProc(procDir, 4601, ownBundledCmdline)
+        val pidFile = File(root, "mihomo.pid").apply { writeText("4601") }
+        val apiPortFile = File(root, "api.port").apply { writeText("9090") }
+        val result = reapOwnMihomoProcesses(
+            dataDir = ownDataDir,
+            procDir = procDir,
+            pidFile = pidFile,
+            apiPortFile = apiPortFile,
+            useRoot = true,
+            killPids = { _, _, _ -> },
+            pollIntervalMs = 1,
+            termWaitMs = 5,
+            killWaitMs = 5,
+        )
+        assertEquals(listOf(4601), result.remaining)
+        assertTrue(pidFile.exists())
+        assertTrue(apiPortFile.exists())
     }
 }
