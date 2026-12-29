@@ -375,8 +375,8 @@ else:
 app_gradle = (ROOT / "app/build.gradle.kts").read_text(encoding="utf-8")
 for needle in [
     'applicationId = "cc.tanin.qingyu"',
-    'versionName = "0.3.15"',
-    "versionCode = 23",
+    'versionName = "0.3.16"',
+    "versionCode = 24",
     "compileSdk = 35",
     "minSdk = 26",
     "targetSdk = 35",
@@ -408,9 +408,9 @@ for needle in ["cc.tanin.qingyu.core.model.**", "cc.tanin.qingyu.core.net.**", "
 
 # 版本号一致性（gradle / Defaults.APP_VERSION / YamlExporter / SubscriptionFetcher UA）
 ver_files = {
-    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.3.15"',
-    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.3.15"',
-    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.3.15 (Android)",
+    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.3.16"',
+    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.3.16"',
+    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.3.16 (Android)",
 }
 for rel_path, needle in ver_files.items():
     p = ROOT / rel_path
@@ -1187,8 +1187,8 @@ else:
 if "relay · 链式代理" not in (ROOT / "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt").read_text(encoding="utf-8"):
     errors.append("Defaults.kt 缺少（v0.3.1 策略组类型）：relay · 链式代理")
 
-if '请确认安装的是含 arm64-v8a 内核的 0.3.15 安装包' not in engine_text:
-    errors.append("MihomoEngine.kt 缺少（v0.3.1 版本文案）：0.3.15 安装包")
+if '请确认安装的是含 arm64-v8a 内核的 0.3.16 安装包' not in engine_text:
+    errors.append("MihomoEngine.kt 缺少（v0.3.1 版本文案）：0.3.16 安装包")
 
 # ---------------------------------------------------------------- v0.3.2 五大防呆功能
 rg_file = engine_dir / "RuntimeGuardrails.kt"
@@ -1850,6 +1850,40 @@ else:
     for needle in ["PR AI Review (Read-only)", "pull_request:", "contents: read"]:
         if needle not in par_text:
             errors.append(f"pr-ai-review.yml 缺少（v0.3.15）：{needle}")
+
+# ---------------------------------------------------------------- v0.3.16 DEV-49 多机隔离自动 deviceId
+dev_id_file = ROOT / "app/src/main/java/cc/tanin/qingyu/core/remote/DeviceId.kt"
+if not dev_id_file.exists():
+    errors.append("缺少 core/remote/DeviceId.kt（v0.3.16 DEV-49 稳定 deviceId）")
+else:
+    did_text = dev_id_file.read_text(encoding="utf-8")
+    for needle in ["object DeviceId", "fun normalizeModel(", "fun shortHash(", "fun format(", "UNKNOWN_HASH", "MAX_SLUG = 24"]:
+        if needle not in did_text:
+            errors.append(f"DeviceId.kt 缺少（v0.3.16）：{needle}")
+rc_text = (ROOT / "app/src/main/java/cc/tanin/qingyu/core/remote/RemoteController.kt").read_text(encoding="utf-8")
+for needle in ["fun deviceId(context: Context): String", "Settings.Secure.ANDROID_ID", "DeviceId.format(", "Build.MODEL"]:
+    if needle not in rc_text:
+        errors.append(f"RemoteController.kt 缺少（v0.3.16 DEV-49）：{needle}")
+rs_text = (ROOT / "app/src/main/java/cc/tanin/qingyu/core/remote/RemoteSnapshot.kt").read_text(encoding="utf-8")
+for needle in ["deviceId: String? = null", 'put("deviceId", deviceId)']:
+    if needle not in rs_text:
+        errors.append(f"RemoteSnapshot.kt 缺少（v0.3.16 DEV-49）：{needle}")
+qrs_text = (ROOT / "app/src/main/java/cc/tanin/qingyu/core/remote/QingyuRemoteService.kt").read_text(encoding="utf-8")
+for needle in ["RemoteController.deviceId(", "RemoteSnapshot.build(state, nowMap, deviceId)"]:
+    if needle not in qrs_text:
+        errors.append(f"QingyuRemoteService.kt 缺少（v0.3.16 DEV-49）：{needle}")
+rcs_text = (ROOT / "app/src/main/java/cc/tanin/qingyu/ui/screens/RemoteControlScreen.kt").read_text(encoding="utf-8")
+for needle in ["本机设备标识（deviceId）", "自定义域名替代 *.workers.dev"]:
+    if needle not in rcs_text:
+        errors.append(f"RemoteControlScreen.kt 缺少（v0.3.16 DEV-49）：{needle}")
+did_test = ROOT / "app/src/test/java/cc/tanin/qingyu/DeviceIdTest.kt"
+if not did_test.exists():
+    errors.append("缺少 DeviceIdTest.kt（v0.3.16 单元测试）")
+else:
+    didt_text = did_test.read_text(encoding="utf-8")
+    for needle in ["normalizeModelFoldsSeparatorsAndCapsLength", "shortHashIsSixLowercaseHexAndStable", "formatIsDeterministicAndDegradesSafely"]:
+        if needle not in didt_text:
+            errors.append(f"DeviceIdTest.kt 缺少（v0.3.16）：{needle}")
 
 # ---------------------------------------------------------------- 汇总
 if warnings:
