@@ -3,11 +3,12 @@
 「轻羽」原生安卓工程：与 `projects/qingyu/LOON-SPEC.md` 和 v0.8.1 原型（`projects/qingyu/prototype/index.html`）一一对齐，
 用 Kotlin + Jetpack Compose 实现 iOS 27 Liquid Glass 界面、5 个底部 Tab 与全屏子页，并通过 **GitHub Actions** 自动打出可安装的 `.apk`。
 
-> **诚实边界（v0.3.6）**
+> **诚实边界（v0.3.17+，版本号以 `app/build.gradle.kts` 为准）**
 > - 工程可以干净编译、安装、打开，界面上的节点 / 策略 / 规则 / 订阅 / DNS / Host Map / Root 双模式 / 深链均可交互并持久化到 DataStore。
-> - **已接入 MetaCubeX/mihomo（Clash.Meta）真内核**：CI 构建时下载官方 `v1.19.36` 的 android-arm64-v8 可执行文件，解压为 `jniLibs/arm64-v8a/libmihomo.so` 打进 APK；启动后以 `GET http://127.0.0.1:9090/version`（Bearer 随机 secret）验证内核真实在跑才显示「已连接」。
+> - **已接入 MetaCubeX/mihomo（Clash.Meta）真内核**：CI 构建时下载官方 `v1.19.36` 的 android-arm64-v8 可执行文件，解压为 `jniLibs/arm64-v8a/libmihomo.so` 打进 APK；启动后以 `GET http://127.0.0.1:<控制器端口>/version`（Bearer 随机 secret）验证内核真实在跑才显示「已连接」；控制器端口默认 `9090`，冲突时自动切换空闲端口并落盘 `api.port`，实际端口以落盘值为准，不再写死 9090。
+> - **端口说明（当前基线）**：本机代理端口来自通用设置 `wifiHttpPort` / `wifiSocks5Port`（见下方免 Root 模式说明）；控制器端口默认 `9090`、冲突时自动切空闲端口并落盘 `api.port`。文档与脚本不要再写死 9090 或 7890。
 > - **Root 模式**：`su -c` 以 root 运行 mihomo，`tun.enable: true`（`stack: mixed` · `auto-route` · `auto-detect-interface` · `dns-hijack any:53`）直开 `/dev/tun`，不占用系统 VPN 槽位；**TPROXY 透明代理（iptables）尚未实现**——不再写入 `tproxy-port`、不执行任何 iptables 规则，Root 模式流量一律由 `/dev/tun` 接管（界面开关已禁用并标注「未实现」）。
-> - **免 Root 模式**：mihomo 以应用进程运行，提供本机 `mixed-port: 7890`（HTTP/SOCKS5）+ 本地控制器；`VpnService` 只建立无路由占位 TUN（`172.19.0.1/30`），**不接管系统流量**——官方 Android 二进制在非 Root 下无法读取 `/data/system/packages.xml` 构建 TUN 规则，全系统自动接管需要 Root 模式。
+> - **免 Root 模式**：mihomo 以应用进程运行，提供本机代理端口（来自通用设置 `wifiHttpPort` / `wifiSocks5Port`：两者有效且不同时分别注入 `port:` / `socks-port:`，相同或仅一个有效时注入单个 `mixed-port:`，都无效时回落默认 `mixed-port: 7890`）+ 本地控制器；`VpnService` 只建立无路由占位 TUN（`172.19.0.1/30`），**不接管系统流量**——官方 Android 二进制在非 Root 下无法读取 `/data/system/packages.xml` 构建 TUN 规则，全系统自动接管需要 Root 模式。
 > - MITM / 系统级 CA 挂载 / QuickJS 改包脚本 / Rewrite 仍**只保存配置不执行**；MCP 不启动监听端口。
 > - 演示数据全部是 `example.com` 占位，不含任何真实节点凭据；默认示例节点没有真实凭据，用示例配置点连接时 mihomo 会如实报错（诊断日志 / 弹窗展示真实错误），导入真实节点或订阅后才会真正转发。
 > - 连接后测速（`GET /proxies/{node}/delay`）、切换节点（`PUT /proxies/{group}`）、实时流量（`/traffic`）、连接列表（`/connections`）均为 mihomo 控制器真实数据；未连接时测速仍为本地估算，日志里如实标注。
@@ -27,11 +28,11 @@
 
 ## 多 AI / 开发者协作入口
 
-> 当前代码基线：**v0.3.6**（`versionCode 14`）。以下文档面向人类开发者与多个 AI 编码代理，一起把轻羽推进到 v0.4 / v0.5。
+> 当前代码基线：**v0.3.17+**（`versionName` / `versionCode` 以 `app/build.gradle.kts` 为准，当前 `0.3.17` / `25`）。以下文档面向人类开发者与多个 AI 编码代理，一起把轻羽推进到 v0.4 / v0.5。
 
 | 文档 | 用途 |
 | --- | --- |
-| [`ARCHITECTURE.md`](ARCHITECTURE.md) | 0.3.6 代码地图：包职责、启动 / 连接时序、运行时 YAML 管线、当前运行模式、`QingyuConfig` + `CoreAdapter` 多内核蓝图 |
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | 代码地图（版本以 `app/build.gradle.kts` 为准）：包职责、启动 / 连接时序、运行时 YAML 管线、当前运行模式、`QingyuConfig` + `CoreAdapter` 多内核蓝图 |
 | [`TASK-BOARD.md`](TASK-BOARD.md) | 可认领任务板：`v0.3.7` 热修 11 项 + 第三轮安全 / 协议关键项 `S-01`～`S-03`（`ROUND3`）/ `v0.4.0` 内核大改 / `v0.5.x` 终极互通（`ID / Status / Owner / Files Touched / Acceptance Criteria`） |
 | [`LANES-10.md`](LANES-10.md) | **10 工位零冲突并行流水线**（Muse #01–#10）：10 个文件领地两两不相交的分支（`01`～`10`）、每工位 Goal / Exact Files Touched / 分支名 / PR 标题 / 验证命令 / 一键派工提示词 |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | 协作规则：单文件归属、分支与 PR、强制验证（`sanity_check` + `compileDebugKotlin` + `testDebugUnitTest`）、诚实规则、安全红线、只读 `/mcp` 诊断说明 |
@@ -57,7 +58,7 @@
 | Compose BOM | 2024.11.00（Material 3 + material-icons-extended） |
 | 仓库 | `projects/qingyu/android/` 整个目录作为 GitHub 仓库根目录 |
 
-`applicationId = "cc.tanin.qingyu"`，`versionName = "0.3.6"`，`versionCode = 14`（`minSdk 26 · targetSdk 35 · 仅 arm64-v8a`）。
+`applicationId = "cc.tanin.qingyu"`，`versionName = "0.3.17"`，`versionCode = 25`（以 `app/build.gradle.kts` 为准）（`minSdk 26 · targetSdk 35 · 仅 arm64-v8a`）。
 
 ---
 
