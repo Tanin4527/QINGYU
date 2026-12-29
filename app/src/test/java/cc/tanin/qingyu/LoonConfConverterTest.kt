@@ -1217,4 +1217,40 @@ class LoonConfConverterTest {
         }
     }
 
+    @Test
+    fun textRuleProvidersGetFormatTextButYamlDoesNot() {
+        // RULE-57：.lsr/.list/.snippet/.txt 未写 format: text 时 mihomo 报
+        // "file must have a payload field" 或静默 ruleCount: 0；判定忽略 ?query 且不区分大小写，
+        // 普通 .yaml 规则集不误加 format: text。
+        val conf = """
+            [Remote Rule]
+            https://example.com/rules/Example.LSR,policy=DIRECT,tag=LsrRule
+            https://example.com/rules/cn.list?token=example,policy=DIRECT,tag=ListRule
+            https://example.com/rules/ads.snippet,policy=DIRECT,tag=SnippetRule
+            https://example.com/rules/plain.txt,policy=DIRECT,tag=TxtRule
+            https://example.com/rules/classical.yaml,policy=DIRECT,tag=YamlRule
+            [Rule]
+            FINAL,DIRECT
+        """.trimIndent()
+        val res = LoonConfConverter.convert(conf)
+        assertEquals(5, res.report.convertedRuleProviders)
+        val rps = section(res.yaml, "rule-providers")
+        assertEquals(5, occurrences(rps, "behavior: classical"))
+        assertEquals(4, occurrences(rps, "format: text"))
+
+        val lsrBlock = rps.substringAfter("\"LsrRule\":").substringBefore("\"ListRule\":")
+        assertTrue(lsrBlock.contains("behavior: classical\n    format: text"))
+        val listBlock = rps.substringAfter("\"ListRule\":").substringBefore("\"SnippetRule\":")
+        assertTrue(listBlock.contains("behavior: classical\n    format: text"))
+        assertTrue(listBlock.contains("url: \"https://example.com/rules/cn.list?token=example\""))
+        val snippetBlock = rps.substringAfter("\"SnippetRule\":").substringBefore("\"TxtRule\":")
+        assertTrue(snippetBlock.contains("format: text"))
+        val txtBlock = rps.substringAfter("\"TxtRule\":").substringBefore("\"YamlRule\":")
+        assertTrue(txtBlock.contains("format: text"))
+        val yamlBlock = rps.substringAfter("\"YamlRule\":")
+        assertTrue(yamlBlock.contains("behavior: classical"))
+        assertFalse(yamlBlock.contains("format:"))
+        assertTrue(LoonConfConverter.sanityCheck(res.yaml).isEmpty())
+    }
+
 }

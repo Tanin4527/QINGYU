@@ -841,6 +841,15 @@ object LoonConfConverter {
             sb.appendLine("  ${yq(tag)}:")
             sb.appendLine("    type: http")
             sb.appendLine("    behavior: classical")
+            // RULE-57：mihomo 对 .lsr/.list/.snippet/.txt 等文本规则集默认按 YAML 解析，
+            // 未写 format: text 会报 "file must have a payload field" 或静默 ruleCount: 0。
+            // 判定 URL 路径时忽略 ?query（及 #fragment），扩展名不区分大小写。
+            val urlPath = url.substringBefore('?').substringBefore('#').lowercase(Locale.US)
+            if (urlPath.endsWith(".lsr") || urlPath.endsWith(".list") ||
+                urlPath.endsWith(".snippet") || urlPath.endsWith(".txt")
+            ) {
+                sb.appendLine("    format: text")
+            }
             sb.appendLine("    url: ${yq(url)}")
             sb.appendLine("    path: ./ruleset/${pathSafe}.yaml")
             sb.appendLine("    interval: $interval")
