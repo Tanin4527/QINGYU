@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Hub
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lan
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.SmartToy
@@ -392,8 +393,8 @@ fun DashboardScreen(
 private fun DetailsDrawerHeader(expanded: Boolean, onToggle: () -> Unit) {
     val c = LocalQyColors.current
     val rotation by animateFloatAsState(
-        targetValue = if (expanded) 90f else 0f,
-        animationSpec = tween(240),
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(200),
         label = "detailsChevron",
     )
     Row(
@@ -417,12 +418,13 @@ private fun DetailsDrawerHeader(expanded: Boolean, onToggle: () -> Unit) {
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        Text(
-            text = "›",
-            color = c.text3,
-            fontSize = 18.sp,
-            fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.rotate(rotation),
+        Icon(
+            imageVector = Icons.Rounded.KeyboardArrowDown,
+            contentDescription = if (expanded) "收起" else "展开",
+            tint = if (expanded) c.accent else c.text3,
+            modifier = Modifier
+                .size(24.dp)
+                .rotate(rotation),
         )
     }
 }

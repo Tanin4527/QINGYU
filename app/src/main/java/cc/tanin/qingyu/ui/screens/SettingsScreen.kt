@@ -1,6 +1,8 @@
 package cc.tanin.qingyu.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
@@ -33,6 +35,7 @@ import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Extension
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PowerSettingsNew
@@ -44,6 +47,7 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Wallpaper
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -55,6 +59,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -425,6 +430,11 @@ private fun CollapsibleSectionHeader(
     onToggle: () -> Unit,
 ) {
     val c = LocalQyColors.current
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(durationMillis = 200),
+        label = "sectionChevron",
+    )
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -444,10 +454,18 @@ private fun CollapsibleSectionHeader(
             modifier = Modifier.weight(1f),
         )
         Text(
-            text = if (expanded) "收起 ▾" else "展开 ▸",
+            text = if (expanded) "收起" else "展开",
             color = c.accent,
             fontSize = 12.5.sp,
             fontWeight = FontWeight.SemiBold,
+        )
+        Icon(
+            imageVector = Icons.Rounded.KeyboardArrowDown,
+            contentDescription = if (expanded) "收起" else "展开",
+            tint = c.accent,
+            modifier = Modifier
+                .size(20.dp)
+                .rotate(chevronRotation),
         )
     }
 }
