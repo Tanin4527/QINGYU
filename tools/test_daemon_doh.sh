@@ -1,7 +1,9 @@
 #!/bin/sh
 # v0.3.10 守护脚本本地单测（不联网、零依赖）：mock curl + QINGYU_DAEMON_LIB=1 只加载函数。
 # 覆盖：extract_relay_host / is_poisoned_ipv4 / doh_resolve_ip（DoH JSON 提取 + 跳过污染 + 缓存 TTL + 端点回退）
-#       / http_post 通道顺序（--resolve 锁 IP → 本机代理 → 缓存失效强制刷新重试 → curl -4 兜底）。
+#       / http_post 通道顺序（--resolve 锁 IP → 本机代理 → 缓存失效强制刷新重试 → curl -4 兜底）
+#       / DAEMON-72：cmdline 核对 pid 身份、禁非 loopback http relay、wget 令牌走 WGETRC、
+#         json_escape 与 command id 持久化去重。
 set -u
 
 TMP=$(mktemp -d 2>/dev/null || mktemp -d -t qydoh)
@@ -77,6 +79,46 @@ cat "$_f"
 MOCK
 chmod +x "$BIN/ip"
 
+# ---------------------------------------------------------------- mock pidof/pgrep（DAEMON-72 候选 pid 来源）
+# 输出由 $MOCK_DIR/pidof_libmihomo / pidof_mihomo / pgrep_libmihomo 文件控制，缺省无输出。
+cat > "$BIN/pidof" <<'MOCK'
+#!/bin/sh
+MOCK_DIR="${MOCK_DIR:?}"
+case "$1" in
+  libmihomo.so) _f="$MOCK_DIR/pidof_libmihomo" ;;
+  mihomo) _f="$MOCK_DIR/pidof_mihomo" ;;
+  *) exit 1 ;;
+esac
+[ -f "$_f" ] || exit 1
+cat "$_f"
+MOCK
+chmod +x "$BIN/pidof"
+cat > "$BIN/pgrep" <<'MOCK'
+#!/bin/sh
+MOCK_DIR="${MOCK_DIR:?}"
+[ -f "$MOCK_DIR/pgrep_libmihomo" ] || exit 1
+cat "$MOCK_DIR/pgrep_libmihomo"
+MOCK
+chmod +x "$BIN/pgrep"
+
+# ---------------------------------------------------------------- mock GNU wget（DAEMON-72 WGETRC 回退）
+cat > "$BIN/wget" <<'MOCK'
+#!/bin/sh
+MOCK_DIR="${MOCK_DIR:?}"
+if [ "$1" = "--version" ]; then echo "GNU Wget 1.21.4 built on linux-gnu."; exit 0; fi
+printf '%s\n' "$*" >> "$MOCK_DIR/wget_calls.log"
+printf 'WGETRC=%s\n' "${WGETRC:-}" >> "$MOCK_DIR/wget_calls.log"
+_out=""
+_prev=""
+for _a in "$@"; do
+  [ "$_prev" = "-O" ] && _out="$_a"
+  _prev="$_a"
+done
+[ -n "$_out" ] && printf '{"ok":"wget"}' > "$_out"
+exit 0
+MOCK
+chmod +x "$BIN/wget"
+
 export PATH="$BIN:$PATH"
 export QINGYU_DAEMON_LIB=1
 export QINGYU_BASE="$TMP/base"
@@ -85,7 +127,8 @@ export QINGYU_APP_FILES="$TMP/appfiles"
 export QINGYU_PROC_NET_TCP="$TMP/proc_net_tcp"
 export QINGYU_PROC_NET_ROUTE="$TMP/proc_net_route"
 export QINGYU_NET_CLASS_DIR="$TMP/net"
-mkdir -p "$QINGYU_BASE" "$QINGYU_APP_FILES/mihomo" "$QINGYU_NET_CLASS_DIR"
+export QINGYU_PROC_DIR="$TMP/proc"
+mkdir -p "$QINGYU_BASE" "$QINGYU_APP_FILES/mihomo" "$QINGYU_NET_CLASS_DIR" "$QINGYU_PROC_DIR"
 : > "$QINGYU_PROC_NET_TCP"
 : > "$QINGYU_PROC_NET_ROUTE"
 . "$DAEMON"
@@ -94,10 +137,13 @@ reset_mock() {
   rm -f "$MOCK_DIR/calls.log" "$MOCK_DIR/http_rules" "$MOCK_DIR/doh_223" "$MOCK_DIR/doh_223.rc" \
         "$MOCK_DIR/doh_cf" "$MOCK_DIR/doh_cf.rc" "$IP_CACHE" "$DOH_OUT" "$TMP/doh.out" "$TMP/body.out" \
         "$BASE/proxy.port" "$MIX_DIR/proxy.port" "$BASE/auth.hdr" \
-        "$MOCK_DIR/ip_calls.log" "$MOCK_DIR/ip_route_default_all" "$MOCK_DIR/ip_route_get"
-  rm -rf "$QINGYU_NET_CLASS_DIR"
-  mkdir -p "$QINGYU_NET_CLASS_DIR"
+        "$MOCK_DIR/ip_calls.log" "$MOCK_DIR/ip_route_default_all" "$MOCK_DIR/ip_route_get" \
+        "$MOCK_DIR/pidof_libmihomo" "$MOCK_DIR/pidof_mihomo" "$MOCK_DIR/pgrep_libmihomo" \
+        "$MOCK_DIR/wget_calls.log" "$PROCESSED_CMDS_FILE" "$WGETRC_FILE" "$MIX_PID" "$PID_FILE"
+  rm -rf "$QINGYU_NET_CLASS_DIR" "$QINGYU_PROC_DIR"
+  mkdir -p "$QINGYU_NET_CLASS_DIR" "$QINGYU_PROC_DIR"
   PHYS_IFACE=""
+  WGET_CMD=""
   : > "$MOCK_DIR/calls.log"
   : > "$QINGYU_PROC_NET_TCP"
   : > "$QINGYU_PROC_NET_ROUTE"
@@ -123,7 +169,7 @@ eq "extract explicit port" "8443" "$RELAY_PORT"
 RELAY_URL="http://relay.example.com"
 extract_relay_host
 eq "extract scheme http" "http" "$RELAY_SCHEME"
-eq "extract http default port" "443" "$RELAY_PORT"
+eq "extract http default port" "80" "$RELAY_PORT"
 
 # ---------------------------------------------------------------- is_poisoned_ipv4
 for ip in 199.59.148.247 199.59.149.10 199.59.150.1 104.244.42.1 104.244.43.5 \
@@ -541,6 +587,181 @@ rmdir "$BASE/http.resp.tmp"
 if grep -q 'qingyu-http-\$\$' "$DAEMON"; then bad "daemon must not use predictable tmp fallback"; else ok; fi
 if grep -q 'mktemp' "$DAEMON"; then ok; else bad "daemon uses mktemp"; fi
 if grep -q -- '-H "Authorization' "$DAEMON"; then bad "daemon curl must not pass Authorization header inline"; else ok; fi
+
+# ---------------------------------------------------------------- DAEMON-72 pid 身份核对
+mock_proc() { # mock_proc <pid> <argv...>
+  _mp_pid="$1"; shift
+  mkdir -p "$QINGYU_PROC_DIR/$_mp_pid"
+  : > "$QINGYU_PROC_DIR/$_mp_pid/cmdline"
+  for _mp_arg in "$@"; do printf '%s\0' "$_mp_arg" >> "$QINGYU_PROC_DIR/$_mp_pid/cmdline"; done
+}
+reset_mock
+RELAY_URL="https://qingyu-relay.tanin4527.workers.dev"
+DEVICE_TOKEN=$(printf 'test-token-%s' placeholder)
+PKG="cc.tanin.qingyu"
+# 自家内核：argv0 含本包名段 + -d/-f 精确指向本应用配置目录
+mock_proc 4242 "/data/app/~~x/cc.tanin.qingyu-abc/lib/arm64/libmihomo.so" -d "$MIX_DIR" -f "$MIX_DIR/config.yaml"
+# 第三方内核：同名二进制但包名/配置目录都不是自家
+mock_proc 4243 "/data/app/com.other.app/lib/arm64/libmihomo.so" -d "/data/user/0/com.other.app/files/mihomo" -f "/data/user/0/com.other.app/files/mihomo/config.yaml"
+# 仅在参数里提到 libmihomo.so 的 grep 进程（argv0 不是内核）
+mock_proc 4244 "/system/bin/grep" "libmihomo.so" -d "$MIX_DIR" -f "$MIX_DIR/config.yaml"
+# 自家 -t 预检进程：-f 指向 candidate 配置，不能当正式内核
+mock_proc 4245 "/data/app/~~x/cc.tanin.qingyu-abc/lib/arm64/libmihomo.so" -t -d "$MIX_DIR" -f "$MIX_DIR/config.yaml.candidate"
+if verified_mihomo_pid 4242; then ok; else bad "verified own mihomo pid"; fi
+if verified_mihomo_pid 4243; then bad "foreign mihomo rejected"; else ok; fi
+if verified_mihomo_pid 4244; then bad "grep mentioning libmihomo rejected"; else ok; fi
+if verified_mihomo_pid 4245; then bad "precheck candidate rejected"; else ok; fi
+if verified_mihomo_pid 9999; then bad "missing proc rejected"; else ok; fi
+if verified_mihomo_pid "abc"; then bad "non-numeric pid rejected"; else ok; fi
+if verified_mihomo_pid "1"; then bad "pid 1 rejected"; else ok; fi
+
+# pid 文件指向第三方 pid + pidof 也只报第三方 → 不算自家运行，mihomo_pid 无结果
+echo "4243" > "$MIX_PID"
+echo "4243" > "$MOCK_DIR/pidof_libmihomo"
+if mihomo_running; then bad "foreign pidfile/pidof not running"; else ok; fi
+if mihomo_pid >/dev/null 2>&1; then bad "foreign mihomo_pid empty"; else ok; fi
+# pidof 同时报第三方与自家 → 只认自家
+echo "4243 4242" > "$MOCK_DIR/pidof_libmihomo"
+rm -f "$MIX_PID"
+eq "mihomo_pid picks verified own" "4242" "$(mihomo_pid)"
+if mihomo_running; then ok; else bad "own mihomo running"; fi
+# pid 文件指向自家（无 pidof 输出）→ 运行
+rm -f "$MOCK_DIR/pidof_libmihomo"
+echo "4242" > "$MIX_PID"
+eq "mihomo_pid from verified pidfile" "4242" "$(mihomo_pid)"
+rm -f "$MIX_PID"
+
+# kill_own_mihomo 绝不杀身份不符的真实进程，只杀核对通过的
+sleep 30 & FOREIGN_SLEEP=$!
+mock_proc "$FOREIGN_SLEEP" "/data/app/com.other.app/lib/arm64/libmihomo.so" -d "/data/other" -f "/data/other/config.yaml"
+echo "$FOREIGN_SLEEP" > "$MIX_PID"
+kill_own_mihomo -9
+if kill -0 "$FOREIGN_SLEEP" 2>/dev/null; then ok; else bad "kill_own_mihomo must not kill foreign pid"; fi
+kill "$FOREIGN_SLEEP" 2>/dev/null; wait "$FOREIGN_SLEEP" 2>/dev/null
+sleep 30 & OWN_SLEEP=$!
+mock_proc "$OWN_SLEEP" "/data/app/~~x/cc.tanin.qingyu-abc/lib/arm64/libmihomo.so" -d "$MIX_DIR" -f "$MIX_DIR/config.yaml"
+echo "$OWN_SLEEP" > "$MIX_PID"
+kill_own_mihomo
+wait "$OWN_SLEEP" 2>/dev/null
+if kill -0 "$OWN_SLEEP" 2>/dev/null; then bad "kill_own_mihomo kills verified own"; kill -9 "$OWN_SLEEP" 2>/dev/null; else ok; fi
+rm -f "$MIX_PID"
+
+# 守护自身 pid 文件同样核对 cmdline：身份不符的 --stop 不误杀
+sleep 30 & DAEMON_SLEEP=$!
+mock_proc "$DAEMON_SLEEP" "sleep" "30"
+echo "$DAEMON_SLEEP" > "$PID_FILE"
+if is_running; then bad "daemon pidfile foreign not running"; else ok; fi
+stop_daemon
+if kill -0 "$DAEMON_SLEEP" 2>/dev/null; then ok; else bad "stop_daemon must not kill foreign pid"; fi
+if [ -f "$PID_FILE" ]; then bad "stop_daemon clears stale pidfile"; else ok; fi
+mock_proc "$DAEMON_SLEEP" "sh" "$SELF" "--daemon"
+echo "$DAEMON_SLEEP" > "$PID_FILE"
+if is_running; then ok; else bad "daemon pidfile own running"; fi
+kill "$DAEMON_SLEEP" 2>/dev/null; wait "$DAEMON_SLEEP" 2>/dev/null
+rm -f "$PID_FILE"
+
+# ---------------------------------------------------------------- DAEMON-72 禁非 loopback http relay
+reset_mock
+RELAY_URL="http://relay.example.com"
+if relay_url_allowed; then bad "http non-loopback relay rejected"; else ok; fi
+http_post "/v1/device/heartbeat" '{"a":1}' > "$TMP/body.out" 2>/dev/null
+RC=$?
+eq "http_post http non-loopback rc" "2" "$RC"
+eq "http_post http non-loopback sends nothing" "0" "$(wc -l < "$MOCK_DIR/calls.log" | tr -d ' ')"
+RELAY_URL="relay.example.com"
+if relay_url_allowed; then bad "schemeless relay rejected"; else ok; fi
+RELAY_URL="ftp://relay.example.com"
+if relay_url_allowed; then bad "ftp relay rejected"; else ok; fi
+for _u in "https://relay.example.com" "http://127.0.0.1:8080" "http://127.5.6.7" "http://localhost:8080" "http://[::1]:8080"; do
+  RELAY_URL="$_u"
+  if relay_url_allowed; then ok; else bad "relay allowed: $_u"; fi
+done
+# loopback http 可正常发（curl mock）
+reset_mock
+RELAY_URL="http://127.0.0.1:8080"
+cat > "$MOCK_DIR/http_rules" <<'RULES'
+*-4 *|0|{"ok":"loopback"}
+*|7|
+RULES
+local_proxy_listening() { return 1; }
+http_post "/v1/device/heartbeat" '{"a":1}' > "$TMP/body.out" 2>/dev/null
+RC=$?
+eq "http_post loopback http rc" "0" "$RC"
+eq "http_post loopback http body" '{"ok":"loopback"}' "$(cat "$TMP/body.out")"
+# load_env 拒绝非 loopback http，接受 loopback http
+printf 'RELAY_URL=http://relay.example.com\nDEVICE_TOKEN=%s\n' "$DEVICE_TOKEN" > "$ENV_FILE"
+if load_env; then bad "load_env http non-loopback fails"; else ok; fi
+printf 'RELAY_URL=http://127.0.0.1:8080\nDEVICE_TOKEN=%s\n' "$DEVICE_TOKEN" > "$ENV_FILE"
+if load_env; then ok; else bad "load_env loopback http ok"; fi
+rm -f "$ENV_FILE"
+RELAY_URL="https://qingyu-relay.tanin4527.workers.dev"
+DEVICE_TOKEN=$(printf 'test-token-%s' placeholder)
+PKG="cc.tanin.qingyu"
+
+# ---------------------------------------------------------------- DAEMON-72 wget 回退令牌走 WGETRC
+reset_mock
+RELAY_URL="https://qingyu-relay.tanin4527.workers.dev"
+WGET_CMD="wget"
+http_post "/v1/device/heartbeat" '{"a":1}' > "$TMP/body.out" 2>/dev/null
+RC=$?
+eq "wget fallback rc" "0" "$RC"
+eq "wget fallback body" '{"ok":"wget"}' "$(cat "$TMP/body.out")"
+if grep -q "test-token-placeholder" "$MOCK_DIR/wget_calls.log"; then bad "token must not be in wget argv"; else ok; fi
+if grep -q -- "-T 15" "$MOCK_DIR/wget_calls.log"; then ok; else bad "wget uses -T 15"; fi
+if grep -q "^WGETRC=$BASE/wgetrc$" "$MOCK_DIR/wget_calls.log"; then ok; else bad "wget WGETRC env points to wgetrc file"; fi
+eq "wgetrc auth header" "header = Authorization: Bearer test-token-placeholder" "$(head -n 1 "$BASE/wgetrc")"
+case "$(ls -l "$BASE/wgetrc")" in
+  -rw-------*) ok ;;
+  *) bad "wgetrc mode 600: $(ls -l "$BASE/wgetrc")" ;;
+esac
+if grep -q -- '--header "Authorization' "$DAEMON"; then bad "daemon must not pass Authorization via wget --header"; else ok; fi
+if grep -q 'GNU Wget' "$DAEMON"; then ok; else bad "pick_wget requires GNU wget"; fi
+if grep -q 'busybox wget' "$DAEMON"; then bad "daemon must not use busybox wget fallback"; else ok; fi
+WGET_CMD=""
+
+# ---------------------------------------------------------------- DAEMON-72 json_escape + command id 去重
+eq "json_escape plain" "abc" "$(json_escape 'abc')"
+eq "json_escape quote" 'a\"b' "$(json_escape 'a"b')"
+eq "json_escape backslash" 'a\\b' "$(json_escape 'a\b')"
+eq "json_escape quote+backslash" 'a\"\\b' "$(json_escape 'a"\b')"
+eq "json_escape newline tab" 'x\ny\tz' "$(json_escape "$(printf 'x\ny\tz')")"
+reset_mock
+if command_seen "cmd-1"; then bad "unseen command"; else ok; fi
+remember_command "cmd-1"
+if command_seen "cmd-1"; then ok; else bad "remembered command seen"; fi
+if command_seen "cmd-2"; then bad "other command unseen"; else ok; fi
+remember_command 'cmd"\\2'
+if command_seen 'cmd"\\2'; then ok; else bad "escaped id remembered"; fi
+case "$(ls -l "$PROCESSED_CMDS_FILE")" in
+  -rw-------*) ok ;;
+  *) bad "processed-cmds mode 600: $(ls -l "$PROCESSED_CMDS_FILE")" ;;
+esac
+# 只保留最近 64 条
+_i=1
+while [ "$_i" -le 70 ]; do remember_command "bulk-$_i"; _i=$((_i + 1)); done
+eq "processed-cmds capped at 64" "64" "$(wc -l < "$PROCESSED_CMDS_FILE" | tr -d ' ')"
+if command_seen "bulk-70"; then ok; else bad "latest command kept"; fi
+if command_seen "bulk-1"; then bad "oldest command trimmed"; else ok; fi
+
+# handle_root_commands：同一 id 第二次只重发 ack（duplicate），不重复执行；ack 字段转义
+reset_mock
+RELAY_URL="https://qingyu-relay.tanin4527.workers.dev"
+: > "$TMP/ack.log"
+echo "0" > "$TMP/logtail.count"
+http_post() { printf '%s\n' "$2" >> "$TMP/ack.log"; return 0; }
+log_tail() {
+  _n=$(cat "$TMP/logtail.count"); _n=$((_n + 1)); echo "$_n" > "$TMP/logtail.count"
+  printf 'tail "x" \\y'
+}
+RESP='{"ok":true,"commands":[{"id":"cmd\\1","type":"logs"}]}'
+handle_root_commands "$RESP"
+handle_root_commands "$RESP"
+eq "dedup ack sent twice" "2" "$(wc -l < "$TMP/ack.log" | tr -d ' ')"
+eq "dedup executed once" "1" "$(cat "$TMP/logtail.count")"
+if grep -Fq '"duplicate":true' "$TMP/ack.log"; then ok; else bad "duplicate ack marked"; fi
+if grep -Fq '"id":"cmd\\\\1"' "$TMP/ack.log"; then ok; else bad "ack id json-escaped"; fi
+if grep -Fq 'tail \"x\" \\y' "$TMP/ack.log"; then ok; else bad "ack log tail json-escaped: $(cat "$TMP/ack.log")"; fi
+if command_seen 'cmd\\1'; then ok; else bad "handled command persisted"; fi
 
 echo "----------------------------------------"
 echo "PASS=$PASS FAIL=$FAIL"
