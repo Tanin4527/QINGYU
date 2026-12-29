@@ -21,6 +21,12 @@ data class ConfigAudit(
     val placeholderNames: List<String> = emptyList(),
     /** 带 `filter:` 或 `use:` 的筛选型策略组数量（iKeLee 2025-11-08 模板等 0 节点纯 Remote Filter 配置壳也能识别）。 */
     val filterGroupCount: Int = 0,
+    /** TOAST-66：顶层 `rules:` 条目数（0 = 无分流规则）。 */
+    val ruleCount: Int = 0,
+    /** TOAST-66：顶层 `rule-providers:` 条目数。 */
+    val ruleProviderCount: Int = 0,
+    /** TOAST-66：`rules:` 里 `RULE-SET,...` 引用规则集的条目数。 */
+    val ruleSetRuleCount: Int = 0,
 ) {
     /** 真实（非示例占位）节点数。 */
     val realProxyCount: Int get() = (proxyCount - placeholderCount).coerceAtLeast(0)
@@ -36,6 +42,12 @@ data class ConfigAudit(
 
     /** 只有 proxy-providers，还没解析出真实节点。 */
     val providersOnly: Boolean get() = proxyCount == 0 && providerCount > 0
+
+    /** TOAST-66：没有任何分流规则。 */
+    val hasNoRules: Boolean get() = ruleCount == 0
+
+    /** TOAST-66：声明了 rule-providers 却没有 RULE-SET 引用，规则集可能空加载 / 不生效。 */
+    val ruleProvidersUnused: Boolean get() = ruleProviderCount > 0 && ruleSetRuleCount == 0
 
     val summary: String
         get() = buildString {
@@ -551,11 +563,12 @@ object RuntimeGuardrails {
 
     // ============================================================ 配置预检
 
-    /** 统计一份 Clash / mihomo YAML 的真实节点数、proxy-providers 数与示例占位节点。 */
+    /** 统计一份 Clash / mihomo YAML 的真实节点数、proxy-providers 数、示例占位节点与规则 / 规则集数量。 */
     fun auditConfig(yaml: String): ConfigAudit {
         val lines = normalize(yaml).split('\n')
         val entries = parseProxyEntries(lines)
         val placeholders = entries.filter { it.placeholder }
+        val rules = parseRuleEntries(lines)
         return ConfigAudit(
             proxyCount = entries.size,
             providerCount = countProxyProviders(lines),
@@ -563,7 +576,51 @@ object RuntimeGuardrails {
             proxyNames = entries.map { it.name },
             placeholderNames = placeholders.map { it.name },
             filterGroupCount = countFilterGroups(lines),
+            ruleCount = rules.size,
+            ruleProviderCount = countTopLevelMapEntries(lines, "rule-providers"),
+            ruleSetRuleCount = rules.count { it.startsWith("RULE-SET,", ignoreCase = true) },
         )
+    }
+
+    /**
+     * TOAST-66：启动预检的零规则 / 规则集空加载告警（非阻塞提示，null = 无风险）。
+     * - 有 rule-providers 但 rules 为 0，或 rules 里没有 RULE-SET 引用：规则集不会被引用，可能空加载 / 不生效；
+     * - 完全没有 rules：分流可能全部走默认策略。
+     * 文案给出可操作排查方向（规则集链接 / format / RULE-SET 引用），供预检日志、弹窗与 Toast 共用。
+     */
+    fun emptyRulesWarning(activeName: String, audit: ConfigAudit): String? {
+        val active = activeName.trim().ifBlank { "当前配置" }
+        return when {
+            audit.ruleProviderCount > 0 && audit.ruleCount == 0 ->
+                "「$active」声明了 ${audit.ruleProviderCount} 个 rule-providers，但 rules 为 0 条，规则集不会被引用、可能空加载而不生效；请检查规则集链接与 format，并添加 RULE-SET 规则后重试"
+            audit.ruleProvidersUnused ->
+                "「$active」有 ${audit.ruleProviderCount} 个 rule-providers，但 ${audit.ruleCount} 条 rules 里没有 RULE-SET 引用，规则集可能未加载 / 不生效；请确认规则集名称与 RULE-SET 引用一致"
+            audit.hasNoRules ->
+                "「$active」没有 rules 分流规则，流量可能全部走默认策略；请确认配置是否漏导入规则"
+            else -> null
+        }
+    }
+
+    /**
+     * TOAST-66：内核运行后按 rule-providers 实际 ruleCount 判断空加载（供 /providers/rule 汇总复用）。
+     * [ruleProviderCount] 个规则集的 [totalRuleCount] 合计为 0 时给出可操作告警；部分为 0 时点名提醒；无规则集或全部有规则返回 null。
+     */
+    fun zeroRuleProvidersWarning(
+        activeName: String,
+        ruleProviderCount: Int,
+        totalRuleCount: Int,
+        zeroRuleProviders: List<String> = emptyList(),
+    ): String? {
+        if (ruleProviderCount <= 0) return null
+        val active = activeName.trim().ifBlank { "当前配置" }
+        val zero = zeroRuleProviders.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        return when {
+            totalRuleCount <= 0 ->
+                "「$active」的 $ruleProviderCount 个 rule-providers 已加载规则合计为 0，规则集可能空加载；请检查规则集链接、format 与网络后重新连接"
+            zero.isNotEmpty() ->
+                "「$active」的规则集 ${zero.joinToString("、")} 已加载规则为 0，可能空加载；请检查其链接与 format"
+            else -> null
+        }
     }
 
     /**
@@ -598,7 +655,8 @@ object RuntimeGuardrails {
                 title = "当前配置没有可用节点",
                 message = "「$activeName」里没有任何节点（proxies 0 个、proxy-providers 0 个）。\n" +
                     "直接启动会让系统流量进入一个没有出口的 TUN，可能断网甚至远程诊断一起失联。\n" +
-                    altLine,
+                    altLine +
+                    (emptyRulesWarning(activeName, active)?.let { "\n$it" } ?: ""),
                 activeName = activeName,
                 activeAudit = active,
                 alternativeId = best?.id.orEmpty(),
@@ -627,7 +685,8 @@ object RuntimeGuardrails {
         return PreflightDecision(
             reason = reason,
             title = title,
-            message = "$detail\n$altLine",
+            message = "$detail\n$altLine" +
+                (emptyRulesWarning(activeName, active)?.let { "\n$it" } ?: ""),
             activeName = activeName,
             activeAudit = active,
             alternativeId = best?.id.orEmpty(),
@@ -784,13 +843,62 @@ object RuntimeGuardrails {
         return count
     }
 
-    private fun countProxyProviders(lines: List<String>): Int {
-        val keyIdx = findTopLevelKey(lines, "proxy-providers")
+    /** TOAST-66：顶层 `rules:` 条目原文（块式列表 / 流式列表均识别；空列表与标量返回空）。 */
+    private fun parseRuleEntries(lines: List<String>): List<String> {
+        val keyIdx = findTopLevelKey(lines, "rules")
+        if (keyIdx < 0) return emptyList()
+        val rest = stripComment(lines[keyIdx]).substringAfter(':', "").trim()
+        if (rest.startsWith("[")) {
+            val buf = StringBuilder(rest)
+            var j = keyIdx + 1
+            while (bracketBalance(buf.toString()) > 0 && j < lines.size) {
+                val t = stripComment(lines[j]).trim()
+                if (t.isNotEmpty()) buf.append(' ').append(t)
+                j++
+            }
+            val inner = stripOuter(buf.toString(), '[', ']')
+            if (inner.isBlank()) return emptyList()
+            return splitTopLevel(inner, ',')
+                .map { unquoteScalar(it.trim()) }
+                .filter { it.isNotEmpty() }
+        }
+        if (rest.isNotEmpty()) return emptyList()
+        val end = findSectionEnd(lines, keyIdx)
+        val itemStart = Regex("^([ \\t]*)-[ \\t]+(.+)$")
+        val out = ArrayList<String>()
+        var baseIndent = -1
+        for (i in keyIdx + 1 until end) {
+            val raw = stripComment(lines[i])
+            if (raw.isBlank()) continue
+            val m = itemStart.find(raw) ?: continue
+            val ind = m.groupValues[1].length
+            if (baseIndent < 0) baseIndent = ind
+            if (ind != baseIndent) continue
+            val item = unquoteScalar(m.groupValues[2].trim())
+            if (item.isNotEmpty()) out.add(item)
+        }
+        return out
+    }
+
+    private fun countProxyProviders(lines: List<String>): Int =
+        countTopLevelMapEntries(lines, "proxy-providers")
+
+    /** 顶层映射段（如 proxy-providers / rule-providers）的直接子条目数（块式与流式均识别）。 */
+    private fun countTopLevelMapEntries(lines: List<String>, key: String): Int {
+        val keyIdx = findTopLevelKey(lines, key)
         if (keyIdx < 0) return 0
         val rest = lines[keyIdx].substringAfter(':', "").trim()
         if (rest.startsWith("[")) return 0
         if (rest.startsWith("{")) {
-            val inner = stripOuter(rest, '{', '}')
+            val buf = StringBuilder(rest)
+            var j = keyIdx + 1
+            while (bracketBalance(buf.toString()) > 0 && j < lines.size) {
+                val t = stripComment(lines[j]).trim()
+                if (t.isNotEmpty()) buf.append(' ').append(t)
+                j++
+            }
+            val inner = stripOuter(buf.toString(), '{', '}')
+            if (inner.isBlank()) return 0
             return splitTopLevel(inner, ',').count { it.trim().isNotEmpty() }
         }
         if (rest.isNotEmpty()) return 0
