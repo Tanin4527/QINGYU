@@ -98,7 +98,7 @@ object RuleNormalizer {
                 reason = "已有 FINAL 兜底规则，多余的 FINAL 已丢弃",
             )
         }
-        if (deduped.last().type != "FINAL") {
+        if (deduped.indexOf(finals.first()) != deduped.lastIndex) {
             losses += LossItem(
                 severity = LossSeverity.INFO,
                 code = "rule.final.moved",
