@@ -81,6 +81,13 @@ private fun matchesNode(n: NodeItem, q: String): Boolean =
     q.isEmpty() || n.name.lowercase().contains(q) || n.code.lowercase().contains(q) ||
         n.proto.lowercase().contains(q) || n.host.lowercase().contains(q)
 
+/**
+ * UI-51：按延迟排序时 ms <= 0 表示未测 / 超时 / 失效，必须排到末尾，
+ * 不能因 0 最小而排到最顶。ms > 0 按延迟升序，同延迟（及未测组内）按 name 稳定排序。
+ */
+private fun List<NodeItem>.sortedByLatency(): List<NodeItem> =
+    sortedWith(compareBy({ if (it.ms <= 0) Int.MAX_VALUE else it.ms }, { it.name }))
+
 private val SubIntervals = listOf("6h", "12h", "24h", "手动")
 
 /**
@@ -221,13 +228,13 @@ fun NodesScreen(
     val q = remember(search) { search.trim().lowercase() }
     val localAll = remember(state.nodes) { state.nodes.filter { it.source == "local" } }
     val localNodes = remember(localAll, q, sortByLatency) {
-        localAll.filter { matchesNode(it, q) }.let { list -> if (sortByLatency) list.sortedBy { it.ms } else list }
+        localAll.filter { matchesNode(it, q) }.let { list -> if (sortByLatency) list.sortedByLatency() else list }
     }
     val subNodesBySub = remember(state.nodes, state.subs, q, sortByLatency) {
         val grouped = state.nodes.filter { it.source == "sub" }.groupBy { it.subId }
         state.subs.associate { sub ->
             val matched = grouped[sub.id].orEmpty().filter { matchesNode(it, q) }
-            sub.id to if (sortByLatency) matched.sortedBy { it.ms } else matched
+            sub.id to if (sortByLatency) matched.sortedByLatency() else matched
         }
     }
     val subTotalCounts = remember(state.nodes, state.subs) {
