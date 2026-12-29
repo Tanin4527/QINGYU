@@ -6,6 +6,12 @@
 #   DEVICE_TOKEN 改走 chmod 600 的 $BASE/auth.hdr（curl -H @file），不进 curl 命令行；
 #   remote.env 改逐行白名单解析（仅 RELAY_URL/DEVICE_TOKEN/PKG，绝不执行文件内容）；
 #   响应临时文件回落改用 mktemp，不再用可预测的固定路径。
+# DAEMON-72：kill/运行判定前核对 /proc/<pid>/cmdline（argv0 本应用内核 + -d/-f 精确指向本应用
+#   配置目录），pid 文件数字与 pidof 结果只作候选、绝不直接当自家进程；非 loopback 的 http://
+#   relay 一律拒绝（只允许 https，或 loopback http 调试）；wget 回退改走 chmod 600 的 WGETRC
+#   文件传 Authorization（仅 GNU wget，busybox/toybox wget 无此能力则 fail-closed 不发送），
+#   令牌不进任何命令行；ack/心跳 JSON 字段统一 json_escape；已处理 command id 持久化去重，
+#   重试只重发 ack、不重复执行。
 # DAEMON-50：4G/5G 蜂窝网卡 operstate 常为 unknown（rmnet_data* 等），iface_is_up 接受 up/unknown
 #   （仍排除 lo/tun*/dummy*）；/proc/net/route 无默认物理网卡时（Android 分表路由）回退
 #   ip route show default table all，再回退 ip route get 223.5.5.5 探测出口网卡。
@@ -70,6 +76,9 @@ PROXY_FALLBACK_PORT="7222"
 PROXY_PORT="$PROXY_DEFAULT_PORT"
 PROC_NET_TCP="${QINGYU_PROC_NET_TCP:-/proc/net/tcp}"
 AUTH_HDR="$BASE/auth.hdr"
+WGETRC_FILE="$BASE/wgetrc"
+PROCESSED_CMDS_FILE="$BASE/processed-cmds"
+PROC_DIR="${QINGYU_PROC_DIR:-/proc}"
 PHYS_IFACE=""
 NET_CLASS_DIR="${QINGYU_NET_CLASS_DIR:-/sys/class/net}"
 PROC_NET_ROUTE="${QINGYU_PROC_NET_ROUTE:-/proc/net/route}"
@@ -89,27 +98,58 @@ trim_log() {
   fi
 }
 
+is_numeric_pid() {
+  # pid 必须是 >1 的纯数字（防 pid 文件被写成选项/路径后被 kill 误用）
+  case "$1" in ''|*[!0-9]*) return 1 ;; esac
+  [ "${#1}" -le 10 ] || return 1
+  [ "$1" -gt 1 ] 2>/dev/null
+}
+
 read_pid() {
   [ -f "$PID_FILE" ] || return 1
   _p=$(cat "$PID_FILE" 2>/dev/null | tr -d ' \r\n')
-  [ -n "$_p" ] || return 1
+  is_numeric_pid "$_p" || return 1
   echo "$_p"
+}
+
+pid_cmdline_tokens() {
+  # pid_cmdline_tokens <pid>：把 /proc/<pid>/cmdline 的 NUL 分隔参数逐行输出（每行一个 argv）
+  is_numeric_pid "$1" || return 1
+  [ -r "$PROC_DIR/$1/cmdline" ] || return 1
+  tr '\0' '\n' < "$PROC_DIR/$1/cmdline" 2>/dev/null
+}
+
+daemon_pid_verified() {
+  # DAEMON-72：守护 pid 文件只作候选，必须核对 cmdline 里有本脚本路径才算自家守护，
+  # 防 pid 复用后 --stop 误杀无关进程。cmdline 读不到一律 fail-closed（root 守护可读）。
+  is_numeric_pid "$1" || return 1
+  _dv_tokens=$(pid_cmdline_tokens "$1") || return 1
+  [ -n "$_dv_tokens" ] || return 1
+  if printf '%s\n' "$_dv_tokens" | grep -Fxq -- "$SELF" 2>/dev/null; then
+    return 0
+  fi
+  printf '%s\n' "$_dv_tokens" | grep -Eq '(^|/)(99-qingyu-remote|qingyu_remote_daemon)\.sh$' 2>/dev/null
 }
 
 is_running() {
   _p=$(read_pid) || return 1
-  kill -0 "$_p" 2>/dev/null
+  daemon_pid_verified "$_p"
 }
 
 stop_daemon() {
   _p=$(read_pid) || { rm -f "$PID_FILE"; return 0; }
+  if ! daemon_pid_verified "$_p"; then
+    # pid 已被复用或无法核实身份：只清陈旧 pid 文件，绝不 kill 无关进程
+    rm -f "$PID_FILE"
+    return 0
+  fi
   kill "$_p" 2>/dev/null || true
   _i=0
   while [ "$_i" -lt 10 ] && kill -0 "$_p" 2>/dev/null; do
     sleep 1 2>/dev/null || true
     _i=$((_i + 1))
   done
-  if kill -0 "$_p" 2>/dev/null; then kill -9 "$_p" 2>/dev/null || true; fi
+  if daemon_pid_verified "$_p"; then kill -9 "$_p" 2>/dev/null || true; fi
   rm -f "$PID_FILE"
 }
 
@@ -159,6 +199,9 @@ load_env() {
   case "$DEVICE_TOKEN" in ''|*[[:space:]]*) return 1 ;; esac
   case "$PKG" in ''|*[!A-Za-z0-9_.]*) PKG="cc.tanin.qingyu" ;; esac
   RELAY_URL="${RELAY_URL%/}"
+  # DAEMON-72：只允许 https relay（loopback http 仅供本机调试），明文 http 一律拒绝，
+  # 避免 Bearer 令牌与指令在网络上明文传输。
+  relay_url_allowed || return 1
   SVC_REMOTE="$PKG/.core.remote.QingyuRemoteService"
   SVC_VPN="$PKG/.core.vpn.QingyuVpnService"
   write_auth_hdr || return 1
@@ -181,12 +224,31 @@ write_auth_hdr() {
 }
 
 pick_wget() {
+  # DAEMON-72：curl 优先（Authorization 走 auth.hdr 文件）。无 curl 时只接受 GNU wget：
+  # 它能从 chmod 600 的 WGETRC 文件读 Authorization 头，令牌不进命令行；
+  # busybox/toybox wget 只能用 --header 把令牌写进 argv（ps 可见），一律 fail-closed 不发送。
   [ -n "$WGET_CMD" ] && return 0
   if command -v curl >/dev/null 2>&1; then WGET_CMD="curl"; return 0; fi
-  if [ -x /data/adb/magisk/busybox ]; then WGET_CMD="/data/adb/magisk/busybox wget"; return 0; fi
-  if command -v wget >/dev/null 2>&1; then WGET_CMD="wget"; return 0; fi
-  if command -v toybox >/dev/null 2>&1 && toybox wget --help >/dev/null 2>&1; then WGET_CMD="toybox wget"; return 0; fi
+  if command -v wget >/dev/null 2>&1 && wget --version 2>/dev/null | head -n 1 | grep -q "GNU Wget"; then
+    WGET_CMD="wget"
+    return 0
+  fi
   return 1
+}
+
+write_wgetrc() {
+  # DAEMON-72：GNU wget 的 Authorization/Content-Type/Accept 写进 chmod 600 的 $BASE/wgetrc，
+  # 经 WGETRC 环境变量（只含路径）传给 wget，令牌不出现在 wget 命令行参数里。
+  case "$DEVICE_TOKEN" in ''|*[[:space:]]*) return 1 ;; esac
+  mkdir -p "$BASE" 2>/dev/null || true
+  _ww_old_umask=$(umask)
+  umask 077
+  printf 'header = Authorization: Bearer %s\nheader = Content-Type: application/json\nheader = Accept: application/json\n' "$DEVICE_TOKEN" > "$WGETRC_FILE" 2>/dev/null
+  _ww_rc=$?
+  umask "$_ww_old_umask"
+  [ "$_ww_rc" = "0" ] || return 1
+  chmod 600 "$WGETRC_FILE" 2>/dev/null || return 1
+  return 0
 }
 
 run_with_timeout() {
@@ -243,12 +305,14 @@ is_poisoned_ipv4() {
 }
 
 extract_relay_host() {
-  # 从 $RELAY_URL 提取 RELAY_SCHEME / RELAY_HOST / RELAY_PORT（未写端口默认 443）
-  RELAY_SCHEME="https"
+  # 从 $RELAY_URL 提取 RELAY_SCHEME / RELAY_HOST / RELAY_PORT（https 默认 443、http 默认 80；
+  # 无 scheme 或未知 scheme 时 RELAY_SCHEME 为空，relay_url_allowed 会拒绝，绝不默认当 https）
+  RELAY_SCHEME=""
   _er_rest="$RELAY_URL"
   case "$_er_rest" in
     https://*) RELAY_SCHEME="https"; _er_rest="${_er_rest#https://}" ;;
     http://*) RELAY_SCHEME="http"; _er_rest="${_er_rest#http://}" ;;
+    *) RELAY_HOST=""; RELAY_PORT=""; return 1 ;;
   esac
   _er_rest="${_er_rest%%/*}"
   _er_rest="${_er_rest##*@}"
@@ -273,9 +337,31 @@ extract_relay_host() {
       ;;
   esac
   case "$RELAY_PORT" in
-    ''|*[!0-9]*) RELAY_PORT=443 ;;
+    ''|*[!0-9]*)
+      if [ "$RELAY_SCHEME" = "http" ]; then RELAY_PORT=80; else RELAY_PORT=443; fi
+      ;;
   esac
   [ -n "$RELAY_HOST" ]
+}
+
+is_loopback_host() {
+  # loopback 主机：localhost / 127.0.0.0/8 / ::1（http 明文 relay 只允许这些本机地址）
+  case "$1" in
+    localhost|::1) return 0 ;;
+    127.*) is_ipv4_literal "$1" ;;
+    *) return 1 ;;
+  esac
+}
+
+relay_url_allowed() {
+  # DAEMON-72：relay 只允许 https://，或 loopback 的 http://（本机调试）；
+  # 非 loopback http / 无 scheme / 其他 scheme 一律拒绝，令牌绝不明文上网。
+  extract_relay_host 2>/dev/null || return 1
+  case "$RELAY_SCHEME" in
+    https) return 0 ;;
+    http) is_loopback_host "$RELAY_HOST" ;;
+    *) return 1 ;;
+  esac
 }
 
 doh_json_ipv4_candidates() {
@@ -430,10 +516,16 @@ http_post() {
   # - DAEMON-45 通道顺序：物理网卡 --interface + DoH 锁 IP → 127.0.0.1:${PROXY_PORT} 本机代理
   #   → 缓存失效刷新重试 → curl -4（带 --interface）→ 无 --interface 兜底；
   # - 响应写临时文件 + 硬超时杀死客户端本体，绝不挂死主循环；wget 回退保持 -T 15 -t 1
-  #   （busybox/toybox wget 无 @file 头文件支持，curl 主路径已改走 auth.hdr）。
+  #   （DAEMON-72：wget 仅 GNU 版且 Authorization 走 WGETRC 文件，不进命令行）。
   _path="$1"
   _body="$2"
   _url="${RELAY_URL}${_path}"
+  # DAEMON-72：发送前再验一次 relay scheme（防 RELAY_URL 被绕过 load_env 直接注入）：
+  # 非 loopback http 一律不发，令牌绝不明文传输。
+  if ! relay_url_allowed; then
+    log "拒绝不安全的 relay 地址（仅允许 https 或 loopback http），本次请求未发送"
+    return 2
+  fi
   pick_wget || return 127
   RESP_TMP="$BASE/http.resp.tmp"
   if ! ( : > "$RESP_TMP" ) 2>/dev/null; then
@@ -512,14 +604,17 @@ http_post() {
       fi
     fi
   else
-    $WGET_CMD -q -T 15 -t 1 -O "$RESP_TMP" \
-      --header "Authorization: Bearer $DEVICE_TOKEN" \
-      --header "Content-Type: application/json" \
-      --header "Accept: application/json" \
-      --post-data "$_body" "$_url" 2>/dev/null &
-    _hp=$!
-    wait_http_proc "$_hp" 20
-    _rc=$?
+    # DAEMON-72：GNU wget 回退，Authorization 只在 chmod 600 的 WGETRC 文件里，
+    # 命令行只有 -T 15 -t 1 与 URL/body，ps 看不到令牌；--max-redirect=0 防重定向带头外泄。
+    if write_wgetrc; then
+      WGETRC="$WGETRC_FILE" $WGET_CMD -q -T 15 -t 1 --max-redirect=0 -O "$RESP_TMP" \
+        --post-data "$_body" "$_url" 2>/dev/null &
+      _hp=$!
+      wait_http_proc "$_hp" 20
+      _rc=$?
+    else
+      _rc=1
+    fi
   fi
   cat "$RESP_TMP" 2>/dev/null
   rm -f "$RESP_TMP" 2>/dev/null
@@ -664,22 +759,91 @@ curl_post() {
   return $?
 }
 
+verified_mihomo_pid() {
+  # DAEMON-72：核对 /proc/<pid>/cmdline 是否为本应用自己的 mihomo 内核，三件套缺一不可：
+  #   1) argv0 basename 为 libmihomo.so（内置）或 mihomo（热更），且 argv0 路径含本应用包名段
+  #      （$PKG 或 $PKG-… 安装目录段）或位于 $APP_FILES 之下；
+  #   2) -d 参数精确等于 $MIX_DIR（本应用 files/mihomo 配置目录）；
+  #   3) -f 参数精确等于 $MIX_DIR/config.yaml（-t 预检的 candidate 配置天然排除）。
+  # 第三方内核（路径不含本包名、-d 指向自家目录）与仅在参数里提到 libmihomo.so 的进程都不匹配；
+  # cmdline 读不到/为空一律 fail-closed（root 守护可读全部 cmdline）。
+  is_numeric_pid "$1" || return 1
+  _vm_tokens=$(pid_cmdline_tokens "$1") || return 1
+  [ -n "$_vm_tokens" ] || return 1
+  _vm_argv0=$(printf '%s\n' "$_vm_tokens" | head -n 1)
+  case "${_vm_argv0##*/}" in
+    libmihomo.so|mihomo) ;;
+    *) return 1 ;;
+  esac
+  case "$_vm_argv0" in
+    *"/$PKG/"*|*"/$PKG-"*/*|"$APP_FILES"/*) ;;
+    *) return 1 ;;
+  esac
+  _vm_args=$(printf '%s\n' "$_vm_tokens" | awk '
+    NR > 1 {
+      if (prev == "-d") work = $0
+      else if (prev == "-f") conf = $0
+      else if (substr($0, 1, 3) == "-d=") work = substr($0, 4)
+      else if (substr($0, 1, 3) == "-f=") conf = substr($0, 4)
+    }
+    { prev = $0 }
+    END { print work; print conf }')
+  _vm_work=$(printf '%s\n' "$_vm_args" | head -n 1)
+  _vm_conf=$(printf '%s\n' "$_vm_args" | tail -n 1)
+  [ "${_vm_work%/}" = "${MIX_DIR%/}" ] && [ "${_vm_conf%/}" = "${MIX_DIR%/}/config.yaml" ]
+}
+
+own_mihomo_pids() {
+  # DAEMON-72：候选 pid 只来自 mihomo.pid 文件数字与 pidof/pgrep 结果，但每个候选都必须
+  # 通过 verified_mihomo_pid 的 cmdline 核对才输出；任意 pidof libmihomo.so 不再直接当自家。
+  _op_cands=""
+  if [ -f "$MIX_PID" ]; then
+    _op_file_pid=$(cat "$MIX_PID" 2>/dev/null | tr -d ' \r\n')
+    is_numeric_pid "$_op_file_pid" && _op_cands="$_op_cands $_op_file_pid"
+  fi
+  if command -v pidof >/dev/null 2>&1; then
+    _op_cands="$_op_cands $(pidof libmihomo.so 2>/dev/null) $(pidof mihomo 2>/dev/null)"
+  fi
+  if command -v pgrep >/dev/null 2>&1; then
+    _op_cands="$_op_cands $(pgrep -f libmihomo.so 2>/dev/null)"
+  fi
+  if [ -z "$(printf '%s' "$_op_cands" | tr -d ' ')" ] && ! command -v pidof >/dev/null 2>&1 && ! command -v pgrep >/dev/null 2>&1; then
+    # 无 pidof/pgrep 的极端环境才全量扫 /proc 数字目录（仍逐个核对 cmdline）
+    for _op_dir in "$PROC_DIR"/[0-9]*; do
+      [ -d "$_op_dir" ] && _op_cands="$_op_cands ${_op_dir##*/}"
+    done
+  fi
+  _op_seen=" "
+  for _op_pid in $_op_cands; do
+    is_numeric_pid "$_op_pid" || continue
+    case "$_op_seen" in *" $_op_pid "*) continue ;; esac
+    _op_seen="$_op_seen$_op_pid "
+    if verified_mihomo_pid "$_op_pid"; then echo "$_op_pid"; fi
+  done
+}
+
 mihomo_pid() {
-  [ -f "$MIX_PID" ] || return 1
-  _mp=$(cat "$MIX_PID" 2>/dev/null | tr -d ' \r\n')
-  [ -n "$_mp" ] || return 1
-  kill -0 "$_mp" 2>/dev/null || return 1
+  _mp=$(own_mihomo_pids | head -n 1)
+  is_numeric_pid "$_mp" || return 1
   echo "$_mp"
 }
 
 mihomo_running() {
-  mihomo_pid >/dev/null 2>&1 && return 0
-  if command -v pidof >/dev/null 2>&1; then
-    pidof libmihomo.so >/dev/null 2>&1 && return 0
-  elif command -v pgrep >/dev/null 2>&1; then
-    pgrep -f libmihomo.so >/dev/null 2>&1 && return 0
-  fi
-  return 1
+  mihomo_pid >/dev/null 2>&1
+}
+
+kill_own_mihomo() {
+  # kill_own_mihomo [signal]：只对刚通过 cmdline 核对的自家内核发信号（发信号前再核对一次，
+  # 缩小 pid 复用窗口）；signal 为空=TERM，-9=KILL。
+  _km_sig="${1:-}"
+  for _km_pid in $(own_mihomo_pids); do
+    verified_mihomo_pid "$_km_pid" || continue
+    if [ -n "$_km_sig" ]; then
+      kill "$_km_sig" "$_km_pid" 2>/dev/null || true
+    else
+      kill "$_km_pid" 2>/dev/null || true
+    fi
+  done
 }
 
 app_service_alive() {
@@ -769,9 +933,51 @@ parse_cmds() {
   }'
 }
 
+json_escape() {
+  # DAEMON-72：JSON 字符串转义 helper——反斜杠、双引号、换行/回车/Tab 统一转义，
+  # ack/心跳所有字符串字段都经此嵌入，字段含引号/反斜杠也不会破坏 JSON 结构。
+  printf '%s' "$1" | awk '
+    BEGIN { ORS = "" }
+    NR > 1 { printf "\\n" }
+    {
+      gsub(/\\/, "\\\\")
+      gsub(/"/, "\\\"")
+      gsub(/\r/, "\\r")
+      gsub(/\t/, "\\t")
+      printf "%s", $0
+    }'
+}
+
+command_seen() {
+  # DAEMON-72：command id 是否已处理过（持久化在 $BASE/processed-cmds，重启后仍有效）。
+  # 文件里存 json_escape 后的 id（一行一个），含引号/反斜杠/换行的 id 也不会串行误判。
+  [ -n "$1" ] && [ -f "$PROCESSED_CMDS_FILE" ] || return 1
+  _cs_esc=$(json_escape "$1")
+  grep -Fxq -- "$_cs_esc" "$PROCESSED_CMDS_FILE" 2>/dev/null
+}
+
+remember_command() {
+  # DAEMON-72：把已处理 command id 持久化（只保留最近 64 条，chmod 600），
+  # relay 重试同一 id 时只重发 ack、不重复执行。写失败不阻塞 ack（下次重试仍可能重复执行）。
+  [ -n "$1" ] || return 1
+  command_seen "$1" && return 0
+  mkdir -p "$BASE" 2>/dev/null || true
+  _rc_tmp=$(mktemp "$BASE/.processed-cmds.XXXXXX" 2>/dev/null) || return 1
+  {
+    [ -f "$PROCESSED_CMDS_FILE" ] && cat "$PROCESSED_CMDS_FILE" 2>/dev/null
+    json_escape "$1"
+    printf '\n'
+  } | tail -n 64 > "$_rc_tmp" 2>/dev/null
+  chmod 600 "$_rc_tmp" 2>/dev/null || true
+  mv "$_rc_tmp" "$PROCESSED_CMDS_FILE" 2>/dev/null || { rm -f "$_rc_tmp" 2>/dev/null; return 1; }
+  chmod 600 "$PROCESSED_CMDS_FILE" 2>/dev/null || true
+  return 0
+}
+
 handle_root_commands() {
   # $1 = 心跳响应体；仅当 App 远程服务不在时调用（避免与 App 重复执行）
-  echo "$1" | parse_cmds > "$CMDS_TMP" 2>/dev/null || return 0
+  # printf 而非 echo：避免 echo 解释响应里的反斜杠转义、改坏 command id
+  printf '%s' "$1" | parse_cmds > "$CMDS_TMP" 2>/dev/null || return 0
   [ -s "$CMDS_TMP" ] || { rm -f "$CMDS_TMP"; return 0; }
   while IFS='	' read -r _cid _ctype; do
     [ -n "$_cid" ] || continue
@@ -780,6 +986,17 @@ handle_root_commands() {
       *) continue ;;
     esac
     _now=$(date +%s 2>/dev/null)
+    case "$_now" in ''|*[!0-9]*) _now=0 ;; esac
+    if command_seen "$_cid"; then
+      # DAEMON-72：同一 command id 已处理过（relay 重试/ack 丢失）：不重复执行，只重发 ack
+      if mihomo_running; then _mr="true"; else _mr="false"; fi
+      _dup_msg=$(json_escape "重复指令已忽略（id 已处理，未重复执行）")
+      _dup_id=$(json_escape "$_cid")
+      _body="{\"id\":\"$_dup_id\",\"status\":\"done\",\"ok\":true,\"source\":\"root-daemon\",\"message\":\"$_dup_msg\",\"result\":{\"mihomoRunning\":$_mr,\"duplicate\":true},\"at\":$_now}"
+      http_post "/v1/device/ack" "$_body" >/dev/null 2>&1
+      log "ack duplicate $_ctype id=$_cid（已去重，未重复执行）"
+      continue
+    fi
     _status="done"
     _ok="true"
     _msg=""
@@ -790,12 +1007,12 @@ handle_root_commands() {
         _msg="mihomo 日志尾部（root 守护直读，已脱敏转义）"
         ;;
       stop_core)
-        _mp=$(mihomo_pid 2>/dev/null)
-        [ -n "$_mp" ] && kill "$_mp" 2>/dev/null
+        # DAEMON-72：只 kill cmdline 核对通过的自家内核（kill_own_mihomo 内再核对一次）
+        kill_own_mihomo
         sleep 1 2>/dev/null || true
         if mihomo_running; then
-          _mp=$(mihomo_pid 2>/dev/null)
-          [ -n "$_mp" ] && kill -9 "$_mp" 2>/dev/null
+          kill_own_mihomo -9
+          sleep 1 2>/dev/null || true
         fi
         rm -f "$MIX_PID"
         command -v am >/dev/null 2>&1 && am start-service -n "$SVC_VPN" -a "$ACTION_STOP_VPN" >/dev/null 2>&1
@@ -807,9 +1024,12 @@ handle_root_commands() {
         ;;
       start_core|restart_core)
         if [ "$_ctype" = "restart_core" ]; then
-          _mp=$(mihomo_pid 2>/dev/null)
-          [ -n "$_mp" ] && kill "$_mp" 2>/dev/null
+          kill_own_mihomo
           sleep 1 2>/dev/null || true
+          if mihomo_running; then
+            kill_own_mihomo -9
+            sleep 1 2>/dev/null || true
+          fi
           rm -f "$MIX_PID"
         fi
         if mihomo_running; then
@@ -830,12 +1050,19 @@ handle_root_commands() {
         ;;
     esac
     if mihomo_running; then _mr="true"; else _mr="false"; fi
+    # DAEMON-72：ack 所有字符串字段统一 json_escape（id/message/日志尾部含引号/反斜杠也不破 JSON）
+    _esc_tail=$(json_escape "$_tail")
+    _esc_id=$(json_escape "$_cid")
+    _esc_status=$(json_escape "$_status")
+    _esc_msg=$(json_escape "$_msg")
     if [ "$_ctype" = "logs" ]; then
-      _result="{\"lines\":[\"$_tail\"],\"mihomoRunning\":$_mr}"
+      _result="{\"lines\":[\"$_esc_tail\"],\"mihomoRunning\":$_mr}"
     else
       _result="{\"mihomoRunning\":$_mr}"
     fi
-    _body="{\"id\":\"$_cid\",\"status\":\"$_status\",\"ok\":$_ok,\"source\":\"root-daemon\",\"message\":\"$_msg\",\"result\":$_result,\"at\":$_now}"
+    _body="{\"id\":\"$_esc_id\",\"status\":\"$_esc_status\",\"ok\":$_ok,\"source\":\"root-daemon\",\"message\":\"$_esc_msg\",\"result\":$_result,\"at\":$_now}"
+    # DAEMON-72：先持久化已处理 id 再发 ack——ack 丢失后 relay 重试只会重发 ack、不重复执行
+    remember_command "$_cid" || log "记录已处理 command id 失败 id=$_cid（重试可能重复执行）"
     http_post "/v1/device/ack" "$_body" >/dev/null 2>&1
     log "ack $_ctype id=$_cid status=$_status msg=$_msg"
   done < "$CMDS_TMP"
@@ -888,7 +1115,9 @@ main_loop() {
     if app_service_alive; then _sa="true"; else _sa="false"; fi
     _tail=$(log_tail)
     _now=$(date +%s 2>/dev/null)
-    _body="{\"source\":\"root-daemon\",\"daemonAlive\":true,\"daemonPid\":$$,\"runMode\":\"root\",\"mihomoRunning\":$_mr,\"appServiceAlive\":$_sa,\"lastLogTail\":\"$_tail\",\"at\":$_now}"
+    case "$_now" in ''|*[!0-9]*) _now=0 ;; esac
+    _esc_tail=$(json_escape "$_tail")
+    _body="{\"source\":\"root-daemon\",\"daemonAlive\":true,\"daemonPid\":$$,\"runMode\":\"root\",\"mihomoRunning\":$_mr,\"appServiceAlive\":$_sa,\"lastLogTail\":\"$_esc_tail\",\"at\":$_now}"
     _resp=$(http_post "/v1/device/heartbeat" "$_body")
     _rc=$?
     _nap=10
