@@ -417,7 +417,7 @@ object UriParser {
             host = "$host:$port",
             password = password,
             cipher = method,
-            // mihomo 没有 SSR 出站；明确标记不支持，避免上层写出半残 YAML。
+            // UI 路 SSR 导出字段待适配器 M1 补齐（mihomo v1.19.36 本身支持 SSR）；补齐前明确标记不支持，避免上层写出半残 YAML。
             unsupportedReason = "SSR 暂不支持导出为 mihomo 节点",
             rawQuery = qpart,
         )
