@@ -1,0 +1,32 @@
+#!name=示例 Surge 模块
+#!desc=FIX-78 脱敏样本：规则 / Host / Map Local / Rewrite / Script / MITM 私有段，专供 LossReport 回归。
+#!author=example
+#!arguments=enabled:{启用模块}
+#!arguments-desc=enabled 为占位参数，不含真实配置。
+
+[Rule]
+DOMAIN-SUFFIX,ads.example.com,REJECT
+DOMAIN-KEYWORD,tracking,REJECT
+IP-CIDR,203.0.113.0/24,DIRECT,no-resolve
+
+[Host]
+api.example.com = 192.0.2.10
+
+[Map Local]
+^https://api\.example\.com/config data-type=text data="{}" status-code=200 header="Content-Type: application/json"
+^https://api\.example\.com/empty data-type=text data="" status-code=204
+
+[URL Rewrite]
+^https://old\.example\.com/(.*) https://new.example.com/$1 302
+^https://api\.example\.com/ads - reject
+
+[Header Rewrite]
+http-response https://api.example.com/ header-del Set-Cookie
+http-request https://api.example.com/ header-replace User-Agent ExampleClient/1.0
+
+[Script]
+ad-check = type=http-request, pattern=^https://api\.example\.com/ads, requires-body=true, script-path=https://scripts.example.com/ad-check.js
+config-patch = type=http-response, pattern=^https://api\.example\.com/config, requires-body=true, script-path=https://scripts.example.com/config-patch.js
+
+[MITM]
+hostname = api.example.com, *.cdn.example.com
