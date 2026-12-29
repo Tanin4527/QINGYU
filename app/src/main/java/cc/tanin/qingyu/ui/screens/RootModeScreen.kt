@@ -87,7 +87,7 @@ fun RootModeScreen(
                 Spacer(Modifier.height(10.dp))
                 CapabilityRow(
                     title = "Root",
-                    desc = "以更高权限运行，不占用系统 VPN。透明代理功能规划中；HTTPS 解密与系统证书选项暂仅保存配置。",
+                    desc = "以更高权限运行，不占用系统 VPN。MITM HTTPS 解密、系统级 CA、透明代理与银行 / 支付绕过均为规划中功能，当前不可用。",
                     current = isRoot,
                 )
             }
@@ -97,28 +97,36 @@ fun RootModeScreen(
         GlassGroup {
             Defaults.rootOptMeta.forEachIndexed { index, (key, label, sub) ->
                 val tproxyUnimplemented = key == "tproxy"
-                val checked = when (key) {
+                // UI-87：MITM / 系统 CA / 银行绕过与 TPROXY 统一规划中模板——
+                // 尚未实现（未实现）的选项一律「规划中」徽标 + 禁用 + 灰字，
+                // 开关视觉回左（不展示已保存的开启态，避免误以为已生效）。
+                val planned = key in setOf("mitm", "sysCa", "tproxy", "pinBypass")
+                val checked = if (planned) {
+                    false
+                } else when (key) {
                     "mitm" -> o.mitm
                     "sysCa" -> o.sysCa
-                    // 透明代理尚未实现（未实现），界面统一标注「规划中」，永远显示关闭
-                    "tproxy" -> false
                     "pinBypass" -> o.pinBypass
                     else -> false
                 }
                 GlassRow(
                     title = label,
-                    sub = if (tproxyUnimplemented) "规划中：当前不可用，流量通过系统隧道转发" else "$sub · 暂仅保存配置",
-                    titleColor = if (isRoot && !tproxyUnimplemented) c.text else c.text3,
+                    sub = when {
+                        tproxyUnimplemented -> "规划中：当前不可用，流量通过系统隧道转发"
+                        planned -> "规划中：当前不可用 · $sub"
+                        else -> "$sub · 暂仅保存配置"
+                    },
+                    titleColor = if (isRoot && !planned) c.text else c.text3,
                     showDivider = index < Defaults.rootOptMeta.lastIndex,
                     trailing = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (tproxyUnimplemented) {
+                            if (planned) {
                                 Tag(text = "规划中", kind = "muted")
                                 Spacer(Modifier.width(6.dp))
                             }
                             QySwitch(
                                 checked = checked,
-                                enabled = isRoot && !tproxyUnimplemented,
+                                enabled = isRoot && !planned,
                                 onCheckedChange = { onSetRootOpt(key, it) },
                             )
                         }
@@ -128,7 +136,7 @@ fun RootModeScreen(
         }
         Spacer(Modifier.height(6.dp))
         InfoNote(
-            if (isRoot) "Root 模式下可开关下方选项，配置会实时保存；其中 HTTPS 解密、系统证书等功能暂仅保存配置，透明代理为规划中功能、当前不可用。"
+            if (isRoot) "上方 Root 模式选项均为规划中功能，当前不可用，开关已禁用；此前保存的开启设置不会生效。"
             else "当前为免 Root 模式，以上选项不可用；切换到 Root 后将请求 Root 授权。"
         )
 
@@ -142,7 +150,7 @@ fun RootModeScreen(
             )
         }
         Spacer(Modifier.height(6.dp))
-        InfoNote("说明：透明代理为规划中功能；部分应用的证书校验无法绕过，轻羽不承诺适用于所有应用；系统证书与 HTTPS 解密选项暂仅保存配置，不会实际生效。")
+        InfoNote("说明：MITM HTTPS 解密、系统级 CA、透明代理与银行 / 支付绕过均为规划中功能，当前不会实际生效；部分应用的证书校验无法绕过，轻羽不承诺适用于所有应用。")
     }
 }
 
