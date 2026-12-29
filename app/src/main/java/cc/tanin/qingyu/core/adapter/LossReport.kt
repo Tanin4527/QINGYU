@@ -1,0 +1,127 @@
+package cc.tanin.qingyu.core.adapter
+
+/**
+ * 轻羽 · 转换损失报告（M0 契约冻结，A-01）
+ *
+ * 导入 / 渲染只要不能无损表达某条内容，就必须在这里留一条记录，
+ * 而不是静默丢弃。所有文本字段在构造时统一脱敏（见 [LossRedactor]），
+ * 因此 LossReport 可以安全地展示给用户、写入日志或附在 PR / 工单里。
+ */
+
+enum class LossSeverity {
+    /** 仅提示：语义不变，如字段改名、默认值补齐。 */
+    INFO,
+
+    /** 近似表达：能用但语义打折，如不支持的细粒度参数被合并。 */
+    APPROXIMATED,
+
+    /** 已丢弃：该条内容在目标中不存在，但其余配置可用。 */
+    DROPPED,
+
+    /** 目标核心根本不支持此类内容，通常需要用户改配置或换核心。 */
+    UNSUPPORTED,
+}
+
+/**
+ * 单条损失记录。主构造器私有，统一经伴生 `invoke` 构造，
+ * 保证 [sourceItem] / [reason] / [fallback] 必经脱敏与截断。
+ */
+data class LossItem private constructor(
+    val severity: LossSeverity,
+    /** 稳定的机器可读分类码，如 "proxy.protocol" / "rule.type"。 */
+    val code: String,
+    /** 脱敏后的来源条目摘要（如节点名 + 协议），不含凭据。 */
+    val sourceItem: String,
+    val reason: String,
+    /** 采用的替代做法；无替代时为空。 */
+    val fallback: String,
+) {
+    companion object {
+        operator fun invoke(
+            severity: LossSeverity,
+            code: String,
+            sourceItem: String,
+            reason: String,
+            fallback: String = "",
+        ): LossItem = LossItem(
+            severity = severity,
+            code = code.trim(),
+            sourceItem = LossRedactor.redact(sourceItem),
+            reason = LossRedactor.redact(reason),
+            fallback = LossRedactor.redact(fallback),
+        )
+    }
+}
+
+/** 不可变的损失条目集合，支持 `plus` 合并（导入与渲染两段可叠加）。 */
+data class LossReport(
+    val items: List<LossItem> = emptyList(),
+) {
+    val isEmpty: Boolean get() = items.isEmpty()
+
+    /** 存在 DROPPED / UNSUPPORTED 时为 true：结果与源配置已有实质差异。 */
+    val hasBlockingLoss: Boolean
+        get() = items.any {
+            it.severity == LossSeverity.DROPPED || it.severity == LossSeverity.UNSUPPORTED
+        }
+
+    fun bySeverity(severity: LossSeverity): List<LossItem> =
+        items.filter { it.severity == severity }
+
+    fun countBySeverity(): Map<LossSeverity, Int> =
+        items.groupingBy { it.severity }.eachCount()
+
+    operator fun plus(other: LossReport): LossReport =
+        if (other.isEmpty) this else LossReport(items + other.items)
+
+    operator fun plus(item: LossItem): LossReport = LossReport(items + item)
+
+    companion object {
+        val EMPTY: LossReport = LossReport()
+
+        fun of(vararg items: LossItem): LossReport = LossReport(items.toList())
+    }
+}
+
+/**
+ * 基础脱敏：把凭据形态的子串替换为 `***`，普通域名 / 规则文本原样保留。
+ * 这是展示层防线而非加密；调用方仍不应把整段原始配置塞进 sourceItem。
+ */
+object LossRedactor {
+    private const val MASK = "***"
+    private const val MAX_LENGTH = 240
+
+    private val sensitiveKeys =
+        "password|passwd|pwd|uuid|token|secret|authorization|cookie|" +
+            "private[-_]?key|public[-_]?key|pre[-_]?shared[-_]?key|psk|" +
+            "obfs[-_]?password|short[-_]?id|api[-_]?key|credential|auth"
+
+    // scheme://userinfo@host —— 只遮 userinfo，保留 host 便于定位。
+    private val urlUserInfo = Regex("""([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@""")
+
+    // key=value / key: value / "key": "value"，值取到分隔符为止。
+    private val keyValue = Regex(
+        """(?i)\b($sensitiveKeys)\b(\s*[:=]\s*"?)([^"\s,;&}\]]+)""",
+    )
+
+    // URL 查询串里的敏感参数（keyValue 已覆盖 token= 等，此处兜底引号形态）。
+    private val bearer = Regex("""(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+""")
+
+    private val uuid = Regex(
+        """(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b""",
+    )
+
+    // 长十六进制 / base64 串（密钥、哈希形态）；短标识与域名不受影响。
+    private val longSecret = Regex("""\b[A-Za-z0-9+/=_-]{40,}\b""")
+
+    fun redact(text: String): String {
+        if (text.isEmpty()) return text
+        var out = text
+        out = urlUserInfo.replace(out) { "${it.groupValues[1]}$MASK@" }
+        out = bearer.replace(out, "Bearer $MASK")
+        out = keyValue.replace(out) { "${it.groupValues[1]}${it.groupValues[2]}$MASK" }
+        out = uuid.replace(out, MASK)
+        out = longSecret.replace(out, MASK)
+        return if (out.length > MAX_LENGTH) out.take(MAX_LENGTH) + "…" else out
+    }
+}
