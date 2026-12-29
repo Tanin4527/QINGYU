@@ -19,11 +19,13 @@ data class ConfigAudit(
     val placeholderCount: Int = 0,
     val proxyNames: List<String> = emptyList(),
     val placeholderNames: List<String> = emptyList(),
+    /** 带 `filter:` 或 `use:` 的筛选型策略组数量（iKeLee 2025-11-08 模板等 0 节点纯 Remote Filter 配置壳也能识别）。 */
+    val filterGroupCount: Int = 0,
 ) {
     /** 真实（非示例占位）节点数。 */
     val realProxyCount: Int get() = (proxyCount - placeholderCount).coerceAtLeast(0)
 
-    /** 0 个节点且 0 个 proxy-providers：启动后必然没有任何可用出口。 */
+    /** 0 个节点且 0 个 proxy-providers：启动后必然没有任何可用出口（带筛选组且有订阅池可合体时见 preflightDecision）。 */
     val isEmpty: Boolean get() = proxyCount == 0 && providerCount == 0
 
     /** 有节点但全部是示例 / 占位节点（example.com / your-server / 空密码 等）。 */
@@ -380,6 +382,7 @@ object RuntimeGuardrails {
             placeholderCount = placeholders.size,
             proxyNames = entries.map { it.name },
             placeholderNames = placeholders.map { it.name },
+            filterGroupCount = countFilterGroups(lines),
         )
     }
 
@@ -407,6 +410,9 @@ object RuntimeGuardrails {
         } else ""
 
         if (active.isEmpty) {
+            // 2025-11-08 新模板（0 本地节点 / 0 Remote Proxy，只有 8 个 Remote Filter 筛选组）:
+            // 有订阅池可自动合体时不当空配置拦截，由 SubscriptionMerger 挂订阅源后照常启动。
+            if (hasSubscriptionPool && active.filterGroupCount > 0) return null
             return PreflightDecision(
                 reason = "empty",
                 title = "当前配置没有可用节点",
@@ -555,6 +561,47 @@ object RuntimeGuardrails {
             out[key] = if (value.startsWith("{") || value.startsWith("[")) value else unquoteScalar(value)
         }
         return if (out.isEmpty()) null else out
+    }
+
+    /** 统计 `proxy-groups:` 中带 `filter:` / `use:` 的筛选型策略组（块式与流式均识别）。 */
+    private fun countFilterGroups(lines: List<String>): Int {
+        val keyIdx = findTopLevelKey(lines, "proxy-groups")
+        if (keyIdx < 0) return 0
+        val rest = lines[keyIdx].substringAfter(':', "").trim()
+        val keyToken = Regex("[\"']?(?:filter|use)[\"']?\\s*:")
+        if (rest.isNotEmpty() && !rest.startsWith("#")) {
+            if (rest.startsWith("{")) return keyToken.findAll(rest).count().coerceAtLeast(1)
+            return 0
+        }
+        val end = findSectionEnd(lines, keyIdx)
+        var count = 0
+        var inGroup = false
+        var groupHasFilterKey = false
+        var groupIndent = -1
+        fun flush() {
+            if (inGroup && groupHasFilterKey) count++
+        }
+        for (i in keyIdx + 1 until end) {
+            val raw = stripComment(lines[i])
+            if (raw.isBlank()) continue
+            val ind = leadingIndent(raw)
+            val t = raw.trim()
+            val isStart = t == "-" || t.startsWith("- ")
+            if (isStart && (groupIndent < 0 || ind == groupIndent)) {
+                flush()
+                inGroup = true
+                groupHasFilterKey = false
+                if (groupIndent < 0) groupIndent = ind
+                val body = t.removePrefix("-").trim()
+                if (keyToken.containsMatchIn(body)) groupHasFilterKey = true
+                continue
+            }
+            if (inGroup && keyToken.containsMatchIn(t)) {
+                groupHasFilterKey = true
+            }
+        }
+        flush()
+        return count
     }
 
     private fun countProxyProviders(lines: List<String>): Int {

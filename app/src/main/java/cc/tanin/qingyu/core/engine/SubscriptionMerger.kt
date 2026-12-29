@@ -48,12 +48,14 @@ object SubscriptionMerger {
 
     /**
      * 是否为会被自动合体的「配置壳」：
-     * - 带 `proxy-providers:` 的分流模板（如 `iKeLee.lcf`：2 个本地节点 + 3 个 provider）；或
-     * - 只有 1–2 个本地节点的自定义 YAML（大概率是漏导入节点的模板）。
+     * - 带 `proxy-providers:` 的分流模板（如 `iKeLee.lcf`：2 个本地节点 + 3 个 provider）；
+     * - 只有 1–2 个本地节点的自定义 YAML（大概率是漏导入节点的模板）；
+     * - 0 节点 0 provider 但带 `filter:` / `use:` 筛选组的模板（iKeLee 2025-11-08 新模板：
+     *   `[Proxy]` / `[Remote Proxy]` 全空，节点全部靠 8 个 Remote Filter 从订阅池筛选）。
      * 0 节点的空配置不算壳（启动前防呆会如实拦截）。
      */
     fun isShellConfig(audit: ConfigAudit): Boolean =
-        audit.providerCount > 0 || audit.proxyCount in 1..2
+        audit.providerCount > 0 || audit.proxyCount in 1..2 || audit.filterGroupCount > 0
 
     /**
      * 从应用状态取订阅池：优先当前活跃订阅的真实节点（自动剔除机场提示假节点、按名字去重）。

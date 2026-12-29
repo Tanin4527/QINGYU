@@ -1138,28 +1138,25 @@ object LoonConfConverter {
         allRuleLines.forEach { sb.appendLine("  - ${yq(it)}") }
         sb.appendLine()
 
-        // 注释块：转换提醒摘要
-        if (warnings.isNotEmpty()) {
-            sb.appendLine("# ===== 转换提醒 ${warnings.size} 条（完整列表见轻羽 → 配置管理与导入）=====")
-            warnings.take(30).forEach { w -> sb.appendLine("# - " + w.replace('\n', ' ')) }
-            if (warnings.size > 30) sb.appendLine("# …… 其余 ${warnings.size - 30} 条见应用内提醒列表")
-            sb.appendLine()
-        }
-
         var yaml = sb.toString().trimEnd() + "\n"
         // ---------- 13. 内部 YAML 校验（sanity guard） ----------
         val issues = sanityCheck(yaml)
-        if (issues.isNotEmpty()) {
-            for (issue in issues) warn("[内部校验] $issue")
-            // 重新生成注释块中的提醒数量（保持 YAML 主体不变，只更新头部统计注释）
-            val updatedHeader = yaml.lineSequence().map { line ->
-                when {
-                    line.startsWith("# 转换提醒：") -> "# 转换提醒：${warnings.size} 条（完整列表见 轻羽 → 配置管理与导入）"
-                    else -> line
-                }
-            }.joinToString("\n")
-            yaml = updatedHeader.trimEnd() + "\n"
+        for (issue in issues) warn("[内部校验] $issue")
+        // 注释块：转换提醒摘要（放在校验之后，确保提示条数与列表含渲染阶段 / 校验阶段新增的提醒）
+        if (warnings.isNotEmpty()) {
+            val tail = StringBuilder()
+            tail.appendLine()
+            tail.appendLine("# ===== 转换提醒 ${warnings.size} 条（完整列表见轻羽 → 配置管理与导入）=====")
+            warnings.take(30).forEach { w -> tail.appendLine("# - " + w.replace('\n', ' ')) }
+            if (warnings.size > 30) tail.appendLine("# …… 其余 ${warnings.size - 30} 条见应用内提醒列表")
+            yaml += tail.toString()
         }
+        // 统一按最终 warnings 数刷新头部提醒计数（渲染 tun 等阶段也可能追加提醒）
+        yaml = yaml.lineSequence().map { line ->
+            if (line.startsWith("# 转换提醒：")) {
+                "# 转换提醒：${warnings.size} 条（完整列表见 轻羽 → 配置管理与导入）"
+            } else line
+        }.joinToString("\n").trimEnd() + "\n"
 
         val report = ConversionReport(
             convertedProxies = proxyBlocks.size,
@@ -1728,7 +1725,7 @@ object LoonConfConverter {
             return null
         }
         val peerFields = HashMap<String, String>()
-        val regex = Regex("([A-Za-z][A-Za-z0-9_-]*)\\s*=\\s*(\"[^\"]*\"|[^,}\\]]+)")
+        val regex = Regex("([A-Za-z][A-Za-z0-9_-]*)\\s*=\\s*(\"[^\"]*\"|\\[[^\\]]*\\]|[^,}\\]]+)")
         for (m in regex.findAll(peersRaw)) {
             val k = m.groupValues[1].lowercase(Locale.US)
             val v = unquote(m.groupValues[2].trim())
@@ -1751,6 +1748,15 @@ object LoonConfConverter {
         out.add("    private-key: ${yq(privateKey)}")
         out.add("    public-key: ${yq(publicKey)}")
         peerFields["preshared-key"]?.let { if (it.isNotBlank()) out.add("    pre-shared-key: ${yq(it)}") }
+        // Cloudflare WARP / 部分 WireGuard 服务端需要 routing-id（reserved 三个字节）
+        peerFields["reserved"]?.let { raw ->
+            val nums = Regex("\\d+").findAll(raw).map { it.value.toIntOrNull() }.toList()
+            if (nums.size == 3 && nums.all { it != null }) {
+                out.add("    reserved: [${nums.joinToString(", ") { it.toString() }}]")
+            } else if (raw.isNotBlank()) {
+                warn("[Proxy] WireGuard 节点「$name」的 reserved=$raw 无法解析为三个数字，已忽略")
+            }
+        }
         val mtu = p["mtu"]?.toIntOrNull() ?: 1280
         out.add("    mtu: $mtu")
         val dnsList = ArrayList<String>()
@@ -1761,9 +1767,14 @@ object LoonConfConverter {
             out.add("    remote-dns-resolve: true")
         }
         out.add("    udp: true")
+        p["keepalive"]?.trim()?.toIntOrNull()?.let { sec ->
+            if (sec > 0) out.add("    persistent-keepalive: $sec")
+        }
         val ignored = p.keys.filter { it !in setOf("interface-ip", "interface-ipv6", "private-key", "peers", "mtu", "dns", "dnsv6", "keepalive", "udp") }
         if (ignored.isNotEmpty()) warn("[Proxy] WireGuard 节点「$name」的 ${ignored.joinToString("、")} 在 mihomo 中无对应，已忽略")
-        if (p.containsKey("keepalive")) warn("[Proxy] WireGuard 节点「$name」的 keepalive 参数在 mihomo 中无对应，已忽略")
+        if (p.containsKey("keepalive") && p["keepalive"]?.trim()?.toIntOrNull()?.let { it > 0 } != true) {
+            warn("[Proxy] WireGuard 节点「$name」的 keepalive 无法识别为秒数，已忽略")
+        }
         // pos 若包含非参数数据提示
         if (pos.isNotEmpty()) warn("[Proxy] WireGuard 节点「$name」含无法识别的位置参数，已忽略：${pos.joinToString(",") { it.take(16) }}")
         return out.joinToString("\n")
@@ -2053,11 +2064,11 @@ object LoonConfConverter {
                         sb.append(ch)
                     }
                 }
-                '(' -> {
+                '(', '[', '{' -> {
                     if (respectParens) depth++
                     sb.append(ch)
                 }
-                ')' -> {
+                ')', ']', '}' -> {
                     if (respectParens && depth > 0) depth--
                     sb.append(ch)
                 }
