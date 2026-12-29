@@ -5,10 +5,11 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -634,6 +635,7 @@ private fun MemberChip(
  * v0.3.0：策略组完整编辑页（全屏 Dialog）：名称、类型、Test-URL、interval / tolerance / maxTimeout、
  * 负载均衡算法、SSID 映射、成员多选（内置 / 节点 / 策略组分组）+ 配置文本预览（从展开卡片移到这里）。
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun GroupEditScreen(
     state: AppState,
@@ -681,9 +683,10 @@ private fun GroupEditScreen(
                         Spacer(Modifier.height(12.dp))
                         Text(text = "策略类型", color = c.text2, fontSize = 12.5.sp)
                         Spacer(Modifier.height(6.dp))
-                        Row(
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        // POL-69：策略类型 chips 换行排布，load-balance 不再被横向截断。
+                        FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             GroupTypes.forEach { t ->
                                 PillChip(text = t, selected = draft.type == t, onClick = { draft = draft.copy(type = t) })
@@ -731,7 +734,10 @@ private fun GroupEditScreen(
                             Spacer(Modifier.height(12.dp))
                             Text(text = "负载均衡算法", color = c.text2, fontSize = 12.5.sp)
                             Spacer(Modifier.height(6.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
                                 LoadBalanceAlgorithms.forEach { a ->
                                     PillChip(text = a, selected = draft.algorithm == a, onClick = { draft = draft.copy(algorithm = a) })
                                 }
@@ -835,11 +841,14 @@ private fun GroupEditScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AddGroupDialog(onDismiss: () -> Unit, onConfirm: (String, String) -> Unit) {
     val c = LocalQyColors.current
     var name by remember { mutableStateOf("") }
     var type by remember { mutableStateOf("select") }
+    // POL-69：空名称内联报错并保持弹窗打开。
+    var formError by remember { mutableStateOf("") }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -848,13 +857,26 @@ private fun AddGroupDialog(onDismiss: () -> Unit, onConfirm: (String, String) ->
         title = { Text(text = "新建策略组", fontSize = 17.sp, fontWeight = FontWeight.Bold) },
         text = {
             Column {
-                QyField(value = name, onValueChange = { name = it }, label = "策略组名称", placeholder = "如：游戏加速")
+                // POL-69：TextField 纯同步受控——onValueChange 只把新值原样写回 state，
+                // 不做 trim/过滤/格式化等二次改写，避免受控回写与输入法组合态打架导致乱序；
+                // 去空白只发生在点「创建」提交时。
+                QyField(
+                    value = name,
+                    onValueChange = { name = it; if (it.isNotBlank()) formError = "" },
+                    label = "策略组名称",
+                    placeholder = "如：游戏加速",
+                )
+                if (formError.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(text = formError, color = c.bad, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                }
                 Spacer(Modifier.height(12.dp))
                 Text(text = "类型", color = c.text2, fontSize = 12.5.sp)
                 Spacer(Modifier.height(6.dp))
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                // POL-69：类型 chips 换行排布，load-balance 完整可见、不被弹窗裁切。
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     GroupTypes.forEach { t ->
                         PillChip(text = t, selected = type == t, onClick = { type = t })
@@ -865,7 +887,13 @@ private fun AddGroupDialog(onDismiss: () -> Unit, onConfirm: (String, String) ->
             }
         },
         confirmButton = {
-            TextButton(onClick = { onConfirm(name, type) }) {
+            TextButton(onClick = {
+                if (name.isBlank()) {
+                    formError = "策略组名称不能为空"
+                } else {
+                    onConfirm(name.trim(), type)
+                }
+            }) {
                 Text(text = "创建", color = c.accent, fontWeight = FontWeight.SemiBold)
             }
         },

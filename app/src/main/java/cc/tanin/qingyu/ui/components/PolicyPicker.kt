@@ -96,12 +96,28 @@ fun AvailablePoliciesSheet(
     onPick: (action: String, target: String) -> Unit,
 ) {
     val c = LocalQyColors.current
-    // 默认仅展开「内置策略」常用核心项（区块顺序已把策略组、节点放到最上面）
-    var expanded by remember { mutableStateOf(setOf("builtin")) }
-    var showMoreBuiltin by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
     val nodes = remember(state.nodes) { state.nodes.filter { !it.builtin } }
     val groups = remember(state.groups) { state.groups }
+    // POL-69：默认展开「当前选中项所在区块」，否则当前策略藏在折叠区里看不到选中标记；
+    // 当前项是 REJECT-* 兼容变体时同时展开「更多兼容策略」。
+    val initialSection = remember(currentAction, currentTarget, groups, nodes) {
+        when {
+            currentAction == "proxy" && groups.any { it.id == currentTarget } -> "groups"
+            currentAction == "proxy" && nodes.any { it.id == currentTarget } -> "nodes"
+            else -> "builtin"
+        }
+    }
+    var expanded by remember(initialSection) { mutableStateOf(setOf(initialSection)) }
+    var showMoreBuiltin by remember(currentTarget) {
+        mutableStateOf(
+            currentTarget.trim().uppercase().let { cur ->
+                Defaults.builtinPolicies.any { (name, _) ->
+                    name == cur && !PolicyDisplay.isCoreBuiltinPolicy(name)
+                }
+            },
+        )
+    }
     val curUpper = currentTarget.trim().uppercase()
     val q = query.trim().lowercase()
     val searching = q.isNotEmpty()
@@ -385,10 +401,14 @@ private fun PolicyOptionRow(
     onClick: () -> Unit,
 ) {
     val c = LocalQyColors.current
+    // POL-69：副标题与标题重复时不显示，避免标题/副标题同文案叠两行。
+    val showSub = sub.isNotBlank() && !sub.trim().equals(title.trim(), ignoreCase = true)
     Column(modifier = Modifier.fillMaxWidth().clickable { onClick() }) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                // POL-69：当前选中项整行高亮（此前只有标题变色，扫视时不易定位）。
+                .background(if (selected) c.accentSoft else Color.Transparent)
                 .padding(horizontal = 15.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -405,13 +425,24 @@ private fun PolicyOptionRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (sub.isNotBlank()) {
+                if (showSub) {
                     Spacer(Modifier.height(2.dp))
                     Text(text = sub, color = c.text2, fontSize = 11.5.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
             }
             if (selected) {
                 Spacer(Modifier.width(8.dp))
+                // POL-69：「当前」徽标 + 勾选图标双标记，明确这是正在生效的策略。
+                Box(
+                    modifier = Modifier
+                        .clip(CapsuleShape)
+                        .background(c.accent)
+                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(text = "当前", color = Color.White, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.width(6.dp))
                 Box(
                     modifier = Modifier
                         .size(22.dp)
@@ -504,7 +535,9 @@ fun PolicyMemberPicker(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        Text(text = opt.sub, color = c.text3, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (opt.sub.isNotBlank() && !opt.sub.trim().equals(opt.title.trim(), ignoreCase = true)) {
+                            Text(text = opt.sub, color = c.text3, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
                     }
                     Box(
                         modifier = Modifier
