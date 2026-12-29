@@ -1,5 +1,12 @@
 package cc.tanin.qingyu.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -12,12 +19,21 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -27,7 +43,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -97,7 +115,8 @@ fun AvailablePoliciesSheet(
 ) {
     val c = LocalQyColors.current
     var query by remember { mutableStateOf("") }
-    val nodes = remember(state.nodes) { state.nodes.filter { !it.builtin } }
+    // UI-100：内置策略可能 builtin=false 但 source="builtin"，两者都过滤，节点计数只显示真实节点。
+    val nodes = remember(state.nodes) { state.nodes.filter { !it.builtin && it.source != "builtin" } }
     val groups = remember(state.groups) { state.groups }
     // POL-69：默认展开「当前选中项所在区块」，否则当前策略藏在折叠区里看不到选中标记；
     // 当前项是 REJECT-* 兼容变体时同时展开「更多兼容策略」。
@@ -149,27 +168,39 @@ fun AvailablePoliciesSheet(
 
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        // UI-100：decorFitsSystemWindows=false 让 Dialog 收到 IME insets，imePadding 才能避让键盘。
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .background(c.bg)
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = 16.dp)
                 .padding(top = 8.dp, bottom = 16.dp),
         ) {
             QyTopBar(title = title, onBack = onDismiss)
-            QyField(
+            // UI-100：放大镜图标 + 占位文字用 text2（深色下比 text3 对比度更高，看得清）。
+            OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
-                label = "搜索可用策略",
-                placeholder = "搜索策略组 / 节点 / 内置策略",
-                modifier = Modifier.padding(bottom = 8.dp),
+                label = { Text(text = "搜索可用策略", fontSize = 12.sp) },
+                placeholder = { Text(text = "搜索策略组 / 节点 / 内置策略", color = c.text2, fontSize = 13.sp) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.Search,
+                        contentDescription = "搜索",
+                        tint = c.text2,
+                        modifier = Modifier.size(20.dp),
+                    )
+                },
                 trailingIcon = if (query.isNotEmpty()) {
                     {
                         Text(
                             text = "✕",
-                            color = c.text3,
+                            color = c.text2,
                             fontSize = 14.sp,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
@@ -178,6 +209,23 @@ fun AvailablePoliciesSheet(
                         )
                     }
                 } else null,
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                singleLine = true,
+                textStyle = TextStyle(fontSize = 14.sp, color = c.text),
+                shape = RoundedCornerShape(12.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = c.text,
+                    unfocusedTextColor = c.text,
+                    focusedPlaceholderColor = c.text2,
+                    unfocusedPlaceholderColor = c.text2,
+                    focusedBorderColor = c.accent,
+                    unfocusedBorderColor = c.lineStrong,
+                    focusedLabelColor = c.accent,
+                    unfocusedLabelColor = c.text2,
+                    cursorColor = c.accent,
+                    focusedContainerColor = c.surface2,
+                    unfocusedContainerColor = c.surface2,
+                ),
             )
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
@@ -199,7 +247,12 @@ fun AvailablePoliciesSheet(
                                 note = "",
                                 onClick = { if (!searching) toggle("groups") },
                             )
-                            if (searching || "groups" in expanded) {
+                            AnimatedVisibility(
+                                visible = searching || "groups" in expanded,
+                                enter = expandVertically(animationSpec = tween(280)) + fadeIn(animationSpec = tween(280)),
+                                exit = shrinkVertically(animationSpec = tween(220)) + fadeOut(animationSpec = tween(180)),
+                            ) {
+                              Column {
                                 if (filteredGroups.isEmpty()) {
                                     EmptyState("暂无策略组")
                                 } else {
@@ -213,6 +266,7 @@ fun AvailablePoliciesSheet(
                                         )
                                     }
                                 }
+                              }
                             }
                         }
                     }
@@ -227,7 +281,12 @@ fun AvailablePoliciesSheet(
                                 note = "",
                                 onClick = { if (!searching) toggle("nodes") },
                             )
-                            if (searching || "nodes" in expanded) {
+                            AnimatedVisibility(
+                                visible = searching || "nodes" in expanded,
+                                enter = expandVertically(animationSpec = tween(280)) + fadeIn(animationSpec = tween(280)),
+                                exit = shrinkVertically(animationSpec = tween(220)) + fadeOut(animationSpec = tween(180)),
+                            ) {
+                              Column {
                                 if (filteredNodes.isEmpty()) {
                                     EmptyState("暂无节点，可在节点页导入订阅 / URI")
                                 } else {
@@ -241,6 +300,7 @@ fun AvailablePoliciesSheet(
                                         )
                                     }
                                 }
+                              }
                             }
                         }
                     }
@@ -255,6 +315,12 @@ fun AvailablePoliciesSheet(
                                 note = "REJECT 类型的策略只有在 HTTP 或者解密后的 HTTPS 中有效，其他情况下除了 REJECT-DROP 之外直接断开连接",
                                 onClick = { if (!searching) toggle("builtin") },
                             )
+                            AnimatedVisibility(
+                                visible = searching || "builtin" in expanded,
+                                enter = expandVertically(animationSpec = tween(280)) + fadeIn(animationSpec = tween(280)),
+                                exit = shrinkVertically(animationSpec = tween(220)) + fadeOut(animationSpec = tween(180)),
+                            ) {
+                              Column {
                             if (searching) {
                                 // 搜索时直接平铺全部命中变体（含 REJECT-* 兼容变体），功能零丢失
                                 matchedBuiltins.forEachIndexed { idx, (name, desc) ->
@@ -283,7 +349,12 @@ fun AvailablePoliciesSheet(
                                     expanded = showMoreBuiltin,
                                     onClick = { showMoreBuiltin = !showMoreBuiltin },
                                 )
-                                if (showMoreBuiltin) {
+                                AnimatedVisibility(
+                                    visible = showMoreBuiltin,
+                                    enter = expandVertically(animationSpec = tween(280)) + fadeIn(animationSpec = tween(280)),
+                                    exit = shrinkVertically(animationSpec = tween(220)) + fadeOut(animationSpec = tween(180)),
+                                ) {
+                                  Column {
                                     extraBuiltins.forEachIndexed { idx, (name, desc) ->
                                         BuiltinPolicyRow(
                                             name = name,
@@ -294,7 +365,10 @@ fun AvailablePoliciesSheet(
                                             onPick = onPick,
                                         )
                                     }
+                                  }
                                 }
+                            }
+                              }
                             }
                         }
                     }
@@ -337,6 +411,12 @@ private fun MoreBuiltinHeader(
     onClick: () -> Unit,
 ) {
     val c = LocalQyColors.current
+    // UI-100：统一 KeyboardArrowDown 0°→180° 旋转（与 Dashboard/Settings 折叠箭头一致）。
+    val rotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(200),
+        label = "moreBuiltinChevron",
+    )
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -351,11 +431,22 @@ private fun MoreBuiltinHeader(
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.weight(1f),
             )
-            Text(text = if (expanded) "⌃" else "⌄", color = c.text3, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            Icon(
+                imageVector = Icons.Rounded.KeyboardArrowDown,
+                contentDescription = if (expanded) "收起" else "展开",
+                tint = if (expanded) c.accent else c.text3,
+                modifier = Modifier.size(22.dp).rotate(rotation),
+            )
         }
-        if (expanded) {
-            Spacer(Modifier.height(3.dp))
-            Text(text = PolicyDisplay.COMPAT_BUILTIN_NOTE, color = c.text3, fontSize = 11.5.sp, lineHeight = 15.sp)
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically(animationSpec = tween(280)) + fadeIn(animationSpec = tween(280)),
+            exit = shrinkVertically(animationSpec = tween(220)) + fadeOut(animationSpec = tween(180)),
+        ) {
+            Column {
+                Spacer(Modifier.height(3.dp))
+                Text(text = PolicyDisplay.COMPAT_BUILTIN_NOTE, color = c.text3, fontSize = 11.5.sp, lineHeight = 15.sp)
+            }
         }
     }
 }
@@ -368,6 +459,12 @@ private fun PickerSectionHeader(
     onClick: () -> Unit,
 ) {
     val c = LocalQyColors.current
+    // UI-100：统一 KeyboardArrowDown 0°→180° 旋转（与 Dashboard/Settings 折叠箭头一致）。
+    val rotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(200),
+        label = "pickerSectionChevron",
+    )
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -382,11 +479,22 @@ private fun PickerSectionHeader(
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.weight(1f),
             )
-            Text(text = if (expanded) "⌃" else "⌄", color = c.text3, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            Icon(
+                imageVector = Icons.Rounded.KeyboardArrowDown,
+                contentDescription = if (expanded) "收起" else "展开",
+                tint = if (expanded) c.accent else c.text3,
+                modifier = Modifier.size(24.dp).rotate(rotation),
+            )
         }
-        if (note.isNotBlank() && expanded) {
-            Spacer(Modifier.height(4.dp))
-            Text(text = note, color = c.text3, fontSize = 11.5.sp, lineHeight = 16.sp)
+        AnimatedVisibility(
+            visible = note.isNotBlank() && expanded,
+            enter = expandVertically(animationSpec = tween(280)) + fadeIn(animationSpec = tween(280)),
+            exit = shrinkVertically(animationSpec = tween(220)) + fadeOut(animationSpec = tween(180)),
+        ) {
+            Column {
+                Spacer(Modifier.height(4.dp))
+                Text(text = note, color = c.text3, fontSize = 11.5.sp, lineHeight = 16.sp)
+            }
         }
     }
 }
@@ -480,10 +588,10 @@ fun buildMemberOptions(state: AppState, excludeGroupId: String?): List<PolicyMem
     state.groups.filter { it.id != excludeGroupId }.forEach { g ->
         out.add(PolicyMemberOption(g.id, g.name, Defaults.groupTypeLabels[g.type] ?: g.type, "策略组"))
     }
-    state.nodes.filter { !it.builtin }.forEach { n ->
+    state.nodes.filter { !it.builtin && it.source != "builtin" }.forEach { n ->
         out.add(PolicyMemberOption(n.id, n.name, "${n.proto} · ${n.host}", "节点"))
     }
-    state.nodes.filter { it.builtin }.forEach { n ->
+    state.nodes.filter { it.builtin || it.source == "builtin" }.forEach { n ->
         val compat = n.policy.isNotBlank() && n.policy.startsWith("REJECT") && !PolicyDisplay.isCoreBuiltinPolicy(n.policy)
         out.add(
             PolicyMemberOption(
