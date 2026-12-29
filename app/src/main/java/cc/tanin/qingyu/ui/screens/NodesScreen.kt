@@ -153,6 +153,39 @@ private fun maskedSubUrl(url: String): String {
     return if (hasSensitiveTail) "$scheme://$host/••••••" else "$scheme://$host"
 }
 
+/**
+ * UI-88：节点 host:port 默认脱敏——只保留首段与端口，其余打码，
+ * 避免截图 / 旁观时直接暴露完整服务器地址；点按元信息行可切换明文。
+ */
+private fun maskedHostPort(host: String): String {
+    val trimmed = host.trim()
+    if (trimmed.isEmpty()) return "••••••"
+    val authority = trimmed.substringAfter("://", trimmed)
+        .substringAfterLast('@')
+        .takeWhile { it != '/' && it != '?' && it != '#' }
+    if (authority.isEmpty()) return "••••••"
+    val port = authority.substringAfterLast(':', "")
+    val hasPort = port.isNotEmpty() && port.all { it.isDigit() } && authority.contains(':')
+    val hostPart = if (hasPort) authority.dropLast(port.length + 1) else authority
+    val first = hostPart.substringBefore('.')
+    val masked = when {
+        hostPart.contains('.') -> "$first.••••••"
+        first.length > 2 -> "${first.take(2)}••••••"
+        else -> "••••••"
+    }
+    return if (hasPort) "$masked:$port" else masked
+}
+
+/**
+ * UI-88：最快延迟摘要口径与首页一致——未连接时数值只是本地估算，
+ * 必须标「估算 · 最快 ~Xms」，无数值时写「未测速」，不冒充真实测速。
+ */
+private fun bestLatencyLabel(bestMs: Int?, connected: Boolean): String = when {
+    bestMs == null -> "未测速"
+    connected -> "最快 $bestMs ms"
+    else -> "估算 · 最快 ~${bestMs}ms"
+}
+
 /** 地区代码 → 中文名（仅常见代码，未知代码原样显示）。 */
 private fun regionLabel(code: String): String = when (code.uppercase()) {
     "HK" -> "香港"
@@ -215,6 +248,9 @@ fun NodesScreen(
     var pendingDeleteNode by remember { mutableStateOf<NodeItem?>(null) }
     var pendingDeleteSub by remember { mutableStateOf<SubItem?>(null) }
     var showFilters by remember { mutableStateOf(false) }
+    // UI-88：顶部横幅可关闭；横幅内容（档案文案 / 测速提示）变化时重新出现，不永久吞掉新提示。
+    val bannerKey = (coreProfileInfo?.bannerText ?: "") + "|" + testNotice.orEmpty()
+    var bannerDismissed by rememberSaveable(bannerKey) { mutableStateOf(false) }
     var showChains by remember { mutableStateOf(false) }
     // UI-20 分层折叠状态：一级=订阅源 / 本地，二级=地区。搜索时强制展开，保证匹配节点可见。
     // UI-32：折叠集合用 rememberSaveable + StringSetSaver，配置变更 / 进程重建后保留。
@@ -297,15 +333,16 @@ fun NodesScreen(
         }
 
         // v0.3.4：当前内核档案横幅 + 诚实测速提示合并为「至多 1 条」横幅，不再叠两个互相打架的黄框
-        if (coreProfileInfo != null) {
+        if (coreProfileInfo != null && !bannerDismissed) {
             item(key = "core_profile_banner", contentType = "header") {
                 CoreProfileBanner(
                     info = coreProfileInfo,
                     notice = testNotice.orEmpty(),
                     onDismissNotice = onDismissTestNotice,
+                    onDismiss = { bannerDismissed = true },
                 )
             }
-        } else if (!testNotice.isNullOrBlank()) {
+        } else if (coreProfileInfo == null && !testNotice.isNullOrBlank()) {
             item(key = "test_notice_card", contentType = "header") {
                 TestNoticeCard(text = testNotice.orEmpty(), onDismiss = onDismissTestNotice)
             }
@@ -422,6 +459,7 @@ fun NodesScreen(
                         expanded = subExpanded,
                         testedCount = testedCount,
                         bestMs = bestMs,
+                        connected = state.connected,
                         onToggleExpand = {
                             haptics.tick()
                             if (q.isEmpty()) {
@@ -451,6 +489,7 @@ fun NodesScreen(
                                 code = section.code,
                                 totalCount = section.all.size,
                                 bestMs = section.all.map { it.ms }.filter { it > 0 }.minOrNull(),
+                                connected = state.connected,
                                 expanded = section.expanded,
                                 onToggle = {
                                     haptics.tick()
@@ -515,12 +554,15 @@ fun NodesScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
+                    // UI-88：本地节点头行与订阅卡同款卡片边框，不再是无边框裸行。
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(c.surface)
+                    .border(0.5.dp, c.line, RoundedCornerShape(16.dp))
                     .clickable {
                         haptics.tick()
                         if (q.isEmpty()) localExpanded = !localExpanded
                     }
-                    .padding(start = 4.dp, end = 4.dp, top = 6.dp, bottom = 8.dp),
+                    .padding(start = 14.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 val localBestMs = localAll.map { it.ms }.filter { it > 0 }.minOrNull()
@@ -532,8 +574,8 @@ fun NodesScreen(
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = "本地节点 · ${localAll.size} 个" +
-                        (if (localBestMs != null) " · 最快 $localBestMs ms" else "") +
+                    text = "本地节点 · ${localAll.size} 个 · " +
+                        bestLatencyLabel(localBestMs, state.connected) +
                         if (!localVisible) " · 已折叠" else "",
                     color = c.text2,
                     fontSize = 13.sp,
@@ -595,6 +637,7 @@ fun NodesScreen(
                                     code = section.code,
                                     totalCount = section.all.size,
                                     bestMs = section.all.map { it.ms }.filter { it > 0 }.minOrNull(),
+                                    connected = state.connected,
                                     expanded = section.expanded,
                                     onToggle = {
                                         haptics.tick()
@@ -739,6 +782,7 @@ private fun CoreProfileBanner(
     info: CoreProfileInfo,
     notice: String = "",
     onDismissNotice: () -> Unit = {},
+    onDismiss: () -> Unit = {},
 ) {
     val c = LocalQyColors.current
     val hasNotice = notice.isNotBlank()
@@ -769,6 +813,18 @@ private fun CoreProfileBanner(
                 fontSize = 12.5.sp,
                 fontWeight = FontWeight.SemiBold,
                 lineHeight = 17.sp,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = "✕",
+                color = c.text3,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { onDismiss() }
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
             )
         }
         if (danger && !hasNotice) {
@@ -870,6 +926,7 @@ private fun RegionHeader(
     code: String,
     totalCount: Int,
     bestMs: Int?,
+    connected: Boolean = false,
     expanded: Boolean,
     onToggle: () -> Unit,
 ) {
@@ -904,7 +961,7 @@ private fun RegionHeader(
             modifier = Modifier.weight(1f),
         )
         Text(
-            text = if (bestMs != null) "最快 $bestMs ms" else "未测",
+            text = bestLatencyLabel(bestMs, connected),
             color = if (bestMs != null) latencyDotColor(bestMs) else c.text3,
             fontSize = 11.5.sp,
             fontWeight = FontWeight.SemiBold,
@@ -936,6 +993,7 @@ private fun SubCardHeader(
     expanded: Boolean,
     testedCount: Int,
     bestMs: Int?,
+    connected: Boolean = false,
     onToggleExpand: () -> Unit,
     onUpdate: () -> Unit,
     onDelete: () -> Unit,
@@ -1014,7 +1072,8 @@ private fun SubCardHeader(
                 }
             }
             TopActionButton(text = "更新", onClick = onUpdate)
-            Spacer(Modifier.width(4.dp))
+            // UI-88：危险删除与更新 / 展开拉开间距（≥16dp），删除仍走二次确认弹窗，防误触。
+            Spacer(Modifier.width(16.dp))
             Text(
                 text = "✕",
                 color = c.bad,
@@ -1025,6 +1084,7 @@ private fun SubCardHeader(
                     .clickable { onDelete() }
                     .padding(horizontal = 8.dp, vertical = 6.dp),
             )
+            Spacer(Modifier.width(12.dp))
             Icon(
                 imageVector = Icons.Rounded.KeyboardArrowDown,
                 contentDescription = if (expanded) "收起订阅" else "展开订阅",
@@ -1036,17 +1096,24 @@ private fun SubCardHeader(
         }
         if (expanded) {
             Spacer(Modifier.height(10.dp))
-            QyProgress(fraction = (sub.usedGb / sub.totalGb.coerceAtLeast(1.0)).toFloat())
-            Spacer(Modifier.height(6.dp))
+            if (sub.totalGb > 0) {
+                QyProgress(fraction = (sub.usedGb / sub.totalGb).toFloat().coerceIn(0f, 1f))
+                Spacer(Modifier.height(6.dp))
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = "已用 ${"%.1f".format(sub.usedGb)} / ${"%.0f".format(sub.totalGb)} GB",
+                    // UI-88：流量未知（未填 / 订阅未提供）如实写未知，不再展示假 0/100。
+                    text = if (sub.totalGb > 0) {
+                        "已用 ${"%.1f".format(sub.usedGb)} / ${"%.0f".format(sub.totalGb)} GB"
+                    } else {
+                        "流量未知"
+                    },
                     color = c.text2,
                     fontSize = 12.sp,
                     modifier = Modifier.weight(1f),
                 )
                 Text(
-                    text = "到期 ${sub.expire.ifBlank { "—" }}",
+                    text = "到期 ${sub.expire.ifBlank { "未知" }}",
                     color = c.text2,
                     fontSize = 12.sp,
                 )
@@ -1056,8 +1123,8 @@ private fun SubCardHeader(
         Text(
             text = "自动更新 · ${sub.interval} · $totalNodeCount 个节点" +
                 (if (searchActive) "（匹配 $matchCount 个）" else "") +
-                " · 已测 $testedCount" +
-                (if (bestMs != null) " · 最快 $bestMs ms" else " · 未测") +
+                (if (connected) " · 已测 $testedCount" else "") +
+                " · " + bestLatencyLabel(bestMs, connected) +
                 if (!expanded) " · 已折叠" else "",
             color = c.text3,
             fontSize = 11.5.sp,
@@ -1087,6 +1154,8 @@ private fun NodeRow(
     val c = LocalQyColors.current
     val haptics = rememberQyHaptics()
     val rejected = node.policy.startsWith("REJECT")
+    // UI-88：host:port 默认脱敏，点按元信息行切换明文；remember 而非 saveable，重建回打码态。
+    var hostRevealed by remember(node.id) { mutableStateOf(false) }
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
@@ -1123,11 +1192,17 @@ private fun NodeRow(
                 }
                 Spacer(Modifier.height(1.dp))
                 Text(
-                    text = "${node.code} · ${node.proto} · ${node.host}",
+                    text = "${node.code} · ${node.proto} · " +
+                        (if (hostRevealed) node.host else maskedHostPort(node.host)) +
+                        (if (hostRevealed) " · 隐藏" else " · 显示"),
                     color = c.text3,
                     fontSize = 11.5.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { hostRevealed = !hostRevealed }
+                        .padding(vertical = 2.dp),
                 )
             }
             Spacer(Modifier.width(4.dp))
@@ -1150,6 +1225,8 @@ private fun NodeRow(
                 })
             }
             if (onDelete != null) {
+                // UI-88：危险删除与测速徽标拉开间距，删除仍走二次确认弹窗。
+                Spacer(Modifier.width(16.dp))
                 Text(
                     text = "✕",
                     color = c.bad,
@@ -1175,9 +1252,11 @@ private fun AddSubDialog(
     var name by remember { mutableStateOf("") }
     var url by remember { mutableStateOf("") }
     var interval by remember { mutableStateOf("24h") }
-    var used by remember { mutableStateOf("0") }
-    var total by remember { mutableStateOf("100") }
-    var expire by remember { mutableStateOf("2027-06-01") }
+    // UI-88：不再预填假流量 0/100 与假到期日，留空表示未知。
+    var used by remember { mutableStateOf("") }
+    var total by remember { mutableStateOf("") }
+    var expire by remember { mutableStateOf("") }
+    val canSubmit = name.isNotBlank() && url.isNotBlank()
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1189,6 +1268,15 @@ private fun AddSubDialog(
                 QyField(value = name, onValueChange = { name = it }, label = "订阅名称", placeholder = "如：备用机场")
                 Spacer(Modifier.height(10.dp))
                 QyField(value = url, onValueChange = { url = it }, label = "订阅链接（mihomo YAML / Loon 订阅）", placeholder = "https://...")
+                if (!canSubmit) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "订阅名称和链接不能为空，填写后才能添加",
+                        color = c.bad,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
                 Spacer(Modifier.height(10.dp))
                 Text(text = "自动更新周期", color = c.text2, fontSize = 12.5.sp)
                 Spacer(Modifier.height(6.dp))
@@ -1197,23 +1285,31 @@ private fun AddSubDialog(
                 }
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    QyField(value = used, onValueChange = { used = it }, label = "已用流量（GB）", modifier = Modifier.weight(1f))
-                    QyField(value = total, onValueChange = { total = it }, label = "总流量（GB）", modifier = Modifier.weight(1f))
+                    QyField(value = used, onValueChange = { used = it }, label = "已用流量（GB）", placeholder = "留空为未知", modifier = Modifier.weight(1f))
+                    QyField(value = total, onValueChange = { total = it }, label = "总流量（GB）", placeholder = "留空为未知", modifier = Modifier.weight(1f))
                 }
                 Spacer(Modifier.height(10.dp))
-                QyField(value = expire, onValueChange = { expire = it }, label = "到期日期", placeholder = "YYYY-MM-DD")
+                QyField(value = expire, onValueChange = { expire = it }, label = "到期日期", placeholder = "YYYY-MM-DD，留空为未知")
             }
         },
         confirmButton = {
-            TextButton(onClick = {
-                onConfirm(
-                    name, url, interval,
-                    used.toDoubleOrNull() ?: 0.0,
-                    total.toDoubleOrNull() ?: 100.0,
-                    expire,
+            TextButton(
+                // UI-88：名称 / 链接为空时禁用主按钮，不静默关闭弹窗。
+                enabled = canSubmit,
+                onClick = {
+                    onConfirm(
+                        name.trim(), url.trim(), interval,
+                        used.toDoubleOrNull() ?: 0.0,
+                        total.toDoubleOrNull() ?: 0.0,
+                        expire.trim(),
+                    )
+                },
+            ) {
+                Text(
+                    text = "添加并设为当前",
+                    color = if (canSubmit) c.accent else c.text3,
+                    fontWeight = FontWeight.SemiBold,
                 )
-            }) {
-                Text(text = "添加并设为当前", color = c.accent, fontWeight = FontWeight.SemiBold)
             }
         },
         dismissButton = {
