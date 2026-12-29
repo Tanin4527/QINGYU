@@ -2,20 +2,25 @@ package cc.tanin.qingyu.core.data
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import cc.tanin.qingyu.core.engine.DiagLog
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.Defaults
 import cc.tanin.qingyu.core.model.RunMode
 import cc.tanin.qingyu.core.model.UpdateChannel
 import cc.tanin.qingyu.core.net.UpdateMirrors
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.io.File
 
 private val Context.qingyuDataStore: DataStore<Preferences> by preferencesDataStore(name = "qingyu_store")
 
@@ -25,6 +30,9 @@ private val Context.qingyuDataStore: DataStore<Preferences> by preferencesDataSt
  * 整个 [AppState] 以一份 JSON 存在 `qingyu_store` 的 `app_state_v1` 键里：
  * - 与原型 localStorage 的分键结构不同，但字段一一对应；
  * - 解析失败 / 首次启动时回落到 [AppState] 的默认示例配置；
+ * - STORE-73：解析失败时**先**把原始损坏内容备份到独立键（`corrupt_backup_<timestamp>`）与
+ *   应用文件 `state.corrupt.json`，并记录警告日志，避免后续 [save] / [update] / [reset]
+ *   静默覆盖用户真实配置（覆盖前再次确认损坏内容已备份）；
  * - [reset] 直接移除该键，回到默认示例配置（对应原型「重置示例配置」）。
  */
 class ConfigStore(context: Context) {
@@ -39,18 +47,34 @@ class ConfigStore(context: Context) {
     }
     private val stateKey = stringPreferencesKey("app_state_v1")
 
+    /** 最近一次已记录警告日志的损坏内容（同一份损坏 JSON 反复读取时只记一次，避免刷屏）。 */
+    @Volatile
+    private var lastWarnedCorruptRaw: String? = null
+
+    private val corruptBackupFile: File
+        get() = File(appContext.filesDir, CORRUPT_BACKUP_FILE_NAME)
+
     val state: Flow<AppState> = appContext.qingyuDataStore.data.map { prefs ->
-        decode(prefs[stateKey])
+        val raw = prefs[stateKey]
+        var corrupt: String? = null
+        val decoded = decode(raw) { corrupt = it }
+        corrupt?.let { rawCorrupt ->
+            // 损坏内容很小，但文件读写切到 IO，避免在收集方（可能是主线程）做磁盘操作
+            withContext(Dispatchers.IO) { backupCorruptFile(rawCorrupt) }
+        }
+        decoded
     }
 
     suspend fun save(state: AppState) {
         appContext.qingyuDataStore.edit { prefs ->
+            backupCorruptBeforeOverwrite(prefs)
             prefs[stateKey] = json.encodeToString(normalize(state))
         }
     }
 
     suspend fun update(transform: (AppState) -> AppState) {
         appContext.qingyuDataStore.edit { prefs ->
+            backupCorruptBeforeOverwrite(prefs)
             val current = decode(prefs[stateKey])
             prefs[stateKey] = json.encodeToString(normalize(transform(current)))
         }
@@ -58,18 +82,83 @@ class ConfigStore(context: Context) {
 
     suspend fun reset() {
         appContext.qingyuDataStore.edit { prefs ->
+            backupCorruptBeforeOverwrite(prefs)
             prefs.remove(stateKey)
         }
     }
 
-    private fun decode(raw: String?): AppState {
+    /**
+     * STORE-73：在覆盖 / 删除 `app_state_v1` 之前，若当前持久化 JSON 已损坏，先在同一个 edit
+     * 事务里把原始内容写入独立备份键 `corrupt_backup_<timestamp>`（只保留最近 [MAX_CORRUPT_BACKUPS] 份），
+     * 同时落一份 `state.corrupt.json` 文件并记录警告日志。写入备份键与覆盖主键同事务提交，
+     * 要么都在、要么都不在，不会出现「主键被覆盖但备份没写进去」的窗口。
+     */
+    private fun backupCorruptBeforeOverwrite(prefs: MutablePreferences) {
+        val raw = prefs[stateKey] ?: return
+        if (raw.isBlank() || tryParse(raw) != null) return
+        val backupKey = stringPreferencesKey("$CORRUPT_BACKUP_KEY_PREFIX${System.currentTimeMillis()}")
+        prefs[backupKey] = raw
+        pruneCorruptBackups(prefs)
+        backupCorruptFile(raw)
+    }
+
+    /** 只保留最近 [MAX_CORRUPT_BACKUPS] 份损坏备份键（按时间戳后缀排序，丢弃最旧的）。 */
+    private fun pruneCorruptBackups(prefs: MutablePreferences) {
+        val backups = prefs.asMap().keys
+            .filter { it.name.startsWith(CORRUPT_BACKUP_KEY_PREFIX) }
+            .sortedBy { it.name }
+        if (backups.size > MAX_CORRUPT_BACKUPS) {
+            for (oldKey in backups.dropLast(MAX_CORRUPT_BACKUPS)) {
+                @Suppress("UNCHECKED_CAST")
+                prefs.remove(oldKey as Preferences.Key<String>)
+            }
+        }
+    }
+
+    /** 把损坏的原始 JSON 落一份到 `filesDir/state.corrupt.json`（内容未变不重复写），并记警告日志。 */
+    private fun backupCorruptFile(raw: String) {
+        if (lastWarnedCorruptRaw == raw) return
+        lastWarnedCorruptRaw = raw
+        runCatching {
+            val file = corruptBackupFile
+            if (!file.isFile || file.readText() != raw) {
+                file.parentFile?.mkdirs()
+                file.writeText(raw)
+            }
+        }
+        DiagLog.add(
+            "STORE",
+            "警告：持久化配置 JSON 解码失败（${raw.length} 字节），原始内容已备份到 $CORRUPT_BACKUP_FILE_NAME 与 ${CORRUPT_BACKUP_KEY_PREFIX}<timestamp>，已回落默认配置",
+        )
+    }
+
+    private fun decode(raw: String?, onCorrupt: ((String) -> Unit)? = null): AppState {
         if (raw.isNullOrBlank()) return AppState()
-        val loaded = runCatching { json.decodeFromString<AppState>(raw) }.getOrNull() ?: return AppState()
+        val loaded = tryParse(raw)
+        if (loaded == null) {
+            if (onCorrupt != null) onCorrupt(raw)
+            return AppState()
+        }
         return normalize(loaded)
     }
 
+    /** 解析成功返回 [AppState]，失败返回 null（不抛异常）。 */
+    private fun tryParse(raw: String): AppState? =
+        runCatching { json.decodeFromString<AppState>(raw) }.getOrNull()
+
     /** 与原型 normalizeState() 对齐的安全兜底：非法枚举回落默认值、内置节点缺失补齐。 */
     private fun normalize(state: AppState): AppState = normalizeAppState(state)
+
+    companion object {
+        /** STORE-73：损坏配置在 DataStore 里的独立备份键前缀（完整键名 `corrupt_backup_<timestamp>`）。 */
+        const val CORRUPT_BACKUP_KEY_PREFIX = "corrupt_backup_"
+
+        /** STORE-73：损坏配置在应用私有文件目录下的备份文件名。 */
+        const val CORRUPT_BACKUP_FILE_NAME = "state.corrupt.json"
+
+        /** 最多保留的损坏备份键份数（旧备份按时间戳淘汰）。 */
+        const val MAX_CORRUPT_BACKUPS = 3
+    }
 }
 
 /**
