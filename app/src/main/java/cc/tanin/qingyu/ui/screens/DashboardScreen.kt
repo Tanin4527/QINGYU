@@ -39,10 +39,12 @@ import androidx.compose.material.icons.rounded.Lan
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material.icons.rounded.SwapVert
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -93,6 +95,7 @@ import cc.tanin.qingyu.ui.currentExitNode
 import cc.tanin.qingyu.ui.selectedItemId
 import cc.tanin.qingyu.ui.theme.LocalQyColors
 import java.util.Locale
+import kotlinx.coroutines.delay
 
 private val dashModes = listOf("rule", "global", "direct")
 private val dashModeLabels = listOf("自动分流", "全局代理", "全局直连")
@@ -527,6 +530,26 @@ private fun HeroCard(
         animationSpec = infiniteRepeatable(animation = tween(1600), repeatMode = RepeatMode.Reverse),
         label = "heroPulseScale",
     )
+    // 启停过渡：点击后立即进入 loading，直到连接态翻转或 connecting 回落；
+    // 15 秒兜底清掉，避免启动失败且状态未变化时开关被永久禁用。
+    var pendingToggle by remember { mutableStateOf(false) }
+    var sawConnecting by remember { mutableStateOf(false) }
+    val transitioning = connecting || pendingToggle
+    LaunchedEffect(connected) { pendingToggle = false }
+    LaunchedEffect(connecting) {
+        if (connecting) {
+            sawConnecting = true
+        } else if (sawConnecting) {
+            sawConnecting = false
+            pendingToggle = false
+        }
+    }
+    LaunchedEffect(pendingToggle) {
+        if (pendingToggle) {
+            delay(15_000)
+            pendingToggle = false
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -555,7 +578,12 @@ private fun HeroCard(
                 }
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "当前出口 · $exitLabel",
+                    // 未连接时所选节点尚未接管流量，不冒充「当前出口」。
+                    text = if (connected) {
+                        "当前出口 · $exitLabel"
+                    } else {
+                        "已选节点（连接后生效） · $exitLabel"
+                    },
                     color = c.text2,
                     fontSize = 14.sp,
                     maxLines = 1,
@@ -587,18 +615,27 @@ private fun HeroCard(
                         brush = if (connected) Brush.linearGradient(listOf(c.accent, c.accent2)) else SolidColor(c.surface3),
                         shape = CircleShape,
                     )
-                    .clickable {
+                    .clickable(enabled = !transitioning) {
                         haptics.confirm()
+                        pendingToggle = true
                         onToggleConnect()
                     },
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(
-                    imageVector = Icons.Filled.PowerSettingsNew,
-                    contentDescription = "连接开关",
-                    tint = if (connected) Color.White else c.text2,
-                    modifier = Modifier.size(30.dp),
-                )
+                if (transitioning) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(30.dp),
+                        color = if (connected) Color.White else c.accent,
+                        strokeWidth = 3.dp,
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Filled.PowerSettingsNew,
+                        contentDescription = "连接开关",
+                        tint = if (connected) Color.White else c.text2,
+                        modifier = Modifier.size(30.dp),
+                    )
+                }
             }
         }
 

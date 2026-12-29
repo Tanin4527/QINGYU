@@ -43,6 +43,7 @@ import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.TextStyle
@@ -378,20 +379,32 @@ fun PillChip(text: String, selected: Boolean, onClick: () -> Unit) {
     }
 }
 
-/** 测速徽标的 5 种状态：拦截 / 未测 / 超时 / 失败 / 正常延迟。 */
-enum class LatencyBadgeState { REJECT, UNTESTED, TIMEOUT, FAILED, OK }
+/** 测速徽标的 6 种状态：拦截 / 未测 / 超时 / 失败 / 正常延迟 / 估算延迟。 */
+enum class LatencyBadgeState { REJECT, UNTESTED, TIMEOUT, FAILED, OK, ESTIMATED }
 
-data class LatencyBadgeSpec(val state: LatencyBadgeState, val label: String)
+data class LatencyBadgeSpec(
+    val state: LatencyBadgeState,
+    val label: String,
+    val isEstimated: Boolean = false,
+)
 
 /**
  * 测速徽标纯映射（可单测，不依赖 Compose）：
  * - rejected（内置 REJECT* 策略节点）→「拦截」，与 ms 无关；
+ * - ms > 0 且 isEstimated →「估 N ms」（估算值，不冒充实测）；
  * - ms > 0 →「N ms」；
  * - ms <= 0 且 error 含超时字样 →「超时」；error 非空 →「失败」；
  * - 其余 ms <= 0（新建未测节点）→「未测」，不再误报「拦截」。
  */
-fun latencyBadgeSpec(ms: Int, error: String = "", rejected: Boolean = false): LatencyBadgeSpec = when {
+fun latencyBadgeSpec(
+    ms: Int,
+    error: String = "",
+    rejected: Boolean = false,
+    isEstimated: Boolean = false,
+): LatencyBadgeSpec = when {
     rejected -> LatencyBadgeSpec(LatencyBadgeState.REJECT, "拦截")
+    ms > 0 && isEstimated ->
+        LatencyBadgeSpec(LatencyBadgeState.ESTIMATED, "估 $ms ms", isEstimated = true)
     ms > 0 -> LatencyBadgeSpec(LatencyBadgeState.OK, "$ms ms")
     error.contains("timeout", ignoreCase = true) ||
         error.contains("timed out", ignoreCase = true) ||
@@ -407,13 +420,14 @@ fun LatencyBadge(
     error: String = "",
     rejected: Boolean = false,
     onClick: (() -> Unit)? = null,
+    isEstimated: Boolean = false,
 ) {
     val c = LocalQyColors.current
-    val spec = latencyBadgeSpec(ms = ms, error = error, rejected = rejected)
+    val spec = latencyBadgeSpec(ms = ms, error = error, rejected = rejected, isEstimated = isEstimated)
     val (fg, bg) = when (spec.state) {
         LatencyBadgeState.REJECT, LatencyBadgeState.FAILED -> c.bad to c.badSoft
         LatencyBadgeState.TIMEOUT -> c.warn to c.warnSoft
-        LatencyBadgeState.UNTESTED -> c.text2 to c.surface3
+        LatencyBadgeState.UNTESTED, LatencyBadgeState.ESTIMATED -> c.text2 to c.surface3
         LatencyBadgeState.OK -> when {
             ms < 120 -> c.ok to c.okSoft
             ms < 260 -> c.warn to c.warnSoft
@@ -425,8 +439,29 @@ fun LatencyBadge(
     } else {
         Modifier.background(bg, PillShape)
     }
+    // 估算态：灰底（见上）+ 虚线描边，与实测的实色徽标一眼可分。
+    val estimatedModifier = if (spec.state == LatencyBadgeState.ESTIMATED) {
+        Modifier.drawBehind {
+            val stroke = 1.dp.toPx()
+            drawRoundRect(
+                color = fg,
+                topLeft = Offset(stroke / 2f, stroke / 2f),
+                size = androidx.compose.ui.geometry.Size(
+                    width = (size.width - stroke).coerceAtLeast(0f),
+                    height = (size.height - stroke).coerceAtLeast(0f),
+                ),
+                cornerRadius = CornerRadius(size.height / 2f),
+                style = Stroke(
+                    width = stroke,
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 4f)),
+                ),
+            )
+        }
+    } else {
+        Modifier
+    }
     Box(
-        modifier = pillModifier.padding(horizontal = 9.dp, vertical = 4.dp),
+        modifier = pillModifier.then(estimatedModifier).padding(horizontal = 9.dp, vertical = 4.dp),
     ) {
         Text(
             text = spec.label,
