@@ -1,6 +1,8 @@
 # 轻羽 Android · 可认领任务板（TASK-BOARD）
 
-> 基线：`cc.tanin.qingyu` **0.3.6**（`versionCode 14`）。任务来源见各条「来源」：`BENCHMARK` = [`docs/OPEN-SOURCE-BENCHMARK.md`](docs/OPEN-SOURCE-BENCHMARK.md)（第一轮），`DEEPDIVE` = [`docs/OPEN-SOURCE-ISSUES-DEEPDIVE.md`](docs/OPEN-SOURCE-ISSUES-DEEPDIVE.md)（第二轮），`ROUND3` = [`docs/OPEN-SOURCE-ROUND3-DEEPDIVE.md`](docs/OPEN-SOURCE-ROUND3-DEEPDIVE.md)（第三轮：安全攻击面 / 传输层细节 / 规则与 QuickJS / 性能调优）。
+> **实时工单状态以 qingyu-office（https://office.tanin.cc/）为准。** 本表保留任务来源、文件领地与验收记录；表内状态可能滞后，领单、进度与完成状态请以 qingyu-office 看板为准，不要仅凭本表认领。
+
+> 基线：`cc.tanin.qingyu` **0.3.21**（`versionCode 29`）。任务来源见各条「来源」：`BENCHMARK` = [`docs/OPEN-SOURCE-BENCHMARK.md`](docs/OPEN-SOURCE-BENCHMARK.md)（第一轮），`DEEPDIVE` = [`docs/OPEN-SOURCE-ISSUES-DEEPDIVE.md`](docs/OPEN-SOURCE-ISSUES-DEEPDIVE.md)（第二轮），`ROUND3` = [`docs/OPEN-SOURCE-ROUND3-DEEPDIVE.md`](docs/OPEN-SOURCE-ROUND3-DEEPDIVE.md)（第三轮：安全攻击面 / 传输层细节 / 规则与 QuickJS / 性能调优）。
 > 架构背景见 [`ARCHITECTURE.md`](ARCHITECTURE.md)；协作规则见 [`CONTRIBUTING.md`](CONTRIBUTING.md)；**10 工位并行流水线见 [`LANES-10.md`](LANES-10.md)**（分支、独占文件、验收标准、一键派工提示词）。
 
 ## 怎么认领
