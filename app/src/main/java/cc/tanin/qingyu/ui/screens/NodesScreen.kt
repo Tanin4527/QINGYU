@@ -135,6 +135,24 @@ private fun regionSections(
     }
 }
 
+/**
+ * NODE-63：订阅 URL 默认打码——只保留 scheme 与 host，隐去 userinfo、路径与查询串
+ * （token 通常藏在路径段或 query 里）。非 URL 形态一律全打码，不回显任何片段。
+ */
+private fun maskedSubUrl(url: String): String {
+    val trimmed = url.trim()
+    if (trimmed.isEmpty()) return ""
+    val schemeEnd = trimmed.indexOf("://")
+    if (schemeEnd <= 0) return "••••••"
+    val scheme = trimmed.substring(0, schemeEnd)
+    val rest = trimmed.substring(schemeEnd + 3)
+    val authority = rest.takeWhile { it != '/' && it != '?' && it != '#' }
+    val host = authority.substringAfterLast('@')
+    if (host.isEmpty()) return "$scheme://••••••"
+    val hasSensitiveTail = rest.length > authority.length
+    return if (hasSensitiveTail) "$scheme://$host/••••••" else "$scheme://$host"
+}
+
 /** 地区代码 → 中文名（仅常见代码，未知代码原样显示）。 */
 private fun regionLabel(code: String): String = when (code.uppercase()) {
     "HK" -> "香港"
@@ -179,6 +197,7 @@ fun NodesScreen(
     onAddNode: (NodeItem) -> Unit,
     onUpdateNode: (NodeItem) -> Unit,
     onDeleteNode: (String) -> Unit,
+    onSelectNode: (String) -> Unit = {},
     onTestLatency: (String) -> Unit,
     onTestAll: () -> Unit,
     coreProfileInfo: CoreProfileInfo? = null,
@@ -249,6 +268,8 @@ fun NodesScreen(
             sub.id to (msList.size to msList.minOrNull())
         }
     }
+    // NODE-63：任一策略组当前选中的成员键（可能是节点 id 或真实节点名），行内标「已选」
+    val selectedItemKeys = remember(state.groupSelections) { state.groupSelections.values.toSet() }
     val enabledFilters = remember(state.filters) { state.filters.count { it.on } }
     val enabledChains = remember(state.chains) { state.chains.count { it.on } }
 
@@ -460,6 +481,8 @@ fun NodesScreen(
                         NodeRow(
                             node = node,
                             showDivider = false,
+                            selected = node.id in selectedItemKeys || node.name in selectedItemKeys,
+                            onSelect = { onSelectNode(node.id) },
                             onEdit = { editingNode = node },
                             onTest = { onTestLatency(node.id) },
                             onDelete = null,
@@ -602,6 +625,8 @@ fun NodesScreen(
                             NodeRow(
                                 node = node,
                                 showDivider = false,
+                                selected = node.id in selectedItemKeys || node.name in selectedItemKeys,
+                                onSelect = { onSelectNode(node.id) },
                                 onEdit = { editingNode = node },
                                 onTest = { onTestLatency(node.id) },
                                 onDelete = { pendingDeleteNode = node },
@@ -921,6 +946,9 @@ private fun SubCardHeader(
         animationSpec = tween(durationMillis = 200),
         label = "subChevron",
     )
+    // NODE-63：订阅 URL 默认打码，点击 URL 或「显示 / 隐藏」切换明文；
+    // 用 remember 而非 rememberSaveable，重建后回到打码态。
+    var urlRevealed by remember(sub.id) { mutableStateOf(false) }
     Column(
         modifier = Modifier
             .clickable { onToggleExpand() }
@@ -957,13 +985,32 @@ private fun SubCardHeader(
                 }
                 if (expanded) {
                     Spacer(Modifier.height(2.dp))
-                    Text(
-                        text = sub.url,
-                        color = c.text3,
-                        fontSize = 11.5.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = if (urlRevealed) sub.url else maskedSubUrl(sub.url),
+                            color = c.text3,
+                            fontSize = 11.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { urlRevealed = !urlRevealed }
+                                .padding(vertical = 2.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (urlRevealed) "隐藏" else "显示",
+                            color = c.accent,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { urlRevealed = !urlRevealed }
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                        )
+                    }
                 }
             }
             TopActionButton(text = "更新", onClick = onUpdate)
@@ -1023,12 +1070,16 @@ private fun SubCardHeader(
 /**
  * UI-20 紧凑单行：状态点 + 名称 + 弱化元信息（地区 · 协议 · 主机，text3 小字）+ 延迟徽标。
  * 已按订阅源/地区分组，行内不再重复「订阅/本地」标签；未测徽标降透明度弱化，
- * 已测延迟保持完整视觉层级。点行编辑、点徽标测速的既有逻辑不变。
+ * 已测延迟保持完整视觉层级。
+ * NODE-63：点行一键切换到该节点（onSelect），编辑改为独立「编辑」入口，两者不冲突；
+ * 点徽标测速不变。已被任一策略组选中时名称旁标「已选」。
  */
 @Composable
 private fun NodeRow(
     node: NodeItem,
     showDivider: Boolean,
+    selected: Boolean = false,
+    onSelect: () -> Unit = {},
     onEdit: () -> Unit,
     onTest: () -> Unit,
     onDelete: (() -> Unit)?,
@@ -1040,7 +1091,10 @@ private fun NodeRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable { onEdit() }
+                .clickable {
+                    haptics.confirm()
+                    onSelect()
+                }
                 .padding(horizontal = 14.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -1052,14 +1106,21 @@ private fun NodeRow(
             )
             Spacer(Modifier.width(9.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = node.name,
-                    color = c.text,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = node.name,
+                        color = if (selected) c.accent else c.text,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (selected) {
+                        Spacer(Modifier.width(6.dp))
+                        Tag(text = "已选", kind = "sub")
+                    }
+                }
                 Spacer(Modifier.height(1.dp))
                 Text(
                     text = "${node.code} · ${node.proto} · ${node.host}",
@@ -1069,7 +1130,19 @@ private fun NodeRow(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(4.dp))
+            Text(
+                text = "编辑",
+                color = c.accent,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { onEdit() }
+                    .padding(horizontal = 6.dp, vertical = 6.dp),
+            )
+            Spacer(Modifier.width(4.dp))
             Box(modifier = Modifier.alpha(if (node.ms > 0 || rejected) 1f else 0.55f)) {
                 LatencyBadge(ms = node.ms, rejected = rejected, onClick = {
                     haptics.confirm()

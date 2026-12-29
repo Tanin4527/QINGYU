@@ -886,18 +886,26 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             showToast("未找到节点或策略组：$id")
             return
         }
-        // VM-55：不再写死切第一个组；主 select 组口径与 PoliciesScreen.preferredMainGroupId 一致——
-        // 优先名称含「主策略 / 节点选择 / 手动选择 / Proxy / Select」的组，其次第一个 select 组，最后第一个组。
+        // NODE-63：优先选「包含目标节点」的 select 组，避免盲落第一个 select 组——
+        // 目标不在该组成员里时切换对内核无意义（成员键可能是内部 id、真实节点名或
+        // DIRECT / REJECT 等 mihomo 名称，三种口径都算包含）。
+        val itemKeys = listOf(id, targetName, YamlExporter.groupItemLabel(state, id)).distinct()
         val keywords = listOf("主策略", "节点选择", "手动选择", "proxy", "select")
-        val mainGroup = state.groups.firstOrNull { g -> keywords.any { k -> g.name.lowercase().contains(k) } }
-            ?: state.groups.firstOrNull { it.type == "select" }
+        fun ProxyGroup.hasKeyword(): Boolean =
+            keywords.any { k -> name.lowercase().contains(k) || this.id.lowercase().contains(k) }
+        val containingSelect = state.groups.filter { g ->
+            g.type.equals("select", ignoreCase = true) && g.items.any { it in itemKeys }
+        }
+        // 含目标的 select 组里关键词命中的优先，其次任一含目标的 select 组；
+        // 没有含目标的 select 组时回落 VM-55 口径：关键词组 → 第一个 select 组 → 第一个组。
+        val mainGroup = containingSelect.firstOrNull { it.hasKeyword() }
+            ?: containingSelect.firstOrNull()
+            ?: state.groups.firstOrNull { it.hasKeyword() }
+            ?: state.groups.firstOrNull { it.type.equals("select", ignoreCase = true) }
             ?: state.groups.firstOrNull()
             ?: return
-        // VM-55：优先写入与 group.items 匹配的键。同步来的组 items 可能是真实成员名而非内部 id，
-        // 内置策略还可能是 DIRECT / REJECT 等 mihomo 名称；都不匹配时才回落内部 id。
-        val itemKey = listOf(id, targetName, YamlExporter.groupItemLabel(state, id))
-            .firstOrNull { it in mainGroup.items }
-            ?: id
+        // 优先写入与 group.items 匹配的键；都不匹配时才回落内部 id。
+        val itemKey = itemKeys.firstOrNull { it in mainGroup.items } ?: id
         selectGroupItem(mainGroup.id, itemKey)
     }
 
