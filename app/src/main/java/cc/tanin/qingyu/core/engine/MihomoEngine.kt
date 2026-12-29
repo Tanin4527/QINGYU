@@ -215,6 +215,11 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         // 守护据此决定走本机代理兜底的端口（不再写死 7890）。尽力而为，失败绝不阻塞启动。
         runCatching { File(dir, PROXY_PORT_NAME).writeText(ports.httpPort.toString()) }
 
+        // TAKEOVER-61：选控制器端口前先独占接管——默认自动结束其它代理内核（如 Box for Root 的
+        // mihomo，严格排除本应用 cc.tanin.qingyu）并等待端口/TUN 释放；关闭时仅记录日志，
+        // 由下方 CTRL-56 动态空闲端口避让。Root 模式经 su 结束 root 内核，失败不阻塞启动。
+        ProxyConflictGuard.takeoverOtherProxies(state.general.exclusiveTakeover, useRoot = root)
+
         // CTRL-56：选定本次控制器端口。旧隧道在跑时复用它正在用的端口（停旧隧道后由新内核接管，
         // 预检失败也不会动旧隧道）；冷启动首选 9090，被 Box for Root 等占住则切空闲端口，
         // 避免配置写死 9090 导致 bind 失败、却把别人的 /version 应答误判为自己就绪。
