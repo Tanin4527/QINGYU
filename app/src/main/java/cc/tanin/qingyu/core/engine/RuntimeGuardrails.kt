@@ -355,8 +355,187 @@ object RuntimeGuardrails {
         return null
     }
 
+    private val textRuleProviderSuffixes = listOf(".lsr", ".list", ".snippet", ".txt")
+
+    /** url 路径（忽略 ?query / #fragment）是否指向文本规则集。 */
+    private fun isTextRuleProviderUrl(rawUrl: String): Boolean {
+        val path = unquoteScalar(rawUrl.trim())
+            .substringBefore('?')
+            .substringBefore('#')
+            .trim()
+            .lowercase(Locale.US)
+        return textRuleProviderSuffixes.any { path.endsWith(it) }
+    }
+
     /**
-     * 运行时 YAML 的最终护栏：强制自身豁免（tun.exclude-package）+ 置顶中继 DIRECT 规则。
+     * GUARD-58：为自定义 YAML 的 `rule-providers` 条目补 `format: text` 兜底。
+     *
+     * 只扫描顶层 `rule-providers:` 段（不碰 `proxy-providers:`）：条目缺 `format:` 且其
+     * `url:` 路径以 .lsr / .list / .snippet / .txt 结尾（忽略 ?query）时，在 url 行后按
+     * 原字段缩进插入 `format: text`；流式条目则在闭合 `}` 前补入。已有 `format:` 的条目、
+     * 以及 .yaml / .mrs 等非文本后缀条目一律原样保留，不改动其缩进与注释；无可补条目时
+     * 原样返回入参。嵌套映射（如 header:）里的 url / format 不算条目字段。
+     */
+    fun ensureRuleProviderTextFormat(yaml: String): String {
+        val text = normalize(yaml)
+        val lines = text.split('\n').toMutableList()
+        val keyIdx = findTopLevelKey(lines, "rule-providers")
+        if (keyIdx < 0) return yaml
+        val rest = stripComment(lines[keyIdx]).substringAfter(':', "").trim()
+        if (rest.startsWith("{")) {
+            // 顶层流式 rule-providers: {name: {url: ...}, ...}（可跨多行）
+            val buf = StringBuilder(rest)
+            var j = keyIdx + 1
+            while (bracketBalance(buf.toString()) > 0 && j < lines.size) {
+                val t = stripComment(lines[j]).trim()
+                if (t.isNotEmpty()) buf.append(' ').append(t)
+                j++
+            }
+            val inner = stripOuter(buf.toString(), '{', '}')
+            var changed = false
+            val parts = splitTopLevel(inner, ',').map { part ->
+                val trimmed = part.trim()
+                val kv = splitKeyValue(trimmed) ?: return@map trimmed
+                val value = kv.second.trim()
+                if (!value.startsWith("{")) return@map trimmed
+                val fixed = ensureFlowEntryTextFormat(value)
+                if (fixed != value) changed = true
+                "${kv.first.trim()}: $fixed"
+            }
+            if (!changed) return yaml
+            val out = ArrayList<String>()
+            out.addAll(lines.subList(0, keyIdx))
+            out.add("rule-providers: {" + parts.joinToString(", ") + "}")
+            out.addAll(lines.subList(j.coerceAtMost(lines.size), lines.size))
+            return out.joinToString("\n")
+        }
+        if (rest.isNotEmpty()) return yaml
+
+        val sectionEnd = findSectionEnd(lines, keyIdx)
+        // 条目缩进 = 段内首个非空、非注释行的缩进；条目为该缩进下的映射键。
+        var entryIndent = -1
+        for (i in keyIdx + 1 until sectionEnd) {
+            val raw = stripComment(lines[i])
+            if (raw.isBlank()) continue
+            entryIndent = leadingIndent(raw)
+            break
+        }
+        if (entryIndent <= 0) return yaml
+        val entryStarts = ArrayList<Int>()
+        for (i in keyIdx + 1 until sectionEnd) {
+            val raw = stripComment(lines[i])
+            if (raw.isBlank() || leadingIndent(raw) != entryIndent) continue
+            if (splitKeyValue(raw.trim()) != null) entryStarts.add(i)
+        }
+        if (entryStarts.isEmpty()) return yaml
+
+        // 收集插入 / 改写动作，最后倒序落盘，避免行号漂移。
+        val insertions = ArrayList<Pair<Int, String>>() // 在该行之后插入
+        val rewrites = HashMap<Int, String>()
+        for ((idx, start) in entryStarts.withIndex()) {
+            val entryEnd = if (idx + 1 < entryStarts.size) entryStarts[idx + 1] else sectionEnd
+            val headerRest = splitKeyValue(stripComment(lines[start]).trim())?.second?.trim().orEmpty()
+            if (headerRest.startsWith("{")) {
+                // 流式条目（可跨多行）：在闭合 } 前补 format: text
+                val joined = (start until entryEnd).joinToString(" ") { stripComment(lines[it]).trim() }
+                val mapText = joined.substringAfter('{', "")
+                if (flowEntryNeedsTextFormat("{$mapText")) {
+                    for (i in entryEnd - 1 downTo start) {
+                        val brace = lines[i].lastIndexOf('}')
+                        if (brace >= 0) {
+                            val before = lines[i].substring(0, brace).trimEnd()
+                            val sep = if (before.endsWith("{") || before.endsWith(",")) " " else ", "
+                            rewrites[i] = before + sep + "format: text" + lines[i].substring(brace)
+                            break
+                        }
+                    }
+                }
+                continue
+            }
+            if (headerRest.isNotEmpty()) continue
+
+            var urlValue = ""
+            var urlLine = -1
+            var urlIndent = ""
+            var formatLine = -1
+            var formatValue: String? = null
+            // 嵌套映射（如 header:）的父键缩进栈：栈内行不是条目的直接字段。
+            val nestedParents = ArrayDeque<Int>()
+            var i = start + 1
+            while (i < entryEnd) {
+                val raw = stripComment(lines[i])
+                if (raw.isBlank()) {
+                    i++
+                    continue
+                }
+                val ind = leadingIndent(raw)
+                while (nestedParents.isNotEmpty() && nestedParents.last() >= ind) nestedParents.removeLast()
+                val trimmed = raw.trim()
+                val kv = if (trimmed.startsWith("-")) null else splitKeyValue(trimmed)
+                if (kv != null && nestedParents.isEmpty()) {
+                    when (unquoteScalar(kv.first).trim().lowercase(Locale.US)) {
+                        "url" -> {
+                            urlLine = i
+                            urlIndent = raw.substring(0, ind)
+                            val v = kv.second.trim()
+                            if ((v.isEmpty() || v.startsWith(">") || v.startsWith("|")) && i + 1 < entryEnd) {
+                                // 折叠 / 字面块标量：url 本体在下一行，插入点随之顺延
+                                urlValue = stripComment(lines[i + 1]).trim()
+                                urlLine = i + 1
+                            } else {
+                                urlValue = v
+                            }
+                        }
+                        "format" -> {
+                            formatLine = i
+                            formatValue = kv.second.trim()
+                        }
+                    }
+                }
+                if (kv != null && kv.second.trim().isEmpty()) nestedParents.addLast(ind)
+                i++
+            }
+            if (urlLine < 0 || !isTextRuleProviderUrl(urlValue)) continue
+            when {
+                formatValue == null -> insertions.add(urlLine to "${urlIndent}format: text")
+                formatValue.isEmpty() && formatLine >= 0 -> {
+                    // format: 写了但为空：原地补值，保留缩进与行尾注释，不新增重复键
+                    val rawLine = lines[formatLine]
+                    val comment = rawLine.substring(stripComment(rawLine).length)
+                    val ind = rawLine.substring(0, leadingIndent(rawLine))
+                    rewrites[formatLine] = ind + "format: text" + comment
+                }
+                else -> Unit // 已有 format:（含 .yaml / .mrs 条目）保持原样
+            }
+        }
+        if (insertions.isEmpty() && rewrites.isEmpty()) return yaml
+        for ((line, newText) in rewrites) lines[line] = newText
+        for ((afterLine, newLine) in insertions.sortedByDescending { it.first }) {
+            lines.add(afterLine + 1, newLine)
+        }
+        return lines.joinToString("\n")
+    }
+
+    /** 流式条目 `{type: http, url: "..."}` 是否缺 format 且 url 指向文本规则集。 */
+    private fun flowEntryNeedsTextFormat(flowMap: String): Boolean {
+        if (Regex("[\"']?format[\"']?\\s*:").containsMatchIn(flowMap)) return false
+        val url = Regex("[\"']?url[\"']?\\s*:\\s*(\"[^\"]*\"|'[^']*'|[^,}]+)")
+            .find(flowMap)?.groupValues?.get(1).orEmpty()
+        return url.isNotEmpty() && isTextRuleProviderUrl(url)
+    }
+
+    private fun ensureFlowEntryTextFormat(flowMap: String): String {
+        if (!flowEntryNeedsTextFormat(flowMap)) return flowMap
+        val brace = flowMap.lastIndexOf('}')
+        if (brace < 0) return flowMap
+        val before = flowMap.substring(0, brace).trimEnd()
+        val sep = if (before.endsWith("{") || before.endsWith(",")) " " else ", "
+        return before + sep + "format: text" + flowMap.substring(brace)
+    }
+
+    /**
+     * 运行时 YAML 的最终护栏：强制自身豁免（tun.exclude-package）+ 置顶中继 DIRECT 规则
+     * + rule-providers 文本规则集补 format: text（GUARD-58）。
      * 内置配置与自定义 YAML 档案走同一套（都经过这里）。
      */
     fun applyRuntimeGuardrails(
@@ -366,6 +545,7 @@ object RuntimeGuardrails {
     ): String {
         var out = ensureTunExcludePackage(yaml, packageName)
         out = prependRules(out, relayDirectRules(configuredRelayUrl))
+        out = ensureRuleProviderTextFormat(out)
         return out
     }
 
