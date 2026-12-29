@@ -1,0 +1,156 @@
+{
+  "log": {
+    "level": "info"
+  },
+  "dns": {
+    "servers": [
+      {
+        "type": "udp",
+        "tag": "dns-local",
+        "server": "192.0.2.53",
+        "server_port": 53
+      },
+      {
+        "type": "https",
+        "tag": "dns-remote",
+        "server": "dns.example.com",
+        "server_port": 443,
+        "path": "/dns-query",
+        "detour": "proxy",
+        "tls": {
+          "enabled": true,
+          "server_name": "dns.example.com"
+        }
+      },
+      {
+        "type": "tls",
+        "tag": "dns-tls",
+        "server": "dot.example.com",
+        "server_port": 853,
+        "tls": {
+          "enabled": true,
+          "server_name": "dot.example.com"
+        }
+      }
+    ],
+    "rules": [
+      {
+        "domain": ["exact.example.invalid"],
+        "server": "dns-local"
+      },
+      {
+        "domain_suffix": ["example.invalid"],
+        "server": "dns-local"
+      },
+      {
+        "domain_keyword": ["example-keyword"],
+        "server": "dns-tls"
+      },
+      {
+        "rule_set": ["geosite-example"],
+        "server": "dns-local"
+      },
+      {
+        "query_type": ["A", "AAAA"],
+        "server": "dns-remote"
+      }
+    ],
+    "final": "dns-remote",
+    "strategy": "prefer_ipv4",
+    "disable_cache": false,
+    "independent_cache": true
+  },
+  "inbounds": [
+    {
+      "type": "mixed",
+      "tag": "mixed-in",
+      "listen": "127.0.0.1",
+      "listen_port": 7890
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "selector",
+      "tag": "proxy",
+      "outbounds": ["vless-example", "direct"],
+      "default": "vless-example"
+    },
+    {
+      "type": "vless",
+      "tag": "vless-example",
+      "server": "vless.example.com",
+      "server_port": 443,
+      "uuid": "00000000-0000-4000-8000-000000000002",
+      "tls": {
+        "enabled": true,
+        "server_name": "vless.example.com"
+      }
+    },
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ],
+  "route": {
+    "rules": [
+      {
+        "action": "sniff",
+        "timeout": "300ms"
+      },
+      {
+        "protocol": "dns",
+        "action": "hijack-dns"
+      },
+      {
+        "inbound": ["mixed-in"],
+        "process_name": ["example-app"],
+        "outbound": "direct"
+      },
+      {
+        "network": "udp",
+        "port": [443],
+        "action": "reject",
+        "method": "drop"
+      },
+      {
+        "ip_cidr": ["192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"],
+        "outbound": "direct"
+      },
+      {
+        "rule_set": ["geosite-example", "geoip-example"],
+        "outbound": "direct"
+      },
+      {
+        "domain_suffix": ["example.com"],
+        "port_range": ["8000:9000"],
+        "outbound": "proxy"
+      },
+      {
+        "ip_is_private": true,
+        "outbound": "direct"
+      }
+    ],
+    "rule_set": [
+      {
+        "type": "remote",
+        "tag": "geosite-example",
+        "format": "binary",
+        "url": "https://example.com/rules/geosite-example.srs",
+        "download_detour": "proxy",
+        "update_interval": "24h"
+      },
+      {
+        "type": "local",
+        "tag": "geoip-example",
+        "format": "binary",
+        "path": "geoip-example.srs"
+      }
+    ],
+    "final": "proxy",
+    "auto_detect_interface": true,
+    "default_domain_resolver": {
+      "server": "dns-local",
+      "strategy": "prefer_ipv4"
+    }
+  }
+}

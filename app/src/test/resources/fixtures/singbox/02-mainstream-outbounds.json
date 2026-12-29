@@ -1,0 +1,184 @@
+{
+  "log": {
+    "level": "warn",
+    "timestamp": true
+  },
+  "dns": {
+    "servers": [
+      {
+        "type": "https",
+        "tag": "dns-remote",
+        "server": "dns.example.com",
+        "server_port": 443,
+        "path": "/dns-query",
+        "detour": "proxy",
+        "tls": {
+          "enabled": true,
+          "server_name": "dns.example.com"
+        }
+      },
+      {
+        "type": "udp",
+        "tag": "dns-local",
+        "server": "192.0.2.53",
+        "server_port": 53
+      }
+    ],
+    "rules": [
+      {
+        "domain_suffix": ["example.invalid"],
+        "server": "dns-local"
+      }
+    ],
+    "final": "dns-remote",
+    "strategy": "ipv4_only"
+  },
+  "inbounds": [
+    {
+      "type": "mixed",
+      "tag": "mixed-in",
+      "listen": "127.0.0.1",
+      "listen_port": 7890
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "selector",
+      "tag": "proxy",
+      "outbounds": ["auto", "ss-example", "vmess-example", "vless-example", "trojan-example", "hy2-example", "tuic-example", "direct"],
+      "default": "auto"
+    },
+    {
+      "type": "urltest",
+      "tag": "auto",
+      "outbounds": ["ss-example", "vmess-example", "vless-example", "trojan-example", "hy2-example", "tuic-example"],
+      "url": "https://www.example.com/generate_204",
+      "interval": "3m",
+      "tolerance": 50
+    },
+    {
+      "type": "shadowsocks",
+      "tag": "ss-example",
+      "server": "ss.example.com",
+      "server_port": 8388,
+      "method": "2022-blake3-aes-128-gcm",
+      "password": "example-ss-password",
+      "network": "tcp"
+    },
+    {
+      "type": "vmess",
+      "tag": "vmess-example",
+      "server": "vmess.example.com",
+      "server_port": 443,
+      "uuid": "00000000-0000-4000-8000-000000000001",
+      "security": "auto",
+      "alter_id": 0,
+      "transport": {
+        "type": "ws",
+        "path": "/example-ws",
+        "headers": {
+          "Host": "vmess.example.com"
+        },
+        "max_early_data": 2048,
+        "early_data_header_name": "Sec-WebSocket-Protocol"
+      },
+      "tls": {
+        "enabled": true,
+        "server_name": "vmess.example.com",
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        }
+      }
+    },
+    {
+      "type": "vless",
+      "tag": "vless-example",
+      "server": "vless.example.com",
+      "server_port": 443,
+      "uuid": "00000000-0000-4000-8000-000000000002",
+      "flow": "xtls-rprx-vision",
+      "packet_encoding": "xudp",
+      "tls": {
+        "enabled": true,
+        "server_name": "www.example.com",
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        },
+        "reality": {
+          "enabled": true,
+          "public_key": "example-reality-public-key-placeholder",
+          "short_id": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "type": "trojan",
+      "tag": "trojan-example",
+      "server": "trojan.example.com",
+      "server_port": 443,
+      "password": "example-trojan-password",
+      "tls": {
+        "enabled": true,
+        "server_name": "trojan.example.com"
+      }
+    },
+    {
+      "type": "hysteria2",
+      "tag": "hy2-example",
+      "server": "hy2.example.com",
+      "server_port": 443,
+      "password": "example-hy2-password",
+      "obfs": {
+        "type": "salamander",
+        "password": "example-obfs-password"
+      },
+      "tls": {
+        "enabled": true,
+        "server_name": "hy2.example.com",
+        "alpn": ["h3"]
+      }
+    },
+    {
+      "type": "tuic",
+      "tag": "tuic-example",
+      "server": "tuic.example.com",
+      "server_port": 443,
+      "uuid": "00000000-0000-4000-8000-000000000003",
+      "password": "example-tuic-password",
+      "congestion_control": "bbr",
+      "udp_relay_mode": "native",
+      "tls": {
+        "enabled": true,
+        "server_name": "tuic.example.com",
+        "alpn": ["h3"]
+      }
+    },
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ],
+  "route": {
+    "rules": [
+      {
+        "action": "sniff"
+      },
+      {
+        "protocol": "dns",
+        "action": "hijack-dns"
+      },
+      {
+        "ip_is_private": true,
+        "outbound": "direct"
+      },
+      {
+        "domain_suffix": ["example.invalid"],
+        "outbound": "direct"
+      }
+    ],
+    "final": "proxy",
+    "auto_detect_interface": true
+  }
+}
