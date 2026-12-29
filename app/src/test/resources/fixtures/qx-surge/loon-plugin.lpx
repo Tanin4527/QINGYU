@@ -1,0 +1,29 @@
+#!name = 示例去广告插件
+#!desc = FIX-78 脱敏样本：规则 / Host / Rewrite / Script / MITM 私有段，专供 LossReport 回归。
+#!author = example
+#!homepage = https://example.com/plugin
+#!arguments = enabled:{启用插件}, level:{拦截级别}
+#!arguments-desc = enabled 与 level 均为占位参数，不含真实配置。
+
+[Rule]
+DOMAIN-SUFFIX,ads.example.com,REJECT
+DOMAIN,click.example.com,REJECT
+DOMAIN-KEYWORD,tracking,REJECT
+IP-CIDR,198.51.100.0/24,DIRECT,no-resolve
+FINAL,DIRECT
+
+[Host]
+api.example.com = 192.0.2.10
+cdn.example.com = 198.51.100.20
+
+[Rewrite]
+https://api.example.com/ads url reject-dict
+https://api.example.com/banner url reject-img
+^https://old\.example\.com/(.*) https://new.example.com/$1 302
+
+[Script]
+http-request https://api.example.com/ads script-path=https://scripts.example.com/ad-check.js, requires-body=true, timeout=10, tag=广告检查
+cron "0 8 * * *" script-path=https://scripts.example.com/daily.js, tag=每日任务
+
+[MITM]
+hostname = api.example.com, cdn.example.com

@@ -1,0 +1,9 @@
+; Quantumult X 裸节点行脱敏样本（FIX-78）
+; 全部主机名为 example.com 占位，密码为假值；最后一行为不支持的边界行，
+; 后续测试应断言它被记入 LossReport / skipped，而不是静默丢失。
+shadowsocks=hk.example.com:8388, method=aes-128-gcm, password=fake-password, udp-relay=true, tag=HK-SS
+vmess=us.example.com:443, method=chacha20-poly1305, password=11111111-2222-3333-4444-555555555555, obfs=wss, obfs-host=cdn.example.com, obfs-uri=/ws, tls-verification=true, tag=US-VMess
+trojan=jp.example.com:443, password=fake-password, over-tls=true, tls-host=jp.example.com, tls-verification=true, tag=JP-Trojan
+vless=sg.example.com:443, method=none, password=11111111-2222-3333-4444-555555555555, obfs=wss, obfs-host=sg.example.com, obfs-uri=/vless, tls-verification=true, tag=SG-VLESS
+hysteria2=kr.example.com:443, password=fake-password, over-tls=true, tls-host=kr.example.com, tls-verification=true, tag=KR-Hy2
+http=proxy.example.com:8080, username=example-user, password=fake-password, over-tls=false, tag=Unsupported-HTTP
