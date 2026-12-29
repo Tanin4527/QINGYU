@@ -149,8 +149,12 @@ class MihomoApiClient(
     fun parseConfigsPorts(body: String): MihomoConfigsPorts {
         val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
             ?: return MihomoConfigsPorts()
-        fun portOf(key: String): Int =
-            runCatching { root[key]?.jsonPrimitive?.intOrNull }.getOrNull()?.takeIf { it in 0..65535 } ?: 0
+        fun portOf(key: String): Int {
+            // 只认 JSON 数字：字符串 "7890" 的 intOrNull 也会解析成功，指纹校验须按非法字段处理为 0
+            val primitive = runCatching { root[key]?.jsonPrimitive }.getOrNull() ?: return 0
+            if (primitive.isString) return 0
+            return primitive.intOrNull?.takeIf { it in 0..65535 } ?: 0
+        }
         return MihomoConfigsPorts(
             port = portOf("port"),
             socksPort = portOf("socks-port"),
