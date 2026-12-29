@@ -119,7 +119,11 @@ object FormatSniffer {
         val trimmed = text.trim()
 
         // 1) JSON：只认 sing-box 强特征；普通 JSON 明确报未知，不猜。
-        if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+        // 注意 INI 段头也以 [ 开头（[General]），JSON 数组的次字符只会是 { / " / [。
+        val secondChar = trimmed.drop(1).trimStart().firstOrNull()
+        if (trimmed.startsWith("{") ||
+            (trimmed.startsWith("[") && secondChar in setOf('{', '"', '['))
+        ) {
             return sniffJson(trimmed)
         }
 

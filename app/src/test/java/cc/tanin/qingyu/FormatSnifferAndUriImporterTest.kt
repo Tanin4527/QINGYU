@@ -32,9 +32,9 @@ class FormatSnifferAndUriImporterTest {
         "ss://${b64("aes-256-gcm:password")}@example.com:8388#$name"
 
     private fun vmessUri(): String {
-        val json = """{"v":"2","ps":"JP-VMess","add":"jp.example.com","port":"443",""" +
-            """"id":"$uuid","aid":"64","scy":"auto","net":"ws","host":"jp.example.com",""" +
-            ""path":"/ws","tls":"tls","sni":"jp.example.com","alpn":"h2,http/1.1","fp":"chrome"}"""
+        val json = "{\"v\":\"2\",\"ps\":\"JP-VMess\",\"add\":\"jp.example.com\",\"port\":\"443\"," +
+            "\"id\":\"$uuid\",\"aid\":\"64\",\"scy\":\"auto\",\"net\":\"ws\",\"host\":\"jp.example.com\"," +
+            "\"path\":\"/ws\",\"tls\":\"tls\",\"sni\":\"jp.example.com\",\"alpn\":\"h2,http/1.1\",\"fp\":\"chrome\"}"
         return "vmess://${b64(json)}"
     }
 
