@@ -96,8 +96,10 @@ object PolicyDisplay {
      *
      * @param group 起始策略组（其自身 `id` / `name` 会先加入 visited，防止绕回自己）
      * @param groupsById 策略组索引（调用方应同时按 `id` 与 `name` 建键）
-     * @param groupSelections 组 id → 当前选中成员 id
-     * @param labels id → 显示名（节点名 / 策略组名）
+     * @param groupSelections 组 id → 当前选中成员 id（也兼容存节点 id、而成员列表存节点名的形态，见下）
+     * @param labels id → 显示名（节点名 / 策略组名）；同时用作 node.id → node.name 的映射，
+     *   使「选择存 node.id、[ProxyGroup.items] 存 node.name」时仍能命中选中项，
+     *   避免折叠摘要回落到第一个成员、与展开卡片不一致
      */
     fun resolveEffectiveTarget(
         group: ProxyGroup,
@@ -115,7 +117,7 @@ object PolicyDisplay {
         var depth = 0
         val depthLimit = maxDepth.coerceAtLeast(0)
         while (true) {
-            val sel = selectedIdOf(current, groupsById, groupSelections)
+            val sel = selectedIdOf(current, groupsById, groupSelections, labels)
             if (sel.isNullOrBlank()) {
                 parts.add(UNMATCHED_SHORT)
                 return EffectiveTarget(
@@ -194,14 +196,30 @@ object PolicyDisplay {
             ?: group.name.takeIf { it.isNotBlank() }
             ?: id
 
-    /** 策略组当前选中的成员 id：选择有效（在成员列表里或指向某个策略组）则用选择，否则回落第一个成员。 */
+    /**
+     * 策略组当前选中的成员 id：选择有效则用选择，否则回落第一个成员。有效判定兼容三种形态：
+     * 1. 选择直接在成员列表里，或指向某个策略组（id / name 键）；
+     * 2. 选择存的是 node.id（如 `sub_123456`）、成员列表存的是 node.name
+     *    （ProfileUiSync 展开形态）：经 [labels] 把 id 映射回 name 后命中成员列表即有效。
+     *    此时仍返回原始 id，使末端 `leafId` 保持 node.id（调用方按 id 查延迟），
+     *    展示名则由 [labels] 给出；若映射到的成员名是内部 provider 占位名，
+     *    返回该成员名，让上层走「无匹配节点」分支而不是把 id 当真实节点展示。
+     * 映射不到成员列表的选择（节点已不在组内 / 无 label）仍视为失效，回落第一个成员。
+     */
     private fun selectedIdOf(
         group: ProxyGroup,
         groupsById: Map<String, ProxyGroup>,
         selections: Map<String, String>,
+        labels: Map<String, String>,
     ): String? {
         val sel = selections[group.id]?.trim()
-        if (!sel.isNullOrEmpty() && (sel in group.items || groupsById.containsKey(sel))) return sel
+        if (!sel.isNullOrEmpty()) {
+            if (sel in group.items || groupsById.containsKey(sel)) return sel
+            val mappedName = labels[sel]?.trim()?.takeIf { it.isNotEmpty() }
+            if (mappedName != null && mappedName in group.items) {
+                return if (isInternalProviderPlaceholder(mappedName, group)) mappedName else sel
+            }
+        }
         return group.items.firstOrNull()
     }
 }

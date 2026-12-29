@@ -48,6 +48,58 @@ class PolicyDisplayTest {
     }
 
     @Test
+    fun selectionStoredAsNodeIdMatchesItemsStoredAsNodeName() {
+        // POL-52：groupSelections 存 node.id，ProfileUiSync 展开的 group.items 存 node.name。
+        // 折叠摘要必须显示真正选中的节点，而不是回落到第一个成员。
+        val g = grp("hk", name = "香港节点", items = listOf("🇭🇰 Hong Kong 01", "🇭🇰 Hong Kong 03"))
+        val labels = mapOf(
+            "hk" to "香港节点",
+            "sub_100001" to "🇭🇰 Hong Kong 01",
+            "sub_100003" to "🇭🇰 Hong Kong 03",
+        )
+        val r = PolicyDisplay.resolveEffectiveTarget(g, index(listOf(g)), mapOf("hk" to "sub_100003"), labels)
+        assertEquals("🇭🇰 Hong Kong 03", r.display)
+        // leafId 保持 node.id，调用方才能按 id 查延迟
+        assertEquals("sub_100003", r.leafId)
+        assertEquals(listOf("sub_100003"), r.chain)
+        assertFalse(r.unresolved)
+    }
+
+    @Test
+    fun nestedSelectionStoredAsNodeIdMatchesItemsStoredAsNodeName() {
+        val main = grp("main", name = "节点选择", items = listOf("hk", "DIRECT"))
+        val hk = grp("hk", name = "香港节点", type = "url-test", items = listOf("🇭🇰 Hong Kong 01", "🇭🇰 Hong Kong 03"))
+        val groups = listOf(main, hk)
+        val labels = mapOf(
+            "main" to "节点选择", "hk" to "香港节点",
+            "sub_100001" to "🇭🇰 Hong Kong 01",
+            "sub_100003" to "🇭🇰 Hong Kong 03",
+        )
+        val sel = mapOf("main" to "hk", "hk" to "sub_100003")
+        val r = PolicyDisplay.resolveEffectiveTarget(main, index(groups), sel, labels)
+        assertEquals("香港节点 → 🇭🇰 Hong Kong 03", r.display)
+        assertEquals("sub_100003", r.leafId)
+        assertEquals(listOf("hk", "sub_100003"), r.chain)
+        assertFalse(r.unresolved)
+    }
+
+    @Test
+    fun nodeIdSelectionOutsideGroupStillFallsBackToFirstMember() {
+        // id 能映射出名字、但该节点已不在组内（或根本没有 label）时仍视为失效选择
+        val g = grp("hk", name = "香港节点", items = listOf("🇭🇰 Hong Kong 01", "🇭🇰 Hong Kong 03"))
+        val labels = mapOf(
+            "hk" to "香港节点",
+            "sub_100001" to "🇭🇰 Hong Kong 01",
+            "sub_100003" to "🇭🇰 Hong Kong 03",
+            "sub_200001" to "🇯🇵 Tokyo 01",
+        )
+        val outside = PolicyDisplay.resolveEffectiveTarget(g, index(listOf(g)), mapOf("hk" to "sub_200001"), labels)
+        assertEquals("🇭🇰 Hong Kong 01", outside.display)
+        val unknown = PolicyDisplay.resolveEffectiveTarget(g, index(listOf(g)), mapOf("hk" to "sub_999999"), labels)
+        assertEquals("🇭🇰 Hong Kong 01", unknown.display)
+    }
+
+    @Test
     fun singleLevelNestedGroupPenetratesToRealNode() {
         val main = grp("main", name = "节点选择", items = listOf("hk", "direct"))
         val hk = grp("hk", name = "香港节点", type = "url-test", items = listOf("hk03", "hk01"))
