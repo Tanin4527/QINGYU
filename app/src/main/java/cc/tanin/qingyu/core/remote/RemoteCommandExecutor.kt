@@ -25,6 +25,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import java.net.URI
 
 /**
  * 执行中继下发的**白名单**指令（由 [QingyuRemoteService] 在心跳返回 `commands` 后调用）：
@@ -179,9 +180,13 @@ class RemoteCommandExecutor(private val context: Context) {
     private suspend fun cmdTestDelay(id: String, cmd: JsonObject): Ack {
         val node = cmd.arg("node").ifBlank { cmd.arg("proxy") }.ifBlank { cmd.arg("name") }.trim()
         if (node.isBlank()) return err(id, "test_delay 需要 node")
-        val api = MihomoRuntime.activeApi() ?: return err(id, "mihomo 内核未运行，无法测速")
         val s = currentState()
         val url = cmd.arg("url").trim().ifBlank { s.general.proxyTestUrl }
+        // REMOTE-71 / S5：目标 URL 先过 SSRF 校验，内网 / 回环 / 非 http(s) 一律拒绝，不发给内核。
+        if (isBlockedTestDelayUrl(url)) {
+            return err(id, "test_delay 目标 URL 被拒绝：仅允许公网 http/https，禁止 file/localhost/内网/回环地址")
+        }
+        val api = MihomoRuntime.activeApi() ?: return err(id, "mihomo 内核未运行，无法测速")
         val rawTimeout = cmd.arg("timeout").ifBlank { cmd.arg("timeoutMs") }.trim().toIntOrNull()
         val timeoutMs = (rawTimeout?.let { if (it < 100) it * 1000 else it } ?: (s.general.testTimeout.coerceIn(1, 15) * 1000))
             .coerceIn(1000, 15000)
@@ -200,10 +205,15 @@ class RemoteCommandExecutor(private val context: Context) {
     }
 
     private suspend fun cmdCloseConnection(id: String, cmd: JsonObject): Ack {
-        val api = MihomoRuntime.activeApi() ?: return err(id, "mihomo 内核未运行，无法关闭连接")
-        val connId = cmd.arg("id").ifBlank { cmd.arg("connectionId") }.ifBlank { cmd.arg("connection") }.trim()
+        // REMOTE-71 / S5：连接 id 只读独立字段（connectionId / connection_id / connId），
+        // 严禁回落顶层命令 id——否则每条 close_connection 都会拿命令 id 去关连接（关错 / 关不掉）。
+        val connId = cmd.arg("connectionId").ifBlank { cmd.arg("connection_id") }
+            .ifBlank { cmd.arg("connId") }.trim()
         val all = cmd.arg("all").trim().let { it.equals("true", true) || it == "1" } || connId == "all" || connId == "*"
-        if (!all && connId.isBlank()) return err(id, "close_connection 需要 id（连接 id，或 all 关闭全部）")
+        if (!all && connId.isBlank()) {
+            return err(id, "close_connection 需要 connectionId（独立连接 id 字段，或 all=true 关闭全部）；命令 id 不是连接 id")
+        }
+        val api = MihomoRuntime.activeApi() ?: return err(id, "mihomo 内核未运行，无法关闭连接")
         val res = withContext(Dispatchers.IO) {
             if (all) api.closeAllConnections() else api.closeConnection(connId)
         }
@@ -329,4 +339,112 @@ internal fun JsonObject.arg(name: String): String {
         if (!v.isNullOrBlank()) return v
     }
     return strOf(name)
+}
+
+/**
+ * REMOTE-71 / S5：`test_delay` 目标 URL 的 SSRF 校验。
+ *
+ * 只允许公网 `http` / `https`；拒绝其他 scheme（file 等）、带 userinfo、无 host，
+ * 以及 localhost / *.localhost / *.local / *.internal 与回环、私网、链路本地、
+ * CGNAT、组播 / 保留等非公网 IP（含 127.1、2130706433、0x7f000001 等 inet_aton 式写法）。
+ * 注：域名解析结果由内核侧决定，这里只做字面 host 校验，不做本地 DNS 解析。
+ */
+internal fun isBlockedTestDelayUrl(rawUrl: String): Boolean {
+    val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return true
+    if (uri.scheme?.lowercase() !in setOf("http", "https")) return true
+    if (!uri.userInfo.isNullOrBlank()) return true
+    val host = uri.host?.trim()?.trim('[', ']')?.trimEnd('.')?.lowercase().orEmpty()
+    if (host.isBlank()) return true
+    if (host == "localhost" || host.endsWith(".localhost") ||
+        host.endsWith(".local") || host.endsWith(".internal")
+    ) return true
+    if (host.contains(':')) return isBlockedIpv6(host)
+    val ipv4 = parseIpv4Literal(host)
+    if (ipv4 != null) return isBlockedIpv4(ipv4)
+    // 形似数字 IP 却解析不合法（如 999.1.1.1）：拒绝，避免内核侧宽松解析绕过。
+    if (host.all { it.isDigit() || it == '.' || it == 'x' || it in 'a'..'f' } &&
+        host.any { it.isDigit() }
+    ) return true
+    return false
+}
+
+private fun isBlockedIpv4(octets: IntArray): Boolean {
+    val a = octets[0]; val b = octets[1]
+    return when {
+        a == 0 -> true                                   // 0.0.0.0/8 本机网络
+        a == 10 -> true                                  // 10/8 私网
+        a == 127 -> true                                 // 127/8 回环
+        a == 169 && b == 254 -> true                     // 169.254/16 链路本地（含云元数据）
+        a == 172 && b in 16..31 -> true                  // 172.16/12 私网
+        a == 192 && b == 168 -> true                     // 192.168/16 私网
+        a == 192 && b == 0 -> true                       // 192.0.0/24、192.0.2/24 保留/文档
+        a == 100 && b in 64..127 -> true                 // 100.64/10 CGNAT
+        a == 198 && (b == 18 || b == 19 || b == 51) -> true // 198.18/15 基准、198.51.100/24 文档
+        a == 203 && b == 0 -> true                       // 203.0.113/24 文档
+        a >= 224 -> true                                 // 组播 / 保留 / 广播
+        else -> false
+    }
+}
+
+private fun isBlockedIpv6(host: String): Boolean {
+    val h = host.substringBefore('%') // 去掉 zone id
+    if (h == "::" || h == "::1" || h == "0:0:0:0:0:0:0:0" || h == "0:0:0:0:0:0:0:1") return true
+    // IPv4-mapped / compatible 尾巴，如 ::ffff:127.0.0.1
+    val tail = h.substringAfterLast(':')
+    if (tail.contains('.')) {
+        val v4 = parseIpv4Literal(tail) ?: return true
+        if (isBlockedIpv4(v4)) return true
+    }
+    // IPv4-mapped（::ffff:a.b.c.d / ::ffff:xxxx:xxxx）按内嵌 IPv4 判定，不误判为组播
+    if (h.startsWith("::ffff:") || h.startsWith("0:0:0:0:0:ffff:")) {
+        if (tail.contains('.')) return false // 内嵌 IPv4 已在上面校验且为公网
+        val segs = h.substringAfterLast("ffff:").split(':')
+        if (segs.size == 2) {
+            val hi = segs[0].toIntOrNull(16) ?: return true
+            val lo = segs[1].toIntOrNull(16) ?: return true
+            return isBlockedIpv4(intArrayOf(hi shr 8, hi and 0xff, lo shr 8, lo and 0xff))
+        }
+        return true
+    }
+    val first = h.split(':').firstOrNull { it.isNotBlank() }?.toIntOrNull(16) ?: return true
+    return when {
+        first in 0xfe80..0xfebf -> true  // fe80::/10 链路本地
+        first in 0xfc00..0xfdff -> true  // fc00::/7 唯一本地
+        first in 0xff00..0xffff -> true  // ff00::/8 组播
+        first == 0x2001 && h.startsWith("2001:db8") -> true // 文档地址
+        else -> false
+    }
+}
+
+/**
+ * 解析 IPv4 字面量，兼容 inet_aton 写法：1–4 段，每段十进制 / 八进制(0 前缀) / 十六进制(0x 前缀)，
+ * 末段可占剩余字节（如 127.1、2130706433）。不是数字 IP 时返回 null。
+ */
+private fun parseIpv4Literal(host: String): IntArray? {
+    val parts = host.split('.')
+    if (parts.size !in 1..4) return null
+    val values = LongArray(parts.size)
+    for ((i, part) in parts.withIndex()) {
+        if (part.isBlank()) return null
+        val v = when {
+            part.startsWith("0x", ignoreCase = true) -> part.drop(2).toLongOrNull(16)
+            part.length > 1 && part.startsWith("0") -> part.toLongOrNull(8)
+            part.all { it.isDigit() } -> part.toLongOrNull(10)
+            else -> null
+        } ?: return null
+        if (v < 0) return null
+        values[i] = v
+    }
+    // 前 n-1 段各占 1 字节，末段占剩余字节
+    for (i in 0 until values.lastIndex) if (values[i] > 255) return null
+    val lastBytes = 4 - values.lastIndex
+    if (values.last() >= (1L shl (8 * lastBytes))) return null
+    val octets = IntArray(4)
+    for (i in 0 until values.lastIndex) octets[i] = values[i].toInt()
+    var rest = values.last()
+    for (i in 3 downTo values.lastIndex) {
+        octets[i] = (rest and 0xff).toInt()
+        rest = rest shr 8
+    }
+    return octets
 }

@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.net.URI
 
 /**
  * 远程诊断 / 白名单控制的进程内运行时状态（[QingyuRemoteService] 写入，UI 只读）。
@@ -49,9 +50,36 @@ object RemoteRuntime {
         _stateUpdates.tryEmit(state)
     }
 
-    /** Relay URL 与 Device Token 是否都已填写（默认都是空字符串，绝不硬编码）。 */
+    /**
+     * Relay URL 与 Device Token 是否都已填写且 URL 安全（默认都是空字符串，绝不硬编码）。
+     *
+     * REMOTE-71 / S5：Device Token 会随心跳以 Bearer 头发出，禁止非 loopback 的 `http://`
+     * 明文 relay，避免令牌与远程指令在链路上被窃听 / 篡改。`https://` 任意 host 可用；
+     * `http://` 只允许本机 loopback（localhost / 127.0.0.0/8 / ::1）供本地调试；
+     * 其他 scheme、无 host、带 userinfo 的 URL 一律视为未配置。
+     */
     fun isConfigured(state: AppState): Boolean =
-        state.remoteRelayUrl.isNotBlank() && state.remoteDeviceToken.isNotBlank()
+        state.remoteDeviceToken.isNotBlank() && isRelayUrlAllowed(state.remoteRelayUrl)
+
+    /** Relay URL 是否允许使用：https 任意 host；http 仅 loopback；其余拒绝。 */
+    fun isRelayUrlAllowed(rawUrl: String): Boolean {
+        val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return false
+        val host = uri.host?.trim()?.trim('[', ']')?.trimEnd('.')?.lowercase().orEmpty()
+        if (host.isBlank() || !uri.userInfo.isNullOrBlank()) return false
+        return when (uri.scheme?.lowercase()) {
+            "https" -> true
+            "http" -> isLoopbackHost(host)
+            else -> false
+        }
+    }
+
+    private fun isLoopbackHost(host: String): Boolean {
+        if (host == "localhost" || host == "::1" || host == "0:0:0:0:0:0:0:1") return true
+        val parts = host.split('.')
+        if (parts.size != 4) return false
+        val octets = parts.map { it.toIntOrNull() ?: return false }
+        return octets.all { it in 0..255 } && octets[0] == 127
+    }
 
     /** 连接状态胶囊文字：已关闭 / 未配置 / 已断开 / 重连中 / 在线 · 刚刚心跳 */
     fun statusLabel(state: AppState, s: State, nowMs: Long = System.currentTimeMillis()): String {
