@@ -9,6 +9,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -798,6 +800,7 @@ private fun RuleSetRow(
  * v0.3.0 规则编辑页（全屏 Dialog，新建与编辑共用）：
  * 名称 / 匹配类型 / 匹配内容 / 目标可用策略（打开统一「可用策略」选择器）/ 启用 / 保存 / 删除。
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RuleEditorDialog(
     state: AppState,
@@ -811,6 +814,8 @@ private fun RuleEditorDialog(
     val c = LocalQyColors.current
     var draft by remember(initial.id, isNew) { mutableStateOf(initial) }
     var pickerOpen by remember { mutableStateOf(false) }
+    // POL-69：内联校验错误。空内容时不关闭页面、不丢草稿，只在表单内提示。
+    var formError by remember(initial.id, isNew) { mutableStateOf("") }
     val isFinal = draft.matchType == "FINAL"
     val isLogic = draft.matchType in Defaults.logicTypes
     val needsNoResolve = draft.matchType in setOf("IP-CIDR", "IP-CIDR6", "GEOIP", "IP-ASN")
@@ -818,6 +823,20 @@ private fun RuleEditorDialog(
         "reject" -> draft.target.ifBlank { "REJECT" }
         "direct" -> "DIRECT"
         else -> labels[draft.target] ?: draft.target.ifBlank { "未选择" }
+    }
+
+    // POL-69：唯一主提交入口的校验。校验不过只置 formError 并留在本页（草稿保留），不回调 onSave。
+    fun submit() {
+        formError = when {
+            !isFinal && !isLogic && draft.pattern.isBlank() ->
+                "匹配内容不能为空，请填写后再${if (isNew) "添加" else "保存"}"
+            isLogic && draft.subRules.isEmpty() ->
+                "逻辑规则缺少子条件，请补全后再保存"
+            draft.action == "proxy" && draft.target.isBlank() ->
+                "尚未选择目标策略，请先选择可用策略"
+            else -> ""
+        }
+        if (formError.isEmpty()) onSave(draft)
     }
 
     Dialog(
@@ -831,10 +850,10 @@ private fun RuleEditorDialog(
                 .padding(horizontal = 16.dp)
                 .padding(top = 8.dp),
         ) {
+            // POL-69：同屏只保留底部一个主提交按钮，顶栏不再放第二个「保存」入口。
             QyTopBar(
                 title = if (isNew) "添加规则" else "编辑规则",
                 onBack = onDismiss,
-                actions = { TopActionButton(text = "保存", onClick = { onSave(draft) }, primary = true) },
             )
             Column(
                 modifier = Modifier
@@ -853,19 +872,26 @@ private fun RuleEditorDialog(
                         Spacer(Modifier.height(12.dp))
                         Text(text = "匹配类型", color = c.text2, fontSize = 12.5.sp)
                         Spacer(Modifier.height(6.dp))
-                        Row(
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        // POL-69：匹配类型 chips 换行排布（此前横向滚动，右侧类型被截断看不见）。
+                        FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             RuleMatchTypes.forEach { t ->
-                                PillChip(text = t, selected = draft.matchType == t, onClick = { draft = draft.copy(matchType = t) })
+                                PillChip(text = t, selected = draft.matchType == t, onClick = {
+                                    draft = draft.copy(matchType = t)
+                                    formError = ""
+                                })
                             }
                         }
                         if (!isFinal && !isLogic) {
                             Spacer(Modifier.height(12.dp))
                             QyField(
                                 value = draft.pattern,
-                                onValueChange = { draft = draft.copy(pattern = it) },
+                                onValueChange = {
+                                    draft = draft.copy(pattern = it)
+                                    if (it.isNotBlank()) formError = ""
+                                },
                                 label = "匹配内容（多个用逗号分隔）",
                                 placeholder = when (draft.matchType) {
                                     "IP-CIDR" -> "192.0.2.0/24"
@@ -932,8 +958,7 @@ private fun RuleEditorDialog(
                                 fontSize = 12.sp,
                             )
                         }
-                        PolicyCapsule(text = targetText, action = draft.action)
-                        Spacer(Modifier.width(6.dp))
+                        // POL-69：左侧标题已是目标策略名，不再重复同名胶囊。
                         Text(text = "›", color = c.text3, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
@@ -954,10 +979,20 @@ private fun RuleEditorDialog(
                     }
                 }
 
+                if (formError.isNotEmpty()) {
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        text = formError,
+                        color = c.bad,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                    )
+                }
                 Spacer(Modifier.height(14.dp))
                 QyButton(
                     text = if (isNew) "添加规则" else "保存修改",
-                    onClick = { onSave(draft) },
+                    onClick = { submit() },
                     modifier = Modifier.fillMaxWidth(),
                 )
                 if (onDelete != null) {
@@ -984,6 +1019,7 @@ private fun RuleEditorDialog(
                 onDismiss = { pickerOpen = false },
                 onPick = { action, target ->
                     draft = draft.copy(action = action, target = target)
+                    formError = ""
                     pickerOpen = false
                 },
             )
@@ -991,6 +1027,7 @@ private fun RuleEditorDialog(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AddRuleSetDialog(
     state: AppState,
@@ -1002,6 +1039,8 @@ private fun AddRuleSetDialog(
     var url by remember { mutableStateOf("") }
     var action by remember { mutableStateOf("proxy") }
     var target by remember { mutableStateOf(state.groups.firstOrNull()?.id ?: "direct") }
+    // POL-69：空名称/空链接内联报错并保持弹窗打开，不丢已填内容。
+    var formError by remember { mutableStateOf("") }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1010,9 +1049,13 @@ private fun AddRuleSetDialog(
         title = { Text(text = "新增远程规则集", fontSize = 17.sp, fontWeight = FontWeight.Bold) },
         text = {
             Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                QyField(value = name, onValueChange = { name = it }, label = "规则集名称", placeholder = "如：Ad_Reject.list")
+                QyField(value = name, onValueChange = { name = it; if (it.isNotBlank()) formError = "" }, label = "规则集名称", placeholder = "如：Ad_Reject.list")
                 Spacer(Modifier.height(10.dp))
-                QyField(value = url, onValueChange = { url = it }, label = "规则集链接（.list / .mrs）", placeholder = "https://example.com/rules/ads.list")
+                QyField(value = url, onValueChange = { url = it; if (it.isNotBlank()) formError = "" }, label = "规则集链接（.list / .mrs）", placeholder = "https://example.com/rules/ads.list")
+                if (formError.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(text = formError, color = c.bad, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                }
                 Spacer(Modifier.height(10.dp))
                 Text(text = "命中动作", color = c.text2, fontSize = 12.5.sp)
                 Spacer(Modifier.height(6.dp))
@@ -1025,9 +1068,9 @@ private fun AddRuleSetDialog(
                 if (action == "proxy") {
                     Text(text = "目标策略组", color = c.text2, fontSize = 12.5.sp)
                     Spacer(Modifier.height(6.dp))
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         state.groups.forEach { g ->
                             PillChip(text = g.name, selected = target == g.id, onClick = { target = g.id })
@@ -1036,9 +1079,9 @@ private fun AddRuleSetDialog(
                 } else if (action == "reject") {
                     Text(text = "拒绝策略", color = c.text2, fontSize = 12.5.sp)
                     Spacer(Modifier.height(6.dp))
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Defaults.rejectPolicies.forEach { p ->
                             PillChip(text = p, selected = target == p, onClick = { target = p })
@@ -1048,7 +1091,14 @@ private fun AddRuleSetDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = { onConfirm(name, url, action, target) }) {
+            TextButton(onClick = {
+                formError = when {
+                    name.isBlank() -> "规则集名称不能为空"
+                    url.isBlank() -> "规则集链接不能为空"
+                    else -> ""
+                }
+                if (formError.isEmpty()) onConfirm(name.trim(), url.trim(), action, target)
+            }) {
                 Text(text = "添加", color = c.accent, fontWeight = FontWeight.SemiBold)
             }
         },
