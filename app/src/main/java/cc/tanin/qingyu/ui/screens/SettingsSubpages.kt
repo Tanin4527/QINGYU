@@ -77,6 +77,7 @@ import cc.tanin.qingyu.core.net.UpdateManager
 import cc.tanin.qingyu.core.net.UpdateMirrors
 import cc.tanin.qingyu.ui.MirrorProbeState
 import cc.tanin.qingyu.ui.UpdateUiState
+import cc.tanin.qingyu.ui.components.ConfirmDialog
 import cc.tanin.qingyu.ui.components.EmptyState
 import cc.tanin.qingyu.ui.components.GlassGroup
 import cc.tanin.qingyu.ui.components.InfoNote
@@ -362,6 +363,14 @@ fun NetworkSwitchesScreen(
                 trailing = { QySwitch(checked = state.options["bypass_lan"] ?: false, onCheckedChange = { onToggleOption("bypass_lan") }) },
             )
         }
+        // UI-91：运行模式动态显示实际状态，不写死某一 Root 方案名
+        InfoNote(
+            if (state.runMode == RunMode.ROOT) {
+                "当前运行模式：Root（直开 TUN）。切换运行模式请到设置页的「运行模式」。"
+            } else {
+                "当前运行模式：免 Root（VpnService）。切换运行模式请到设置页的「运行模式」。"
+            },
+        )
         InfoNote(
             when {
                 !state.general.allowWifiAccess ->
@@ -409,10 +418,14 @@ fun PerAppScreen(
                     iconEnd = SubBadgePurple.second,
                     showDivider = index < rows.lastIndex,
                     trailing = {
-                        QySwitch(
-                            checked = state.appBypass[app.first] ?: app.third,
-                            onCheckedChange = { onToggleAppBypass(app.first) },
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Tag(text = "示例 / 规划中", kind = "warn")
+                            Spacer(Modifier.width(8.dp))
+                            QySwitch(
+                                checked = state.appBypass[app.first] ?: app.third,
+                                onCheckedChange = { onToggleAppBypass(app.first) },
+                            )
+                        }
                     },
                 )
             }
@@ -436,6 +449,7 @@ fun WifiAutoScreen(
 ) {
     val c = LocalQyColors.current
     var showAddSsid by remember { mutableStateOf(false) }
+    var pendingDeleteSsid by remember { mutableStateOf<SsidRule?>(null) }
     val enabledCount = remember(state.ssids) { state.ssids.count { it.on } }
 
     LazyColumn(
@@ -494,7 +508,7 @@ fun WifiAutoScreen(
                         .fillMaxWidth()
                         .glassGroupItem(index, state.ssids.size, c),
                 ) {
-                    WifiSsidRow(rule = rule, onToggle = { onToggleSsid(rule.id) }, onDelete = { onDeleteSsid(rule.id) })
+                    WifiSsidRow(rule = rule, onToggle = { onToggleSsid(rule.id) }, onDelete = { pendingDeleteSsid = rule })
                 }
             }
         }
@@ -504,6 +518,16 @@ fun WifiAutoScreen(
                 InfoNote("按当前 Wi-Fi SSID 切换分流模式由 App 侧用 ConnectivityManager / WifiManager 实现（真机阶段接入）。停用的 Wi-Fi 规则不会写入 ssid-trigger。")
             }
         }
+    }
+
+    pendingDeleteSsid?.let { rule ->
+        ConfirmDialog(
+            title = "删除 Wi-Fi 规则",
+            message = "确定删除「${rule.ssid}」？删除后将无法恢复。",
+            confirmText = "删除",
+            onConfirm = { onDeleteSsid(rule.id) },
+            onDismiss = { pendingDeleteSsid = null },
+        )
     }
 
     if (showAddSsid) {
@@ -527,14 +551,19 @@ private fun WifiSsidRow(rule: SsidRule, onToggle: () -> Unit, onDelete: () -> Un
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = rule.ssid,
-                color = c.text,
-                fontSize = 14.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = rule.ssid,
+                    color = c.text,
+                    fontSize = 14.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                Spacer(Modifier.width(6.dp))
+                Tag(text = "示例 / 规划中", kind = "warn")
+            }
             Text(
                 text = "切到 · ${Defaults.modeLabels[rule.mode] ?: rule.mode}",
                 color = c.text2,
@@ -545,6 +574,8 @@ private fun WifiSsidRow(rule: SsidRule, onToggle: () -> Unit, onDelete: () -> Un
             Tag(text = "停用", kind = "muted")
         }
         QySwitch(checked = rule.on, onCheckedChange = { onToggle() })
+        // UI-91：开关与删除 × 区隔 ≥16dp，避免误触危险操作（删除另有确认弹窗）
+        Spacer(Modifier.width(16.dp))
         Text(
             text = "✕",
             color = c.bad,

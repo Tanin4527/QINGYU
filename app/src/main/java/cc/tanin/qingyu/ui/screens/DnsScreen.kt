@@ -295,6 +295,10 @@ private fun HostmapRow(entry: HostMapEntry, onDelete: () -> Unit) {
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
                     )
+                    if (entry.type != "ip" && entry.type != "ip2ip") {
+                        Spacer(Modifier.width(6.dp))
+                        Tag(text = "示例 / 规划中", kind = "warn")
+                    }
                     if (entry.useInProxy) {
                         Spacer(Modifier.width(6.dp))
                         Tag(text = "use-in-proxy", kind = "sub")
@@ -309,6 +313,8 @@ private fun HostmapRow(entry: HostMapEntry, onDelete: () -> Unit) {
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+            // UI-91：内容区与删除 × 区隔 ≥16dp（删除另有确认弹窗）
+            Spacer(Modifier.width(16.dp))
             Text(
                 text = "✕",
                 color = c.bad,
