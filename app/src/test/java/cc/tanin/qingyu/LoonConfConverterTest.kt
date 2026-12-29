@@ -228,6 +228,7 @@ class LoonConfConverterTest {
         assertFalse(proxyBlock.contains("img-url"))
         assertFalse(yaml.contains("img-url"))
         assertFalse(yaml.contains("#1E90FF"))
+        assertTrue(groups.contains("# ssid 降级标记：原 Loon ssid 场景组"))
         assertTrue(groups.contains("- name: \"SSIDGroup\""))
         val ssidBlock = groups.substringAfter("- name: \"SSIDGroup\"").substringBefore("- name:")
         assertTrue(ssidBlock.contains("type: select"))
@@ -302,7 +303,8 @@ class LoonConfConverterTest {
         assertTrue(w.contains("DisabledSub"))
         assertTrue(w.contains("MissingSub"))
         assertTrue(w.contains("GhostNode"))
-        assertTrue(w.contains("ssid 类型"))
+        assertTrue(w.contains("1 个 ssid 场景组已降级为普通手动组"))
+        assertEquals(1, report.warnings.count { it.contains("个 ssid 场景组已降级为普通手动组") })
         assertTrue(w.contains(">=443"))
         assertTrue(w.contains("USER-AGENT"))
         assertTrue(w.contains("URL-REGEX"))
@@ -727,6 +729,56 @@ class LoonConfConverterTest {
         assertNotNull(DefaultTemplate.PROFILE_NAME)
     }
 
+    @Test
+    fun ssidGroupsMergeIntoOneSummaryWarningAndKeepRuleReferences() {
+        // POL-92A：多个 ssid 场景组 → 一条汇总提醒 + 逐组注释标记，组名不变、规则引用完整
+        val conf = listOf(
+            "[General]",
+            "dns-server = 223.5.5.5",
+            "",
+            "[Proxy]",
+            "HK-SS = Shadowsocks, hk.example.com, 8388, aes-128-gcm, \"example-pass\"",
+            "",
+            "[Proxy Group]",
+            "HomeScene = ssid, default=HK-SS, cellular=DIRECT, \"Example Wi-Fi\"=DIRECT",
+            "OfficeScene = ssid, default=DIRECT, cellular=HK-SS",
+            "TravelScene = ssid, default=HK-SS, cellular=HK-SS",
+            "Manual = select, HK-SS, DIRECT",
+            "",
+            "[Rule]",
+            "DOMAIN-SUFFIX,example.com,HomeScene",
+            "DOMAIN-SUFFIX,example.org,OfficeScene",
+            "FINAL,TravelScene",
+        ).joinToString("\n")
+        val res = LoonConfConverter.convert(conf, "ssid-merge.conf")
+        val yaml = res.yaml
+        assertTrue(LoonConfConverter.sanityCheck(yaml).isEmpty())
+
+        val ssidWarnings = res.report.warnings.filter { it.contains("个 ssid 场景组已降级为普通手动组") }
+        assertEquals(1, ssidWarnings.size)
+        assertTrue(ssidWarnings[0].contains("3 个 ssid 场景组已降级为普通手动组"))
+        assertTrue(ssidWarnings[0].contains("「HomeScene」"))
+        assertTrue(ssidWarnings[0].contains("「OfficeScene」"))
+        assertTrue(ssidWarnings[0].contains("「TravelScene」"))
+        assertFalse(res.report.warnings.any { it.contains("为 ssid 类型") })
+
+        val groups = section(yaml, "proxy-groups")
+        assertEquals(3, occurrences(groups, "# ssid 降级标记"))
+        for (name in listOf("HomeScene", "OfficeScene", "TravelScene")) {
+            val block = groups.substringAfter("- name: \"$name\"").substringBefore("- name:")
+            assertTrue(block.contains("type: select"))
+        }
+        // 非 ssid 组不带降级标记
+        val manualBlock = groups.substringAfter("- name: \"Manual\"").substringBefore("\n\n")
+        assertFalse(manualBlock.contains("ssid 降级标记"))
+
+        // 规则引用不破：仍指向原组名，FINAL → MATCH 指向降级后的 TravelScene
+        val rules = section(yaml, "rules")
+        assertTrue(rules.contains("  - \"DOMAIN-SUFFIX,example.com,HomeScene\""))
+        assertTrue(rules.contains("  - \"DOMAIN-SUFFIX,example.org,OfficeScene\""))
+        assertTrue(rules.trimEnd().endsWith("  - \"MATCH,TravelScene\""))
+    }
+
     // ============================================================ iKeLee 2025-11-08 真实模板矩阵（8 份）
 
     private fun fixture(name: String): String =
@@ -786,7 +838,11 @@ class LoonConfConverterTest {
         assertTrue(groups.contains("- name: \"美国自动场景\"\n    type: select\n    proxies: [\"美国自动策略\", \"DIRECT\"]"))
         assertEquals(6, occurrences(groups, "type: url-test"))
         assertEquals(1, occurrences(groups, "type: fallback"))
-        assertEquals(14, occurrences(report.warnings.joinToString("\n"), "为 ssid 类型"))
+        // POL-92A：14 个 ssid 场景组只出一条汇总提醒（不再逐组刷屏），逐组注释标记 14 处
+        assertEquals(1, report.warnings.count { it.contains("个 ssid 场景组已降级为普通手动组") })
+        assertTrue(report.warnings.any { it.contains("14 个 ssid 场景组已降级为普通手动组") })
+        assertEquals(0, occurrences(report.warnings.joinToString("\n"), "为 ssid 类型"))
+        assertEquals(14, occurrences(groups, "# ssid 降级标记"))
         assertTrue(
             groups.contains(
                 "- name: \"香港自动策略\"\n    type: url-test\n    proxies: [\"香港节点\"]\n" +
@@ -970,7 +1026,8 @@ class LoonConfConverterTest {
         assertEquals(8, occurrences(groups, "proxies: \\[\"DIRECT\"\\]"))
         assertEquals(0, occurrences(groups, "type: url-test"))
         assertEquals(0, occurrences(groups, "type: fallback"))
-        assertEquals(0, occurrences(report.warnings.joinToString("\n"), "为 ssid 类型"))
+        assertEquals(0, report.warnings.count { it.contains("个 ssid 场景组已降级为普通手动组") })
+        assertEquals(0, occurrences(groups, "# ssid 降级标记"))
         assertTrue(groups.contains("- name: \"香港手动策略\"\n    type: select\n    proxies: [\"香港节点\"]"))
         assertTrue(groups.contains("- name: \"全球手动策略\"\n    type: select\n    proxies: [\"全球节点\"]"))
 
@@ -1138,7 +1195,10 @@ class LoonConfConverterTest {
         // [Proxy Group] 14 ssid + 48 组（含 6 url-test / 6 fallback 故障转移 + 1 兜底 / 6 load-balance）
         val groups = section(yaml, "proxy-groups")
         assertEquals(8, occurrences(groups, "proxies: \\[\"DIRECT\"\\]"))
-        assertEquals(14, report.warnings.count { it.contains("为 ssid 类型") })
+        // POL-92A：同 advanced，14 个 ssid 组合并为一条汇总提醒 + 14 处注释标记
+        assertEquals(1, report.warnings.count { it.contains("个 ssid 场景组已降级为普通手动组") })
+        assertTrue(report.warnings.any { it.contains("14 个 ssid 场景组已降级为普通手动组") })
+        assertEquals(14, occurrences(groups, "# ssid 降级标记"))
         assertEquals(6, occurrences(groups, "type: url-test"))
         assertEquals(7, occurrences(groups, "type: fallback"))
         assertEquals(6, occurrences(groups, "type: load-balance"))
