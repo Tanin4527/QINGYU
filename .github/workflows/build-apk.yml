@@ -56,15 +56,60 @@ jobs:
       # 下载 MetaCubeX/mihomo 真内核（不进 git，.gitignore 已忽略 app/src/main/jniLibs/）：
       # mihomo-android-arm64-v8-<ver>.gz → 解压为 app/src/main/jniLibs/arm64-v8a/libmihomo.so 并 chmod +x。
       # 系统安装时由 legacy packaging 解压到 applicationInfo.nativeLibraryDir/libmihomo.so，供 app 以 exec 启动。
+      # CI-74：下载前强校验官方 GitHub Release API 返回的 asset digest（sha256:...），并与工作流内
+      # 固定的 MIHOMO_SHA256 交叉比对；摘要为空 / 格式非法 / 与固定值或实际文件不一致一律 exit 1 fail-closed。
       # ------------------------------------------------------------------
       - name: Fetch mihomo core (${{ env.MIHOMO_VERSION }} · android-arm64-v8a)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MIHOMO_SHA256: 940699606b2e00110db6190615cac44201b7bc58ad3dac9bf5e0466a112782e2
         run: |
           set -euo pipefail
           ASSET="mihomo-android-arm64-v8-${MIHOMO_VERSION}.gz"
           URL="https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/${ASSET}"
+          API_URL="https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/${MIHOMO_VERSION}"
           OUT=app/src/main/jniLibs/arm64-v8a/libmihomo.so
-          mkdir -p app/src/main/jniLibs/arm64-v8a
+
+          # 1) 从官方 Release API 取 asset 的 digest（带 GITHUB_TOKEN 避开匿名限流；JSON 解析失败直接 fail-closed）
+          curl -fsSL --retry 3 --retry-delay 2 \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            -o /tmp/mihomo-release.json "${API_URL}"
+          DIGEST="$(python3 - "${ASSET}" /tmp/mihomo-release.json <<'PY'
+          import json, sys
+          asset, path = sys.argv[1], sys.argv[2]
+          with open(path, encoding="utf-8") as fh:
+              data = json.load(fh)
+          for item in data.get("assets", []):
+              if item.get("name") == asset:
+                  print(str(item.get("digest") or "").strip())
+                  break
+          PY
+          )"
+          if [ -z "${DIGEST}" ]; then
+            echo "::error::官方 Release API 未返回 ${ASSET} 的 digest（摘要为空），fail-closed 终止构建"
+            exit 1
+          fi
+          case "${DIGEST}" in
+            sha256:*) EXPECTED="$(printf '%s' "${DIGEST#sha256:}" | tr 'A-F' 'a-f')" ;;
+            *) echo "::error::官方摘要格式非法（需要 sha256:...）：${DIGEST}"; exit 1 ;;
+          esac
+          if [ "${EXPECTED}" != "${MIHOMO_SHA256}" ]; then
+            echo "::error::官方摘要 ${EXPECTED} 与工作流固定值 MIHOMO_SHA256=${MIHOMO_SHA256} 不一致，fail-closed 终止构建"
+            exit 1
+          fi
+
+          # 2) 下载压缩包并强校验 SHA-256；不一致立即删除并 exit 1
           curl -fL --retry 3 --retry-delay 2 -o "/tmp/${ASSET}" "${URL}"
+          ACTUAL="$(sha256sum "/tmp/${ASSET}" | awk '{print $1}')"
+          if [ "${ACTUAL}" != "${EXPECTED}" ]; then
+            rm -f "/tmp/${ASSET}"
+            echo "::error::mihomo 压缩包 SHA-256 校验失败（期望 ${EXPECTED}，实际 ${ACTUAL}），fail-closed 终止构建"
+            exit 1
+          fi
+          echo "OK: ${ASSET} SHA-256 与官方 Release digest 一致：${ACTUAL}"
+
+          mkdir -p app/src/main/jniLibs/arm64-v8a
           gzip -dc "/tmp/${ASSET}" > "${OUT}"
           chmod +x "${OUT}"
           ls -lh "${OUT}"
