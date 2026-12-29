@@ -1,7 +1,10 @@
 package cc.tanin.qingyu.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -37,10 +40,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -77,7 +81,6 @@ import cc.tanin.qingyu.ui.components.TopActionButton
 import cc.tanin.qingyu.ui.components.buildMemberOptions
 import cc.tanin.qingyu.ui.components.rememberQyHaptics
 import cc.tanin.qingyu.ui.theme.LocalQyColors
-import kotlinx.coroutines.launch
 
 private val GroupTypes = listOf("select", "url-test", "fallback", "load-balance", "ssid")
 private val LoadBalanceAlgorithms = listOf("PCC", "Round-Robin", "Random")
@@ -109,7 +112,12 @@ fun PoliciesScreen(
     var search by remember { mutableStateOf("") }
     // UI-20：手风琴单展开（同时只展开一组）。默认全部折叠为 v0.3.0 既定决策且被
     // sanity_check 门禁锁定，故不做默认展开主组；⋯ 菜单提供一键「展开主策略组」。
-    var expandedId by remember { mutableStateOf<String?>(null) }
+    // POL-92B：expandedId 用 rememberSaveable，配置变更 / 进程重建后保留展开组。
+    var expandedId by rememberSaveable { mutableStateOf<String?>(null) }
+    // POL-92B：底部「辅助分组」折叠区展开态（默认折叠），同样跨重建保留。
+    var auxExpanded by rememberSaveable { mutableStateOf(false) }
+    // POL-92B：嵌套跳转待滚动目标，等搜索清空、列表重建后再定位（见下方 LaunchedEffect）。
+    var pendingJumpId by rememberSaveable { mutableStateOf<String?>(null) }
     var showAdd by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<ProxyGroup?>(null) }
     var editingId by remember { mutableStateOf<String?>(null) }
@@ -127,7 +135,6 @@ fun PoliciesScreen(
         }
     }
     val listState = rememberLazyListState()
-    val scope = rememberCoroutineScope()
     val q = remember(search) { search.trim().lowercase() }
     val filteredGroups = remember(state.groups, state.nodes, state.groupSelections, labels, groupsById, q) {
         if (q.isEmpty()) state.groups
@@ -152,16 +159,47 @@ fun PoliciesScreen(
     }
     // UI-89：内核未连接时界面上的延迟是本地估算（VM-55），徽标必须标「估」不得冒充实测。
     val latencyEstimated = !state.connected
-    // v0.3.13：展开嵌套策略组并滚到对应卡片（切换 expandedId，清空搜索后定位 item 下标）。
-    // LazyColumn 前 3 个 item 固定是 topbar / search_bar / summary，策略组从下标 3 开始。
+    // POL-92B 分层置顶：主入口 / 核心分流组最前，其次多成员可切换组（组内保持原顺序）；
+    // 底层单成员包装组与已降级 ssid 场景组归入辅助分组，默认收进底部折叠区。
+    // 搜索时不折叠（被折叠的辅助组仍可搜到）；排序模式按原顺序全量展示，保证 ↑↓ 移动可预期。
+    val primaryGroups = remember(filteredGroups) {
+        filteredGroups.filter { !isAuxiliaryGroup(it) }
+            .sortedBy { if (isMainEntryGroup(it)) 0 else 1 }
+    }
+    val auxiliaryGroups = remember(filteredGroups) {
+        filteredGroups.filter { isAuxiliaryGroup(it) }
+    }
+    val showAuxSection = q.isEmpty() && !sortMode && auxiliaryGroups.isNotEmpty()
+    val displayedGroups = remember(primaryGroups, auxiliaryGroups, q, sortMode, auxExpanded) {
+        when {
+            sortMode -> filteredGroups
+            q.isNotEmpty() -> primaryGroups + auxiliaryGroups
+            auxExpanded -> primaryGroups + auxiliaryGroups
+            else -> primaryGroups
+        }
+    }
+    // v0.3.13 / POL-92B：展开嵌套策略组并滚到对应卡片。清空搜索后不能立刻按旧下标滚动
+    // （列表尚未重建、目标可能不在当前过滤结果里），改为记 pendingJumpId，由
+    // LaunchedEffect(pendingJumpId, search) 等搜索清空、列表重建后再定位滚动，不丢滚动。
+    // LazyColumn 前 3 个 item 固定是 topbar / search_bar / summary，策略组从下标 3 开始；
+    // 目标在辅助区时其上方还有一个「辅助分组」折叠头 item，下标再 +1。
     fun jumpToGroup(targetId: String) {
         expandedId = targetId
-        if (search.isNotBlank()) {
-            search = ""
-            return
+        if (state.groups.firstOrNull { it.id == targetId }?.let { isAuxiliaryGroup(it) } == true) {
+            auxExpanded = true
         }
-        val idx = state.groups.indexOfFirst { it.id == targetId }
-        if (idx >= 0) scope.launch { listState.animateScrollToItem(3 + idx) }
+        if (search.isNotBlank()) search = ""
+        pendingJumpId = targetId
+    }
+    LaunchedEffect(pendingJumpId, search) {
+        val targetId = pendingJumpId ?: return@LaunchedEffect
+        if (search.isNotBlank()) return@LaunchedEffect
+        val idx = displayedGroups.indexOfFirst { it.id == targetId }
+        if (idx < 0) return@LaunchedEffect
+        val auxHeaderOffset =
+            if (showAuxSection && auxExpanded && auxiliaryGroups.any { it.id == targetId }) 1 else 0
+        listState.animateScrollToItem(3 + auxHeaderOffset + idx)
+        pendingJumpId = null
     }
 
     QyPullRefreshBox(
@@ -284,7 +322,7 @@ fun PoliciesScreen(
             }
         }
         items(
-            items = filteredGroups,
+            items = if (showAuxSection) primaryGroups else displayedGroups,
             key = { group -> "group_${group.id}" },
             contentType = { "group" },
         ) { group ->
@@ -299,8 +337,8 @@ fun PoliciesScreen(
                 expanded = expandedId == group.id,
                 selected = selectedId,
                 sortMode = sortMode,
-                canMoveUp = filteredGroups.firstOrNull()?.id != group.id,
-                canMoveDown = filteredGroups.lastOrNull()?.id != group.id,
+                canMoveUp = displayedGroups.firstOrNull()?.id != group.id,
+                canMoveDown = displayedGroups.lastOrNull()?.id != group.id,
                 onToggleExpand = { expandedId = if (expandedId == group.id) null else group.id },
                 onSelectItem = onSelectItem,
                 onOpenGroup = { nestedId -> jumpToGroup(nestedId) },
@@ -309,6 +347,75 @@ fun PoliciesScreen(
                 onMoveUp = { onMoveGroup(group.id, -1) },
                 onMoveDown = { onMoveGroup(group.id, 1) },
             )
+        }
+        if (showAuxSection) {
+            item(key = "aux_header", contentType = "header") {
+                GlassGroup(modifier = Modifier.padding(bottom = 10.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                haptics.tick()
+                                auxExpanded = !auxExpanded
+                            }
+                            .padding(horizontal = 15.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (auxExpanded) {
+                                    "辅助分组（点击收起，${auxiliaryGroups.size} 个）"
+                                } else {
+                                    "辅助分组（点击展开，${auxiliaryGroups.size} 个）"
+                                },
+                                color = c.text2,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "单成员包装组 / ssid 场景组，搜索仍可找到",
+                                color = c.text3,
+                                fontSize = 12.sp,
+                            )
+                        }
+                        Text(
+                            text = if (auxExpanded) "收起" else "展开",
+                            color = c.accent,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
+            if (auxExpanded) {
+                items(
+                    items = auxiliaryGroups,
+                    key = { group -> "group_${group.id}" },
+                    contentType = { "group" },
+                ) { group ->
+                    val selectedId = selectedIdOf(state, group)
+                    GroupCard(
+                        labels = labels,
+                        group = group,
+                        groupsById = groupsById,
+                        groupSelections = state.groupSelections,
+                        nodesByKey = nodesByKey,
+                        latencyEstimated = latencyEstimated,
+                        expanded = expandedId == group.id,
+                        selected = selectedId,
+                        sortMode = sortMode,
+                        canMoveUp = displayedGroups.firstOrNull()?.id != group.id,
+                        canMoveDown = displayedGroups.lastOrNull()?.id != group.id,
+                        onToggleExpand = { expandedId = if (expandedId == group.id) null else group.id },
+                        onSelectItem = onSelectItem,
+                        onOpenGroup = { nestedId -> jumpToGroup(nestedId) },
+                        onEdit = { editingId = group.id },
+                        onDelete = { pendingDelete = group },
+                        onMoveUp = { onMoveGroup(group.id, -1) },
+                        onMoveDown = { onMoveGroup(group.id, 1) },
+                    )
+                }
+            }
         }
         item(key = "note", contentType = "footer") {
             Column {
@@ -370,6 +477,26 @@ private fun preferredMainGroupId(groups: List<ProxyGroup>): String? {
     return groups.firstOrNull { g -> keywords.any { k -> g.name.lowercase().contains(k) } }?.id
         ?: groups.firstOrNull { it.type == "select" }?.id
         ?: groups.firstOrNull()?.id
+}
+
+/**
+ * POL-92B：主入口 / 核心分流组识别（与 [preferredMainGroupId] 同口径并补核心分流词）。
+ * 主入口永远置顶展示，不进辅助折叠区。
+ */
+private fun isMainEntryGroup(group: ProxyGroup): Boolean {
+    val keywords = listOf("主策略", "主入口", "核心分流", "节点选择", "手动选择", "proxy", "select")
+    return keywords.any { k -> group.name.lowercase().contains(k) }
+}
+
+/**
+ * POL-92B：辅助分组判定——已降级 ssid 场景组（mihomo 无对应类型、近似 select），或
+ * 底层单成员（及空成员）包装组，默认收进底部折叠区。带 useProviders / filter 的组
+ * 实际成员由订阅展开、并非单成员，不算辅助；主入口组不算辅助。
+ */
+private fun isAuxiliaryGroup(group: ProxyGroup): Boolean {
+    if (isMainEntryGroup(group)) return false
+    if (group.type == "ssid") return true
+    return group.items.size <= 1 && group.useProviders.isEmpty() && group.filter.isBlank()
 }
 
 @Composable
@@ -515,7 +642,13 @@ private fun GroupCard(
             )
         }
 
-        if (expanded) {
+        // POL-92B：展开区带 expandVertically / shrinkVertically 过渡，不再硬切。
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically(),
+            exit = shrinkVertically(),
+        ) {
+          Column {
             HorizontalDivider(thickness = 0.5.dp, color = c.line)
             Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
                 // v0.3.13：按策略组 type 显示准确引导文案（url-test / fallback / load-balance / select）
@@ -650,6 +783,7 @@ private fun GroupCard(
                     }
                 }
             }
+          }
         }
     }
 }
