@@ -42,6 +42,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import cc.tanin.qingyu.core.remote.DiagBundleExporter
 import cc.tanin.qingyu.ui.components.EmptyState
 import cc.tanin.qingyu.ui.components.GlassGroup
 import cc.tanin.qingyu.ui.components.InfoNote
@@ -52,8 +53,10 @@ import cc.tanin.qingyu.ui.components.TopActionButton
 import cc.tanin.qingyu.ui.components.glassGroupItem
 import cc.tanin.qingyu.ui.components.rememberQyHaptics
 import cc.tanin.qingyu.ui.theme.LocalQyColors
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private val LogFilters = listOf(
     "all" to "全部",
@@ -99,6 +102,8 @@ fun DiagLogScreen(
     var filter by remember { mutableStateOf("all") }
     var refreshing by remember { mutableStateOf(false) }
     var showClearConfirm by remember { mutableStateOf(false) }
+    var exporting by remember { mutableStateOf(false) }
+    var exportedPath by remember { mutableStateOf<String?>(null) }
 
     // 最新日志在最上方：只在日志 / 筛选变化时过滤 + 反转一次，滚动/重组不再重复计算
     val filtered = remember(lines, filter) { lines.filter { matchesLogFilter(it, filter) } }
@@ -119,6 +124,33 @@ fun DiagLogScreen(
                 if (filter == "all") "已复制全部 ${out.size} 条日志" else "已复制筛选后的 ${out.size} 条日志",
                 Toast.LENGTH_SHORT,
             ).show()
+        }
+    }
+
+    // DIAG-129：一键导出脱敏诊断包（mihomo.log + config.yaml + env.json 的 .zip），
+    // 显示导出路径并拉起系统分享；导出在 IO 线程，失败如实 Toast 不假装成功。
+    val exportDiagBundle: () -> Unit = {
+        if (!exporting) {
+            exporting = true
+            scope.launch {
+                val result = runCatching {
+                    withContext(Dispatchers.IO) { DiagBundleExporter.export(context, lines) }
+                }
+                exporting = false
+                result.onSuccess { file ->
+                    exportedPath = file.absolutePath
+                    haptics.confirm()
+                    Toast.makeText(context, "诊断包已导出：${file.name}", Toast.LENGTH_LONG).show()
+                    runCatching {
+                        context.startActivity(DiagBundleExporter.buildShareIntent(context, file))
+                    }.onFailure {
+                        Toast.makeText(context, "无法拉起系统分享，文件已保存在导出路径", Toast.LENGTH_LONG).show()
+                    }
+                }.onFailure { e ->
+                    haptics.warn()
+                    Toast.makeText(context, "导出诊断包失败：${e.message ?: "未知错误"}", Toast.LENGTH_LONG).show()
+                }
+            }
         }
     }
 
@@ -196,6 +228,35 @@ fun DiagLogScreen(
                                 onClick = copyLogs,
                                 primary = true,
                             )
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "脱敏诊断包：日志 + 配置 + 环境摘要（.zip）",
+                                color = c.text2,
+                                fontSize = 12.5.sp,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TopActionButton(
+                                text = if (exporting) "导出中…" else "导出诊断包",
+                                onClick = exportDiagBundle,
+                                primary = true,
+                            )
+                        }
+                        exportedPath?.let { path ->
+                            Spacer(Modifier.height(6.dp))
+                            SelectionContainer {
+                                Text(
+                                    text = "导出路径：$path",
+                                    color = c.text2,
+                                    fontSize = 11.5.sp,
+                                    lineHeight = 16.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                )
+                            }
                         }
                         Spacer(Modifier.height(10.dp))
                     }
