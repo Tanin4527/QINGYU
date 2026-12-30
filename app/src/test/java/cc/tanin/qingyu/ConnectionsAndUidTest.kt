@@ -3,6 +3,7 @@ package cc.tanin.qingyu
 import cc.tanin.qingyu.core.engine.AppAttribution
 import cc.tanin.qingyu.core.engine.ConnectionsLogPolicy
 import cc.tanin.qingyu.core.engine.ConnectionsStreamHandle
+import cc.tanin.qingyu.core.engine.ConnectionsWebSocketUrl
 import cc.tanin.qingyu.core.engine.MihomoApiClient
 import cc.tanin.qingyu.core.engine.MihomoConnection
 import cc.tanin.qingyu.core.engine.MihomoConnections
@@ -240,6 +241,58 @@ class ConnectionsAndUidTest {
         assertEquals(null, socket.closeCode)
         handle.close()
         assertEquals(1, cleanups)
+    }
+
+    // ============================================================ WS-132 URL 鉴权 / 脱敏 / 重连退避
+
+    @Test
+    fun wsUrlCarriesActualPortAndEncodedToken() {
+        // 随机端口必须原样保留（不能回落默认 9090），secret 走 ?token= 且被编码
+        val url = ConnectionsWebSocketUrl.build(
+            "http://127.0.0.1:49152",
+            "example secret+/=",
+        )
+        assertEquals(
+            "ws://127.0.0.1:49152/connections?token=example%20secret%2B%2F%3D",
+            url,
+        )
+    }
+
+    @Test
+    fun wsUrlHttpsPathPrefixBlankSecretAndInvalidBase() {
+        assertEquals(
+            "wss://127.0.0.1:8443/api/connections?token=example-secret",
+            ConnectionsWebSocketUrl.build("https://127.0.0.1:8443/api/", "example-secret"),
+        )
+        // 无 secret 时不拼空 token；非法 base 返回 null 而不是抛异常
+        assertEquals(
+            "ws://127.0.0.1:9090/connections",
+            ConnectionsWebSocketUrl.build("http://127.0.0.1:9090", ""),
+        )
+        assertEquals(null, ConnectionsWebSocketUrl.build("not a url", "example-secret"))
+    }
+
+    @Test
+    fun wsFailureRedactionStripsSecretAndToken() {
+        val secret = "example-secret-value"
+        val redacted = ConnectionsWebSocketUrl.redact(
+            "failed ws://127.0.0.1:49152/connections?token=$secret Bearer $secret",
+            secret,
+        )
+        assertFalse(redacted.contains(secret))
+        assertTrue(redacted.contains("token=***"))
+        assertEquals("未知原因", ConnectionsWebSocketUrl.redact(null, secret))
+        assertEquals("未知原因", ConnectionsWebSocketUrl.redact("", secret))
+    }
+
+    @Test
+    fun wsRetryBackoffCapsAtTenSeconds() {
+        assertEquals(1_000L, ConnectionsLogPolicy.wsRetryDelayMs(0))
+        assertEquals(1_000L, ConnectionsLogPolicy.wsRetryDelayMs(1))
+        assertEquals(2_000L, ConnectionsLogPolicy.wsRetryDelayMs(2))
+        assertEquals(5_000L, ConnectionsLogPolicy.wsRetryDelayMs(3))
+        assertEquals(10_000L, ConnectionsLogPolicy.wsRetryDelayMs(4))
+        assertEquals(10_000L, ConnectionsLogPolicy.wsRetryDelayMs(99))
     }
 
     @Test
