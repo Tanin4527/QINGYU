@@ -134,12 +134,21 @@ class ShadowrocketImporter(
         )
     }
 
-    /** 委托层的 loon.* 损失码改名为 shadowrocket.*，文案同步换名。 */
+    /**
+     * 委托层的 loon.* 损失码改名为 shadowrocket.*，文案同步换名。
+     * 转换器对同名节点是「重复，已跳过后一条」（去重语义），
+     * 统一归为 proxy.duplicate / INFO，与本层去重口径一致。
+     */
     private fun remapLosses(report: LossReport): LossReport = LossReport(
         report.items.map { item ->
+            val isDuplicate = "节点名" in item.sourceItem && "重复" in item.sourceItem
             LossItem(
-                severity = item.severity,
-                code = item.code.removePrefix("loon.").let { "shadowrocket.$it" },
+                severity = if (isDuplicate) LossSeverity.INFO else item.severity,
+                code = if (isDuplicate) {
+                    "proxy.duplicate"
+                } else {
+                    item.code.removePrefix("loon.").let { "shadowrocket.$it" }
+                },
                 sourceItem = item.sourceItem,
                 reason = item.reason
                     .replace("Loon 转换提醒", "Shadowrocket 转换提醒")
