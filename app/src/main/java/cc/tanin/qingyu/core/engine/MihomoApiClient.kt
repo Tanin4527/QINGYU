@@ -4,6 +4,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -11,12 +12,17 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import okhttp3.Call
+import okhttp3.ConnectionPool
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import java.io.Closeable
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** 一条 mihomo 活跃连接（GET /connections 的单条记录）。 */
 data class MihomoConnection(
@@ -192,37 +198,99 @@ data class MihomoConfigsPorts(
 class MihomoApiClient(
     private val baseUrl: String = "http://${MihomoRuntime.API_HOST}:${MihomoRuntime.API_PORT}",
     private val secretProvider: () -> String,
-) {
+) : Closeable {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
-    private val fastHttp: OkHttpClient = OkHttpClient.Builder()
+    // FD-123：四个超时档位共用同一个连接池与 Dispatcher（newBuilder 派生），
+    // close() 一次即可取消全部进行中请求并 evictAll 全部空闲连接。此前每档一个
+    // 独立 OkHttpClient、且从不关闭：每轮开关 VPN 新建一个 ApiClient，旧池里的
+    // keep-alive 连接在内核退出后变成 CLOSE-WAIT 挂在主进程里逐轮累积（FD 泄漏）。
+    // 池上限压到 3 条、keep-alive 60 秒：控制器是本机回环，watch 每 2 秒轮询足够复用。
+    private val connectionPool = ConnectionPool(3, 60, TimeUnit.SECONDS)
+
+    private val baseHttp: OkHttpClient = OkHttpClient.Builder()
+        .connectionPool(connectionPool)
         .connectTimeout(1500, TimeUnit.MILLISECONDS)
+        .retryOnConnectionFailure(false)
+        .build()
+
+    private val fastHttp: OkHttpClient = baseHttp.newBuilder()
         .readTimeout(4, TimeUnit.SECONDS)
         .writeTimeout(4, TimeUnit.SECONDS)
         .callTimeout(6, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(false)
         .build()
 
-    private val oneShotHttp: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(1500, TimeUnit.MILLISECONDS)
+    private val oneShotHttp: OkHttpClient = baseHttp.newBuilder()
         .readTimeout(6, TimeUnit.SECONDS)
         .callTimeout(8, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(false)
         .build()
 
-    private val delayHttp: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(1500, TimeUnit.MILLISECONDS)
+    private val delayHttp: OkHttpClient = baseHttp.newBuilder()
         .readTimeout(20, TimeUnit.SECONDS)
         .writeTimeout(5, TimeUnit.SECONDS)
         .callTimeout(24, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(false)
         .build()
 
-    private val streamHttp: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(1500, TimeUnit.MILLISECONDS)
-        .readTimeout(0, TimeUnit.MILLISECONDS)
-        .retryOnConnectionFailure(false)
+    private val streamHttp: OkHttpClient = baseHttp.newBuilder()
+        // FD-123：/traffic 每秒推一行，15 秒无数据即判定半开连接已死并断开，
+        // 由 MihomoEngine 的看门狗重连到当前 port/secret；此前 readTimeout=0
+        // 会让死掉的流线程永远挂在 read 上，UI 速率恒 0 且 socket 不释放。
+        .readTimeout(15, TimeUnit.SECONDS)
         .build()
+
+    private val closedFlag = AtomicBoolean(false)
+
+    /** 是否已 [close]；关闭后所有新请求立即失败，绝不复活旧连接池。 */
+    val isClosed: Boolean get() = closedFlag.get()
+
+    /** 进行中的请求（含 /traffic 长连接），close() 时逐个 cancel。 */
+    private val activeCalls: MutableSet<Call> = ConcurrentHashMap.newKeySet()
+
+    /** 测试可见：当前进行中请求数。 */
+    internal val activeCallCount: Int get() = activeCalls.size
+
+    /** 测试可见：连接池里现存连接数（空闲 + 使用中）。 */
+    internal fun pooledConnectionCount(): Int = connectionPool.connectionCount()
+
+    private fun trackedCall(client: OkHttpClient, request: Request): Call {
+        val call = client.newCall(request)
+        activeCalls.add(call)
+        // close() 与建请求竞态时，新请求也必须被取消，不能漏网。
+        if (isClosed) call.cancel()
+        return call
+    }
+
+    /** 同步执行并确保响应体关闭、请求从跟踪集移除；已关闭时直接抛错。 */
+    private inline fun <T> executeTracked(
+        client: OkHttpClient,
+        request: Request,
+        block: (Response) -> T,
+    ): T {
+        check(!isClosed) { "控制器客户端已关闭" }
+        val call = trackedCall(client, request)
+        try {
+            return call.execute().use(block)
+        } finally {
+            activeCalls.remove(call)
+        }
+    }
+
+    /**
+     * FD-123：显式关闭本客户端的全部连接——取消所有进行中 HTTP/SSE 请求
+     * （含 /traffic 长连接）、清空连接池、停掉 Dispatcher 线程池。
+     * 幂等；断开 VPN / 停止服务 / 重启控制器 / 切换 api 实例时必须调用，
+     * 否则旧池的空闲连接会在内核退出后以 CLOSE-WAIT 形式逐轮累积。
+     */
+    override fun close() {
+        if (!closedFlag.compareAndSet(false, true)) return
+        activeCalls.forEach { runCatching { it.cancel() } }
+        runCatching { baseHttp.dispatcher.cancelAll() }
+        runCatching { connectionPool.evictAll() }
+        runCatching { baseHttp.dispatcher.executorService.shutdown() }
+    }
+
+    /** [close] 的别名，语义相同：断开与控制器的全部连接。 */
+    fun disconnect() = close()
 
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
@@ -238,7 +306,7 @@ class MihomoApiClient(
 
     fun fetchVersion(): Result<String> = runCatching {
         val request = authed("${base()}/version").get().build()
-        fastHttp.newCall(request).execute().use { resp ->
+        executeTracked(fastHttp, request) { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) error("HTTP ${resp.code}")
             val version = runCatching {
@@ -258,7 +326,7 @@ class MihomoApiClient(
      */
     fun fetchConfigsPorts(): Result<MihomoConfigsPorts> = runCatching {
         val request = authed("${base()}/configs").get().build()
-        fastHttp.newCall(request).execute().use { resp ->
+        executeTracked(fastHttp, request) { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) error("HTTP ${resp.code}")
             parseConfigsPorts(body)
@@ -291,7 +359,7 @@ class MihomoApiClient(
      */
     fun fetchRuleProviders(): Result<RuleProvidersSummary> = runCatching {
         val request = authed("${base()}/providers/rules").get().build()
-        fastHttp.newCall(request).execute().use { resp ->
+        executeTracked(fastHttp, request) { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) error("HTTP ${resp.code}")
             if (isLikelyHtmlChallenge(body)) error("响应是 HTML 页面而非 /providers/rules JSON")
@@ -413,7 +481,7 @@ class MihomoApiClient(
     /** 读取 GET /providers/proxies：各 proxy-provider 的成员名单与可用节点数。 */
     fun fetchProxyProviders(): Result<List<MihomoProxyProvider>> = runCatching {
         val request = authed("${base()}/providers/proxies").get().build()
-        fastHttp.newCall(request).execute().use { resp ->
+        executeTracked(fastHttp, request) { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) error("HTTP ${resp.code}")
             if (isLikelyHtmlChallenge(body)) error("响应是 HTML 页面而非 /providers/proxies JSON")
@@ -454,7 +522,7 @@ class MihomoApiClient(
     /** 读取 GET /proxies 的策略组健康摘要：各组 type / now / 成员名单。 */
     fun fetchProxyGroups(): Result<List<MihomoProxyGroup>> = runCatching {
         val request = authed("${base()}/proxies").get().build()
-        fastHttp.newCall(request).execute().use { resp ->
+        executeTracked(fastHttp, request) { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) error("HTTP ${resp.code}")
             if (isLikelyHtmlChallenge(body)) error("响应是 HTML 页面而非 /proxies JSON")
@@ -518,26 +586,52 @@ class MihomoApiClient(
             .toString()
         val request = authed(url).put("".toRequestBody(jsonMedia)).build()
         // provider 更新可能要等远程拉取完成，给足时间但不无限等
-        oneShotHttp.newCall(request).execute().use { resp ->
+        executeTracked(oneShotHttp, request) { resp ->
             if (resp.isSuccessful || resp.code == 204) Unit else error("HTTP ${resp.code}")
         }
     }
 
     // ------------------------------------------------------------ /traffic
 
+    /**
+     * 解析一行 /traffic 采样：`{"up":N,"down":N}`（字节/秒）。
+     *
+     * FD-123 容错：兼容 NDJSON 逐行、SSE `data:` 前缀、WS 帧里夹带的 JSON 对象，
+     * up/down 接受整数 / 浮点 / 数字字符串，负数钳到 0。up 与 down 都缺失或
+     * 非数字时返回 null——此前这类行（如错误 JSON）会被当成 0/0 采样推给 UI，
+     * 还会刷新「最近采样时间」掩盖死掉的流，让速率恒显 0 B/s。
+     */
     fun parseTraffic(line: String): TrafficSnapshot? = runCatching {
-        val obj = json.parseToJsonElement(line).jsonObject
+        var text = line.trim().removePrefix("data:").trim()
+        val objStart = text.indexOf('{')
+        val objEnd = text.lastIndexOf('}')
+        if (objStart < 0 || objEnd <= objStart) return@runCatching null
+        text = text.substring(objStart, objEnd + 1)
+        val obj = json.parseToJsonElement(text).jsonObject
+        val down = trafficLong(obj, "down")
+        val up = trafficLong(obj, "up")
+        if (down == null && up == null) return@runCatching null
         TrafficSnapshot(
-            downBytesPerSec = obj["down"]?.jsonPrimitive?.longOrNull ?: 0L,
-            upBytesPerSec = obj["up"]?.jsonPrimitive?.longOrNull ?: 0L,
-            memoryBytes = obj["memory"]?.jsonPrimitive?.longOrNull ?: 0L,
+            downBytesPerSec = (down ?: 0L).coerceAtLeast(0L),
+            upBytesPerSec = (up ?: 0L).coerceAtLeast(0L),
+            memoryBytes = (trafficLong(obj, "memory") ?: 0L).coerceAtLeast(0L),
         )
     }.getOrNull()
 
-    /** 读取 /traffic 的第一条采样后关闭（/traffic 是每秒推送的流）。 */
+    /** /traffic 数值字段：JSON 数字（整数/浮点）或数字字符串都认，其余返回 null。 */
+    private fun trafficLong(obj: JsonObject, key: String): Long? {
+        val primitive = runCatching { obj[key]?.jsonPrimitive }.getOrNull() ?: return null
+        return primitive.longOrNull
+            ?: primitive.doubleOrNull?.toLong()
+            ?: primitive.contentOrNull?.trim()?.toLongOrNull()
+            ?: primitive.contentOrNull?.trim()?.toDoubleOrNull()?.toLong()
+    }
+
+    /** 读取 /traffic 的第一条有效采样后关闭（/traffic 是每秒推送的流）。 */
     fun fetchTrafficOnce(): Result<TrafficSnapshot> = runCatching {
+        check(!isClosed) { "控制器客户端已关闭" }
         val request = authed("${base()}/traffic").get().build()
-        val call = oneShotHttp.newCall(request)
+        val call = trackedCall(oneShotHttp, request)
         try {
             call.execute().use { resp ->
                 if (!resp.isSuccessful) error("HTTP ${resp.code}")
@@ -552,30 +646,45 @@ class MihomoApiClient(
                 error("未收到 /traffic 数据")
             }
         } finally {
+            // 流式响应只读第一行：cancel + use{} 关响应体，确保 socket 立即释放、
+            // 不回连接池冒充可复用连接（FD-123）。
             call.cancel()
+            activeCalls.remove(call)
         }
     }
 
     /**
-     * 打开 /traffic 长连接，每秒回调一次采样，直到 [Call.cancel] 或连接结束。
-     * 回调发生在后台线程（`qingyu-mihomo-traffic`）。
+     * 打开 /traffic 长连接，每秒回调一次采样，直到 [Call.cancel]、[close] 或连接结束。
+     * 回调发生在后台线程（`qingyu-mihomo-traffic`）。客户端已关闭时返回一个
+     * 已取消的 Call，不建连接、不起线程，调用方 cancel 它也安全。
      */
     fun openTrafficStream(onSample: (TrafficSnapshot) -> Unit): Call {
         val request = authed("${base()}/traffic").get().build()
-        val call = streamHttp.newCall(request)
+        val call = trackedCall(streamHttp, request)
+        if (isClosed) {
+            call.cancel()
+            activeCalls.remove(call)
+            return call
+        }
         val thread = Thread({
-            runCatching {
-                call.execute().use { resp ->
-                    if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                    val source = resp.body?.source() ?: error("响应为空")
-                    while (!call.isCanceled() && !source.exhausted()) {
-                        val line = source.readUtf8Line() ?: break
-                        if (line.isBlank()) continue
-                        parseTraffic(line)?.let(onSample)
+            try {
+                runCatching {
+                    call.execute().use { resp ->
+                        if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                        val source = resp.body?.source() ?: error("响应为空")
+                        while (!call.isCanceled()) {
+                            val line = source.readUtf8Line() ?: break
+                            if (line.isBlank()) continue
+                            parseTraffic(line)?.let(onSample)
+                        }
+                    }
+                }.onFailure { e ->
+                    if (!call.isCanceled() && !isClosed) {
+                        DiagLog.add("ENGINE", "流量流读取中断：${e.message ?: "连接关闭"}")
                     }
                 }
-            }.onFailure { e ->
-                if (!call.isCanceled()) DiagLog.add("ENGINE", "流量流读取中断：${e.message ?: "连接关闭"}")
+            } finally {
+                activeCalls.remove(call)
             }
         }, "qingyu-mihomo-traffic")
         thread.isDaemon = true
@@ -587,7 +696,7 @@ class MihomoApiClient(
 
     fun fetchConnections(): Result<MihomoConnections> = runCatching {
         val request = authed("${base()}/connections").get().build()
-        fastHttp.newCall(request).execute().use { resp ->
+        executeTracked(fastHttp, request) { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) error("HTTP ${resp.code}")
             parseConnections(body)
@@ -644,7 +753,7 @@ class MihomoApiClient(
     /** 读取运行中的 mihomo 实际加载的全部节点 / 策略组名称（GET /proxies 的所有 key）。v0.3.2 诚实测速用。 */
     fun fetchProxyNames(): Result<Set<String>> = runCatching {
         val request = authed("${base()}/proxies").get().build()
-        fastHttp.newCall(request).execute().use { resp ->
+        executeTracked(fastHttp, request) { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) error("HTTP ${resp.code}")
             val root = json.parseToJsonElement(body).jsonObject
@@ -658,7 +767,7 @@ class MihomoApiClient(
     /** 读取所有策略组 / 节点的当前选中项（GET /proxies → 每个对象里的 `now` 字段，如 {"节点选择":"自动优选"}）。 */
     fun fetchProxiesNow(): Result<Map<String, String>> = runCatching {
         val request = authed("${base()}/proxies").get().build()
-        fastHttp.newCall(request).execute().use { resp ->
+        executeTracked(fastHttp, request) { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) error("HTTP ${resp.code}")
             val root = json.parseToJsonElement(body).jsonObject
@@ -669,6 +778,20 @@ class MihomoApiClient(
                 if (!now.isNullOrBlank()) out[name] = now
             }
             out
+        }
+    }
+
+    /**
+     * 读取 GET /proxies 原始响应体（FD-123：供 ViewModel 解析叶子 alive，
+     * 统一走本客户端的连接池与 close/cancel 管理，不再另开 HttpURLConnection
+     * 直读控制器，避免又一条无人关闭的连接路径）。
+     */
+    fun fetchProxiesBody(): Result<String> = runCatching {
+        val request = authed("${base()}/proxies").get().build()
+        executeTracked(fastHttp, request) { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) error("HTTP ${resp.code}")
+            body
         }
     }
 
@@ -683,7 +806,7 @@ class MihomoApiClient(
             .build()
             .toString()
         val request = authed(url).delete().build()
-        fastHttp.newCall(request).execute().use { resp ->
+        executeTracked(fastHttp, request) { resp ->
             if (resp.isSuccessful || resp.code == 404) Unit else error("HTTP ${resp.code}")
         }
     }
@@ -691,7 +814,7 @@ class MihomoApiClient(
     /** 关闭全部活跃连接（DELETE /connections）。 */
     fun closeAllConnections(): Result<Unit> = runCatching {
         val request = authed("${base()}/connections").delete().build()
-        fastHttp.newCall(request).execute().use { resp ->
+        executeTracked(fastHttp, request) { resp ->
             if (resp.isSuccessful) Unit else error("HTTP ${resp.code}")
         }
     }
@@ -708,7 +831,7 @@ class MihomoApiClient(
             .toString()
         val payload = buildJsonObject { put("name", node) }.toString().toRequestBody(jsonMedia)
         val request = authed(url).put(payload).build()
-        fastHttp.newCall(request).execute().use { resp ->
+        executeTracked(fastHttp, request) { resp ->
             if (resp.isSuccessful) {
                 Unit
             } else {
@@ -733,7 +856,7 @@ class MihomoApiClient(
             .build()
             .toString()
         val request = authed(target).get().build()
-        delayHttp.newCall(request).execute().use { resp ->
+        executeTracked(delayHttp, request) { resp ->
             val text = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 val msg = runCatching { json.parseToJsonElement(text).jsonObject.str("message") }.getOrNull().orEmpty()
@@ -750,7 +873,7 @@ class MihomoApiClient(
     fun updateMode(mode: String): Result<Unit> = runCatching {
         val payload = buildJsonObject { put("mode", mode) }.toString().toRequestBody(jsonMedia)
         val request = authed("${base()}/configs").patch(payload).build()
-        fastHttp.newCall(request).execute().use { resp ->
+        executeTracked(fastHttp, request) { resp ->
             if (resp.isSuccessful) Unit else error("HTTP ${resp.code}")
         }
     }

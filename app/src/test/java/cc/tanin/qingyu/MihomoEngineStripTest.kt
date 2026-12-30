@@ -28,11 +28,19 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.BufferedReader
+import java.io.BufferedWriter
 import java.io.File
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
+import java.net.Socket
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * S-03：自定义 YAML 托管顶层键剥离扩容。
@@ -927,5 +935,173 @@ class MihomoEngineStripTest {
         // 启动时未锁定、切网后检测到物理接口：刷新锁定
         assertTrue(shouldRefreshOutboundInterface(none, wifi))
         assertTrue(shouldRefreshOutboundInterface(null, wifi))
+    }
+
+    // ------------------------------------------------------------ FD-123 控制器连接生命周期 + /traffic
+
+    @Test
+    fun parseTrafficAcceptsNdjsonSseAndStringOrFloatNumbers() {
+        val client = MihomoApiClient("http://127.0.0.1:9090") { "example-secret" }
+        try {
+            val plain = client.parseTraffic("""{"up":111,"down":222}""")
+            assertEquals(111L, plain?.upBytesPerSec)
+            assertEquals(222L, plain?.downBytesPerSec)
+            // SSE 前缀 / 数字字符串 / 浮点都认，负数钳到 0
+            val sse = client.parseTraffic("""data: {"up":"300","down":400.9}""")
+            assertEquals(300L, sse?.upBytesPerSec)
+            assertEquals(400L, sse?.downBytesPerSec)
+            assertEquals(0L, client.parseTraffic("""{"up":-5,"down":0}""")?.upBytesPerSec)
+            // up/down 都缺失或非数字：不是采样，绝不能当 0/0 推给 UI 掩盖死流
+            assertEquals(null, client.parseTraffic("""{"message":"unauthorized"}"""))
+            assertEquals(null, client.parseTraffic("""{"up":"fast"}"""))
+            assertEquals(null, client.parseTraffic("not json"))
+            assertEquals(null, client.parseTraffic(""))
+        } finally {
+            client.close()
+        }
+    }
+
+    /** 本机假控制器：按 path 路由，handler 返回是否保持连接（keep-alive 复用）。 */
+    private fun fakeController(
+        routes: Map<String, (BufferedWriter) -> Boolean>,
+    ): Pair<ServerSocket, Int> {
+        val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val acceptThread = Thread {
+            while (!server.isClosed) {
+                val socket: Socket = runCatching { server.accept() }.getOrNull() ?: break
+                Thread {
+                    runCatching {
+                        val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
+                        val writer = BufferedWriter(OutputStreamWriter(socket.getOutputStream()))
+                        while (true) {
+                            val requestLine = reader.readLine() ?: break
+                            var header = reader.readLine()
+                            while (!header.isNullOrEmpty()) header = reader.readLine()
+                            val path = requestLine.split(" ").getOrNull(1)?.substringBefore("?").orEmpty()
+                            val keepOpen = routes[path]?.invoke(writer) ?: false
+                            writer.flush()
+                            if (!keepOpen) break
+                        }
+                    }
+                    runCatching { socket.close() }
+                }.apply { isDaemon = true }.start()
+            }
+        }
+        acceptThread.isDaemon = true
+        acceptThread.start()
+        return server to server.localPort
+    }
+
+    private fun writeHttpHead(writer: BufferedWriter, contentLength: Int?) {
+        writer.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n")
+        if (contentLength != null) {
+            writer.write("Content-Length: $contentLength\r\nConnection: keep-alive\r\n")
+        } else {
+            writer.write("Connection: close\r\n")
+        }
+        writer.write("\r\n")
+    }
+
+    private fun awaitTrue(timeoutMs: Long = 3000, condition: () -> Boolean): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (condition()) return true
+            Thread.sleep(25)
+        }
+        return condition()
+    }
+
+    @Test
+    fun closeCancelsTrafficStreamEvictsPoolAndIsIdempotent() {
+        val (server, port) = fakeController(
+            mapOf(
+                "/version" to { writer: BufferedWriter ->
+                    val body = """{"version":"v1.19.36"}"""
+                    writeHttpHead(writer, body.toByteArray().size)
+                    writer.write(body)
+                    true
+                },
+                "/traffic" to { writer: BufferedWriter ->
+                    writeHttpHead(writer, null)
+                    writer.write("""{"up":111,"down":222}""" + "\n")
+                    writer.flush()
+                    // 保持流打开，直到客户端 close 取消为止
+                    Thread.sleep(5000)
+                    false
+                },
+            ),
+        )
+        val client = MihomoApiClient("http://127.0.0.1:$port") { "example-secret" }
+        try {
+            assertEquals("v1.19.36", client.fetchVersion().getOrNull())
+            assertTrue("keep-alive 连接应留在池中", awaitTrue { client.pooledConnectionCount() >= 1 })
+
+            val sample = AtomicReference<Pair<Long, Long>?>(null)
+            val latch = CountDownLatch(1)
+            val call = client.openTrafficStream { snapshot ->
+                sample.set(snapshot.upBytesPerSec to snapshot.downBytesPerSec)
+                latch.countDown()
+            }
+            assertTrue("应收到 /traffic 采样", latch.await(3, TimeUnit.SECONDS))
+            assertEquals(111L to 222L, sample.get())
+
+            client.close()
+            assertTrue(client.isClosed)
+            assertTrue("close 必须取消进行中的 /traffic 流", call.isCanceled())
+            assertTrue("进行中请求应全部清理", awaitTrue { client.activeCallCount == 0 })
+            assertTrue("连接池应被 evictAll 清空", awaitTrue { client.pooledConnectionCount() == 0 })
+
+            client.close() // 幂等，不抛异常
+            assertTrue(client.fetchVersion().isFailure)
+            assertTrue(client.fetchTrafficOnce().isFailure)
+            assertTrue("已关闭客户端开流应直接返回已取消的 Call", client.openTrafficStream {}.isCanceled())
+        } finally {
+            client.close()
+            runCatching { server.close() }
+        }
+    }
+
+    @Test
+    fun fetchTrafficOnceParsesFirstValidLineAndReleasesCall() {
+        val (server, port) = fakeController(
+            mapOf(
+                "/traffic" to { writer: BufferedWriter ->
+                    writeHttpHead(writer, null)
+                    writer.write("\n")
+                    writer.write("""{"up":"300","down":400.9}""" + "\n")
+                    writer.flush()
+                    Thread.sleep(5000)
+                    false
+                },
+            ),
+        )
+        val client = MihomoApiClient("http://127.0.0.1:$port") { "example-secret" }
+        try {
+            val snapshot = client.fetchTrafficOnce().getOrThrow()
+            assertEquals(300L, snapshot.upBytesPerSec)
+            assertEquals(400L, snapshot.downBytesPerSec)
+            assertTrue("读完首行后请求必须释放", awaitTrue { client.activeCallCount == 0 })
+        } finally {
+            client.close()
+            runCatching { server.close() }
+        }
+    }
+
+    @Test
+    fun switchingOrClearingRuntimeApiClosesPreviousClient() {
+        val old = MihomoApiClient("http://127.0.0.1:9090") { "example-secret" }
+        val next = MihomoApiClient("http://127.0.0.1:9091") { "example-secret" }
+        try {
+            MihomoRuntime.setApi(old)
+            MihomoRuntime.setApi(next)
+            assertTrue("切换 api 实例必须关闭旧客户端", old.isClosed)
+            assertFalse(next.isClosed)
+            MihomoRuntime.setApi(null)
+            assertTrue("清空 api 必须关闭当前客户端", next.isClosed)
+        } finally {
+            MihomoRuntime.setApi(null)
+            old.close()
+            next.close()
+        }
     }
 }

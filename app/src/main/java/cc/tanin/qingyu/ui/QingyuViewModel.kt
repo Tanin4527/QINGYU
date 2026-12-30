@@ -90,8 +90,6 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 import kotlin.random.Random
 
 /**
@@ -2727,32 +2725,17 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     /**
      * ALIVE-112：读取 GET /proxies 的叶子节点真实 `alive`。
      *
-     * 现有 MihomoApiClient 只暴露 now / 组摘要、丢弃了 alive 字段，而本单白名单
-     * 不含 MihomoApiClient.kt，故先在此直读本机控制器（127.0.0.1 + per-install
-     * secret，secret 只进 Authorization 头、绝不写日志）；需要维护者跟进把
-     * fetchProxiesAlive() 收进 MihomoApiClient 后删除此处直读。
-     * 任何失败（secret 缺失 / 控制器无响应 / 非 200）都返回空表表示未知，不误报降级。
+     * FD-123：统一走 MihomoRuntime.activeApi() 的 MihomoApiClient（共享连接池、
+     * 停止/切换时显式 close/cancel），不再另开 HttpURLConnection 直读控制器
+     * 留一条无人关闭的连接路径；secret 仍只进 Authorization 头、绝不写日志。
+     * 任何失败（内核未运行 / 控制器无响应 / 非 200）都返回空表表示未知，不误报降级。
      */
-    private fun fetchLeafAlive(): Map<String, Boolean> = runCatching {
-        val secret = File(qingyuApp.filesDir, "mihomo/controller.secret")
-            .takeIf { it.exists() }?.readText()?.trim().orEmpty()
-        if (secret.isBlank()) return@runCatching emptyMap()
-        val conn = URL("http://${MihomoRuntime.API_HOST}:${MihomoRuntime.API_PORT}/proxies")
-            .openConnection() as HttpURLConnection
-        try {
-            conn.connectTimeout = 2_000
-            conn.readTimeout = 3_000
-            conn.requestMethod = "GET"
-            conn.setRequestProperty("Authorization", "Bearer $secret")
-            if (conn.responseCode != 200) {
-                emptyMap()
-            } else {
-                parseLeafAlive(conn.inputStream.bufferedReader().use { it.readText() })
-            }
-        } finally {
-            conn.disconnect()
-        }
-    }.getOrDefault(emptyMap())
+    private fun fetchLeafAlive(): Map<String, Boolean> {
+        val api = MihomoRuntime.activeApi() ?: return emptyMap()
+        return api.fetchProxiesBody()
+            .mapCatching { body -> parseLeafAlive(body) }
+            .getOrDefault(emptyMap())
+    }
 
     /** mihomo 运行中：读取控制器 `/proxies` 的实时 `now` 选择项，同步到界面策略组的当前选中项。 */
     private fun syncLiveProxySelections() {

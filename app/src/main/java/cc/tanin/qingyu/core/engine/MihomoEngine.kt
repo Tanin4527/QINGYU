@@ -107,7 +107,12 @@ object MihomoRuntime {
     }
 
     internal fun setApi(client: MihomoApiClient?) {
+        val old = api
         api = client
+        // FD-123：切换 / 清空 api 实例时显式关闭旧客户端（取消进行中请求 +
+        // 清空连接池）。此前只置 null，旧池的 keep-alive 连接在内核退出后
+        // 变成 CLOSE-WAIT 挂在主进程里，每轮开关 VPN 累积一条、FD 逐轮涨。
+        if (old != null && old !== client) runCatching { old.close() }
     }
 
     internal fun setTraffic(snapshot: TrafficSnapshot) {
@@ -163,6 +168,9 @@ class MihomoEngine(private val context: Context) : CoreEngine {
     private var watchThread: Thread? = null
     @Volatile private var active = false
     @Volatile private var lastTrafficAt = 0L
+    /** FD-123：/traffic 流本身最近一次采样时间（fetchTrafficOnce 兜底不刷新它，看门狗据此判流死活）。 */
+    @Volatile private var lastTrafficStreamAt = 0L
+    @Volatile private var lastTrafficRestartAt = 0L
 
     // FLOW-104：本次启动的 provider 健康判定上下文（watch 线程启动后一次性核对用）
     @Volatile private var lastConfigSourceLabel: String = ""
@@ -276,7 +284,7 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         )
 
         val secret = ensureSecret()
-        val api = MihomoApiClient("http://${MihomoRuntime.API_HOST}:${MihomoRuntime.API_PORT}") { secret }
+        var api = MihomoApiClient("http://${MihomoRuntime.API_HOST}:${MihomoRuntime.API_PORT}") { secret }
 
         val configFile = File(dir, CONFIG_NAME)
         val candidateFile = File(dir, CANDIDATE_NAME)
@@ -292,6 +300,8 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         }
         if (written.isFailure) {
             val err = written.exceptionOrNull()?.message ?: "未知错误"
+            // FD-123：本次新建的 api 尚未安装（旧隧道可能还在跑），关掉它不影响旧实例。
+            runCatching { api.close() }
             return failBeforeStop("写入 mihomo 候选配置失败：$err", wasActive)
         }
         DiagLog.add(
@@ -348,6 +358,7 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         // v0.3.0：优先热更内核，缺失 / 校验失败 / 启动失败时自动回落到 APK 内置 libmihomo.so
         val candidates = candidateBinaries()
         if (candidates.isEmpty()) {
+            runCatching { api.close() }
             return failBeforeStop(
                 "未找到 mihomo 内核：热更目录（${hotCoreBin.absolutePath}）与内置 ${MihomoRuntime.BIN_NAME}（${bundledBin.absolutePath}）均不存在；" +
                     "请确认安装的是含 arm64-v8a 内核的 0.3.30 安装包",
@@ -380,6 +391,7 @@ class MihomoEngine(private val context: Context) : CoreEngine {
             }
         }
         if (prechecked.isEmpty()) {
+            runCatching { api.close() }
             val keepNote = if (wasActive) "旧隧道保持运行，未停止" else "未启动内核"
             return failBeforeStop(
                 "mihomo -t 预检失败，$keepNote：${precheckErrors.joinToString("；")}",
@@ -397,6 +409,7 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         }
         if (promoted.isFailure) {
             val err = promoted.exceptionOrNull()?.message ?: "未知错误"
+            runCatching { api.close() }
             MihomoRuntime.setApi(null)
             return fail("候选配置预检已通过，但写入正式配置失败：$err")
         }
@@ -407,6 +420,13 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         var lastError = ""
         for ((idx, candidate) in prechecked.withIndex()) {
             val (label, bin) = candidate
+            // FD-123：上一候选失败时 stopInternal() 已关闭并卸载旧 api；
+            // 回落到下一候选前必须重建客户端（绑当前 API_PORT + secret），
+            // 不能拿已关闭的实例去探测 /version、更不能复活旧连接池。
+            if (api.isClosed) {
+                api = MihomoApiClient("http://${MihomoRuntime.API_HOST}:${MihomoRuntime.API_PORT}") { secret }
+                MihomoRuntime.setApi(api)
+            }
             DiagLog.add("ENGINE", "启动 mihomo（$modeLabel）：[$label] ${bin.absolutePath}")
             if (!bin.exists()) {
                 lastError = "内核文件不存在：${bin.absolutePath}"
@@ -443,6 +463,7 @@ class MihomoEngine(private val context: Context) : CoreEngine {
                 DiagLog.add("ENGINE", "[$label] 启动失败，自动回落到下一个内核：$lastError")
             }
         }
+        runCatching { api.close() }
         MihomoRuntime.setApi(null)
         return fail(lastError.ifBlank { "mihomo 内核未就绪（预检通过的内核均启动失败）" })
     }
@@ -662,8 +683,16 @@ class MihomoEngine(private val context: Context) : CoreEngine {
 
     private fun startStreaming(api: MihomoApiClient) {
         trafficCall?.cancel()
+        trafficCall = null
+        // FD-123：已关闭的客户端绝不重开流（停止后看门狗竞态也不能复活旧连接）。
+        if (api.isClosed) return
+        lastTrafficRestartAt = System.currentTimeMillis()
         trafficCall = api.openTrafficStream { snapshot ->
-            lastTrafficAt = System.currentTimeMillis()
+            // 只认当前安装的 api 的采样：旧实例的残余回调不得覆盖新一轮速率。
+            if (MihomoRuntime.api !== api) return@openTrafficStream
+            val now = System.currentTimeMillis()
+            lastTrafficAt = now
+            lastTrafficStreamAt = now
             MihomoRuntime.setTraffic(snapshot)
         }
     }
@@ -694,11 +723,23 @@ class MihomoEngine(private val context: Context) : CoreEngine {
                     if (!active) break
                 }
                 api.fetchConnections().onSuccess { MihomoRuntime.setConnections(it) }
-                if (System.currentTimeMillis() - lastTrafficAt > 4000) {
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastTrafficAt > 4000) {
                     api.fetchTrafficOnce().onSuccess {
                         lastTrafficAt = System.currentTimeMillis()
-                        MihomoRuntime.setTraffic(it)
+                        if (MihomoRuntime.api === api) MihomoRuntime.setTraffic(it)
                     }
+                }
+                // FD-123 流量看门狗：/traffic 流本身超过 6 秒没采样（半开连接、
+                // 控制器重启换端口、流被服务端关闭）就取消旧流并重建，绑当前
+                // 安装的 api（最新 port/secret）；10 秒节流防重连风暴。此前只靠
+                // fetchTrafficOnce 兜底读首行，流死了也永远不重建，UI 速率恒 0。
+                if (active && MihomoRuntime.api === api && !api.isClosed &&
+                    nowMs - lastTrafficStreamAt > 6000 &&
+                    nowMs - lastTrafficRestartAt > 10000
+                ) {
+                    DiagLog.add("ENGINE", "FD-123：/traffic 流超过 6 秒无采样，取消旧流并重建监听（控制器 127.0.0.1:${MihomoRuntime.API_PORT}）")
+                    startStreaming(api)
                 }
             }
         }, "qingyu-mihomo-watch")
@@ -1032,6 +1073,7 @@ class MihomoEngine(private val context: Context) : CoreEngine {
                     "端口/TUN 可能仍被占用；已保留 mihomo.pid，下次停止/启动将重试回收",
             )
         }
+        // FD-123：setApi(null) 会 close 旧客户端（取消 /traffic 等全部请求 + 清空连接池）。
         MihomoRuntime.setApi(null)
         MihomoRuntime.setRunning(false)
         if (!keepError) MihomoRuntime.setError("")
