@@ -32,11 +32,14 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -50,6 +53,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -81,6 +85,7 @@ import cc.tanin.qingyu.ui.components.TopActionButton
 import cc.tanin.qingyu.ui.components.buildMemberOptions
 import cc.tanin.qingyu.ui.components.rememberQyHaptics
 import cc.tanin.qingyu.ui.theme.LocalQyColors
+import kotlinx.coroutines.delay
 
 private val GroupTypes = listOf("select", "url-test", "fallback", "load-balance", "ssid")
 private val LoadBalanceAlgorithms = listOf("PCC", "Round-Robin", "Random")
@@ -118,6 +123,8 @@ fun PoliciesScreen(
     var auxExpanded by rememberSaveable { mutableStateOf(false) }
     // POL-92B：嵌套跳转待滚动目标，等搜索清空、列表重建后再定位（见下方 LaunchedEffect）。
     var pendingJumpId by rememberSaveable { mutableStateOf<String?>(null) }
+    // UI-106：jumpToGroup 定位后短暂高亮目标卡片，滚动到位后一眼能找到。
+    var highlightedId by remember { mutableStateOf<String?>(null) }
     var showAdd by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<ProxyGroup?>(null) }
     var editingId by remember { mutableStateOf<String?>(null) }
@@ -184,22 +191,40 @@ fun PoliciesScreen(
     // LazyColumn 前 3 个 item 固定是 topbar / search_bar / summary，策略组从下标 3 开始；
     // 目标在辅助区时其上方还有一个「辅助分组」折叠头 item，下标再 +1。
     fun jumpToGroup(targetId: String) {
-        expandedId = targetId
-        if (state.groups.firstOrNull { it.id == targetId }?.let { isAuxiliaryGroup(it) } == true) {
+        // UI-106：成员引用存的可能是策略组名称而非 id（YAML 同步口径），
+        // 先按 id / 名称解析到真实策略组；旧实现直接拿名称当 id 展开，
+        // expandedId 与列表下标都匹配不到，跳转静默失效。
+        val target = groupsById[targetId]
+            ?: state.groups.firstOrNull { it.id == targetId || it.name == targetId }
+            ?: return
+        expandedId = target.id
+        // 目标在辅助分组内时先展开辅助区，否则卡片根本不在列表里、无从定位。
+        if (isAuxiliaryGroup(target)) {
             auxExpanded = true
         }
         if (search.isNotBlank()) search = ""
-        pendingJumpId = targetId
+        highlightedId = target.id
+        pendingJumpId = target.id
     }
-    LaunchedEffect(pendingJumpId, search) {
+    // UI-106：等搜索清空、辅助区展开、列表按新 displayedGroups 重建后再滚动；
+    // auxExpanded 变化也要重跑，否则辅助区刚展开的那一帧下标还算不出来。
+    LaunchedEffect(pendingJumpId, search, auxExpanded) {
         val targetId = pendingJumpId ?: return@LaunchedEffect
         if (search.isNotBlank()) return@LaunchedEffect
         val idx = displayedGroups.indexOfFirst { it.id == targetId }
         if (idx < 0) return@LaunchedEffect
         val auxHeaderOffset =
             if (showAuxSection && auxExpanded && auxiliaryGroups.any { it.id == targetId }) 1 else 0
-        listState.animateScrollToItem(3 + auxHeaderOffset + idx)
+        // 空状态 item 存在时其后下标整体 +1（目标存在时通常无此 item，仍如实计入）。
+        val emptyOffset = if (state.groups.isEmpty() || filteredGroups.isEmpty()) 1 else 0
+        listState.animateScrollToItem(3 + emptyOffset + auxHeaderOffset + idx)
         pendingJumpId = null
+    }
+    // UI-106：高亮只保留约 1.8 秒，之后恢复常规展开态样式。
+    LaunchedEffect(highlightedId) {
+        val id = highlightedId ?: return@LaunchedEffect
+        delay(1800)
+        if (highlightedId == id) highlightedId = null
     }
 
     QyPullRefreshBox(
@@ -263,11 +288,22 @@ fun PoliciesScreen(
         }
         item(key = "search_bar", contentType = "header") {
             Column {
-                QyField(
+                // UI-106：搜索框补放大镜，与规则页统一。QyField 没有 leadingIcon
+                // 参数（在 Glass.kt，不在本单 filesTouched 内），故按规则页样式
+                // 直用 OutlinedTextField，标签/占位/图标用 text2 保证深色对比。
+                OutlinedTextField(
                     value = search,
                     onValueChange = { search = it },
-                    label = "搜索策略组 / 成员节点",
-                    placeholder = "如 香港、OpenAI、DIRECT",
+                    label = { Text(text = "搜索策略组 / 成员节点", fontSize = 12.sp) },
+                    placeholder = { Text(text = "如 香港、OpenAI、DIRECT", color = c.text2, fontSize = 13.sp) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = "搜索",
+                            tint = c.text2,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    },
                     trailingIcon = if (search.isNotEmpty()) {
                         {
                             Text(
@@ -284,6 +320,21 @@ fun PoliciesScreen(
                             )
                         }
                     } else null,
+                    singleLine = true,
+                    textStyle = TextStyle(fontSize = 14.sp, color = c.text),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = c.accent,
+                        unfocusedBorderColor = c.lineStrong,
+                        focusedLabelColor = c.accent,
+                        unfocusedLabelColor = c.text2,
+                        cursorColor = c.accent,
+                        focusedContainerColor = c.surface2,
+                        unfocusedContainerColor = c.surface2,
+                        focusedLeadingIconColor = c.accent,
+                        unfocusedLeadingIconColor = c.text2,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
                 )
                 Spacer(Modifier.height(10.dp))
             }
@@ -335,6 +386,7 @@ fun PoliciesScreen(
                 nodesByKey = nodesByKey,
                 latencyEstimated = latencyEstimated,
                 expanded = expandedId == group.id,
+                highlighted = highlightedId == group.id,
                 selected = selectedId,
                 sortMode = sortMode,
                 canMoveUp = displayedGroups.firstOrNull()?.id != group.id,
@@ -402,6 +454,7 @@ fun PoliciesScreen(
                         nodesByKey = nodesByKey,
                         latencyEstimated = latencyEstimated,
                         expanded = expandedId == group.id,
+                        highlighted = highlightedId == group.id,
                         selected = selectedId,
                         sortMode = sortMode,
                         canMoveUp = displayedGroups.firstOrNull()?.id != group.id,
@@ -508,6 +561,8 @@ private fun GroupCard(
     nodesByKey: Map<String, NodeItem>,
     latencyEstimated: Boolean,
     expanded: Boolean,
+    // UI-106：jumpToGroup 定位后的短暂高亮（accent 描边），与展开态底色叠加。
+    highlighted: Boolean = false,
     selected: String,
     sortMode: Boolean,
     canMoveUp: Boolean,
@@ -570,7 +625,17 @@ private fun GroupCard(
         label = "groupChevron",
     )
 
-    GlassGroup(modifier = Modifier.padding(bottom = 10.dp)) {
+    GlassGroup(
+        modifier = Modifier
+            .padding(bottom = 10.dp)
+            .then(
+                if (highlighted) {
+                    Modifier.border(1.5.dp, c.accent, RoundedCornerShape(20.dp))
+                } else {
+                    Modifier
+                },
+            ),
+    ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
