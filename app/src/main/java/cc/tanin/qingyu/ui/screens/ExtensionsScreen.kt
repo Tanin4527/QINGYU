@@ -21,6 +21,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -30,6 +31,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -69,7 +71,27 @@ fun ExtensionsScreen(
 ) {
     val c = LocalQyColors.current
     val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
     val isRoot = state.runMode == RunMode.ROOT
+    // UI-107：内置示例项（Defaults 种子、id+名称双匹配）默认关闭。一次性归一化：
+    // 首次进入本页把仍开着的示例项关掉并落标记，之后尊重用户手动开关，不再强制。
+    // Defaults.kt 不在白名单内，故不在种子数据层改默认值。
+    val examplePrefs = remember(context) {
+        context.getSharedPreferences("qingyu_ui107", android.content.Context.MODE_PRIVATE)
+    }
+    var examplesDefaulted by remember {
+        mutableStateOf(examplePrefs.getBoolean("examples_defaulted_off", false))
+    }
+    LaunchedEffect(Unit) {
+        if (!examplesDefaulted) {
+            state.rewrites.filter { it.on && isExampleRewrite(it.id, it.name) }
+                .forEach { onToggleRewrite(it.id) }
+            state.scripts.filter { it.on && isExampleScript(it.id, it.name) }
+                .forEach { onToggleScript(it.id) }
+            examplePrefs.edit().putBoolean("examples_defaulted_off", true).apply()
+            examplesDefaulted = true
+        }
+    }
     val hintShape = RoundedCornerShape(14.dp)
     // 待确认删除的扩展项：(类型, id, 名称)
     var pendingDelete by remember { mutableStateOf<Triple<String, String, String>?>(null) }
@@ -133,6 +155,8 @@ fun ExtensionsScreen(
             ) { index, r ->
                 RewriteItem(
                     rule = r,
+                    isExample = isExampleRewrite(r.id, r.name),
+                    examplesDefaulted = examplesDefaulted,
                     index = index,
                     count = state.rewrites.size,
                     colors = c,
@@ -166,7 +190,9 @@ fun ExtensionsScreen(
                         lines = listOf(
                             "${Defaults.scriptTypes[s.type] ?: s.type} · ${s.pattern.ifBlank { "-" }} · ${s.script.ifBlank { "-" }}",
                         ),
-                        checked = s.on,
+                        // UI-107：归一化完成前示例项先按关闭展示，避免闪一下开
+                        checked = s.on && (examplesDefaulted || !isExampleScript(s.id, s.name)),
+                        isExample = isExampleScript(s.id, s.name),
                         onToggle = { onToggleScript(s.id) },
                         onDelete = { pendingDelete = Triple("script", s.id, s.name) },
                         showDivider = false,
@@ -286,6 +312,8 @@ fun ExtensionsScreen(
 @Composable
 private fun RewriteItem(
     rule: RewriteRule,
+    isExample: Boolean,
+    examplesDefaulted: Boolean,
     index: Int,
     count: Int,
     colors: QyColors,
@@ -303,7 +331,9 @@ private fun RewriteItem(
                 "${Defaults.rewriteActions[rule.action] ?: rule.action} · /${rule.pattern}/" +
                     if (rule.value.isNotBlank()) " → ${rule.value.lineSequence().first()}" else "",
             ),
-            checked = rule.on,
+            // UI-107：归一化完成前示例项先按关闭展示，避免闪一下开
+            checked = rule.on && (examplesDefaulted || !isExample),
+            isExample = isExample,
             onToggle = onToggle,
             onDelete = onDelete,
             showDivider = false,
@@ -316,6 +346,8 @@ private fun ExtensionRow(
     title: String,
     lines: List<String>,
     checked: Boolean,
+    // UI-107：仅内置示例项显示「示例 / 规划中」徽标，用户自建项与插件不带
+    isExample: Boolean = false,
     onToggle: () -> Unit,
     onDelete: () -> Unit,
     showDivider: Boolean,
@@ -339,8 +371,10 @@ private fun ExtensionRow(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
                     )
-                    Spacer(Modifier.width(6.dp))
-                    Tag(text = "示例 / 规划中", kind = "warn")
+                    if (isExample) {
+                        Spacer(Modifier.width(6.dp))
+                        Tag(text = "示例 / 规划中", kind = "warn")
+                    }
                     if (!checked) {
                         Spacer(Modifier.width(6.dp))
                         Tag(text = "停用", kind = "muted")
@@ -374,3 +408,11 @@ private fun ExtensionRow(
         if (showDivider) HorizontalDivider(thickness = 0.5.dp, color = c.line)
     }
 }
+
+/** UI-107：是否为 Defaults 内置的 Rewrite 示例项（id + 名称双匹配，用户改名后不再视为示例）。 */
+private fun isExampleRewrite(id: String, name: String): Boolean =
+    Defaults.rewrites.any { it.id == id && it.name == name }
+
+/** UI-107：是否为 Defaults 内置的脚本示例项（id + 名称双匹配，用户改名后不再视为示例）。 */
+private fun isExampleScript(id: String, name: String): Boolean =
+    Defaults.scripts.any { it.id == id && it.name == name }
