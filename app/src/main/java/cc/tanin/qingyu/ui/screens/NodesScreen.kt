@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -30,6 +31,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -88,8 +90,11 @@ private fun matchesNode(n: NodeItem, q: String): Boolean =
  * UI-51：按延迟排序时 ms <= 0 表示未测 / 超时 / 失效，必须排到末尾，
  * 不能因 0 最小而排到最顶。ms > 0 按延迟升序，同延迟（及未测组内）按 name 稳定排序。
  */
-private fun List<NodeItem>.sortedByLatency(): List<NodeItem> =
-    sortedWith(compareBy({ if (it.ms <= 0) Int.MAX_VALUE else it.ms }, { it.name }))
+private fun List<NodeItem>.sortedByLatency(connected: Boolean): List<NodeItem> =
+    // UI-105：未连接时 ms 只是估算，不参与延迟排序（保持原顺序）；已连接时
+    // ms <= 0（未测/超时/失败）沉底，实测值升序，同延迟按 name 稳定排序。
+    if (!connected) this
+    else sortedWith(compareBy({ if (it.ms <= 0) Int.MAX_VALUE else it.ms }, { it.name }))
 
 private val SubIntervals = listOf("6h", "12h", "24h", "手动")
 
@@ -206,12 +211,12 @@ private fun regionLabel(code: String): String = when (code.uppercase()) {
     else -> code
 }
 
-/** 状态点颜色：与 LatencyBadge 同阈值（<120 绿 / <260 黄 / 其余红），未测为灰。 */
+/** 状态点颜色：与 LatencyBadge 同阈值（<120 绿 / <260 黄 / 其余红），未测 / 估算为灰。 */
 @Composable
-private fun latencyDotColor(ms: Int?): Color {
+private fun latencyDotColor(ms: Int?, estimated: Boolean = false): Color {
     val c = LocalQyColors.current
     return when {
-        ms == null || ms <= 0 -> c.text3
+        estimated || ms == null || ms <= 0 -> c.text3
         ms < 120 -> c.ok
         ms < 260 -> c.warn
         else -> c.bad
@@ -286,14 +291,15 @@ fun NodesScreen(
     // ---- 派生数据全部用 remember 缓存：搜索词 / 延迟排序 / 节点列表不变时，滚动与开关切换不重算 ----
     val q = remember(search) { search.trim().lowercase() }
     val localAll = remember(state.nodes) { state.nodes.filter { it.source == "local" } }
-    val localNodes = remember(localAll, q, sortByLatency) {
-        localAll.filter { matchesNode(it, q) }.let { list -> if (sortByLatency) list.sortedByLatency() else list }
+    val localNodes = remember(localAll, q, sortByLatency, state.connected) {
+        localAll.filter { matchesNode(it, q) }
+            .let { list -> if (sortByLatency) list.sortedByLatency(state.connected) else list }
     }
-    val subNodesBySub = remember(state.nodes, state.subs, q, sortByLatency) {
+    val subNodesBySub = remember(state.nodes, state.subs, q, sortByLatency, state.connected) {
         val grouped = state.nodes.filter { it.source == "sub" }.groupBy { it.subId }
         state.subs.associate { sub ->
             val matched = grouped[sub.id].orEmpty().filter { matchesNode(it, q) }
-            sub.id to if (sortByLatency) matched.sortedByLatency() else matched
+            sub.id to if (sortByLatency) matched.sortedByLatency(state.connected) else matched
         }
     }
     val subTotalCounts = remember(state.nodes, state.subs) {
@@ -301,17 +307,22 @@ fun NodesScreen(
         state.subs.associate { it.id to grouped[it.id].orEmpty().size }
     }
     // UI-20：每个订阅的已测数 / 最快延迟（折叠头行状态摘要），只在节点变化时重算
-    val subStats = remember(state.nodes, state.subs) {
+    // UI-105：未连接时 ms 只是估算，「已测」计数必须为 0，不得虚报已测数量。
+    val subStats = remember(state.nodes, state.subs, state.connected) {
         val grouped = state.nodes.filter { it.source == "sub" }.groupBy { it.subId }
         state.subs.associate { sub ->
             val msList = grouped[sub.id].orEmpty().map { it.ms }.filter { it > 0 }
-            sub.id to (msList.size to msList.minOrNull())
+            sub.id to ((if (state.connected) msList.size else 0) to msList.minOrNull())
         }
     }
     // NODE-63：任一策略组当前选中的成员键（可能是节点 id 或真实节点名），行内标「已选」
     val selectedItemKeys = remember(state.groupSelections) { state.groupSelections.values.toSet() }
     val enabledFilters = remember(state.filters) { state.filters.count { it.on } }
     val enabledChains = remember(state.chains) { state.chains.count { it.on } }
+
+    // UI-105：节点 Tab 首次进入回到顶部，不停留在上次的滚动位置。
+    val listState = rememberLazyListState()
+    LaunchedEffect(Unit) { listState.scrollToItem(0) }
 
     QyPullRefreshBox(
         isRefreshing = isRefreshing,
@@ -321,6 +332,7 @@ fun NodesScreen(
             .background(c.bg),
     ) {
     LazyColumn(
+        state = listState,
         modifier = Modifier
             .fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
@@ -409,6 +421,14 @@ fun NodesScreen(
                         label = "搜索节点 / 地区 / 协议",
                         placeholder = "如 HK、Hysteria2",
                         modifier = Modifier.weight(1f),
+                        trailingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = "搜索",
+                                tint = c.text3,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        },
                     )
                     Spacer(Modifier.width(8.dp))
                     TopActionButton(
@@ -523,6 +543,7 @@ fun NodesScreen(
                     ) {
                         NodeRow(
                             node = node,
+                            connected = state.connected,
                             showDivider = false,
                             selected = node.id in selectedItemKeys || node.name in selectedItemKeys,
                             onSelect = { onSelectNode(node.id) },
@@ -578,7 +599,7 @@ fun NodesScreen(
                     modifier = Modifier
                         .size(7.dp)
                         .clip(CircleShape)
-                        .background(latencyDotColor(localBestMs)),
+                        .background(latencyDotColor(localBestMs, estimated = !state.connected)),
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
@@ -675,6 +696,7 @@ fun NodesScreen(
                         ) {
                             NodeRow(
                                 node = node,
+                                connected = state.connected,
                                 showDivider = false,
                                 selected = node.id in selectedItemKeys || node.name in selectedItemKeys,
                                 onSelect = { onSelectNode(node.id) },
@@ -956,7 +978,7 @@ private fun RegionHeader(
             modifier = Modifier
                 .size(7.dp)
                 .clip(CircleShape)
-                .background(latencyDotColor(bestMs)),
+                .background(latencyDotColor(bestMs, estimated = !connected)),
         )
         Spacer(Modifier.width(8.dp))
         Text(
@@ -970,7 +992,7 @@ private fun RegionHeader(
         )
         Text(
             text = bestLatencyLabel(bestMs, connected),
-            color = if (bestMs != null) latencyDotColor(bestMs) else c.text3,
+            color = if (bestMs != null && connected) latencyDotColor(bestMs) else c.text3,
             fontSize = 11.5.sp,
             fontWeight = FontWeight.SemiBold,
         )
@@ -1030,7 +1052,7 @@ private fun SubCardHeader(
                 modifier = Modifier
                     .size(8.dp)
                     .clip(CircleShape)
-                    .background(latencyDotColor(bestMs)),
+                    .background(latencyDotColor(bestMs, estimated = !connected)),
             )
             Spacer(Modifier.width(9.dp))
             Column(modifier = Modifier.weight(1f)) {
@@ -1159,6 +1181,9 @@ private fun SubCardHeader(
             },
             color = c.text3,
             fontSize = 11.5.sp,
+            // UI-105：摘要副文允许换行完整显示，不用 maxLines=1 硬截断。
+            lineHeight = 15.sp,
+            softWrap = true,
         )
     }
 }
@@ -1173,6 +1198,7 @@ private fun SubCardHeader(
 @Composable
 private fun NodeRow(
     node: NodeItem,
+    connected: Boolean = false,
     showDivider: Boolean,
     selected: Boolean = false,
     onSelect: () -> Unit = {},
@@ -1200,7 +1226,10 @@ private fun NodeRow(
                 modifier = Modifier
                     .size(7.dp)
                     .clip(CircleShape)
-                    .background(if (rejected) c.bad else latencyDotColor(node.ms.takeIf { it > 0 })),
+                    .background(
+                        if (rejected) c.bad
+                        else latencyDotColor(node.ms.takeIf { it > 0 }, estimated = !connected)
+                    ),
             )
             Spacer(Modifier.width(9.dp))
             Column(modifier = Modifier.weight(1f)) {
@@ -1248,7 +1277,8 @@ private fun NodeRow(
             )
             Spacer(Modifier.width(4.dp))
             Box(modifier = Modifier.alpha(if (node.ms > 0 || rejected) 1f else 0.55f)) {
-                LatencyBadge(ms = node.ms, rejected = rejected, onClick = {
+                // UI-105：未连接时延迟只是估算，pill 统一虚线灰底带「估」（同策略页 UI-89）。
+                LatencyBadge(ms = node.ms, rejected = rejected, isEstimated = !connected, onClick = {
                     haptics.confirm()
                     onTest()
                 })

@@ -183,25 +183,49 @@ fun preferredMainExitGroup(groups: List<ProxyGroup>): ProxyGroup? {
         ?: groups.firstOrNull { it.items.isNotEmpty() }
 }
 
-/** 主入口组的当前出口名称（仪表盘「当前节点」）。 */
-fun currentExitLabel(state: AppState): String {
-    val g = preferredMainExitGroup(state.groups) ?: return "-"
-    return YamlExporter.itemLabel(state, selectedItemId(state, g))
-}
+/** UI-105：核心组无可用成员时 mihomo 在 /proxies 里回的占位名，以及界面统一的无出口文案。 */
+const val COMPATIBLE_EXIT = "COMPATIBLE"
+const val NO_AVAILABLE_EXIT_LABEL = "无可用节点 / 代理拉取失败"
 
-/** 当前出口所属节点（用于延迟 bento 卡片）；出口是策略组时取组内选中的节点。 */
-fun currentExitNode(state: AppState): NodeItem? {
-    val g = preferredMainExitGroup(state.groups) ?: return null
-    var sel = selectedItemId(state, g)
+/**
+ * UI-105：沿主入口组逐层解析真实出口成员键；任一层出现 COMPATIBLE、空选择、
+ * 或已失效的旧选择（不在成员里且查无节点 / 组，如订阅拉取失败后残留的旧节点名）
+ * 都返回 null，绝不回落到第一个成员伪造健康出口。无显式选择时才用组内首成员
+ * （与内核默认选择一致）。
+ */
+private fun resolveExitMemberKey(state: AppState): String? {
+    var group = preferredMainExitGroup(state.groups) ?: return null
     var guard = 0
     while (guard < 8) {
         guard++
-        val asNode = state.nodes.firstOrNull { it.id == sel }
-        if (asNode != null) return asNode
-        val asGroup = state.groups.firstOrNull { it.id == sel } ?: return null
-        sel = selectedItemId(state, asGroup)
+        val explicit = state.groupSelections[group.id]?.trim()
+        val sel = explicit ?: group.items.firstOrNull()?.trim().orEmpty()
+        if (sel.isBlank() || sel.equals(COMPATIBLE_EXIT, ignoreCase = true)) return null
+        val asGroup = state.groups.firstOrNull { it.id == sel || it.name == sel }
+        if (asGroup != null) {
+            group = asGroup
+            continue
+        }
+        val known = sel in group.items ||
+            // provider 组在界面侧可能没有成员列表，内核 now 同步回来的真实节点名仍是出口真相。
+            group.items.isEmpty() ||
+            state.nodes.any { it.id == sel || it.name == sel } ||
+            sel.uppercase() in setOf("DIRECT", "REJECT", "REJECT-DROP", "PASS")
+        return if (known) sel else null
     }
     return null
+}
+
+/** 主入口组的当前出口名称（仪表盘「当前节点」）；无可用出口时如实显示无可用节点。 */
+fun currentExitLabel(state: AppState): String {
+    val sel = resolveExitMemberKey(state) ?: return NO_AVAILABLE_EXIT_LABEL
+    return YamlExporter.itemLabel(state, sel)
+}
+
+/** 当前出口所属节点（用于延迟 bento 卡片）；无可用出口 / 出口为内置策略时为 null。 */
+fun currentExitNode(state: AppState): NodeItem? {
+    val sel = resolveExitMemberKey(state) ?: return null
+    return state.nodes.firstOrNull { it.id == sel || it.name == sel }
 }
 
 /**
@@ -432,7 +456,8 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                     mutate { it.copy(connected = running, engineReady = running) }
                 }
                 // v0.3.1：内核运行起来后，从 mihomo /proxies 读取各策略组的实时选择项（now）同步到界面
-                if (running && _state.value.customYamlEnabled) syncLiveProxySelections()
+                // UI-105：内置 / 自定义配置都以内核 /proxies 的 now 为出口真相，不再只同步自定义 YAML。
+                if (running) syncLiveProxySelections()
                 // v0.3.2：运行状态变化后刷新「当前内核档案」横幅（运行中 → 以 /proxies 实际加载为准）
                 refreshCoreProfileInfo()
             }
@@ -780,9 +805,32 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             RuntimeGuardrails.auditConfig(effectiveYaml)
         }
         val uiNodes = state.nodes.filter { !it.builtin }
+        // UI-105：运行中以 /proxies 实际加载为准实时计数——proxy-providers 拉回的节点
+        // 不在静态 YAML 的 proxies: 里，静态审计会把摘要报成「0 个节点」。
+        // /proxies 的 key 含策略组与内置出站，剔除组名（fetchProxiesNow 的 key）与
+        // DIRECT / REJECT / COMPATIBLE 等内置名后，余下即内核真实节点。
+        var liveAudit = audit
         val loaded: Set<String> = if (running) {
-            val live = MihomoRuntime.activeApi()?.let { api -> api.fetchProxyNames().getOrNull() }
-            if (!live.isNullOrEmpty()) live else audit.proxyNames.toSet()
+            val api = MihomoRuntime.activeApi()
+            val live = api?.let { it.fetchProxyNames().getOrNull() }
+            if (!live.isNullOrEmpty()) {
+                val groupNames = api?.fetchProxiesNow()?.getOrNull()?.keys.orEmpty()
+                val builtinNames = setOf(
+                    "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL",
+                )
+                val liveNodeNames = live.filterNot {
+                    it in groupNames || it.uppercase() in builtinNames
+                }
+                if (liveNodeNames.isNotEmpty()) {
+                    liveAudit = audit.copy(
+                        proxyCount = maxOf(audit.proxyCount, liveNodeNames.size),
+                        proxyNames = (audit.proxyNames + liveNodeNames).distinct(),
+                    )
+                }
+                live
+            } else {
+                audit.proxyNames.toSet()
+            }
         } else {
             audit.proxyNames.toSet()
         }
@@ -792,7 +840,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             name = name,
             isBuiltIn = builtIn,
             running = running,
-            audit = audit,
+            audit = liveAudit,
             uiNodeCount = uiNodes.size,
             matchedUiNodeCount = matched,
             listProfileName = listProfile,
@@ -921,19 +969,49 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         // v0.3.1：同步出来的策略组 id 就是真实组名（与 mihomo 控制器 /proxies/{name} 一致）；这里也兼容按组名查找
         val group = _state.value.groups.firstOrNull { it.id == groupId }
             ?: _state.value.groups.firstOrNull { it.name == groupId }
-            ?: return
+        if (group == null) {
+            // UI-105：切换失败必须明确提示，不再静默吞掉。
+            showToast("切换失败：未找到策略组「$groupId」")
+            addLog("POLICY", "切换失败：未找到策略组「$groupId」")
+            return
+        }
+        if (itemId.isBlank() || itemId.equals(COMPATIBLE_EXIT, ignoreCase = true)) {
+            showToast("切换失败：该组当前无可用节点，请先更新订阅或切换配置档案")
+            addLog("POLICY", "切换失败：${group.name} 无可用节点（目标=$itemId）")
+            return
+        }
         // VM-55：先记录切换前的选择，内核 selectProxy 失败时回滚，避免界面与内核实际选择不一致。
         val prevSelection = _state.value.groupSelections[group.id]
         mutate { it.copy(groupSelections = it.groupSelections + (group.id to itemId)) }
         val label = YamlExporter.itemLabel(_state.value, itemId)
         addLog("POLICY", "${group.name} → $label")
-        showToast("${group.name} 已切至 $label")
         // 内核运行中：通过 REST 控制器 PUT /proxies/{group.name} 实时切换（路径段用真实组名）
-        val api = MihomoRuntime.activeApi() ?: return
+        val api = MihomoRuntime.activeApi()
+        if (api == null) {
+            if (_state.value.connected) {
+                // 已连接但控制器不可用：回滚并明确报错，不假报已切换。
+                mutate { s ->
+                    s.copy(
+                        groupSelections = if (prevSelection == null) {
+                            s.groupSelections - group.id
+                        } else {
+                            s.groupSelections + (group.id to prevSelection)
+                        },
+                    )
+                }
+                addLog("POLICY", "切换失败：控制器未连接，已回滚 ${group.name} 的选择")
+                showToast("切换失败：控制器未连接，已回滚选择")
+            } else {
+                showToast("${group.name} 已选 $label（连接后生效）")
+            }
+            return
+        }
         val memberName = YamlExporter.groupItemLabel(_state.value, itemId)
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) { api.selectProxy(group.name, memberName) }
             res.onSuccess {
+                // UI-105：成功提示等内核确认后再弹，失败时用户只看到失败原因。
+                showToast("${group.name} 已切至 $label")
                 addLog("POLICY", "mihomo 控制器已切换 ${group.name} → $memberName")
                 // v0.2.3：策略切换时关闭连接（Loon 高级配置 disconnect-on-policy-change）
                 if (_state.value.general.closeConnOnSwitch) {
@@ -988,7 +1066,12 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             ?: state.groups.firstOrNull { it.hasKeyword() }
             ?: state.groups.firstOrNull { it.type.equals("select", ignoreCase = true) }
             ?: state.groups.firstOrNull()
-            ?: return
+        if (mainGroup == null) {
+            // UI-105：无可用策略组时明确提示，不再静默无反应。
+            showToast("切换失败：当前没有可用的策略组，请先导入配置或更新订阅")
+            addLog("POLICY", "切换失败：无可用策略组（目标=$targetName）")
+            return
+        }
         // 优先写入与 group.items 匹配的键；都不匹配时才回落内部 id。
         val itemKey = itemKeys.firstOrNull { it in mainGroup.items } ?: id
         selectGroupItem(mainGroup.id, itemKey)
@@ -1266,12 +1349,17 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             val liveNames = withContext(Dispatchers.IO) { api.fetchProxyNames().getOrNull() }
             if (liveNames == null) {
                 val msg = "读取内核节点列表失败（控制器无响应），未能测速"
+                // UI-105：测速失败回写清零，旧估算/旧实测不再冒充本次结果。
+                transientEstimatedMs.remove(nodeId)
+                mutate { st -> st.copy(nodes = st.nodes.map { if (it.id == nodeId) it.copy(ms = 0) else it }) }
                 addLog("TEST", "诚实测速：$msg")
                 showToast(msg)
                 _testNotice.value = msg
                 return@launch
             }
             if (node.name !in liveNames) {
+                transientEstimatedMs.remove(nodeId)
+                mutate { st -> st.copy(nodes = st.nodes.map { if (it.id == nodeId) it.copy(ms = 0) else it }) }
                 val activeName = activeProfileDisplayName()
                 val suggestion = withContext(Dispatchers.IO) { findProfileContainingNodes(listOf(node.name)) }
                 val msg = RuntimeGuardrails.testBlockedNodeNotice(activeName, node.name, suggestion?.name.orEmpty())
@@ -1363,13 +1451,14 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 val msById = results.toMap()
                 val missingIds = missing.map { it.id }.toSet()
                 val okCount = msById.values.count { it != null }
-                // VM-55：已实测节点清除估算记录；missing 节点未测速，保留原有延迟，不再清零成 ms=0。
-                msById.keys.forEach { transientEstimatedMs.remove(it) }
+                // UI-105：失败/超时与不在当前内核的节点一律清零——旧估算值不得再被
+                // 汇总成「已测 N · 最快 X ms」，与策略页「未测」口径统一。
+                (msById.keys + missingIds).forEach { transientEstimatedMs.remove(it) }
                 mutate { s ->
                     s.copy(nodes = s.nodes.map { n ->
                         when {
                             n.builtin -> n
-                            n.id in missingIds -> n
+                            n.id in missingIds -> n.copy(ms = 0)
                             msById.containsKey(n.id) -> n.copy(ms = msById[n.id] ?: 0)
                             else -> n
                         }
@@ -1586,6 +1675,11 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     private fun buildSubNodes(sub: SubItem, parsed: ParsedResource): List<NodeItem> {
         val used = HashSet<String>()
         val out = ArrayList<NodeItem>()
+        // UI-105：同名节点刷新后保留既有延迟（实测或估算），估算值不随刷新跳变，
+        // 也不把已实测节点打回估算值冒充「已测」。
+        val previousMsByName = _state.value.nodes
+            .filter { it.source == "sub" && it.subId == sub.id }
+            .associate { it.name to it.ms }
         parsed.proxies.forEach { p ->
             // v0.3.4：机场提示信息假节点（剩余流量 / 距离下次重置 / 到期时间 / 官网 等）不作为真实节点写入
             if (UniversalResourceParser.isFakeInfoNodeName(p.name)) return@forEach
@@ -1595,7 +1689,10 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             val code = p.code.ifBlank { UriParser.guessCode(name) }
             val id = uid("sub")
             out.add(
-                UriParser.toNodeItem(p, id, UriParser.estimateLatency(code, name)).copy(
+                UriParser.toNodeItem(
+                    p, id,
+                    previousMsByName[name] ?: UriParser.estimateLatency(code, name),
+                ).copy(
                     code = code,
                     name = name,
                     source = "sub",
@@ -2390,18 +2487,31 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             res.onSuccess { nowMap ->
                 if (nowMap.isEmpty()) return@onSuccess
                 var changed = 0
+                var unavailableGroups = 0
                 mutate { s ->
                     var selections = s.groupSelections
                     s.groups.forEach { g ->
                         val now = nowMap[g.name]?.trim().orEmpty()
-                        if (now.isNotBlank() && g.items.contains(now) && selections[g.id] != now) {
-                            selections = selections + (g.id to now)
+                        // UI-105：now=COMPATIBLE 表示该组无可用节点（provider 拉取失败等），
+                        // 必须把占位写回选择，覆盖残留的旧节点名；provider 真实节点名即使
+                        // 不在界面成员列表里也照实同步，出口显示以 now 为准。
+                        val isUnavailable = now.equals(COMPATIBLE_EXIT, ignoreCase = true)
+                        if (isUnavailable) unavailableGroups++
+                        // 界面成员用内部 id 时把 now 名称映射回 id，策略页选中态与出口一致。
+                        val resolved = s.nodes.firstOrNull { it.name == now }?.id
+                            ?: s.groups.firstOrNull { it.name == now }?.id
+                            ?: now
+                        if (now.isNotBlank() && selections[g.id] != resolved) {
+                            selections = selections + (g.id to resolved)
                             changed++
                         }
                     }
                     if (changed == 0) s else s.copy(groupSelections = selections)
                 }
                 if (changed > 0) addLog("POLICY", "已从 mihomo 实时同步 ${changed} 个策略组的当前选择")
+                if (unavailableGroups > 0) {
+                    addLog("POLICY", "$unavailableGroups 个策略组当前无可用节点（COMPATIBLE），出口按无可用节点显示")
+                }
             }
         }
     }
