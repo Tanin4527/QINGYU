@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -76,11 +77,14 @@ fun UriImportScreen(
 
     val okNodes = remember(parsed) { parsed.filter { it.ok }.mapNotNull { it.node } }
 
+    // IME-135：imePadding 让列表随键盘收缩，多行 URI 输入框与「解析预览 /
+    // 导入」按钮不被键盘盖住；底部 32dp contentPadding 留呼吸间距。
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .background(c.bg),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
+            .background(c.bg)
+            .imePadding(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 32.dp),
     ) {
         item(key = "topbar", contentType = "header") {
             QyTopBar(title = "粘贴 URI 导入", onBack = onBack)
