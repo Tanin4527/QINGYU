@@ -76,6 +76,92 @@ data class RuleProvidersSummary(
         get() = providers.isNotEmpty() && zeroRuleProviders.size == providers.size
 }
 
+
+/** GET /providers/proxies 里单个 proxy-provider 的健康摘要（FLOW-104）。 */
+data class MihomoProxyProvider(
+    val name: String = "",
+    val vehicleType: String = "",
+    val updatedAt: String = "",
+    /** provider 内全部成员名（含 COMPATIBLE 等占位）。 */
+    val proxyNames: List<String> = emptyList(),
+) {
+    /** 真实可用节点数：不含 COMPATIBLE（空组占位假连接）/ REJECT / DIRECT。 */
+    val usableProxyCount: Int
+        get() = proxyNames.count { !isPlaceholderProxy(it) }
+
+    /** 没有任何真实可用节点（拉取失败 / 缓存为空 / 只剩 COMPATIBLE）。 */
+    val isEmpty: Boolean get() = usableProxyCount <= 0
+
+    companion object {
+        fun isPlaceholderProxy(name: String): Boolean =
+            name.trim().uppercase() in setOf("COMPATIBLE", "REJECT", "DIRECT", "GLOBAL")
+    }
+}
+
+/** GET /proxies 里单个策略组的健康摘要（FLOW-104）：当前选中 now 与成员名单。 */
+data class MihomoProxyGroup(
+    val name: String = "",
+    val type: String = "",
+    /** 当前选中成员（内核 `now` 字段）。 */
+    val now: String = "",
+    val all: List<String> = emptyList(),
+) {
+    /** 成员全是 COMPATIBLE 占位（provider 没拉到节点时的假连接组）。 */
+    val allCompatible: Boolean
+        get() = all.isNotEmpty() && all.all { it.trim().equals("COMPATIBLE", ignoreCase = true) }
+
+    /** 当前选中就是 COMPATIBLE 占位。 */
+    val nowCompatible: Boolean get() = now.trim().equals("COMPATIBLE", ignoreCase = true)
+
+    /** 真实可用成员数（不含 COMPATIBLE / REJECT / DIRECT / GLOBAL 占位）。 */
+    val usableCount: Int get() = all.count { !MihomoProxyProvider.isPlaceholderProxy(it) }
+}
+
+/**
+ * FLOW-104：provider + 策略组健康摘要（/providers/proxies 与 /proxies 合并读回）。
+ *
+ * 用来在启动后如实判定「内核起来了但 provider 为空 / 全 COMPATIBLE」这类假就绪，
+ * 而不是只看 /version 就报正常连接。
+ */
+data class ProviderHealthSummary(
+    val proxyProviders: List<MihomoProxyProvider> = emptyList(),
+    val groups: List<MihomoProxyGroup> = emptyList(),
+) {
+    /** 全部 provider 的真实可用节点总数。 */
+    val totalUsableNodes: Int get() = proxyProviders.sumOf { it.usableProxyCount }
+
+    /** 0 可用节点的 provider 名称（按名称排序）。 */
+    val emptyProviders: List<String>
+        get() = proxyProviders.filter { it.isEmpty }.map { it.name }
+
+    /** 成员全是 COMPATIBLE 的策略组名称（按名称排序）。 */
+    val allCompatibleGroups: List<String>
+        get() = groups.filter { it.allCompatible }.map { it.name }
+
+    /** 当前选中为 COMPATIBLE 的策略组名称。 */
+    val nowCompatibleGroups: List<String>
+        get() = groups.filter { it.nowCompatible }.map { it.name }
+
+    /** 各组当前选中 now（组名 → now），供诊断 / 界面直接展示。 */
+    val groupNow: Map<String, String>
+        get() = groups.filter { it.now.isNotBlank() }.associate { it.name to it.now }
+
+    /** 有 provider 却 0 可用节点，或存在全 COMPATIBLE 组：假就绪，必须显式告警。 */
+    val isDegraded: Boolean
+        get() = (proxyProviders.isNotEmpty() && totalUsableNodes <= 0) || allCompatibleGroups.isNotEmpty()
+
+    /** 一行健康摘要，例如 `provider 2 个（可用节点 30）· 策略组 8 个`，异常时点名空 provider / COMPATIBLE 组。 */
+    val summary: String
+        get() = buildString {
+            append("proxy-providers ${proxyProviders.size} 个（可用节点 $totalUsableNodes）")
+            if (emptyProviders.isNotEmpty()) append("，空 provider：${emptyProviders.joinToString("、")}")
+            append(" · 策略组 ${groups.size} 个")
+            if (allCompatibleGroups.isNotEmpty()) {
+                append("，全 COMPATIBLE 组：${allCompatibleGroups.joinToString("、")}")
+            }
+        }
+}
+
 /** GET /configs 应答的代理端口指纹（CTRL-56 防串台校验用，未设置的端口为 0）。 */
 data class MihomoConfigsPorts(
     /** `port`（HTTP 代理端口，双端口拆分时生效）。 */
@@ -96,6 +182,7 @@ data class MihomoConfigsPorts(
  * - [fetchTrafficOnce] / [openTrafficStream]：GET /traffic（每秒一行 JSON）→ 实时上下行速率；
  * - [fetchConnections]：GET /connections → 活跃连接（Connections 页面）；
  * - [fetchRuleProviders]：GET /providers/rules → 各 rule-provider 的 ruleCount 与零规则名单（RULE-64）；
+ * - [fetchProviderHealth]：GET /providers/proxies + GET /proxies → provider 可用节点数与各组 now / 全 COMPATIBLE 判定（FLOW-104）；
  * - [selectProxy]：PUT /proxies/{group} {"name": node} → 连接状态下切换策略组成员；
  * - [testDelay]：GET /proxies/{node}/delay?url=&timeout= → mihomo 实测延迟；
  * - [updateMode]：PATCH /configs {"mode": ...} → 连接状态下切换分流模式。
@@ -307,6 +394,133 @@ class MihomoApiClient(
             return true
         }
         return false
+    }
+
+
+    // ------------------------------------------------------------ /providers/proxies + /proxies 健康（FLOW-104）
+
+    /**
+     * 读取 provider 健康摘要：GET /providers/proxies（各 provider 真实可用节点数）
+     * + GET /proxies（各策略组 now、是否全 COMPATIBLE）。
+     * 任一端点失败即整体失败（健康状态未知时不伪造「正常」），调用方据此降级告警。
+     */
+    fun fetchProviderHealth(): Result<ProviderHealthSummary> = runCatching {
+        val providers = fetchProxyProviders().getOrThrow()
+        val groups = fetchProxyGroups().getOrThrow()
+        ProviderHealthSummary(proxyProviders = providers, groups = groups)
+    }
+
+    /** 读取 GET /providers/proxies：各 proxy-provider 的成员名单与可用节点数。 */
+    fun fetchProxyProviders(): Result<List<MihomoProxyProvider>> = runCatching {
+        val request = authed("${base()}/providers/proxies").get().build()
+        fastHttp.newCall(request).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) error("HTTP ${resp.code}")
+            if (isLikelyHtmlChallenge(body)) error("响应是 HTML 页面而非 /providers/proxies JSON")
+            parseProxyProviders(body)
+        }
+    }
+
+    /**
+     * 解析 /providers/proxies 响应体：`{"providers": {"<name>": {"proxies": [{"name": ...}], ...}}}`。
+     * 容错：providers 为数组、或根对象本身就是 provider 映射时也尽量解析；
+     * 成员可为对象数组或字符串数组；整体不是 JSON 时返回空列表，不抛异常。按名称排序。
+     */
+    fun parseProxyProviders(body: String): List<MihomoProxyProvider> {
+        val root = runCatching { json.parseToJsonElement(body) }.getOrNull() ?: return emptyList()
+        val entries = ArrayList<Pair<String, JsonObject>>()
+        val providersEl = runCatching { root.jsonObject["providers"] }.getOrNull()
+        collectRuleProviderEntries(providersEl ?: root, entries)
+        return entries.mapNotNull { (key, obj) ->
+            val name = key.ifBlank { obj.str("name") }.trim()
+            if (name.isBlank()) return@mapNotNull null
+            val names = ArrayList<String>()
+            val arr = runCatching { obj["proxies"]?.jsonArray }.getOrNull()
+            arr?.forEach { item ->
+                val member = runCatching { item.jsonObject.str("name") }.getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                    ?: runCatching { item.jsonPrimitive.contentOrNull }.getOrNull()
+                if (!member.isNullOrBlank()) names.add(member.trim())
+            }
+            MihomoProxyProvider(
+                name = name,
+                vehicleType = obj.str("vehicleType"),
+                updatedAt = obj.str("updatedAt"),
+                proxyNames = names,
+            )
+        }.sortedBy { it.name }
+    }
+
+    /** 读取 GET /proxies 的策略组健康摘要：各组 type / now / 成员名单。 */
+    fun fetchProxyGroups(): Result<List<MihomoProxyGroup>> = runCatching {
+        val request = authed("${base()}/proxies").get().build()
+        fastHttp.newCall(request).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) error("HTTP ${resp.code}")
+            if (isLikelyHtmlChallenge(body)) error("响应是 HTML 页面而非 /proxies JSON")
+            parseProxyGroups(body)
+        }
+    }
+
+    /**
+     * 解析 /proxies 响应体里的策略组：带 `all` 成员数组或 type 为组类型
+     * （select / url-test / fallback / load-balance / relay）的条目；
+     * 普通节点（ss / trojan 等、无 all）不算组。按名称排序，整体不是 JSON 时返回空列表。
+     */
+    fun parseProxyGroups(body: String): List<MihomoProxyGroup> {
+        val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
+            ?: return emptyList()
+        val proxies = runCatching { root["proxies"]?.jsonObject }.getOrNull() ?: return emptyList()
+        val groupTypes = setOf("select", "url-test", "fallback", "load-balance", "relay")
+        val out = ArrayList<MihomoProxyGroup>()
+        for ((key, el) in proxies) {
+            val obj = runCatching { el.jsonObject }.getOrNull() ?: continue
+            val type = obj.str("type").trim().lowercase()
+            val all = runCatching {
+                obj["all"]?.jsonArray?.mapNotNull { item ->
+                    runCatching { item.jsonPrimitive.contentOrNull }.getOrNull()?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                }
+            }.getOrNull()
+            if (all == null && type !in groupTypes) continue
+            val name = key.ifBlank { obj.str("name") }.trim()
+            if (name.isBlank()) continue
+            out.add(
+                MihomoProxyGroup(
+                    name = name,
+                    type = type,
+                    now = obj.str("now").trim(),
+                    all = all.orEmpty(),
+                ),
+            )
+        }
+        return out.sortedBy { it.name }
+    }
+
+    /**
+     * 触发单个 proxy-provider 立即更新（PUT /providers/proxies/{name}）。
+     * FLOW-104 缓存恢复后用它让内核重读本地缓存 / 按 DIRECT 重新拉取，不必重启内核。
+     */
+    fun updateProxyProvider(name: String): Result<Unit> =
+        updateProvider("proxies", name)
+
+    /** 触发单个 rule-provider 立即更新（PUT /providers/rules/{name}）。 */
+    fun updateRuleProvider(name: String): Result<Unit> =
+        updateProvider("rules", name)
+
+    private fun updateProvider(kind: String, name: String): Result<Unit> = runCatching {
+        val url = (base().toHttpUrlOrNull() ?: error("控制器地址无效"))
+            .newBuilder()
+            .addPathSegment("providers")
+            .addPathSegment(kind)
+            .addPathSegment(name)
+            .build()
+            .toString()
+        val request = authed(url).put("".toRequestBody(jsonMedia)).build()
+        // provider 更新可能要等远程拉取完成，给足时间但不无限等
+        oneShotHttp.newCall(request).execute().use { resp ->
+            if (resp.isSuccessful || resp.code == 204) Unit else error("HTTP ${resp.code}")
+        }
     }
 
     // ------------------------------------------------------------ /traffic

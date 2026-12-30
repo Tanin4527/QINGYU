@@ -158,6 +158,13 @@ class MihomoEngine(private val context: Context) : CoreEngine {
     @Volatile private var active = false
     @Volatile private var lastTrafficAt = 0L
 
+    // FLOW-104：本次启动的 provider 健康判定上下文（watch 线程启动后一次性核对用）
+    @Volatile private var lastConfigSourceLabel: String = ""
+    @Volatile private var lastProviderCount: Int = 0
+    @Volatile private var lastHasLocalRealProxies: Boolean = false
+    @Volatile private var lastProviderCachePaths: List<String> = emptyList()
+    @Volatile private var lastProviderWarning: String = ""
+
     /** 内核在运行中被观察到退出时回调（VpnService 用来把 UI 状态改回未连接）。 */
     @Volatile
     var onUnexpectedExit: (() -> Unit)? = null
@@ -283,6 +290,29 @@ class MihomoEngine(private val context: Context) : CoreEngine {
             "内置配置（按界面状态生成）"
         }
         DiagLog.add("ENGINE", "mihomo 实际将加载：$configSourceLabel · ${loadedAudit.summary}（proxy-providers ${loadedAudit.providerCount} 个）")
+        // FLOW-104：启动前保护 provider 本地缓存——上次成功拉取的缓存文件先备份，
+        // 缓存缺失 / 为空而备份还在时先恢复，绝不让本次拉取失败把可用节点清成 0。
+        lastConfigSourceLabel = configSourceLabel
+        lastProviderCount = loadedAudit.providerCount
+        lastHasLocalRealProxies = loadedAudit.realProxyCount > 0
+        lastProviderCachePaths = RuntimeGuardrails.providerCachePaths(yaml)
+        lastProviderWarning = ""
+        val cacheState = preserveProviderCaches(dir, lastProviderCachePaths)
+        if (loadedAudit.providerCount > 0 || loadedAudit.ruleProviderCount > 0) {
+            DiagLog.add(
+                "ENGINE",
+                "FLOW-104 provider 拉取护栏：proxy-providers ${loadedAudit.providerCount} 个 / rule-providers ${loadedAudit.ruleProviderCount} 个" +
+                    "已强制 proxy: DIRECT + 拉取域名 DIRECT 规则 + bootstrap 显式 IP；" +
+                    "本地缓存可用 ${cacheState.usableCaches} 个（新备份 ${cacheState.backedUp}，恢复 ${cacheState.restored}）",
+            )
+            if (cacheState.usableCaches == 0) {
+                DiagLog.add(
+                    "ENGINE",
+                    "FLOW-104 启动预检警告：provider 尚无本地缓存可兜底，首次拉取必须经 DIRECT 成功；" +
+                        "若拉取失败将出现空 provider / 全 COMPATIBLE，启动后健康检查会显式报错、不报正常就绪",
+                )
+            }
+        }
         if (root && state.rootOpts.tproxy) {
             DiagLog.add(
                 "ENGINE",
@@ -610,6 +640,7 @@ class MihomoEngine(private val context: Context) : CoreEngine {
     private fun startWatch(api: MihomoApiClient) {
         watchThread?.interrupt()
         val t = Thread({
+            var providerHealthChecked = false
             while (active) {
                 try {
                     Thread.sleep(2000)
@@ -620,6 +651,16 @@ class MihomoEngine(private val context: Context) : CoreEngine {
                 if (!isProcessAlive()) {
                     if (active) handleUnexpectedExit()
                     break
+                }
+                // FLOW-104：就绪后一次性核对 provider 真实可用节点 / 全 COMPATIBLE，
+                // 空 provider 时先恢复本地缓存并触发 provider 更新再复核，绝不静默报正常。
+                if (!providerHealthChecked) {
+                    providerHealthChecked = true
+                    runCatching { checkProviderHealth(api) }
+                        .onFailure { e ->
+                            DiagLog.add("ENGINE", "FLOW-104 provider 健康检查异常：${e.message ?: "未知错误"}（可用节点未经确认）")
+                        }
+                    if (!active) break
                 }
                 api.fetchConnections().onSuccess { MihomoRuntime.setConnections(it) }
                 if (System.currentTimeMillis() - lastTrafficAt > 4000) {
@@ -633,6 +674,171 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         t.isDaemon = true
         watchThread = t
         t.start()
+    }
+
+
+    // ------------------------------------------------------------ FLOW-104 provider 缓存与健康
+
+    private data class ProviderCacheState(
+        val usableCaches: Int = 0,
+        val backedUp: Int = 0,
+        val restored: Int = 0,
+    )
+
+    /** provider 缓存 path → 工作目录内文件；路径逃出工作目录（绝对路径 / ../）一律拒绝，防越界读写。 */
+    private fun providerCacheFile(dir: File, relPath: String): File? {
+        val rel = relPath.trim().removePrefix("./")
+        if (rel.isBlank() || rel.contains("://")) return null
+        val base = runCatching { dir.canonicalFile }.getOrNull() ?: return null
+        val file = runCatching {
+            if (File(rel).isAbsolute) File(rel).canonicalFile else File(base, rel).canonicalFile
+        }.getOrNull() ?: return null
+        return if (file.path.startsWith(base.path + File.separator)) file else null
+    }
+
+    private fun providerBackupFile(cache: File): File =
+        File(cache.parentFile, cache.name + PROVIDER_CACHE_BACKUP_SUFFIX)
+
+    /**
+     * FLOW-104：启动前保护 provider 本地缓存。
+     * 缓存可用且无备份 → 备份一份；缓存缺失 / 为空而备份可用 → 恢复备份；
+     * 两者都可用时不动（当前缓存由 mihomo 优先复用，拉取失败也不会被清成 0）。
+     */
+    private fun preserveProviderCaches(dir: File, relPaths: List<String>): ProviderCacheState {
+        var usable = 0
+        var backedUp = 0
+        var restored = 0
+        for (rel in relPaths) {
+            val cache = providerCacheFile(dir, rel) ?: continue
+            val backup = providerBackupFile(cache)
+            val cacheOk = cache.isFile && cache.length() > 0
+            val backupOk = backup.isFile && backup.length() > 0
+            when {
+                cacheOk && !backupOk -> {
+                    if (copyProviderCache(cache, backup)) backedUp++
+                    usable++
+                }
+                !cacheOk && backupOk -> {
+                    if (copyProviderCache(backup, cache)) {
+                        restored++
+                        usable++
+                    }
+                }
+                cacheOk -> usable++
+            }
+        }
+        return ProviderCacheState(usableCaches = usable, backedUp = backedUp, restored = restored)
+    }
+
+    /** FLOW-104：健康确认后把当前缓存刷新为备份（已知可用版本，供下次拉取失败时恢复）。 */
+    private fun refreshProviderCacheBackups(dir: File, relPaths: List<String>): Int {
+        var refreshed = 0
+        for (rel in relPaths) {
+            val cache = providerCacheFile(dir, rel) ?: continue
+            if (cache.isFile && cache.length() > 0 && copyProviderCache(cache, providerBackupFile(cache))) {
+                refreshed++
+            }
+        }
+        return refreshed
+    }
+
+    /** FLOW-104：把备份恢复回缓存文件（健康检查发现空 provider 时用），返回恢复个数。 */
+    private fun restoreProviderCaches(dir: File, relPaths: List<String>): Int {
+        var restored = 0
+        for (rel in relPaths) {
+            val cache = providerCacheFile(dir, rel) ?: continue
+            val backup = providerBackupFile(cache)
+            if (backup.isFile && backup.length() > 0 && copyProviderCache(backup, cache)) restored++
+        }
+        return restored
+    }
+
+    private fun copyProviderCache(from: File, to: File): Boolean = runCatching {
+        to.parentFile?.mkdirs()
+        val tmp = File(to.parentFile, to.name + ".tmp")
+        from.copyTo(tmp, overwrite = true)
+        if (to.exists()) to.delete()
+        if (!tmp.renameTo(to)) {
+            tmp.copyTo(to, overwrite = true)
+            tmp.delete()
+        }
+        to.isFile && to.length() > 0
+    }.getOrDefault(false)
+
+    /**
+     * FLOW-104：启动后 provider 健康判定。读 /providers/proxies + /proxies：
+     * 空 provider / 全 COMPATIBLE 时显式报错（DiagLog + lastError + 状态降级标注），
+     * 并尝试恢复本地缓存后触发空 provider 更新、复核一次；健康时刷新缓存备份并清掉旧告警。
+     * 健康状态读不到时只记日志说明未经确认，不伪造正常。
+     */
+    private fun checkProviderHealth(api: MihomoApiClient) {
+        val health = api.fetchProviderHealth()
+        if (health.isFailure) {
+            DiagLog.add(
+                "ENGINE",
+                "FLOW-104 provider 健康检查失败：${health.exceptionOrNull()?.message ?: "无响应"}" +
+                    "（/providers/proxies 与 /proxies 未读回，可用节点未经确认，不视为已验证就绪）",
+            )
+            return
+        }
+        var summary = health.getOrThrow()
+        DiagLog.add("ENGINE", "FLOW-104 provider 健康检查：${summary.summary}")
+        var warning = providerWarningFor(summary)
+        if (warning == null) {
+            onProviderHealthy(summary)
+            return
+        }
+        DiagLog.add("ENGINE", "FLOW-104 provider 降级诊断：$warning")
+        // 先恢复本地缓存再触发空 provider 更新（DIRECT 拉取 / 重读缓存），复核一次
+        val restored = restoreProviderCaches(workDir, lastProviderCachePaths)
+        if (restored > 0) {
+            DiagLog.add("ENGINE", "FLOW-104 已恢复 $restored 个 provider 本地缓存，触发空 provider 更新后复核")
+        }
+        summary.emptyProviders.take(8).forEach { name ->
+            api.updateProxyProvider(name).onFailure { e ->
+                DiagLog.add("ENGINE", "FLOW-104 provider「$name」更新触发失败：${e.message ?: "无响应"}")
+            }
+        }
+        if (restored > 0 || summary.emptyProviders.isNotEmpty()) {
+            api.fetchProviderHealth().onSuccess { rechecked ->
+                summary = rechecked
+                DiagLog.add("ENGINE", "FLOW-104 provider 复核：${summary.summary}")
+                warning = providerWarningFor(summary)
+            }
+        }
+        if (warning == null) {
+            onProviderHealthy(summary)
+        } else {
+            lastProviderWarning = warning.orEmpty()
+            MihomoRuntime.setError(warning.orEmpty())
+            val status = MihomoRuntime.statusText.value
+            if (!status.contains("provider 降级")) {
+                MihomoRuntime.setStatus("$status · provider 降级（见诊断日志）")
+            }
+            DiagLog.add("ENGINE", "FLOW-104 provider 仍降级：$warning")
+        }
+    }
+
+    private fun providerWarningFor(summary: ProviderHealthSummary): String? =
+        RuntimeGuardrails.providerHealthWarning(
+            activeName = lastConfigSourceLabel.ifBlank { "当前配置" },
+            providerCount = maxOf(lastProviderCount, summary.proxyProviders.size),
+            usableNodeCount = summary.totalUsableNodes,
+            emptyProviders = summary.emptyProviders,
+            allCompatibleGroups = summary.allCompatibleGroups,
+            hasLocalRealProxies = lastHasLocalRealProxies,
+        )
+
+    private fun onProviderHealthy(summary: ProviderHealthSummary) {
+        val refreshed = refreshProviderCacheBackups(workDir, lastProviderCachePaths)
+        if (refreshed > 0) {
+            DiagLog.add("ENGINE", "FLOW-104 provider 健康（可用节点 ${summary.totalUsableNodes}），已刷新 $refreshed 个本地缓存备份")
+        }
+        if (lastProviderWarning.isNotEmpty()) {
+            lastProviderWarning = ""
+            MihomoRuntime.setError("")
+            MihomoRuntime.setStatus(MihomoRuntime.statusText.value.removeSuffix(" · provider 降级（见诊断日志）"))
+        }
     }
 
     private fun handleUnexpectedExit() {
@@ -943,7 +1149,8 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         val guarded = RuntimeGuardrails.applyRuntimeGuardrails(sb.toString(), RuntimeGuardrails.SELF_PACKAGE, state.remoteRelayUrl)
         DiagLog.add(
             "ENGINE",
-            "防呆护栏已注入：tun.exclude-package 含 ${RuntimeGuardrails.SELF_PACKAGE}；保底直连规则置顶 ${RuntimeGuardrails.relayDirectRules(state.remoteRelayUrl).joinToString(" | ")}"
+            "防呆护栏已注入：tun.exclude-package 含 ${RuntimeGuardrails.SELF_PACKAGE}；保底直连规则置顶 ${RuntimeGuardrails.relayDirectRules(state.remoteRelayUrl).joinToString(" | ")}；" +
+                "FLOW-104 provider 已强制 proxy: DIRECT 拉取（拉取域名 DIRECT 规则 ${RuntimeGuardrails.providerDirectRules(guarded).size} 条、本地缓存 path 与 bootstrap 显式 IP 已补齐）"
         )
         // v0.3.8：Android 没有 /etc/resolv.conf——dns 段里的 system / 缺失 default-nameserver / 缺失 dns 段
         // 都会让 Go 内核报「failed to read /etc/resolv.conf」，这里统一改成显式 IP / DoH 兜底。
@@ -981,6 +1188,8 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         const val PROXY_PORT_NAME = "proxy.port"
         /** CTRL-56：本次实际控制器端口落盘文件（filesDir/mihomo/api.port，默认 9090、冲突时为切换后的空闲端口）。 */
         const val API_PORT_NAME = "api.port"
+        /** FLOW-104：provider 本地缓存备份后缀（与缓存同目录，拉取失败时恢复）。 */
+        private const val PROVIDER_CACHE_BACKUP_SUFFIX = ".qingyu-bak"
         private const val PRECHECK_TIMEOUT_MS = 10_000L
         private const val ROOT_PRECHECK_TIMEOUT_MS = 15_000L
         private const val PRECHECK_OUTPUT_LIMIT = 12_000
