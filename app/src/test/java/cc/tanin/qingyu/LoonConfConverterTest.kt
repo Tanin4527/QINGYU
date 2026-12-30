@@ -1347,4 +1347,41 @@ class LoonConfConverterTest {
         assertTrue(LoonConfConverter.sanityCheck(res.yaml).isEmpty())
     }
 
+    @Test
+    fun surgeShadowsocksEncryptMethodParamIsConverted() {
+        // SS-119：Surge 风格 ss 节点用 encrypt-method=/password= 命名参数，
+        // 不应再报「缺少加密方式」被跳过；原有 Loon 位置参数写法与 method=/cipher= 保持兼容，
+        // 且位置参数优先于命名参数。
+        val conf = """
+            [Proxy]
+            SurgeSS = ss, surge.example.com, 8388, encrypt-method=aes-128-gcm, password=example-pass
+            LoonSS = Shadowsocks, loon.example.com, 443, chacha20-ietf-poly1305, "example-pass", encrypt-method=aes-256-gcm
+            MethodSS = ss, method.example.com, 8388, method=aes-256-gcm, password=example-pass
+            CipherSS = ss, cipher.example.com, 8388, cipher=aes-192-gcm, password=example-pass
+            [Proxy Group]
+            PROXY = select, SurgeSS, LoonSS, MethodSS, CipherSS
+            [Rule]
+            FINAL,PROXY
+        """.trimIndent()
+        val res = LoonConfConverter.convert(conf)
+        assertEquals(4, res.report.convertedProxies)
+        assertFalse(res.report.warnings.any { it.contains("缺少加密方式") })
+        val proxies = section(res.yaml, "proxies")
+        val surge = proxies.substringAfter("\"SurgeSS\"").substringBefore("\"LoonSS\"")
+        assertTrue(surge.contains("type: ss"))
+        assertTrue(surge.contains("server: \"surge.example.com\""))
+        assertTrue(surge.contains("port: 8388"))
+        assertTrue(surge.contains("cipher: \"aes-128-gcm\""))
+        assertTrue(surge.contains("password: \"example-pass\""))
+        // 位置参数优先：LoonSS 的位置 cipher 不被 encrypt-method= 覆盖
+        val loon = proxies.substringAfter("\"LoonSS\"").substringBefore("\"MethodSS\"")
+        assertTrue(loon.contains("cipher: \"chacha20-ietf-poly1305\""))
+        assertFalse(loon.contains("aes-256-gcm"))
+        val method = proxies.substringAfter("\"MethodSS\"").substringBefore("\"CipherSS\"")
+        assertTrue(method.contains("cipher: \"aes-256-gcm\""))
+        val cipher = proxies.substringAfter("\"CipherSS\"")
+        assertTrue(cipher.contains("cipher: \"aes-192-gcm\""))
+        assertTrue(LoonConfConverter.sanityCheck(res.yaml).isEmpty())
+    }
+
 }

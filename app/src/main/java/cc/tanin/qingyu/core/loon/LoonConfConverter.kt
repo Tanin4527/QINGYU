@@ -1365,8 +1365,12 @@ object LoonConfConverter {
 
         when (proto) {
             "shadowsocks", "ss" -> {
+                // SS-119：位置参数优先（Loon 原写法不变），其次 method=/cipher=，
+                // 最后兼容 Surge 的 encrypt-method=；密码同理位置优先、password= 兜底。
                 val method = pos.getOrNull(2)?.trim().orEmpty()
+                    .ifBlank { g("method", "cipher", "encrypt-method") }
                 val password = pos.getOrNull(3).orEmpty()
+                    .ifBlank { g("password") }
                 if (method.isBlank()) {
                     warn("[Proxy] Shadowsocks 节点「$name」缺少加密方式，已跳过")
                     return null
@@ -2351,7 +2355,7 @@ object LoonConfConverter {
         "idle-session-check-interval", "idle-session-timeout", "min-idle-session",
         "max-stream-count", "reuse", "mtu", "keepalive", "peers", "interface-ip", "interface-ipv6",
         "private-key", "dns", "dnsv6", "traffic-pattern", "script-path", "vmess-aead", "flexible-sni",
-        "password", "auth", "username", "encrypt-method", "cipher", "block-quic",
+        "password", "auth", "username", "encrypt-method", "cipher", "method", "block-quic",
     )
 
     private val GROUP_PARAM_KEYS = setOf(
