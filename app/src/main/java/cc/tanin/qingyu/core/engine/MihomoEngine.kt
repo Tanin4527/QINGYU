@@ -15,12 +15,16 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import okhttp3.Call
 import java.io.File
+import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
+import java.net.URL
 import java.security.SecureRandom
 import java.util.Locale
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -304,6 +308,15 @@ class MihomoEngine(private val context: Context) : CoreEngine {
             )
             0
         }
+        DiagLog.add(
+            "ENGINE",
+            if (fixedControllerPort != 0) {
+                "CORE-131 固定控制器端口设置已读取：$fixedControllerPort（优先绑定 127.0.0.1:$fixedControllerPort，" +
+                    "仅端口确实被占用 / 与代理端口冲突时才回退随机端口）"
+            } else {
+                "CORE-131 固定控制器端口未开启（0 = 自动，首选 ${MihomoRuntime.DEFAULT_API_PORT}）"
+            },
+        )
         pickControllerPort(
             preferred = if (wasActive) MihomoRuntime.API_PORT else MihomoRuntime.DEFAULT_API_PORT,
             fixedPort = fixedControllerPort,
@@ -361,6 +374,14 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         // 只返回一行跳过计数汇总，避免 mihomo.log 刷 unsupported rule type。
         cleanHtmlRuleProviderCaches(dir, yaml).forEach { warning ->
             DiagLog.add("ENGINE", warning)
+        }
+        // CORE-131：清缓存后缓存缺失时，mihomo 会自行下载 HTTP rule-provider
+        // 并把未过滤的 USER-AGENT 行解析进日志——启动前清理覆盖不到这次下载。
+        // 故缓存缺失 / 为空的 HTTP 文本规则集先由本地并行预拉取、过滤
+        // USER-AGENT 行并做 HTML 污染校验后写入 ruleset 缓存，内核直接复用；
+        // 预拉取失败不阻塞启动，回落内核自行拉取。
+        prefetchHttpRuleProviderCaches(dir, yaml, fetch = ::fetchRuleProviderBytes).forEach { note ->
+            DiagLog.add("ENGINE", note)
         }
         val cacheState = preserveProviderCaches(dir, lastProviderCachePaths)
         if (loadedAudit.providerCount > 0 || loadedAudit.ruleProviderCount > 0) {
@@ -789,6 +810,38 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         val cleanedHtmlCaches: Int = 0,
     )
 
+    /**
+     * CORE-131：本地预拉取 HTTP rule-provider 的真实下载（直连，不经内核代理；
+     * 本应用自身在 TUN 排除名单内）。短超时 + 体积上限，失败返回 null 由
+     * 调用方回落内核自行拉取，绝不阻塞 / 中断启动。URL 不写日志（可能含敏感参数）。
+     */
+    private fun fetchRuleProviderBytes(url: String): ByteArray? = runCatching {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        try {
+            conn.connectTimeout = 4_000
+            conn.readTimeout = 6_000
+            conn.instanceFollowRedirects = true
+            conn.setRequestProperty("User-Agent", "Qingyu/CORE-131")
+            conn.setRequestProperty("Accept", "text/plain, application/yaml, */*")
+            if (conn.responseCode != HttpURLConnection.HTTP_OK) return@runCatching null
+            conn.inputStream.use { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(16 * 1024)
+                var total = 0
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    total += n
+                    if (total > 32 * 1024 * 1024) return@runCatching null
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray().takeIf { it.isNotEmpty() }
+            }
+        } finally {
+            conn.disconnect()
+        }
+    }.getOrNull()
+
     /** provider 缓存 path → 工作目录内文件；路径逃出工作目录（绝对路径 / ../）一律拒绝，防越界读写。 */
     private fun providerCacheFile(dir: File, relPath: String): File? {
         val rel = relPath.trim().removePrefix("./")
@@ -860,6 +913,7 @@ class MihomoEngine(private val context: Context) : CoreEngine {
     /** FLOW-104：健康确认后把当前缓存刷新为备份（已知可用版本，供下次拉取失败时恢复）。 */
     private fun refreshProviderCacheBackups(dir: File, relPaths: List<String>): Int {
         var refreshed = 0
+        var filteredUserAgentLines = 0
         for (rel in relPaths) {
             val cache = providerCacheFile(dir, rel) ?: continue
             // RULE-111：内核本轮若把 HTML 页面下进了缓存，绝不备份成「可用版本」；
@@ -872,9 +926,30 @@ class MihomoEngine(private val context: Context) : CoreEngine {
                 )
                 continue
             }
+            // CORE-131：内核本轮若自行拉取并把未过滤的 USER-AGENT 行写回缓存，
+            // 备份前先过滤，保证备份与下次启动复用的缓存都是干净版本。
+            if (cache.isFile && cache.length() in 1..(64L * 1024 * 1024)) {
+                val ext = cache.name.substringAfterLast('.', "").lowercase(Locale.US)
+                if (ext in setOf("list", "yaml", "yml", "txt", "lsr", "snippet", "conf", "")) {
+                    val filtered = runCatching {
+                        YamlExporter.filterUserAgentRuleLines(cache.readText(Charsets.UTF_8))
+                    }.getOrNull()
+                    if (filtered != null && filtered.skipped > 0 &&
+                        writeTextAtomically(cache, filtered.text)
+                    ) {
+                        filteredUserAgentLines += filtered.skipped
+                    }
+                }
+            }
             if (cache.isFile && cache.length() > 0 && copyProviderCache(cache, providerBackupFile(cache))) {
                 refreshed++
             }
+        }
+        if (filteredUserAgentLines > 0) {
+            DiagLog.add(
+                "ENGINE",
+                "CORE-131 规则集缓存备份前已过滤 USER-AGENT 规则行共 $filteredUserAgentLines 条（mihomo 不支持该类型）",
+            )
         }
         return refreshed
     }
@@ -1229,7 +1304,7 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         }
         if (sb.isNotEmpty()) sb.append("\n\n")
         sb.append("# ===== 轻羽运行时注入：控制器 / 本地端口 / TUN（mihomo 内核实际生效） =====\n")
-        sb.append("external-controller: ${MihomoRuntime.API_HOST}:${MihomoRuntime.API_PORT}\n")
+        sb.append(externalControllerYamlLine(MihomoRuntime.API_PORT)).append("\n")
         sb.append("secret: ${YamlExporter.yamlStr(secret)}\n")
         // TAKEOVER-70：external-controller-cors 已纳入托管剥离（自定义 YAML 不得放宽），
         // 这里回注锁定值；不写时 mihomo 默认 allow-origins: ['*'] + allow-private-network: true，
@@ -1823,6 +1898,8 @@ internal data class RuleProviderCacheEntry(
     val name: String,
     val url: String,
     val path: String,
+    val type: String = "",
+    val format: String = "",
 )
 
 /**
@@ -1858,12 +1935,14 @@ internal fun ruleProviderCacheEntries(yaml: String): List<RuleProviderCacheEntry
     var name = ""
     var url = ""
     var path = ""
+    var type = ""
+    var format = ""
     var fieldIndent = -1
     fun flush() {
         if (name.isNotEmpty() && path.isNotEmpty()) {
-            entries.add(RuleProviderCacheEntry(name, url, path))
+            entries.add(RuleProviderCacheEntry(name, url, path, type, format))
         }
-        name = ""; url = ""; path = ""; fieldIndent = -1
+        name = ""; url = ""; path = ""; type = ""; format = ""; fieldIndent = -1
     }
     for (i in sectionStart + 1 until sectionEnd) {
         val line = lines[i]
@@ -1881,6 +1960,12 @@ internal fun ruleProviderCacheEntries(yaml: String): List<RuleProviderCacheEntry
                 path = unquote(
                     Regex("""path\s*:\s*("[^"]*"|'[^']*'|[^,}]+)""").find(flow)?.groupValues?.get(1).orEmpty(),
                 )
+                type = unquote(
+                    Regex("""type\s*:\s*("[^"]*"|'[^']*'|[^,}]+)""").find(flow)?.groupValues?.get(1).orEmpty(),
+                )
+                format = unquote(
+                    Regex("""format\s*:\s*("[^"]*"|'[^']*'|[^,}]+)""").find(flow)?.groupValues?.get(1).orEmpty(),
+                )
             }
             continue
         }
@@ -1891,6 +1976,8 @@ internal fun ruleProviderCacheEntries(yaml: String): List<RuleProviderCacheEntry
         when (m.groupValues[2].lowercase(Locale.US)) {
             "url" -> url = unquote(m.groupValues[3])
             "path" -> path = unquote(m.groupValues[3])
+            "type" -> type = unquote(m.groupValues[3])
+            "format" -> format = unquote(m.groupValues[3])
         }
     }
     flush()
@@ -1990,6 +2077,129 @@ internal fun cleanHtmlRuleProviderCaches(workDir: File, yaml: String): List<Stri
         )
     }
     return warnings
+}
+
+/** CORE-131：文本原子写（临时文件 + rename），失败返回 false 且不留半截文件。 */
+internal fun writeTextAtomically(file: File, text: String): Boolean = runCatching {
+    file.parentFile?.mkdirs()
+    val tmp = File(file.parentFile, file.name + ".core131.tmp")
+    tmp.writeText(text, Charsets.UTF_8)
+    if (file.exists()) file.delete()
+    if (!tmp.renameTo(file)) {
+        tmp.copyTo(file, overwrite = true)
+        tmp.delete()
+    }
+    file.isFile
+}.getOrDefault(false)
+
+/**
+ * CORE-131：启动内核前本地预拉取缓存缺失 / 为空的 HTTP 文本 rule-provider。
+ *
+ * 背景：清缓存重连后 mihomo.log 仍刷 67–68 条 `unsupported rule type:
+ * USER-AGENT`——启动前清理只能处理已存在的缓存，缓存缺失时内核自行下载
+ * kelee .list 并直接解析，未过滤行照样进日志。这里在内核启动前并行拉取
+ * （总时限 [deadlineMillis]，超时 / 失败不阻塞启动、回落内核自行拉取），
+ * 先做 HTML 污染校验（HTML 页面绝不写缓存，保留 RULE-111 防护），再过滤
+ * USER-AGENT, 开头的行（大小写不敏感、允许前导空格，见
+ * [YamlExporter.filterUserAgentRuleLines]）后原子写入 ruleset 缓存并刷新
+ * mtime，内核启动时直接复用干净缓存。已有非空缓存不覆盖（由
+ * [cleanHtmlRuleProviderCaches] 过滤），二进制格式（.mrs 等）不处理，
+ * 路径逃出工作目录的条目拒绝。返回日志行：跳过计数只汇总一行，
+ * 预拉取失败另汇总一行（不含 URL，避免敏感参数进日志）。
+ *
+ * [fetch] 可注入以便单测；默认调用方传入真实直连下载。
+ */
+internal fun prefetchHttpRuleProviderCaches(
+    workDir: File,
+    yaml: String,
+    fetch: (String) -> ByteArray?,
+    deadlineMillis: Long = 10_000,
+): List<String> {
+    val base = runCatching { workDir.canonicalFile }.getOrNull() ?: return emptyList()
+    fun resolveInside(relPath: String): File? {
+        val rel = relPath.trim().removePrefix("./")
+        if (rel.isBlank() || rel.contains("://")) return null
+        val file = runCatching {
+            if (File(rel).isAbsolute) File(rel).canonicalFile else File(base, rel).canonicalFile
+        }.getOrNull() ?: return null
+        return if (file.path.startsWith(base.path + File.separator)) file else null
+    }
+    val textExts = setOf("list", "yaml", "yml", "txt", "lsr", "snippet", "conf", "")
+    val binaryExts = setOf("mrs", "dat", "bin", "gz", "zip", "mmdb", "db")
+    val candidates = ArrayList<Pair<RuleProviderCacheEntry, File>>()
+    for (entry in ruleProviderCacheEntries(yaml)) {
+        val url = entry.url.trim()
+        if (!url.startsWith("http://", ignoreCase = true) &&
+            !url.startsWith("https://", ignoreCase = true)
+        ) continue
+        if (entry.type.isNotBlank() && !entry.type.equals("http", ignoreCase = true)) continue
+        val format = entry.format.lowercase(Locale.US)
+        if (format in binaryExts) continue
+        val cache = resolveInside(entry.path) ?: continue
+        val ext = cache.name.substringAfterLast('.', "").lowercase(Locale.US)
+        if (ext in binaryExts) continue
+        if (format.isBlank() && ext !in textExts) continue
+        if (cache.isFile && cache.length() > 0) continue
+        candidates.add(entry to cache)
+    }
+    if (candidates.isEmpty()) return emptyList()
+
+    val pool = Executors.newFixedThreadPool(minOf(6, candidates.size)) { runnable ->
+        Thread(runnable, "qingyu-rule-prefetch").apply { isDaemon = true }
+    }
+    val futures = candidates.map { (entry, cache) ->
+        cache to pool.submit(Callable { runCatching { fetch(entry.url.trim()) }.getOrNull() })
+    }
+    pool.shutdown()
+    var prefetched = 0
+    var filteredUserAgentLines = 0
+    var failures = 0
+    var htmlRejected = 0
+    val deadlineNanos = System.nanoTime() + deadlineMillis.coerceAtLeast(0) * 1_000_000
+    for ((cache, future) in futures) {
+        val remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000
+        val bytes = if (remainingMs <= 0) {
+            future.cancel(true)
+            null
+        } else {
+            runCatching { future.get(remainingMs, TimeUnit.MILLISECONDS) }.getOrNull()
+        }
+        if (bytes == null || bytes.isEmpty() || bytes.size > 32 * 1024 * 1024) {
+            failures++
+            continue
+        }
+        val text = String(bytes, Charsets.UTF_8)
+        // HTML 污染校验不受过滤影响：网页内容绝不写入 ruleset 缓存。
+        if (isHtmlProviderContent(text)) {
+            htmlRejected++
+            failures++
+            continue
+        }
+        val filtered = YamlExporter.filterUserAgentRuleLines(text)
+        if (writeTextAtomically(cache, filtered.text)) {
+            runCatching { cache.setLastModified(System.currentTimeMillis()) }
+            prefetched++
+            filteredUserAgentLines += filtered.skipped
+        } else {
+            failures++
+        }
+    }
+    val logs = ArrayList<String>()
+    if (prefetched > 0) {
+        logs.add(
+            "CORE-131 HTTP rule-provider 本地预拉取完成：$prefetched 个规则集已过滤 " +
+                "USER-AGENT 规则行共 $filteredUserAgentLines 条后写入 ruleset 缓存" +
+                "（mihomo 不支持该类型，内核启动直接复用干净缓存）",
+        )
+    }
+    if (failures > 0) {
+        logs.add(
+            "CORE-131 HTTP rule-provider 本地预拉取失败 $failures 个" +
+                (if (htmlRejected > 0) "（其中 $htmlRejected 个返回 HTML 页面、已拒绝写入缓存）" else "") +
+                "，回落内核自行拉取，不阻塞启动",
+        )
+    }
+    return logs
 }
 
 /** RULE-111：[sanitizeRuleProvidersYaml] 结果；[notes] 为可写诊断日志的修正说明（不含完整 URL）。 */
@@ -2185,6 +2395,14 @@ internal fun runtimePorts(wifiHttpPort: Int, wifiSocks5Port: Int): RuntimePorts 
 }
 
 /**
+ * CORE-131：运行时 config.yaml 的控制器行。固定端口选定后必须原样写入
+ * `external-controller: 127.0.0.1:<port>`（如 9090），内核才真正绑到该端口；
+ * 抽为纯函数供单测锁定，避免生成链路里端口被改写 / 丢弃。
+ */
+internal fun externalControllerYamlLine(port: Int): String =
+    "external-controller: ${MihomoRuntime.API_HOST}:$port"
+
+/**
  * CTRL-56 / RULE-127：选定本次运行的控制器端口并回写 [MihomoRuntime.API_PORT]。
  *
  * - [fixedPort] 为合法固定端口（1024..65535）且空闲、不与代理端口冲突时直接用它；
@@ -2210,6 +2428,9 @@ internal fun pickControllerPort(
     assumePreferredOurs: Boolean = false,
     isPortFree: (Int) -> Boolean = ::isControllerPortFree,
     allocateFreePort: () -> Int = ::allocateFreeControllerPort,
+    fixedPortProbeAttempts: Int = 5,
+    fixedPortProbeDelayMs: Long = 400,
+    sleep: (Long) -> Unit = { Thread.sleep(it) },
 ): Int {
     fun allocateRandom(exclude: Set<Int>): Int? {
         var attempts = 0
@@ -2237,12 +2458,27 @@ internal fun pickControllerPort(
             }
         }
         fixedPort != 0 -> {
+            // CORE-131：固定端口探活重试——重连时旧内核 / 残留进程可能正在
+            // 退出、端口尚未释放，一次探活失败就回退随机端口会让用户设的
+            // 9090 永远不生效。短暂重试后仍被占才回退（真被占用才回退）。
+            var probeAttempts = 0
+            fun probeFixedPort(): Boolean {
+                val maxAttempts = fixedPortProbeAttempts.coerceIn(1, 10)
+                while (probeAttempts < maxAttempts) {
+                    probeAttempts++
+                    if (runCatching { isPortFree(fixedPort) }.getOrDefault(false)) return true
+                    if (probeAttempts < maxAttempts && fixedPortProbeDelayMs > 0) {
+                        runCatching { sleep(fixedPortProbeDelayMs) }
+                    }
+                }
+                return false
+            }
             val fixedUsable = fixedPort !in reservedPorts &&
-                ((assumePreferredOurs && fixedPort == preferred) ||
-                    runCatching { isPortFree(fixedPort) }.getOrDefault(false))
+                ((assumePreferredOurs && fixedPort == preferred) || probeFixedPort())
             if (fixedUsable) {
                 chosen = fixedPort
-                logMessage = "控制器端口选定 127.0.0.1:$fixedPort（固定控制器端口可用）"
+                logMessage = "控制器端口选定 127.0.0.1:$fixedPort（固定控制器端口可用" +
+                    (if (probeAttempts > 1) "，探活第 $probeAttempts 次成功" else "") + "）"
             } else {
                 chosen = allocateRandom(setOf(preferred, fixedPort))
                 val reason = if (fixedPort in reservedPorts) {
@@ -2291,10 +2527,17 @@ internal fun pickControllerPort(
     return port
 }
 
-/** CTRL-56：真实绑定 127.0.0.1:[port] 探测是否空闲（绑上立即释放；对方绑 0.0.0.0 同端口也会探测为占用）。 */
+/**
+ * CTRL-56 / CORE-131：真实绑定 127.0.0.1:[port] 探测是否空闲（绑上立即释放；
+ * 对方绑 0.0.0.0 同端口也会探测为占用）。
+ * 探活必须开 SO_REUSEADDR：旧控制器连接关闭后残留的 TIME_WAIT 会让
+ * reuseAddress=false 的绑定误报占用，用户设的固定端口 9090 因此被误判
+ * 「被占用」而回退随机端口；开 REUSEADDR 后仍无法与活跃监听者同绑，
+ * 真被占用时依然正确返回 false，mihomo 本身绑定亦带 REUSEADDR。
+ */
 internal fun isControllerPortFree(port: Int): Boolean = runCatching {
     ServerSocket().use { socket ->
-        socket.reuseAddress = false
+        socket.reuseAddress = true
         socket.bind(InetSocketAddress(InetAddress.getByName(MihomoRuntime.API_HOST), port))
     }
     true

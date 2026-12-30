@@ -78,11 +78,12 @@ object YamlExporter {
         val skipped: Int,
     )
 
-    // RULE-127：规则集文本 / YAML payload 里的 USER-AGENT 行——允许前导空格、
-    // YAML 列表的 "- " 前缀与引号，类型大小写不敏感，且必须以 "USER-AGENT,"
-    // 开头（注释行、DOMAIN-SUFFIX,USER-AGENT.example.com 等不误伤）。
+    // RULE-127 / CORE-131：规则集文本 / YAML payload 里的 USER-AGENT 行——
+    // 允许前导空格 / BOM、YAML 列表的 "- " 前缀与引号，类型大小写不敏感，
+    // 且必须以 "USER-AGENT," 开头（注释行、DOMAIN-SUFFIX,USER-AGENT.example.com
+    // 等不误伤）。HTTP rule-provider 本地预拉取写缓存前与缓存清理共用此过滤。
     private val USER_AGENT_RULE_LINE = Regex(
-        """^\s*(?:-\s*)?["']?\s*USER-AGENT\s*,""",
+        """^[\s\uFEFF]*(?:-\s*)?["']?\s*USER-AGENT\s*,""",
         RegexOption.IGNORE_CASE,
     )
 

@@ -7,6 +7,9 @@ import cc.tanin.qingyu.core.engine.isHtmlProviderContent
 import cc.tanin.qingyu.core.engine.isHtmlProviderFile
 import cc.tanin.qingyu.core.engine.MihomoRuntime
 import cc.tanin.qingyu.core.engine.cleanHtmlRuleProviderCaches
+import cc.tanin.qingyu.core.engine.externalControllerYamlLine
+import cc.tanin.qingyu.core.engine.isControllerPortFree
+import cc.tanin.qingyu.core.engine.prefetchHttpRuleProviderCaches
 import cc.tanin.qingyu.core.engine.pickControllerPort
 import cc.tanin.qingyu.core.engine.sanitizeRuleProvidersYaml
 import cc.tanin.qingyu.core.loon.YamlExporter
@@ -609,6 +612,8 @@ class RuleProviderCheckTest {
             fixedPort = 19090,
             isPortFree = { false },
             allocateFreePort = { 23456 },
+            fixedPortProbeAttempts = 1,
+            sleep = {},
         )
         assertEquals(23456, occupied)
         val reserved = pickControllerPort(
@@ -631,6 +636,168 @@ class RuleProviderCheckTest {
                 allocateFreePort = { 23458 },
             )
             assertEquals("fixedPort=$invalid 应回退随机端口", 23458, chosen)
+        }
+    }
+
+
+    // ============================================================ CORE-131 固定端口真实生效
+
+    @Test
+    fun externalControllerYamlLineWritesFixedPort9090() {
+        // 运行时 config.yaml 必须原样写入用户固定端口，内核才绑到 9090
+        assertEquals("external-controller: 127.0.0.1:9090", externalControllerYamlLine(9090))
+        assertEquals("external-controller: 127.0.0.1:19090", externalControllerYamlLine(19090))
+    }
+
+    @Test
+    fun pickControllerPortUsesFixedPortOnReconnectFromRandomPort() {
+        // 真机场景：上一轮自动端口落在随机端口，开启固定 9090 后重连，
+        // 旧内核占的是随机端口、9090 空闲，必须切到 9090 而非继续随机。
+        val chosen = pickControllerPort(
+            preferred = 40669,
+            fixedPort = 9090,
+            assumePreferredOurs = true,
+            isPortFree = { it == 9090 },
+            allocateFreePort = { 40133 },
+            sleep = {},
+        )
+        assertEquals(9090, chosen)
+        assertEquals(9090, MihomoRuntime.API_PORT)
+        assertEquals(
+            "external-controller: 127.0.0.1:9090",
+            externalControllerYamlLine(MihomoRuntime.API_PORT),
+        )
+    }
+
+    @Test
+    fun pickControllerPortRetriesFixedPortProbeBeforeFallingBack() {
+        // 重连时旧内核 / 残留进程正在退出：前两次探活失败、第三次释放，
+        // 必须等到 9090 而不是一次失败就回退随机端口。
+        var probes = 0
+        var sleeps = 0
+        val chosen = pickControllerPort(
+            preferred = 40669,
+            fixedPort = 9090,
+            assumePreferredOurs = true,
+            isPortFree = { ++probes >= 3 },
+            allocateFreePort = { 40133 },
+            sleep = { sleeps++ },
+        )
+        assertEquals(9090, chosen)
+        assertEquals(3, probes)
+        assertEquals(2, sleeps)
+    }
+
+    @Test
+    fun isControllerPortFreeDetectsActiveListener() {
+        // SO_REUSEADDR 探活仍须识别活跃监听者（真被占用才回退随机端口）
+        java.net.ServerSocket().use { server ->
+            server.reuseAddress = true
+            server.bind(java.net.InetSocketAddress("127.0.0.1", 0))
+            assertFalse(isControllerPortFree(server.localPort))
+        }
+    }
+
+    // ============================================================ CORE-131 HTTP rule-provider 预拉取过滤
+
+    @Test
+    fun prefetchHttpRuleProviderCachesFiltersUserAgentBeforeWritingCache() {
+        val workDir = Files.createTempDirectory("core131").toFile()
+        try {
+            val yaml = """
+                rule-providers:
+                  ExampleA:
+                    type: http
+                    behavior: classical
+                    format: text
+                    url: "https://example.com/rules/ExampleA.list"
+                    path: ./ruleset/ExampleA.list
+                    interval: 86400
+                  ExampleB:
+                    type: http
+                    behavior: classical
+                    format: text
+                    url: "https://example.com/rules/ExampleB.list"
+                    path: ./ruleset/ExampleB.list
+                    interval: 86400
+                rules:
+                  - MATCH,DIRECT
+            """.trimIndent()
+            val fetchedUrls = ArrayList<String>()
+            val logs = prefetchHttpRuleProviderCaches(workDir, yaml, fetch = { url ->
+                fetchedUrls.add(url)
+                when {
+                    url.endsWith("ExampleA.list") -> (
+                        "DOMAIN-SUFFIX,example.com\n" +
+                            "USER-AGENT,ExampleApp*,DIRECT\n" +
+                            "  user-agent,ExampleBot*,REJECT\n" +
+                            "MATCH,DIRECT\n"
+                        ).toByteArray(Charsets.UTF_8)
+                    else -> "DOMAIN,example.invalid\nUSER-AGENT,ExampleOther*,DIRECT\n"
+                        .toByteArray(Charsets.UTF_8)
+                }
+            })
+            assertEquals(2, fetchedUrls.size)
+            // 缓存写入前已过滤，内核复用时不会再刷 unsupported rule type
+            assertEquals(
+                "DOMAIN-SUFFIX,example.com\nMATCH,DIRECT\n",
+                File(workDir, "ruleset/ExampleA.list").readText(),
+            )
+            assertEquals(
+                "DOMAIN,example.invalid\n",
+                File(workDir, "ruleset/ExampleB.list").readText(),
+            )
+            // 跳过计数只汇总一行：2 + 1 = 3 条
+            assertEquals(1, logs.size)
+            assertTrue(logs[0].contains("CORE-131"))
+            assertTrue(logs[0].contains("共 3 条"))
+            // 缓存已存在时不重复拉取、不覆盖
+            val again = prefetchHttpRuleProviderCaches(workDir, yaml, fetch = {
+                throw AssertionError("缓存已存在不应再拉取")
+            })
+            assertEquals(emptyList<String>(), again)
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun prefetchHttpRuleProviderCachesRejectsHtmlAndKeepsFailureNonBlocking() {
+        val workDir = Files.createTempDirectory("core131-html").toFile()
+        try {
+            val yaml = """
+                rule-providers:
+                  ExampleHtml:
+                    type: http
+                    behavior: classical
+                    format: text
+                    url: "https://example.com/rules/ExampleHtml.list"
+                    path: ./ruleset/ExampleHtml.list
+                  ExampleDown:
+                    type: http
+                    behavior: classical
+                    format: text
+                    url: "https://example.invalid/rules/ExampleDown.list"
+                    path: ./ruleset/ExampleDown.list
+                rules:
+                  - MATCH,DIRECT
+            """.trimIndent()
+            val logs = prefetchHttpRuleProviderCaches(workDir, yaml, fetch = { url ->
+                if (url.contains("ExampleHtml")) {
+                    "<!DOCTYPE html><html><body>USER-AGENT,ExampleApp*</body></html>"
+                        .toByteArray(Charsets.UTF_8)
+                } else {
+                    null
+                }
+            })
+            // HTML 污染校验保留：网页内容绝不写缓存；拉取失败不写半截文件
+            assertFalse(File(workDir, "ruleset/ExampleHtml.list").exists())
+            assertFalse(File(workDir, "ruleset/ExampleDown.list").exists())
+            assertEquals(1, logs.size)
+            assertTrue(logs[0].contains("预拉取失败 2 个"))
+            assertTrue(logs[0].contains("HTML"))
+        } finally {
+            workDir.deleteRecursively()
         }
     }
 
