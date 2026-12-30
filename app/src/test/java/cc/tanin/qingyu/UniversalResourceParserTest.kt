@@ -399,8 +399,8 @@ class UniversalResourceParserTest {
         assertEquals(ResourceKind.LOON_CONF, UniversalResourceParser.detect(generic, "config.conf").kind)
         assertEquals("Loon .conf 配置", UniversalResourceParser.detect(generic, "config.conf").kind.label)
 
-        // 明显 Loon 特征（skip-proxy）优先，即使同时出现 loglevel 也仍为 Loon
-        val loon = """
+        // skip-proxy 是 Surge / Loon 共用键：与 Surge 独有键 loglevel 同现时仍为 Surge
+        val surgeWithSkipProxy = """
             [General]
             loglevel = notify
             skip-proxy = 192.168.0.0/16, localhost
@@ -409,7 +409,76 @@ class UniversalResourceParserTest {
             [Rule]
             FINAL,DIRECT
         """.trimIndent()
+        assertEquals(ResourceKind.SURGE_CONF, UniversalResourceParser.detect(surgeWithSkipProxy, "").kind)
+    }
+
+    @Test
+    fun surgeUniqueFeaturesOutweighSharedDnsAndSkipProxyKeys() {
+        // 回归（SNIFF-118）：dns-server / skip-proxy 为共用键，权重为零；
+        // 任一 Surge 独有特征与之同现都应识别为 Surge，而不是 Loon。
+        fun confWith(generalExtra: String = "", extraSection: String = "") = """
+            [General]
+            dns-server = system
+            skip-proxy = 192.168.0.0/16, localhost
+            $generalExtra
+            [Proxy]
+            HK = Shadowsocks, hk.example.com, 443, aes-128-gcm, "pw"
+            [Rule]
+            FINAL,DIRECT
+            $extraSection
+        """.trimIndent()
+
+        val surgeGeneralKeys = listOf(
+            "loglevel = notify",
+            "bypass-system = true",
+            "allow-wifi-access = true",
+            "internet-test-url = https://example.com/generate_204",
+            "proxy-test-url = https://example.com/generate_204",
+        )
+        for (keyLine in surgeGeneralKeys) {
+            assertEquals(
+                "含 Surge 独有键「$keyLine」应识别为 Surge",
+                ResourceKind.SURGE_CONF,
+                UniversalResourceParser.detect(confWith(generalExtra = keyLine), "").kind,
+            )
+        }
+
+        val surgeSections = listOf(
+            "[URL Rewrite]\n^https://ads\\.example\\.com/ - reject",
+            "[Map Local]\n^https://example\\.com/ data-type=text data=\"ok\"",
+            "[Header Rewrite]\nhttp-request ^https://example\\.com/ header-add X-Test ok",
+            "[Body Rewrite]\nhttp-response ^https://example\\.com/ response-body-replace ok ok",
+            "[MITM]\nhostname = %APPEND% example.com",
+        )
+        for (section in surgeSections) {
+            assertEquals(
+                "含 Surge 独有段「${section.lineSequence().first()}」应识别为 Surge",
+                ResourceKind.SURGE_CONF,
+                UniversalResourceParser.detect(confWith(extraSection = section), "").kind,
+            )
+        }
+
+        // 典型 Loon 配置：共用键 + Loon 独有特征，仍识别为 Loon
+        val loon = """
+            [General]
+            dns-server = system
+            skip-proxy = 192.168.0.0/16, localhost
+            resource-parser = https://example.com/resource-parser.js
+            [Proxy]
+            HK = Shadowsocks, hk.example.com, 443, aes-128-gcm, "pw"
+            [Remote Proxy]
+            Remote = https://example.com/proxy.list
+            [Remote Filter]
+            Filter = NameKeyword, HK
+            [Rewrite]
+            ^https://ads\.example\.com/ reject
+            [Plugin]
+            Example = https://example.com/plugin.lpx
+            [Rule]
+            FINAL,DIRECT
+        """.trimIndent()
         assertEquals(ResourceKind.LOON_CONF, UniversalResourceParser.detect(loon, "").kind)
+        assertEquals("Loon .conf 配置", UniversalResourceParser.detect(loon, "").kind.label)
     }
 
     @Test

@@ -306,21 +306,33 @@ object UniversalResourceParser {
     /**
      * 判断完整 .conf 是否为 Surge 配置（与 Loon .conf 区分识别标题）。
      *
-     * Surge 特征：文件名含 surge 的 .conf，或含 [General] 且带 Surge 特有键
-     * （loglevel / bypass-system）或特有段（[URL Rewrite] / [Header Rewrite] /
-     * [Body Rewrite] / [Map Local]）。出现明显 Loon 特征（skip-proxy 键、[Rewrite] /
-     * [Plugin] 段）或 .sgmodule 模块扩展名时不判为 Surge 完整配置。
+     * 按独有特征计分比较：Surge 独有键（loglevel / bypass-system /
+     * allow-wifi-access / internet-test-url / proxy-test-url）、独有段
+     * （[URL Rewrite] / [Header Rewrite] / [Body Rewrite] / [Map Local]）与
+     * %APPEND% 记 Surge 分；Loon 独有段（[Rewrite] / [Plugin] /
+     * [Remote Proxy] / [Remote Filter]）与 resource-parser 键记 Loon 分。
+     * dns-server / skip-proxy 是两家共用键，权重为零，不参与判定——
+     * Surge 配置带上这两项也不能被误判为 Loon。Surge 分严格大于 Loon 分
+     * 且具备完整配置上下文（[General] 或 [Proxy] / [Proxy Group] 段）时
+     * 判为 Surge；文件名含 surge 的 .conf 且无 Loon 独有特征时也判为 Surge。
+     * .sgmodule / .lpx / .plugin 是模块 / 插件扩展名，不判为完整配置。
      * 无任何区分特征的 .conf 仍按 Loon 显示（两家语法高度重叠，无法可靠区分）。
      */
     private fun isSurgeConf(text: String, sections: List<String>, lowerHint: String): Boolean {
         if (lowerHint.endsWith(".sgmodule") || lowerHint.endsWith(".lpx") || lowerHint.endsWith(".plugin")) return false
-        val hasLoonFeature = "rewrite" in sections || "plugin" in sections ||
-            Regex("(?im)^\\s*skip-proxy\\s*=").containsMatchIn(text)
-        if (hasLoonFeature) return false
-        if (lowerHint.endsWith(".conf") && lowerHint.contains("surge")) return true
-        if ("general" !in sections) return false
-        if (sections.any { it in setOf("url rewrite", "header rewrite", "body rewrite", "map local") }) return true
-        return Regex("(?im)^\\s*(loglevel|bypass-system)\\s*=").containsMatchIn(text)
+        val sectionSet = sections.toSet()
+        val surgeScore = sectionSet.count {
+            it in setOf("url rewrite", "header rewrite", "body rewrite", "map local")
+        } + listOf("loglevel", "bypass-system", "allow-wifi-access", "internet-test-url", "proxy-test-url")
+            .count { key -> Regex("(?im)^\\s*$key\\s*=").containsMatchIn(text) } +
+            if ("%APPEND%" in text) 1 else 0
+        val loonScore = sectionSet.count {
+            it in setOf("rewrite", "plugin", "remote proxy", "remote filter")
+        } + if (Regex("(?im)^\\s*resource-parser\\s*=").containsMatchIn(text)) 1 else 0
+        val hasConfContext = "general" in sectionSet || "proxy" in sectionSet || "proxy group" in sectionSet
+        if (hasConfContext && surgeScore > loonScore) return true
+        if (loonScore > 0) return false
+        return lowerHint.endsWith(".conf") && lowerHint.contains("surge")
     }
 
     /** .conf 的 [Rule] 段是否含 FINAL / MATCH 兜底规则（真实条目，而非转换器自动追加）。 */
