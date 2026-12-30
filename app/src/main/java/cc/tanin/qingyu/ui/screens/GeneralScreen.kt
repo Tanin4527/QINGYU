@@ -62,6 +62,12 @@ fun GeneralScreen(
     var wifiHttpPortText by remember { mutableStateOf(state.general.wifiHttpPort.toString()) }
     var wifiSocks5PortText by remember { mutableStateOf(state.general.wifiSocks5Port.toString()) }
     var numberError by remember { mutableStateOf<String?>(null) }
+    // APP-128：分应用代理入口（独立页内嵌打开，不碰 SettingsScreen / 导航图）。
+    var showPerAppProxy by remember { mutableStateOf(false) }
+    if (showPerAppProxy) {
+        PerAppProxyScreen(onBack = { showPerAppProxy = false })
+        return
+    }
 
     Column(
         modifier = Modifier
@@ -327,6 +333,25 @@ fun GeneralScreen(
                     text = "GeoIP / ASN 数据库非空时，连接内核会自动注入 geox-url（mmdb / asn）；资源解析器仅保存 URL（当前版本不执行外部脚本）。",
                     color = c.text3,
                     fontSize = 12.sp,
+                )
+            }
+        }
+
+        SectionHeader(title = "分应用代理")
+        GlassGroup {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Text(text = "分应用代理（黑白名单）", color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "关闭 / 绕过勾选 / 仅代理勾选三态，按已安装应用勾选，修改后重新连接生效。",
+                    color = c.text2,
+                    fontSize = 12.sp,
+                )
+                Spacer(Modifier.height(10.dp))
+                QyButton(
+                    text = "打开分应用代理",
+                    onClick = { showPerAppProxy = true },
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
         }
