@@ -344,6 +344,117 @@ class UniversalResourceParserTest {
     }
 
     @Test
+    fun surgeConfIsDistinguishedFromLoonConf() {
+        // 典型 Surge 片段：[General] + loglevel / bypass-system
+        val surge = """
+            [General]
+            loglevel = notify
+            bypass-system = true
+            dns-server = system, 223.5.5.5
+            [Proxy]
+            HK = Shadowsocks, hk.example.com, 443, aes-128-gcm, "pw"
+            [Proxy Group]
+            PROXY = select, HK, DIRECT
+            [Rule]
+            DOMAIN-SUFFIX,example.com,PROXY
+            FINAL,PROXY
+        """.trimIndent()
+        val parsed = UniversalResourceParser.detect(surge, "")
+        assertEquals(ResourceKind.SURGE_CONF, parsed.kind)
+        assertEquals("Surge .conf 配置", parsed.kind.label)
+        assertTrue(parsed.isFullConfig)
+        // 预览计数来自真实转换报告：节点 1 / 策略组 1 / 规则 2，不再误报「没有可导入的条目」
+        assertEquals(1, parsed.fullConfigSummary?.proxies)
+        assertEquals(1, parsed.fullConfigSummary?.groups)
+        assertEquals(2, parsed.fullConfigSummary?.rules)
+        assertTrue(parsed.importableCount > 0)
+        val compat = UniversalResourceParser.compatLines(parsed).associateBy { it.title }
+        assertEquals(1, compat["节点"]?.count)
+        assertEquals(1, compat["策略组"]?.count)
+        assertEquals(2, compat["规则"]?.count)
+
+        // [General] + [URL Rewrite] 段也判为 Surge 完整配置（不是 Surge 模块）
+        val surgeRewrite = """
+            [General]
+            dns-server = system
+            [Proxy]
+            HK = Shadowsocks, hk.example.com, 443, aes-128-gcm, "pw"
+            [URL Rewrite]
+            ^https://ads\.example\.com/ - reject
+            [Rule]
+            FINAL,DIRECT
+        """.trimIndent()
+        assertEquals(ResourceKind.SURGE_CONF, UniversalResourceParser.detect(surgeRewrite, "").kind)
+
+        // 文件名含 surge 的 .conf 判为 Surge；同内容无提示仍为 Loon
+        val generic = """
+            [General]
+            dns-server = system, 223.5.5.5
+            [Proxy]
+            HK = Shadowsocks, hk.example.com, 443, aes-128-gcm, "pw"
+            [Rule]
+            FINAL,DIRECT
+        """.trimIndent()
+        assertEquals(ResourceKind.SURGE_CONF, UniversalResourceParser.detect(generic, "my-surge.conf").kind)
+        assertEquals(ResourceKind.LOON_CONF, UniversalResourceParser.detect(generic, "config.conf").kind)
+        assertEquals("Loon .conf 配置", UniversalResourceParser.detect(generic, "config.conf").kind.label)
+
+        // 明显 Loon 特征（skip-proxy）优先，即使同时出现 loglevel 也仍为 Loon
+        val loon = """
+            [General]
+            loglevel = notify
+            skip-proxy = 192.168.0.0/16, localhost
+            [Proxy]
+            HK = Shadowsocks, hk.example.com, 443, aes-128-gcm, "pw"
+            [Rule]
+            FINAL,DIRECT
+        """.trimIndent()
+        assertEquals(ResourceKind.LOON_CONF, UniversalResourceParser.detect(loon, "").kind)
+    }
+
+    @Test
+    fun emptyConfHasZeroImportableCount() {
+        // 只有 [General]、没有任何节点 / 策略组 / 规则：有效计数全为 0，预览应提示并禁用导入
+        val conf = """
+            [General]
+            dns-server = system
+        """.trimIndent()
+        val parsed = UniversalResourceParser.detect(conf, "empty.conf")
+        assertEquals(ResourceKind.LOON_CONF, parsed.kind)
+        assertEquals(0, parsed.importableCount)
+        assertTrue(UniversalResourceParser.compatLines(parsed).isEmpty())
+    }
+
+    @Test
+    fun clashYamlSummaryCountsGroupsAndRules() {
+        val yaml = """
+            mixed-port: 7890
+            proxies:
+              - name: "HK SS 01"
+                type: ss
+                server: hk.example.com
+                port: 8388
+                cipher: aes-256-gcm
+                password: "secret-pass"
+            proxy-groups:
+              - name: "PROXY"
+                type: select
+                proxies:
+                  - "HK SS 01"
+                  - DIRECT
+            rules:
+              - DOMAIN-SUFFIX,example.com,PROXY
+              - MATCH,DIRECT
+        """.trimIndent()
+        val parsed = UniversalResourceParser.detect(yaml, "airport.yaml")
+        assertEquals(ResourceKind.CLASH_YAML, parsed.kind)
+        assertEquals(1, parsed.fullConfigSummary?.proxies)
+        assertEquals(1, parsed.fullConfigSummary?.groups)
+        assertEquals(2, parsed.fullConfigSummary?.rules)
+        assertTrue(parsed.importableCount > 0)
+    }
+
+    @Test
     fun unknownTextIsNotRecognized() {
         val parsed = UniversalResourceParser.detect("hello world\nthis is not a config", "")
         assertEquals(ResourceKind.UNKNOWN, parsed.kind)
