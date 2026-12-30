@@ -44,6 +44,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -600,25 +601,151 @@ private fun subRuleTypeLabel(type: String): String = when (type.uppercase()) {
     "USER-AGENT" -> "UA"
     "URL-REGEX" -> "URL 正则"
     "RULE-SET" -> "规则集"
+    "NETWORK" -> "网络"
+    "IN-TYPE" -> "入站类型"
+    "IN-NAME" -> "入站名称"
+    "IN-USER" -> "入站用户"
+    "PROCESS-PATH" -> "应用路径"
+    "DSCP" -> "DSCP"
+    "UID" -> "UID"
     else -> type
 }
 
 /**
- * UI-101：AND / OR / NOT 逻辑规则友好摘要。
- * 例：AND + (DOMAIN-SUFFIX,cn)(DST-PORT,443) →「全部满足：域名后缀 cn 且 目标端口 443」。
+ * UI-106：拆出逻辑规则 pattern 顶层的每个括号子条件。
+ * 例：((NETWORK,UDP),(DST-PORT,3478)) → ["NETWORK,UDP", "DST-PORT,3478"]；
+ * 嵌套逻辑 (OR,((DST-PORT,80),(DST-PORT,443))) 整体保留为一个子条件，
+ * 由 [logicPatternParts] 递归渲染。括号不配平 / 无括号子条件时返回空表。
  */
-private fun logicRuleSummary(matchType: String, subRules: List<SubRule>): String {
-    if (subRules.isEmpty()) return "$matchType · 无子条件"
-    val parts = subRules.map { sub ->
-        val label = subRuleTypeLabel(sub.type)
-        if (sub.pattern.isBlank()) label else "$label ${sub.pattern}"
+private fun splitLogicSubConditions(pattern: String): List<String> {
+    val text = pattern.trim()
+    // 去掉最外层一对包裹全部子条件的括号：((A),(B)) → (A),(B)
+    val inner = if (text.length >= 2 && text.first() == '(' && text.last() == ')') {
+        var depth = 0
+        var wrapsAll = true
+        for ((index, ch) in text.withIndex()) {
+            if (ch == '(') depth++
+            if (ch == ')') depth--
+            if (depth == 0 && index != text.lastIndex) {
+                wrapsAll = false
+                break
+            }
+            if (depth < 0) {
+                wrapsAll = false
+                break
+            }
+        }
+        if (wrapsAll && depth == 0) text.substring(1, text.lastIndex).trim() else text
+    } else {
+        text
     }
-    return when (matchType.uppercase()) {
+    // 单个子条件无括号包裹（如 NOT 的 (DOMAIN-SUFFIX,cn) 去外层后）直接成一条。
+    if (!inner.contains('(')) {
+        return if (inner.contains(',')) listOf(inner) else emptyList()
+    }
+    val parts = mutableListOf<String>()
+    var depth = 0
+    var start = -1
+    for ((index, ch) in inner.withIndex()) {
+        when (ch) {
+            '(' -> {
+                if (depth == 0) start = index
+                depth++
+            }
+            ')' -> {
+                depth--
+                if (depth < 0) return emptyList()
+                if (depth == 0 && start >= 0) {
+                    parts += inner.substring(start + 1, index).trim()
+                    start = -1
+                }
+            }
+        }
+    }
+    return if (depth == 0) parts.filter { it.isNotBlank() } else emptyList()
+}
+
+/** UI-106：单个子条件（TYPE,payload）→ 友好文案，如 NETWORK,UDP →「网络 UDP」。 */
+private fun subConditionLabel(condition: String): String {
+    val type = condition.substringBefore(',').trim().uppercase()
+    // payload 本身可含逗号（如 DST-PORT,80,443）；尾参 no-resolve 不进摘要。
+    val payload = condition.substringAfter(',', "")
+        .removeSuffix(",no-resolve")
+        .trim()
+    val label = subRuleTypeLabel(type)
+    return if (payload.isBlank()) label else "$label $payload"
+}
+
+/**
+ * UI-106：把 pattern 里的子条件渲染成文案列表，嵌套 AND/OR/NOT 递归展开。
+ * 解析不出任何子条件时返回空表，调用方回退到原始 pattern，绝不误报子条件为空。
+ */
+private fun logicPatternParts(pattern: String): List<String> =
+    splitLogicSubConditions(pattern).map { condition ->
+        val head = condition.substringBefore(',').trim().uppercase()
+        if (head in Defaults.logicTypes) {
+            val nested = condition.substringAfter(',', "").trim()
+            val nestedParts = logicPatternParts(nested)
+            if (nestedParts.isEmpty()) {
+                subConditionLabel(condition)
+            } else {
+                "（" + joinLogicParts(head, nestedParts) + "）"
+            }
+        } else {
+            subConditionLabel(condition)
+        }
+    }
+
+/** UI-106：按逻辑类型拼接子条件文案。 */
+private fun joinLogicParts(matchType: String, parts: List<String>): String =
+    when (matchType.uppercase()) {
         "AND" -> "全部满足：" + parts.joinToString(" 且 ")
         "OR" -> "任一满足：" + parts.joinToString(" 或 ")
         "NOT" -> "不满足：" + parts.joinToString("、")
         else -> parts.joinToString("、")
     }
+
+/**
+ * UI-106：把 pattern 里的扁平子条件物化成 [SubRule] 列表（编辑页用）。
+ * 含嵌套逻辑时返回空表——扁平 SubRule 表达不了嵌套，宁可不物化也不丢条件。
+ */
+private fun parseFlatSubRules(pattern: String): List<SubRule> {
+    val conditions = splitLogicSubConditions(pattern)
+    if (conditions.isEmpty()) return emptyList()
+    if (conditions.any { it.substringBefore(',').trim().uppercase() in Defaults.logicTypes }) {
+        return emptyList()
+    }
+    return conditions.map { condition ->
+        SubRule(
+            type = condition.substringBefore(',').trim().uppercase(),
+            pattern = condition.substringAfter(',', "").removeSuffix(",no-resolve").trim(),
+        )
+    }.filter { it.type.isNotBlank() }
+}
+
+/**
+ * UI-101 / UI-106：AND / OR / NOT 逻辑规则友好摘要。
+ * 例：AND + (DOMAIN-SUFFIX,cn)(DST-PORT,443) →「全部满足：域名后缀 cn 且 目标端口 443」。
+ * 导入规则的子条件只存在 pattern 里、subRules 为空（如
+ * AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT），此时解析 pattern 展示真实
+ * 子条件（网络 UDP 且 目标端口 3478），不再误报子条件为空。
+ */
+private fun logicRuleSummary(
+    matchType: String,
+    subRules: List<SubRule>,
+    pattern: String = "",
+): String {
+    val parts = if (subRules.isNotEmpty()) {
+        subRules.map { sub ->
+            val label = subRuleTypeLabel(sub.type)
+            if (sub.pattern.isBlank()) label else "$label ${sub.pattern}"
+        }
+    } else {
+        logicPatternParts(pattern)
+    }
+    if (parts.isNotEmpty()) return joinLogicParts(matchType, parts)
+    // 真的没有任何子条件来源时如实标注未配置，不再误导导入规则。
+    return if (pattern.isNotBlank()) "$matchType · $pattern" else "$matchType · 子条件未配置"
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -631,16 +758,26 @@ private fun RouteTesterBox(state: AppState) {
     var ua by remember { mutableStateOf("") }
     var showAdv by remember { mutableStateOf(false) }
     var outcome by remember { mutableStateOf<RouteTester.Outcome?>(null) }
+    // UI-106：每次提交测试递增，结果区据此滚入可见范围（结果与上次相同时也触发）。
+    var testCount by remember { mutableStateOf(0) }
     // UI-101：获焦后等键盘动画与 imePadding 收缩完成，再把输入行滚至键盘上方可见区。
     val scope = rememberCoroutineScope()
     val inputRequester = remember { BringIntoViewRequester() }
     val appRequester = remember { BringIntoViewRequester() }
     val uaRequester = remember { BringIntoViewRequester() }
+    val resultRequester = remember { BringIntoViewRequester() }
     fun scrollIntoView(requester: BringIntoViewRequester) {
         scope.launch {
             delay(300)
             requester.bringIntoView()
         }
+    }
+    // UI-106：命中测试提交后等结果区完成布局，再把它滚入可见范围，
+    // 避免结果被键盘或「更多条件」栏挡在屏幕外，用户以为没反应。
+    LaunchedEffect(testCount) {
+        if (testCount == 0) return@LaunchedEffect
+        delay(120)
+        resultRequester.bringIntoView()
     }
 
     Row(
@@ -659,7 +796,10 @@ private fun RouteTesterBox(state: AppState) {
         Spacer(Modifier.width(8.dp))
         QyButton(
             text = "测试",
-            onClick = { outcome = RouteTester.test(state, input, proto, app, ua) },
+            onClick = {
+                outcome = RouteTester.test(state, input, proto, app, ua)
+                testCount++
+            },
             modifier = Modifier.width(78.dp),
         )
     }
@@ -723,6 +863,7 @@ private fun RouteTesterBox(state: AppState) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .bringIntoViewRequester(resultRequester)
                 .clip(RoundedCornerShape(12.dp))
                 .background(c.surface2)
                 .padding(10.dp),
@@ -774,7 +915,7 @@ private fun RuleRow(
     val patternText = remember(rule.matchType, rule.pattern, rule.subRules) {
         if (isLogic) {
             // UI-101：AND/OR/NOT 显示友好摘要，不再裸露括号表达式。
-            logicRuleSummary(rule.matchType, rule.subRules)
+            logicRuleSummary(rule.matchType, rule.subRules, rule.pattern)
         } else if (rule.pattern.isBlank()) "" else rule.pattern
     }
     val summary = when {
@@ -974,7 +1115,18 @@ private fun RuleEditorDialog(
     onDelete: (() -> Unit)?,
 ) {
     val c = LocalQyColors.current
-    var draft by remember(initial.id, isNew) { mutableStateOf(initial) }
+    // UI-106：导入的逻辑规则子条件只在 pattern 里；打开编辑页时把扁平子条件
+    // 物化进 subRules，摘要与保存校验才看得到真实子条件（嵌套逻辑不物化）。
+    var draft by remember(initial.id, isNew) {
+        mutableStateOf(
+            if (initial.matchType in Defaults.logicTypes && initial.subRules.isEmpty()) {
+                val parsed = parseFlatSubRules(initial.pattern)
+                if (parsed.isNotEmpty()) initial.copy(subRules = parsed) else initial
+            } else {
+                initial
+            },
+        )
+    }
     var pickerOpen by remember { mutableStateOf(false) }
     // POL-69：内联校验错误。空内容时不关闭页面、不丢草稿，只在表单内提示。
     var formError by remember(initial.id, isNew) { mutableStateOf("") }
@@ -993,7 +1145,13 @@ private fun RuleEditorDialog(
             !isFinal && !isLogic && draft.pattern.isBlank() ->
                 "匹配内容不能为空，请填写后再${if (isNew) "添加" else "保存"}"
             isLogic && draft.subRules.isEmpty() ->
-                "逻辑规则缺少子条件，请补全后再保存"
+                // UI-106：子条件只在 pattern 里且含嵌套逻辑时，扁平 subRules 表达不了，
+                // 保存会丢条件，故拦下并说明，而不是误报「缺少子条件」。
+                if (draft.pattern.isNotBlank()) {
+                    "该逻辑规则含嵌套子条件，暂不支持在此编辑保存，以免丢失子条件"
+                } else {
+                    "逻辑规则缺少子条件，请补全后再保存"
+                }
             draft.action == "proxy" && draft.target.isBlank() ->
                 "尚未选择目标策略，请先选择可用策略"
             else -> ""
@@ -1066,11 +1224,13 @@ private fun RuleEditorDialog(
                         } else if (isLogic) {
                             Spacer(Modifier.height(12.dp))
                             Text(
-                                text = if (draft.subRules.isEmpty()) {
+                                text = if (draft.subRules.isEmpty() && draft.pattern.isBlank()) {
                                     "逻辑规则子条件：（空，请在规则页重新建立）"
                                 } else {
-                                    // UI-101：编辑页与列表一致，用友好摘要而非括号表达式。
-                                    "逻辑规则子条件：" + logicRuleSummary(draft.matchType, draft.subRules)
+                                    // UI-101 / UI-106：编辑页与列表一致，用友好摘要
+                                    // 而非括号表达式；子条件只在 pattern 里也照实展示。
+                                    "逻辑规则子条件：" +
+                                        logicRuleSummary(draft.matchType, draft.subRules, draft.pattern)
                                 },
                                 color = c.text2,
                                 fontSize = 12.sp,
