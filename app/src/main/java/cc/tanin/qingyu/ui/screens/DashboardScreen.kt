@@ -91,6 +91,7 @@ import cc.tanin.qingyu.ui.components.SegmentedToggle
 import cc.tanin.qingyu.ui.components.SectionHeader
 import cc.tanin.qingyu.ui.components.StatusPill
 import cc.tanin.qingyu.ui.components.rememberQyHaptics
+import cc.tanin.qingyu.ui.NO_AVAILABLE_EXIT_LABEL
 import cc.tanin.qingyu.ui.currentExitLabel
 import cc.tanin.qingyu.ui.currentExitNode
 import cc.tanin.qingyu.ui.selectedItemId
@@ -162,11 +163,13 @@ fun DashboardScreen(
             }
             StatusPill(
                 text = when {
+                    // UI-105：无可用出口时不报健康「已连接」。
+                    state.connected && exitLabel == NO_AVAILABLE_EXIT_LABEL -> "无可用节点"
                     state.connected -> "已连接"
                     connecting -> "连接中…"
                     else -> "未连接"
                 },
-                active = state.connected,
+                active = state.connected && exitLabel != NO_AVAILABLE_EXIT_LABEL,
             )
         }
 
@@ -201,9 +204,15 @@ fun DashboardScreen(
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 BentoCard(
-                    title = "当前节点",
+                    // UI-105：未连接时与上方「已选节点（连接后生效）」口径一致。
+                    title = if (state.connected) "当前节点" else "已选节点",
                     value = exitLabel,
-                    sub = "${Defaults.modeLabels[state.mode] ?: state.mode} · 点击选全地区节点",
+                    valueColor = if (exitLabel == NO_AVAILABLE_EXIT_LABEL) c.bad else c.text,
+                    sub = if (exitLabel == NO_AVAILABLE_EXIT_LABEL) {
+                        "代理拉取失败 · 点击更新订阅或切换档案"
+                    } else {
+                        "${Defaults.modeLabels[state.mode] ?: state.mode} · 点击选全地区节点"
+                    },
                     modifier = Modifier.weight(1f),
                     // HOTFIX-103：直达「节点」页选全地区节点，不再只进第一个地区组。
                     onClick = onGoNodes,
@@ -569,6 +578,7 @@ private fun HeroCard(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = when {
+                            connected && exitLabel == NO_AVAILABLE_EXIT_LABEL -> "连接异常"
                             connected -> "轻羽已连接"
                             connecting -> "轻羽连接中…"
                             else -> "轻羽已就绪"
@@ -589,7 +599,7 @@ private fun HeroCard(
                     } else {
                         "已选节点（连接后生效） · $exitLabel"
                     },
-                    color = c.text2,
+                    color = if (exitLabel == NO_AVAILABLE_EXIT_LABEL) c.bad else c.text2,
                     fontSize = 14.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -598,6 +608,8 @@ private fun HeroCard(
                 Text(
                     // 版本等诊断信息移入折叠抽屉，首屏只留模式与接管方式。
                     text = when {
+                        connected && exitLabel == NO_AVAILABLE_EXIT_LABEL ->
+                            "无可用节点，请更新订阅或切换配置档案"
                         connected && engineReady && isRoot -> "$modeText · Root 模式接管全部流量"
                         connected && engineReady -> "$modeText · 本机代理模式"
                         connected -> modeText
