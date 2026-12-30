@@ -135,6 +135,16 @@ object UniversalResourceParser {
     /** mihomo 能导出的节点类型（其余类型解析进 skippedProxies，不会写出半残 YAML）。 */
     private val EXPORTABLE_TYPES = setOf("ss", "vmess", "vless", "trojan", "hysteria2", "hysteria", "anytls", "tuic", "socks5", "http")
 
+    /** WIRE-122：纯 URI / Base64 订阅的默认策略组（与 UriImporter 一致）。 */
+    const val SELECT_GROUP_NAME = "节点选择"
+    const val AUTO_GROUP_NAME = "自动选择"
+
+    /** 与默认组 / mihomo 内置策略同名的节点必须改名，避免 duplicate proxy name。 */
+    private val RESERVED_NODE_NAMES = setOf(
+        SELECT_GROUP_NAME, AUTO_GROUP_NAME,
+        "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL",
+    )
+
     private val CLASH_TOP_KEY = Regex(
         "(?m)^\\s*(proxies|proxy-groups|proxy-providers|rules|rule-providers|mixed-port|port|socks-port|dns|hosts|tun)\\s*:"
     )
@@ -443,32 +453,80 @@ object UniversalResourceParser {
         text.lineSequence().any { hasUriScheme(it) }
 
     private fun parseUriList(text: String, hint: String, kind: ResourceKind): ParsedResource {
+        val uriLines = ArrayList<String>()
+        val unknown = ArrayList<String>()
+        var expandedBase64Block = false
+        text.lineSequence().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }.forEach { line ->
+            when {
+                hasUriScheme(line) -> uriLines.add(line)
+                else -> {
+                    // WIRE-122 混合导入：明文 URI 行之间夹 Base64 订阅块时展开一层，
+                    // 与 UriImporter 的逐行收集一致，而不是把该行当未知行丢弃。
+                    val decoded = tryDecodeBase64(line)
+                    if (decoded != null && looksLikeUriList(decoded)) {
+                        expandedBase64Block = true
+                        decoded.lineSequence().map { it.trim() }
+                            .filter { it.isNotEmpty() && !it.startsWith("#") }
+                            .forEach { inner ->
+                                if (hasUriScheme(inner)) uriLines.add(inner) else unknown.add(inner.take(60))
+                            }
+                    } else {
+                        unknown.add(line.take(60))
+                    }
+                }
+            }
+        }
+        // WIRE-122：必须走 UriParser.parseLines 的重名去重（name 2 / name 3），
+        // 逐行 parseLine 会保留同名节点，导出 YAML 后 mihomo -t 报 duplicate name。
         val nodes = ArrayList<UriParser.ParsedUriNode>()
         val skipped = ArrayList<String>()
-        val unknown = ArrayList<String>()
-        text.lineSequence().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }.forEach { line ->
-            if (!hasUriScheme(line)) {
-                unknown.add(line.take(60))
-                return@forEach
-            }
-            val res = UriParser.parseLine(line)
+        UriParser.parseLines(uriLines.joinToString("\n")).forEachIndexed { idx, res ->
             val node = res.node
             if (res.ok && node != null) {
                 nodes.add(node)
             } else {
-                skipped.add("${res.error}：${line.take(40)}…")
+                skipped.add("${res.error}：${uriLines.getOrNull(idx).orEmpty().take(40)}…")
             }
         }
+        val deduped = dedupeNodeNames(nodes)
         val notes = ArrayList<String>()
         if (kind == ResourceKind.V2RAY_BASE64) notes.add("已自动解码 Base64（支持 URL-safe / 缺 = / 换行折叠）")
+        if (expandedBase64Block) notes.add("已展开混合输入中的 Base64 订阅块")
+        deduped.second.forEach { notes.add(it) }
         return ParsedResource(
             kind = kind,
             sourceName = hint,
-            proxies = nodes,
+            proxies = deduped.first,
             skippedProxies = skipped,
             unknownLines = unknown,
             notes = notes,
         )
+    }
+
+    /**
+     * 节点重名确定性改名为 `name 2`、`name 3`…；默认组名与 mihomo 内置
+     * 策略名预先占用，同名节点同样改名。返回改名后的节点与改名说明。
+     */
+    private fun dedupeNodeNames(
+        nodes: List<UriParser.ParsedUriNode>,
+    ): Pair<List<UriParser.ParsedUriNode>, List<String>> {
+        val used = HashSet(RESERVED_NODE_NAMES)
+        val renames = ArrayList<String>()
+        val out = nodes.map { node ->
+            if (used.add(node.name)) {
+                node
+            } else {
+                var suffix = 2
+                var candidate = "${node.name} $suffix"
+                while (!used.add(candidate)) {
+                    suffix++
+                    candidate = "${node.name} $suffix"
+                }
+                renames.add("节点重名「${node.name}」已改名为「$candidate」")
+                node.copy(name = candidate)
+            }
+        }
+        return out to renames
     }
 
     // ------------------------------------------------------------ SIP008 JSON
@@ -1274,7 +1332,28 @@ object UniversalResourceParser {
         compatLines(resource).forEach { line ->
             out.add("# [${line.status.label}] ${line.title} ${line.count}${if (line.detail.isNotBlank()) " · ${line.detail}" else ""}")
         }
-        val items = toNodeItems(resource)
+        val isUriSubscription = resource.kind == ResourceKind.URI_LIST ||
+            resource.kind == ResourceKind.V2RAY_BASE64
+        // WIRE-122：URI / Base64 资源在导出层再兜底去重一次（保留名避让），
+        // 即使 ParsedResource 不是经 parseUriList 构造，YAML 也不会同名。
+        val items = if (isUriSubscription) {
+            val used = HashSet(RESERVED_NODE_NAMES)
+            toNodeItems(resource).map { item ->
+                if (used.add(item.name)) {
+                    item
+                } else {
+                    var suffix = 2
+                    var candidate = "${item.name} $suffix"
+                    while (!used.add(candidate)) {
+                        suffix++
+                        candidate = "${item.name} $suffix"
+                    }
+                    item.copy(name = candidate)
+                }
+            }
+        } else {
+            toNodeItems(resource)
+        }
         if (items.isNotEmpty()) {
             out.add("proxies:")
             items.forEach { n -> YamlExporter.proxyEntryLines(n).forEach { out.add(it) } }
@@ -1282,8 +1361,25 @@ object UniversalResourceParser {
             out.add("proxies: []")
         }
         val hasNodes = items.isNotEmpty()
-        if (hasNodes && groupName != null) {
-            // 节点列表资源：生成一个 select 策略组（全部节点 + DIRECT），MATCH 兜底指向它，导入即可直接使用
+        if (hasNodes && groupName != null && isUriSubscription) {
+            // WIRE-122：纯 URI / Base64 订阅生成默认「节点选择」（select，首选
+            // 「自动选择」，其后全部节点与 DIRECT）+「自动选择」（url-test，
+            // 测速参数与 UriImporter / DefaultTemplate 一致），MATCH 指向
+            // 「节点选择」，不再落回旧 PROXY 兜底生成器。两种导入按钮与
+            // 文件导入都经 detect → toMihomoYaml，故在此统一接线。
+            val nodeNames = items.map { it.name }
+            out.add("proxy-groups:")
+            out.add("  - name: ${yamlStr(SELECT_GROUP_NAME)}")
+            out.add("    type: select")
+            out.add("    proxies: [${(listOf(AUTO_GROUP_NAME) + nodeNames + "DIRECT").joinToString(", ") { yamlStr(it) }}]")
+            out.add("  - name: ${yamlStr(AUTO_GROUP_NAME)}")
+            out.add("    type: url-test")
+            out.add("    url: ${yamlStr("http://www.gstatic.com/generate_204")}")
+            out.add("    interval: 300")
+            out.add("    tolerance: 50")
+            out.add("    proxies: [${nodeNames.joinToString(", ") { yamlStr(it) }}]")
+        } else if (hasNodes && groupName != null) {
+            // 其它节点列表资源：生成一个 select 策略组（全部节点 + DIRECT），MATCH 兜底指向它，导入即可直接使用
             out.add("proxy-groups:")
             out.add("  - name: ${yamlStr(groupName)}")
             out.add("    type: select")
@@ -1304,7 +1400,11 @@ object UniversalResourceParser {
             }
         }
         val rules = ArrayList<String>(nonMatch)
-        val fallbackTarget = if (hasNodes && groupName != null) groupName else defaultTarget
+        val fallbackTarget = when {
+            hasNodes && groupName != null && isUriSubscription -> SELECT_GROUP_NAME
+            hasNodes && groupName != null -> groupName
+            else -> defaultTarget
+        }
         rules.add(matchLine ?: "  - MATCH,$fallbackTarget")
         // 规则去重（保持顺序）
         val dedup = LinkedHashSet<String>()
