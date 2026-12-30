@@ -642,6 +642,40 @@ class LoonConfConverterTest {
     }
 
     @Test
+    fun dstPortSpellingAcceptedInLogicAndTopLevelRules() {
+        // CONV-115：已写成 mihomo 拼写 DST-PORT 的逻辑子条件与顶层规则不得被判不支持而跳过；
+        // 与 DEST-PORT 同等输出 DST-PORT，多端口同样展开。
+        val conf = """
+            [Proxy]
+            A = Shadowsocks, a.example.com, 443, aes-128-gcm, "example-pass"
+            [Proxy Group]
+            PROXY = select, A, DIRECT
+            [Rule]
+            DST-PORT,443,PROXY
+            DST-PORT,80,8443,PROXY
+            AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT
+            OR,((DOMAIN-SUFFIX,example.com),(DST-PORT,8443)),DIRECT
+            NOT,((DST-PORT,53)),DIRECT
+            AND,((NETWORK,UDP),(DST-PORT,8080,8443)),REJECT
+            FINAL,PROXY
+        """.trimIndent()
+        val res = LoonConfConverter.convert(conf)
+        val rules = section(res.yaml, "rules")
+        assertTrue(rules.contains("  - \"DST-PORT,443,PROXY\""))
+        assertTrue(rules.contains("  - \"DST-PORT,80,PROXY\""))
+        assertTrue(rules.contains("  - \"DST-PORT,8443,PROXY\""))
+        assertFalse(rules.contains("DST-PORT,80,8443"))
+        assertTrue(rules.contains("  - \"AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT\""))
+        assertTrue(rules.contains("  - \"OR,((DOMAIN-SUFFIX,example.com),(DST-PORT,8443)),DIRECT\""))
+        assertTrue(rules.contains("  - \"NOT,((DST-PORT,53)),DIRECT\""))
+        assertTrue(rules.contains("  - \"AND,((NETWORK,UDP),(OR,((DST-PORT,8080),(DST-PORT,8443)))),REJECT\""))
+        val w = res.report.warnings.joinToString("\n")
+        assertFalse(w.contains("逻辑子规则类型 DST-PORT"))
+        assertFalse(w.contains("不支持的规则类型"))
+        assertTrue(LoonConfConverter.sanityCheck(res.yaml).isEmpty())
+    }
+
+    @Test
     fun sanityCheckDetectsZeroMemberGroups() {
         // CFG-23：只有 filter: / 空 proxies / 空 use 都是零成员组，必须被检出。
         val bad = """
