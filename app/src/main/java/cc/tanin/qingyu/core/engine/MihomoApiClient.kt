@@ -19,6 +19,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import java.io.Closeable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -40,7 +42,130 @@ data class MihomoConnection(
     val upload: Long = 0,
     val download: Long = 0,
     val start: String = "",
+    /** 目标 IP（metadata.destinationIP，可能为空）。 */
+    val destinationIP: String = "",
+    /** 目标端口（metadata.destinationPort，解析失败为 0）。 */
+    val destinationPort: Int = 0,
+    /** 本地源 IP（metadata.sourceIP）。 */
+    val sourceIP: String = "",
+    /** 本地源端口（metadata.sourcePort，Root 下反查 /proc/net/tcp 的键）。 */
+    val sourcePort: Int = 0,
+    /** 内核上报的 uid（metadata.uid，缺失为 -1；Root 下可直接映射 App）。 */
+    val uid: Int = -1,
+    /** 入站名称（metadata.inboundName，如 TUN / mixed）。 */
+    val inboundName: String = "",
+) {
+    /** 稳定键：优先连接 id，缺失时退化为 目标+源端口+开始时间。 */
+    val stableKey: String
+        get() = id.ifBlank { "$destination:$sourcePort:$start" }
+}
+
+/** 单条连接的实时速率（字节/秒，由相邻两帧累计流量差分得到）。 */
+data class ConnectionRate(
+    val uploadPerSec: Long = 0,
+    val downloadPerSec: Long = 0,
 )
+
+/**
+ * CONN-124：实时连接日志的纯逻辑（节流 / 内存上限 / 速率差分 / 筛选），
+ * 与 WS 和 Compose 解耦，便于 JVM 单测覆盖关闭清理之外的全部策略。
+ */
+object ConnectionsLogPolicy {
+    /** 内存保留上限：超过只保留流量最大的前 500 条，防 OOM。 */
+    const val MAX_RETAINED = 500
+
+    /** UI 刷新节流间隔（毫秒）：WS 推送再密，界面最多 1 秒刷新一次。 */
+    const val UI_THROTTLE_MS = 1000L
+
+    /** 把快照裁到 [MAX_RETAINED] 条以内（按累计流量降序保留），总数不变地保留。 */
+    fun cap(snapshot: MihomoConnections, max: Int = MAX_RETAINED): MihomoConnections {
+        if (snapshot.connections.size <= max) return snapshot
+        val kept = snapshot.connections
+            .sortedByDescending { it.download + it.upload }
+            .take(max.coerceAtLeast(0))
+        return snapshot.copy(connections = kept)
+    }
+
+    /** 距上次刷新是否已满节流间隔（首次 lastEmitMs<=0 直接放行）。 */
+    fun shouldEmit(lastEmitMs: Long, nowMs: Long, throttleMs: Long = UI_THROTTLE_MS): Boolean =
+        lastEmitMs <= 0L || nowMs - lastEmitMs >= throttleMs
+
+    /**
+     * 相邻两帧差分出每条连接的实时上下行速率（字节/秒）。
+     * 新连接（上一帧没有）速率为 0；累计值回退（连接复用 id）钳到 0；间隔非正返回空表。
+     */
+    fun rates(
+        previous: MihomoConnections?,
+        current: MihomoConnections,
+        elapsedMs: Long,
+    ): Map<String, ConnectionRate> {
+        if (previous == null || elapsedMs <= 0L) return emptyMap()
+        val prevByKey = previous.connections.associateBy { it.stableKey }
+        val out = HashMap<String, ConnectionRate>()
+        for (conn in current.connections) {
+            val prev = prevByKey[conn.stableKey] ?: continue
+            out[conn.stableKey] = ConnectionRate(
+                uploadPerSec = ((conn.upload - prev.upload).coerceAtLeast(0L) * 1000L / elapsedMs),
+                downloadPerSec = ((conn.download - prev.download).coerceAtLeast(0L) * 1000L / elapsedMs),
+            )
+        }
+        return out
+    }
+
+    /** 关键词筛选：主机 / 目标 / 规则 / 进程 / 类型 / 网络 / 出口链路任一命中（q 须已小写）。 */
+    fun matchesKeyword(conn: MihomoConnection, q: String): Boolean {
+        if (q.isEmpty()) return true
+        return conn.host.lowercase().contains(q) ||
+            conn.destination.lowercase().contains(q) ||
+            conn.destinationIP.lowercase().contains(q) ||
+            conn.rule.lowercase().contains(q) ||
+            conn.rulePayload.lowercase().contains(q) ||
+            conn.process.lowercase().contains(q) ||
+            conn.type.lowercase().contains(q) ||
+            conn.network.lowercase().contains(q) ||
+            conn.chains.any { it.lowercase().contains(q) }
+    }
+
+    /** 策略组筛选：group 为空表示全部；否则出口链路里必须含该组名。 */
+    fun matchesGroup(conn: MihomoConnection, group: String): Boolean =
+        group.isBlank() || conn.chains.any { it == group }
+
+    /** 快照里出现过的全部出口链路名（策略组筛选候选），按名称排序。 */
+    fun chainNames(snapshot: MihomoConnections): List<String> =
+        snapshot.connections.flatMap { it.chains }.filter { it.isNotBlank() }.distinct().sorted()
+}
+
+/**
+ * CONN-124：/connections WebSocket 的显式关闭句柄。
+ *
+ * [close] 幂等：先发 WS close 帧、再 cancel 底层 socket，确保离开页面 / 切后台 /
+ * 断开时 FD 立即释放，绝不重蹈 FD-123 的 CLOSE-WAIT 累积。对端先关闭时由
+ * [markClosedByPeer] 只做清理回调、不再重复关 socket。
+ */
+class ConnectionsStreamHandle internal constructor(
+    private val socket: WebSocket?,
+    private val onCleanup: () -> Unit = {},
+) : Closeable {
+    private val closedFlag = AtomicBoolean(socket == null)
+
+    /** 是否已关闭（主动 close 或对端关闭后均为 true）。 */
+    val isClosed: Boolean get() = closedFlag.get()
+
+    override fun close() {
+        if (!closedFlag.compareAndSet(false, true)) return
+        // close 帧让对端体面收尾，cancel 保证本端 socket 立刻释放、不等对端应答。
+        runCatching { socket?.close(1000, "client closing") }
+        runCatching { socket?.cancel() }
+        runCatching { onCleanup() }
+    }
+
+    /** 对端已关闭 / 失败：只标记并清理追踪集合，不再对死 socket 发 close。 */
+    internal fun markClosedByPeer() {
+        if (!closedFlag.compareAndSet(false, true)) return
+        runCatching { socket?.cancel() }
+        runCatching { onCleanup() }
+    }
+}
 
 /** /connections 快照：活跃连接列表 + 累计流量 / 内存。 */
 data class MihomoConnections(
@@ -238,6 +363,13 @@ class MihomoApiClient(
         .readTimeout(15, TimeUnit.SECONDS)
         .build()
 
+    // CONN-124：/connections WS 与其它档位共用连接池 / Dispatcher（newBuilder 派生）；
+    // ping 心跳探活半开连接，readTimeout 交给 ping 失败回调，不让死流挂住 FD。
+    private val wsHttp: OkHttpClient = baseHttp.newBuilder()
+        .pingInterval(10, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .build()
+
     private val closedFlag = AtomicBoolean(false)
 
     /** 是否已 [close]；关闭后所有新请求立即失败，绝不复活旧连接池。 */
@@ -245,6 +377,13 @@ class MihomoApiClient(
 
     /** 进行中的请求（含 /traffic 长连接），close() 时逐个 cancel。 */
     private val activeCalls: MutableSet<Call> = ConcurrentHashMap.newKeySet()
+
+    /** 进行中的 /connections WS 句柄，close() 时逐个显式关闭（CONN-124）。 */
+    private val activeConnectionStreams: MutableSet<ConnectionsStreamHandle> =
+        ConcurrentHashMap.newKeySet()
+
+    /** 测试可见：当前进行中的 /connections WS 数。 */
+    internal val activeConnectionStreamCount: Int get() = activeConnectionStreams.size
 
     /** 测试可见：当前进行中请求数。 */
     internal val activeCallCount: Int get() = activeCalls.size
@@ -283,6 +422,8 @@ class MihomoApiClient(
      */
     override fun close() {
         if (!closedFlag.compareAndSet(false, true)) return
+        // CONN-124：先显式关闭全部 /connections WS，再取消 HTTP 请求并清空连接池。
+        activeConnectionStreams.toList().forEach { runCatching { it.close() } }
         activeCalls.forEach { runCatching { it.cancel() } }
         runCatching { baseHttp.dispatcher.cancelAll() }
         runCatching { connectionPool.evictAll() }
@@ -739,6 +880,12 @@ class MihomoApiClient(
                     upload = obj.long("upload"),
                     download = obj.long("download"),
                     start = obj.str("start"),
+                    destinationIP = meta?.str("destinationIP").orEmpty(),
+                    destinationPort = meta?.str("destinationPort").orEmpty().toIntOrNull() ?: 0,
+                    sourceIP = meta?.str("sourceIP").orEmpty(),
+                    sourcePort = meta?.str("sourcePort").orEmpty().toIntOrNull() ?: 0,
+                    uid = meta?.str("uid").orEmpty().toIntOrNull() ?: -1,
+                    inboundName = meta?.str("inboundName").orEmpty(),
                 )
             )
         }
@@ -748,6 +895,68 @@ class MihomoApiClient(
             downloadTotal = root.long("downloadTotal"),
             memory = root.long("memory"),
         )
+    }
+
+
+    /**
+     * CONN-124：订阅 /connections WebSocket，每帧回调一次连接快照。
+     *
+     * 只应在打开连接页 / 启用记录时调用；离开页面、切后台或断开时调用方必须
+     * 对返回句柄 [ConnectionsStreamHandle.close]（本客户端 [close] 也会兜底关闭
+     * 全部句柄）。复用共用连接池 / Dispatcher，不另开无人管理的连接路径。
+     * 客户端已关闭时返回一个已关闭句柄，不建连接。回调在 OkHttp 后台线程。
+     */
+    fun openConnectionsStream(
+        onSnapshot: (MihomoConnections) -> Unit,
+        onFailure: (Throwable?) -> Unit = {},
+    ): ConnectionsStreamHandle {
+        if (isClosed) return ConnectionsStreamHandle(null)
+        val wsBase = when {
+            base().startsWith("https://") -> "wss://" + base().removePrefix("https://")
+            base().startsWith("http://") -> "ws://" + base().removePrefix("http://")
+            else -> base()
+        }
+        val request = authed("$wsBase/connections").get().build()
+        // 回调可能在句柄赋值前就到达（连接秒失败）：先记 pending，建好句柄后补清理。
+        val handleRef = java.util.concurrent.atomic.AtomicReference<ConnectionsStreamHandle?>(null)
+        val pendingPeerClose = AtomicBoolean(false)
+        fun peerClosed(t: Throwable?) {
+            val handle = handleRef.get()
+            if (handle == null) {
+                pendingPeerClose.set(true)
+                return
+            }
+            val wasOpen = !handle.isClosed
+            handle.markClosedByPeer()
+            if (wasOpen) runCatching { onFailure(t) }
+        }
+        val listener = object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                if (handleRef.get()?.isClosed == true) return
+                // 只认带 connections 字段的帧，错误帧 / 心跳文本不推给 UI 冒充空快照。
+                if (!text.contains("\"connections\"")) return
+                runCatching { onSnapshot(parseConnections(text)) }
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                peerClosed(null)
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                runCatching { response?.close() }
+                peerClosed(t)
+            }
+        }
+        val socket = wsHttp.newWebSocket(request, listener)
+        val handle = ConnectionsStreamHandle(socket) {
+            handleRef.get()?.let { activeConnectionStreams.remove(it) }
+        }
+        handleRef.set(handle)
+        activeConnectionStreams.add(handle)
+        // close() 与建连竞态、或对端在句柄建好前已关闭时，立即清理，不能漏网成 CLOSE-WAIT。
+        if (isClosed) handle.close()
+        if (pendingPeerClose.get()) peerClosed(null)
+        return handle
     }
 
     /** 读取运行中的 mihomo 实际加载的全部节点 / 策略组名称（GET /proxies 的所有 key）。v0.3.2 诚实测速用。 */
