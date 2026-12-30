@@ -114,6 +114,31 @@ private fun themeLabel(theme: String): String = when (theme) {
 }
 
 /**
+ * UI-107：按设备实际环境动态识别 Root 方案，不再写死 KernelSU。
+ * 先查各方案在 /data/adb 下的标志文件/目录（与 RootManager 的 su 路径一致）；
+ * 文件不可见（SELinux 限制）时再退到管理器 App 包名探测。都检测不到返回 null，
+ * 调用方只显示「Root · 直开 TUN」。只做只读探测，不执行 su、不弹授权。
+ */
+private fun detectRootFlavor(context: android.content.Context): String? {
+    val byFile = listOf(
+        "Magisk" to listOf("/data/adb/magisk/su", "/data/adb/magisk", "/sbin/.magisk"),
+        "KernelSU" to listOf("/data/adb/ksu/bin/su", "/data/adb/ksu", "/data/adb/ksud"),
+        "APatch" to listOf("/data/adb/ap/bin/su", "/data/adb/ap", "/data/adb/apd"),
+    ).filter { (_, paths) ->
+        paths.any { path -> runCatching { java.io.File(path).exists() }.getOrDefault(false) }
+    }.map { it.first }
+    if (byFile.isNotEmpty()) return byFile.joinToString(" / ")
+    val byPackage = listOf(
+        "Magisk" to "com.topjohnwu.magisk",
+        "KernelSU" to "me.weishu.kernelsu",
+        "APatch" to "me.bmax.apatch",
+    ).filter { (_, pkg) ->
+        runCatching { context.packageManager.getPackageInfo(pkg, 0) }.isSuccess
+    }.map { it.first }
+    return byPackage.takeIf { it.isNotEmpty() }?.joinToString(" / ")
+}
+
+/**
  * 设置主页：分级设置架构。
  *
  * - 顶部身份卡片 [SettingsHeroCard]：当前图标缩略图 + 轻羽 + 版本胶囊 + mihomo 版本 + 运行模式 / 应用远程状态胶囊，
@@ -147,6 +172,10 @@ fun SettingsScreen(
     // UI-21：低频的「扩展与自动化」默认折叠，减少首屏平铺噪声
     var extensionsExpanded by remember { mutableStateOf(false) }
     val hasUpdateBadge = updateState is UpdateUiState.Available || updateState is UpdateUiState.ReadyToInstall
+    // UI-107：Root 方案动态识别（仅 Root 模式探测；检测不到为 null）
+    val rootFlavor = remember(context, state.runMode) {
+        if (state.runMode == RunMode.ROOT) detectRootFlavor(context) else null
+    }
 
     Column(
         modifier = Modifier
@@ -243,7 +272,11 @@ fun SettingsScreen(
         GlassGroup {
             SettingsGroupRow(
                 title = "运行模式",
-                sub = if (state.runMode == RunMode.ROOT) "Root · KernelSU / 直开 TUN" else "免 Root · VpnService",
+                sub = when {
+                    state.runMode != RunMode.ROOT -> "免 Root · VpnService"
+                    rootFlavor != null -> "Root · $rootFlavor · 直开 TUN"
+                    else -> "Root · 直开 TUN"
+                },
                 icon = Icons.Rounded.Router,
                 iconStart = BadgeBlue.first,
                 iconEnd = BadgeBlue.second,

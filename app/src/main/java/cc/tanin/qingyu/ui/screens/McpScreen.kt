@@ -599,11 +599,26 @@ private fun McpAccessPage(
 
         SectionHeader(title = "连接设置")
         GlassGroup {
+            // UI-107：MCP 总开关关闭时，局域网访问同步禁用灰置（开关与整行点击都不可用，
+            // 保留已保存的 lanAccess 值，重新开启总开关后恢复显示）
             SettingsGroupRow(
                 title = "允许局域网访问",
-                sub = "本机服务规划中：当前仅保存配置，不会开放端口 ${cfg.port}",
-                trailing = { QySwitch(checked = cfg.lanAccess, onCheckedChange = { onSave(cfg.copy(lanAccess = it)) }) },
-                onClick = { onSave(cfg.copy(lanAccess = !cfg.lanAccess)) },
+                sub = if (cfg.enabled) {
+                    "本机服务规划中：当前仅保存配置，不会开放端口 ${cfg.port}"
+                } else {
+                    "MCP 总开关已关闭，开启后可设置局域网访问"
+                },
+                titleColor = if (cfg.enabled) c.text else c.text3,
+                trailing = {
+                    QySwitch(
+                        checked = cfg.lanAccess && cfg.enabled,
+                        onCheckedChange = { onSave(cfg.copy(lanAccess = it)) },
+                        enabled = cfg.enabled,
+                    )
+                },
+                onClick = if (cfg.enabled) {
+                    { onSave(cfg.copy(lanAccess = !cfg.lanAccess)) }
+                } else null,
             )
             // 授权 Key
             Column(modifier = Modifier.padding(horizontal = 15.dp, vertical = 11.dp)) {
@@ -620,7 +635,7 @@ private fun McpAccessPage(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    // UI-87：authKey 为空时复制 / 重置禁用（灰置且不可点），
+                    // UI-87 / UI-107：authKey 为空时复制 / 重置禁用（灰置且不可点），
                     // 不再以可点按钮 + Toast 冒充可用操作
                     McpKeyActionButton(
                         text = "复制",
