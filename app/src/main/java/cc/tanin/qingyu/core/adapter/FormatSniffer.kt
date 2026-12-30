@@ -24,8 +24,11 @@ enum class SourceFormat(val id: String) {
     /** sing-box JSON（顶层含 outbounds / inbounds 等键）。 */
     SING_BOX_JSON("sing-box-json"),
 
-    /** Loon / Surge INI 配置（[General] / [Proxy] 等段，或裸 [Proxy] 节点行）。 */
+    /** Loon INI 配置（[General] / [Proxy] 等段，或裸 [Proxy] 节点行）。 */
     LOON_INI("loon"),
+
+    /** Surge INI 配置（与 Loon 语法高度重叠，靠 Surge 专有键 / 段加权区分）。 */
+    SURGE_INI("surge"),
 
     /** Quantumult X 节点行或其 [server_local] 等段。 */
     QUANTUMULT_X("quantumult-x"),
@@ -85,7 +88,8 @@ object FormatSniffer {
     private val LOON_SECTIONS = setOf(
         "general", "proxy", "proxygroup", "remoteproxy", "remotefilter", "proxychain",
         "rule", "remoterule", "host", "rewrite", "remotescript", "remoterewrite",
-        "script", "mitm", "plugin", "maplocal", "urlrewrite", "dns", "ssid", "argument",
+        "script", "mitm", "plugin", "maplocal", "urlrewrite", "headerrewrite",
+        "bodyrewrite", "dns", "ssid", "argument",
     )
 
     /** Quantumult X 专有段名（归一化同上）。 */
@@ -103,6 +107,28 @@ object FormatSniffer {
     private val LOON_PROXY_LINE = Regex(
         "(?i)^[^#=\\[].+?=\\s*(ShadowsocksR?|VMess|VLESS|Trojan|Hysteria2|Hysteria|" +
             "HTTP|HTTPS|SOCKS5|Snell|AnyTLS|WireGuard|Tuic)\\s*,",
+    )
+
+    /** Surge 专有段（归一化名），每段 +4。 */
+    private val SURGE_SECTIONS = setOf("urlrewrite", "headerrewrite", "bodyrewrite", "maplocal")
+
+    /** Loon 专有段（归一化名），每段 +4。 */
+    private val LOON_ONLY_SECTIONS = setOf(
+        "remoteproxy", "remotefilter", "remoterule", "remotescript", "remoterewrite",
+        "proxychain", "plugin", "rewrite",
+    )
+
+    /** Surge [General] 特征键权重；dns-server / skip-proxy 为共用键，零权重不入表。 */
+    private val SURGE_GENERAL_KEYS = mapOf(
+        "loglevel" to 3, "bypass-system" to 3, "allow-wifi-access" to 3,
+        "internet-test-url" to 2, "proxy-test-url" to 2,
+    )
+
+    /** Loon [General] 特征键权重。 */
+    private val LOON_GENERAL_KEYS = mapOf(
+        "resource-parser" to 3, "geoip-url" to 3, "bypass-tun" to 3,
+        "doh-server" to 2, "doh3-server" to 2, "dot-server" to 2,
+        "doq-server" to 2, "real-ip" to 2,
     )
 
     private val BASE64_ALPHABET = Regex("^[A-Za-z0-9+/=_-]+$")
@@ -140,7 +166,7 @@ object FormatSniffer {
             }
             val loon = sections.filter { it in LOON_SECTIONS }
             if (loon.isNotEmpty()) {
-                return SniffResult(SourceFormat.LOON_INI, reason = "含 Loon 段 [${loon.first()}]")
+                return classifyIni(text, lines, sections)
             }
         }
 
@@ -156,7 +182,7 @@ object FormatSniffer {
 
         // 5) Loon / Surge 裸 [Proxy] 节点行（无段头）。
         if (lines.any { LOON_PROXY_LINE.containsMatchIn(it) }) {
-            return SniffResult(SourceFormat.LOON_INI, reason = "含 Loon 节点行")
+            return SniffResult(SourceFormat.LOON_INI, reason = "含 Loon / Surge 节点行（裸节点行两家同构，按 Loon 处理）")
         }
 
         // 6) 明文 URI 列表（允许混有注释 / 空行 / 个别坏行，由导入器逐行报告）。
@@ -181,7 +207,7 @@ object FormatSniffer {
         val hintNote = if (hint.isBlank()) "" else "（hint=$hint 不足以判定）"
         return unknown(
             "format.unknown",
-            "无法识别输入格式：不是 YAML / sing-box JSON / Loon INI / Quantumult X / URI 列表 / Base64 订阅$hintNote",
+            "无法识别输入格式：不是 YAML / sing-box JSON / Loon·Surge INI / Quantumult X / URI 列表 / Base64 订阅$hintNote",
         )
     }
 
@@ -194,7 +220,7 @@ object FormatSniffer {
         if (scheme in USERINFO_REQUIRED_SCHEMES) {
             val rest = t.substring(m.value.length)
             val authority = rest.substringBefore('/').substringBefore('?').substringBefore('#')
-            if ('@' !in authority) return null
+            if ('@' !in authority && !isBareProxyAuthority(rest, authority)) return null
         }
         return scheme
     }
@@ -216,6 +242,99 @@ object FormatSniffer {
             it == '\n' || it == '\r' || it == '\t' || it.code in 32..126 || it.code > 127
         }
         return if (printable && decoded.isNotBlank()) decoded else null
+    }
+
+    /**
+     * 无凭据的 socks5 / http(s) 节点 URI：authority 必须带显式数字端口，
+     * 且 authority 之后只能为空、单个 `/` 或 `#节点名`。带路径 / 查询串的
+     * http(s) URL 是订阅地址而非节点，不在此列，避免误判。
+     */
+    private fun isBareProxyAuthority(rest: String, authority: String): Boolean {
+        val tail = rest.substring(authority.length)
+        if (tail.isNotEmpty() && tail != "/" && !tail.startsWith("#") && !tail.startsWith("/#")) {
+            return false
+        }
+        val hostPort = authority.substringAfterLast('@')
+        val portText = if (hostPort.startsWith("[")) {
+            val close = hostPort.indexOf(']')
+            if (close < 0 || close + 1 >= hostPort.length || hostPort[close + 1] != ':') return false
+            hostPort.substring(close + 2)
+        } else {
+            if (hostPort.count { it == ':' } != 1) return false
+            hostPort.substringAfter(':')
+        }
+        val port = portText.toIntOrNull() ?: return false
+        return port in 1..65535 && hostPort.substringBefore(':').isNotBlank()
+    }
+
+    /**
+     * Loon / Surge 加权区分（URI-120）：两家 INI 语法高度重叠，
+     * 只给专有特征计分，共用键（dns-server / skip-proxy）零权重，
+     * 不让它们把 Surge 配置抢判成 Loon。
+     *
+     * Surge 权重：[URL Rewrite] / [Header Rewrite] / [Body Rewrite] /
+     * [Map Local] 段与 %APPEND% 各 +4；[General] 的 loglevel /
+     * bypass-system / allow-wifi-access 各 +3，internet-test-url /
+     * proxy-test-url 各 +2。Loon 权重：[Remote Proxy] 等远程段 /
+     * [Proxy Chain] / [Plugin] / [Rewrite] 各 +4；[General] 的
+     * resource-parser / geoip-url / bypass-tun 各 +3，doh-server /
+     * doh3-server / dot-server / doq-server / real-ip 各 +2。
+     * Surge 分须达到 3 且严格高于 Loon 分才判 Surge；其余（无区分
+     * 特征或打平）按既有行为判 Loon，保证向后兼容。
+     */
+    private fun classifyIni(text: String, lines: List<String>, sections: List<String>): SniffResult {
+        val distinctSections = sections.toSet()
+        var surgeScore = 0
+        var loonScore = 0
+        val surgeHits = mutableListOf<String>()
+        val loonHits = mutableListOf<String>()
+
+        for (section in distinctSections) {
+            when (section) {
+                in SURGE_SECTIONS -> { surgeScore += 4; surgeHits += "[$section]" }
+                in LOON_ONLY_SECTIONS -> { loonScore += 4; loonHits += "[$section]" }
+            }
+        }
+        if ("%APPEND%" in text) {
+            surgeScore += 4
+            surgeHits += "%APPEND%"
+        }
+
+        var currentSection = ""
+        val generalKeys = LinkedHashSet<String>()
+        for (line in lines) {
+            val section = SECTION_REGEX.find(line)?.groupValues?.get(1)
+            if (section != null) {
+                currentSection = canonicalSection(section)
+                continue
+            }
+            if (currentSection != "general") continue
+            if (line.startsWith("#") || line.startsWith(";")) continue
+            val key = line.substringBefore('=', "").trim().lowercase(Locale.US)
+            if (key.isNotEmpty()) generalKeys += key
+        }
+        for (key in generalKeys) {
+            val surgeWeight = SURGE_GENERAL_KEYS[key] ?: 0
+            if (surgeWeight > 0) { surgeScore += surgeWeight; surgeHits += key }
+            val loonWeight = LOON_GENERAL_KEYS[key] ?: 0
+            if (loonWeight > 0) { loonScore += loonWeight; loonHits += key }
+        }
+
+        return if (surgeScore >= 3 && surgeScore > loonScore) {
+            SniffResult(
+                SourceFormat.SURGE_INI,
+                reason = "Surge 特征加权胜出（Surge $surgeScore : Loon $loonScore，" +
+                    "命中 ${surgeHits.joinToString(", ")}）",
+            )
+        } else {
+            val detail = if (loonHits.isNotEmpty()) {
+                "Loon 特征加权胜出（Loon $loonScore : Surge $surgeScore，" +
+                    "命中 ${loonHits.joinToString(", ")}）"
+            } else {
+                "含 Loon 段 [${distinctSections.first()}]，无足够 Surge 专有特征"
+            }
+            SniffResult(SourceFormat.LOON_INI, reason = detail)
+        }
     }
 
     private fun sniffJson(trimmed: String): SniffResult {
