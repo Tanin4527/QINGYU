@@ -162,13 +162,13 @@ object RuntimeGuardrails {
 
     /** 置顶的保底直连规则：域名用 `DOMAIN,<host>,DIRECT`；纯 IP 中继用 `IP-CIDR`。 */
     fun relayDirectRules(configuredRelayUrl: String = ""): List<String> =
-        relayHosts(configuredRelayUrl).map { host ->
-            when {
-                isIpv4(host) -> "IP-CIDR,$host/32,DIRECT,no-resolve"
-                host.contains(':') -> "IP-CIDR6,$host/128,DIRECT,no-resolve"
-                else -> "DOMAIN,$host,DIRECT"
-            }
-        }
+        relayHosts(configuredRelayUrl).map { directRuleForHost(it) }
+
+    private fun directRuleForHost(host: String): String = when {
+        isIpv4(host) -> "IP-CIDR,$host/32,DIRECT,no-resolve"
+        host.contains(':') -> "IP-CIDR6,$host/128,DIRECT,no-resolve"
+        else -> "DOMAIN,$host,DIRECT"
+    }
 
     private fun isIpv4(host: String): Boolean =
         Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(host) &&
@@ -545,10 +545,534 @@ object RuntimeGuardrails {
         return before + sep + "format: text" + flowMap.substring(brace)
     }
 
+    // ============================================================ FLOW-104 provider 拉取防死循环
+
+    /** FLOW-104：provider 拉取强制走的出站（绝不经策略组 / TUN 兜底，避免 COMPATIBLE 死循环）。 */
+    const val PROVIDER_FETCH_PROXY = "DIRECT"
+
+    /** FLOW-104：bootstrap 解析用的显式 IP（解析订阅 / 规则集域名本身，不依赖 DoH 域名或 system）。 */
+    val BOOTSTRAP_NAMESERVERS = listOf("223.5.5.5", "119.29.29.29")
+
+    private data class ProviderEntryView(
+        val section: String,
+        val name: String,
+        val fields: Map<String, String>,
+    ) {
+        val type: String get() = fields["type"].orEmpty().trim().lowercase(Locale.US)
+        val url: String get() = fields["url"].orEmpty().trim()
+        val hasMerge: Boolean get() = fields.containsKey("<<")
+        /** 是否需要远程拉取：type=http、或未写 type 但有 url、或锚点合并（<<）来源未知时按远程处理。 */
+        val isRemoteFetch: Boolean
+            get() = type == "http" || (type.isEmpty() && (url.isNotEmpty() || hasMerge))
+    }
+
+    /**
+     * FLOW-104：强制所有远程 `proxy-providers` / `rule-providers` 带 `proxy: DIRECT` 拉取。
+     *
+     * 拉取流量若自走 TUN → 策略组兜底 → 节点尚未拉到只能落 COMPATIBLE → DNS / 拉取超时，
+     * 形成死循环且界面假连接。已有 `proxy:` 写了别的策略组也一律改回 DIRECT（运行时护栏，
+     * 不改用户档案原文）；`type: file` / `inline` 不拉取网络，原样保留。块式 / 流式条目、
+     * 顶层流式段、锚点合并（`<<: *anchor`，显式字段覆盖锚点）均处理；已全是 DIRECT 时原样返回。
+     */
+    fun ensureProviderDirectFetch(yaml: String): String {
+        var out = yaml
+        for (section in listOf("proxy-providers", "rule-providers")) {
+            out = rewriteProviderSection(out, section) { entry ->
+                if (!entry.isRemoteFetch) emptyMap()
+                else if (entry.fields["proxy"].orEmpty().trim().equals(PROVIDER_FETCH_PROXY, ignoreCase = true)) emptyMap()
+                else mapOf("proxy" to PROVIDER_FETCH_PROXY)
+            }
+        }
+        return out
+    }
+
+    /**
+     * FLOW-104：为缺 `path:` 的远程 provider 补确定性本地缓存路径
+     * （`./providers/<name>.yaml` / `./ruleset/<name>.yaml`，相对内核工作目录）。
+     *
+     * 有固定 path，mihomo 上次成功拉取的缓存文件才能在重启 / 本次拉取失败时被复用，
+     * 而不是每次冷启动都从 0 节点重新拉；[providerCachePaths] 也据此做备份 / 恢复。
+     * 已有 path 的条目、file / inline 条目、锚点合并条目（path 可能来自锚点）不改。
+     */
+    fun ensureProviderCachePaths(yaml: String): String {
+        var out = yaml
+        for (section in listOf("proxy-providers", "rule-providers")) {
+            out = rewriteProviderSection(out, section) { entry ->
+                val needsPath = entry.isRemoteFetch && !entry.hasMerge &&
+                    entry.fields["path"].orEmpty().isBlank()
+                if (!needsPath) emptyMap()
+                else mapOf("path" to defaultProviderCachePath(section, entry.name))
+            }
+        }
+        return out
+    }
+
+    private fun defaultProviderCachePath(section: String, name: String): String {
+        val dir = if (section == "rule-providers") "ruleset" else "providers"
+        val safe = name.map { ch ->
+            if (ch.isLetterOrDigit() || ch == '.' || ch == '_' || ch == '-') ch else '_'
+        }.joinToString("").trim('.', '_', '-').ifBlank { "provider" }
+        // 名字被清洗过时带短哈希，避免两个不同 provider 落到同一缓存文件互相覆盖
+        val suffix = if (safe == name) "" else "-" + (name.hashCode().toUInt().toString(16).takeLast(6))
+        return "./$dir/$safe$suffix.yaml"
+    }
+
+    /** FLOW-104：配置里全部远程 provider 的 url 主机（去重、小写；只取主机，绝不回显完整订阅地址）。 */
+    fun providerFetchHosts(yaml: String): List<String> =
+        collectProviderEntries(yaml)
+            .filter { it.isRemoteFetch && it.url.isNotEmpty() }
+            .map { hostOf(it.url) }
+            .filter { it.isNotBlank() }
+            .distinct()
+
+    /**
+     * FLOW-104：provider 拉取域名的置顶 DIRECT 规则（与 `proxy: DIRECT` 双保险：
+     * 即使旧内核忽略 provider 的 proxy 字段，拉取域名也不进策略组兜底 / COMPATIBLE）。
+     */
+    fun providerDirectRules(yaml: String): List<String> =
+        providerFetchHosts(yaml).map { directRuleForHost(it) }
+
+    /** FLOW-104：全部远程 provider 的本地缓存 path（相对内核工作目录，去重）。 */
+    fun providerCachePaths(yaml: String): List<String> =
+        collectProviderEntries(yaml)
+            .filter { it.isRemoteFetch }
+            .map { it.fields["path"].orEmpty().trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+
+    /**
+     * FLOW-104：确保 `dns.default-nameserver`（bootstrap）至少含一个显式 IP。
+     *
+     * default-nameserver 负责解析 DoH / 订阅 / 规则集域名本身；若只有 DoH 域名或 `system`，
+     * 冷启动时 provider 域名解析不出来，拉取死循环。已有显式 IP 时原样返回；缺 dns 段时
+     * 补最小 dns 段（其余键由 AndroidDns 兜底补齐）；流式 dns 同样处理。
+     */
+    fun ensureBootstrapNameserver(yaml: String): String {
+        val text = normalize(yaml)
+        val lines = text.split('\n').toMutableList()
+        val keyIdx = findTopLevelKey(lines, "dns")
+        if (keyIdx < 0) {
+            val sb = StringBuilder(text.trimEnd('\n'))
+            if (sb.isNotEmpty()) sb.append("\n\n")
+            sb.append("# FLOW-104：bootstrap 解析（显式 IP，解析订阅 / 规则集域名不依赖 DoH 域名）\n")
+            sb.append("dns:\n")
+            sb.append("  default-nameserver:\n")
+            BOOTSTRAP_NAMESERVERS.forEach { sb.append("    - $it\n") }
+            return sb.toString().trimEnd('\n')
+        }
+        val rest = stripComment(lines[keyIdx]).substringAfter(':', "").trim()
+        if (rest.startsWith("{")) {
+            // 流式 dns（可跨多行）：已有显式 IP 的 default-nameserver 则不动，否则补 / 改
+            val buf = StringBuilder(rest)
+            var j = keyIdx + 1
+            while (bracketBalance(buf.toString()) > 0 && j < lines.size) {
+                val t = stripComment(lines[j]).trim()
+                if (t.isNotEmpty()) buf.append(' ').append(t)
+                j++
+            }
+            val flow = buf.toString()
+            val existing = Regex("[\"']?default-nameserver[\"']?\\s*:\\s*(\\[[^]]*]|\"[^\"]*\"|'[^']*'|[^,}]+)")
+                .find(flow)?.groupValues?.get(1).orEmpty()
+            if (dnsServerTokens(existing).any { isPlainIpServer(it) }) return yaml
+            val replacement = "default-nameserver: [${BOOTSTRAP_NAMESERVERS.joinToString(", ")}]"
+            val fixed = if (existing.isNotEmpty()) {
+                flow.replace(
+                    Regex("[\"']?default-nameserver[\"']?\\s*:\\s*(\\[[^]]*]|\"[^\"]*\"|'[^']*'|[^,}]+)"),
+                    replacement,
+                )
+            } else {
+                val brace = flow.lastIndexOf('}')
+                if (brace < 0) return yaml
+                val before = flow.substring(0, brace).trimEnd()
+                val sep = if (before.endsWith("{") || before.endsWith(",")) " " else ", "
+                before + sep + replacement + flow.substring(brace)
+            }
+            val out = ArrayList<String>()
+            out.addAll(lines.subList(0, keyIdx))
+            out.add("dns: $fixed")
+            out.addAll(lines.subList(j.coerceAtMost(lines.size), lines.size))
+            return out.joinToString("\n")
+        }
+        if (rest.isNotEmpty()) return yaml
+
+        val sectionEnd = findSectionEnd(lines, keyIdx)
+        var childIndent = -1
+        var headerLine = -1
+        var headerRest = ""
+        for (i in keyIdx + 1 until sectionEnd) {
+            val raw = stripComment(lines[i])
+            if (raw.isBlank()) continue
+            val ind = leadingIndent(raw)
+            if (childIndent < 0) childIndent = ind
+            if (ind != childIndent) continue
+            val kv = splitKeyValue(raw.trim()) ?: continue
+            if (unquoteScalar(kv.first).trim().lowercase(Locale.US) == "default-nameserver") {
+                headerLine = i
+                headerRest = kv.second.trim()
+                break
+            }
+        }
+        val indentStr = " ".repeat(if (childIndent > 0) childIndent else 2)
+        if (headerLine < 0) {
+            lines.addAll(
+                keyIdx + 1,
+                listOf("${indentStr}default-nameserver:") +
+                    BOOTSTRAP_NAMESERVERS.map { "$indentStr  - $it" },
+            )
+            return lines.joinToString("\n")
+        }
+        if (headerRest.startsWith("[")) {
+            val tokens = dnsServerTokens(headerRest)
+            if (tokens.any { isPlainIpServer(it) }) return yaml
+            val merged = (BOOTSTRAP_NAMESERVERS + tokens).distinct()
+            val comment = lines[headerLine].substring(stripComment(lines[headerLine]).length)
+            lines[headerLine] = "${indentStr}default-nameserver: [${merged.joinToString(", ")}]$comment"
+            return lines.joinToString("\n")
+        }
+        if (headerRest.isNotEmpty()) {
+            // 标量（如单个 DoH 域名 / system）：改块级列表，显式 IP 置顶，system 直接丢弃
+            val scalar = unquoteScalar(headerRest)
+            if (isPlainIpServer(scalar)) return yaml
+            val kept = if (scalar.equals("system", ignoreCase = true)) emptyList() else listOf(scalar)
+            val block = listOf("${indentStr}default-nameserver:") +
+                (BOOTSTRAP_NAMESERVERS + kept).distinct().map { "$indentStr  - $it" }
+            lines.removeAt(headerLine)
+            lines.addAll(headerLine, block)
+            return lines.joinToString("\n")
+        }
+        // 块级列表：收集已有条目，已有显式 IP 则不动，否则在列表头插入 IP
+        var itemIndent = "$indentStr  "
+        var hasPlainIp = false
+        var i = headerLine + 1
+        while (i < sectionEnd) {
+            val raw = stripComment(lines[i])
+            if (raw.isBlank()) { i++; continue }
+            val ind = leadingIndent(raw)
+            val trimmed = raw.trim()
+            if (!trimmed.startsWith("-") || ind <= childIndent) break
+            itemIndent = raw.substring(0, ind)
+            if (isPlainIpServer(unquoteScalar(trimmed.removePrefix("-").trim()))) hasPlainIp = true
+            i++
+        }
+        if (hasPlainIp) return yaml
+        lines.addAll(headerLine + 1, BOOTSTRAP_NAMESERVERS.map { "$itemIndent- $it" })
+        return lines.joinToString("\n")
+    }
+
+    private fun dnsServerTokens(raw: String): List<String> {
+        val s = raw.trim()
+        val inner = if (s.startsWith("[")) stripOuter(s, '[', ']') else s
+        return splitTopLevel(inner, ',').map { unquoteScalar(it.trim()) }.filter { it.isNotEmpty() }
+    }
+
+    /** DNS 服务器是否为显式 IP（可带 `#DIRECT` 之类出站后缀或端口的 IPv4 / IPv6 字面量）。 */
+    private fun isPlainIpServer(raw: String): Boolean {
+        var s = unquoteScalar(raw.trim()).substringBefore('#').trim()
+        if (s.startsWith("[")) {
+            val end = s.indexOf(']')
+            if (end <= 0) return false
+            s = s.substring(1, end)
+            return s.contains(':') && s.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }
+        }
+        if (s.count { it == ':' } == 1) s = s.substringBefore(':')
+        return isIpv4(s)
+    }
+
+    /**
+     * FLOW-104：provider 健康诊断文案（null = 健康 / 无 provider，不静默报正常就绪）。
+     *
+     * [usableNodeCount] 为 /providers/proxies 读回的真实可用节点数（不含 COMPATIBLE / REJECT / DIRECT），
+     * [emptyProviders] 为 0 节点 provider 名单，[allCompatibleGroups] 为成员全是 COMPATIBLE 的策略组名单，
+     * [hasLocalRealProxies] 表示配置本身还有本地真实节点（此时 provider 空是降级而非无出口）。
+     */
+    fun providerHealthWarning(
+        activeName: String,
+        providerCount: Int,
+        usableNodeCount: Int,
+        emptyProviders: List<String> = emptyList(),
+        allCompatibleGroups: List<String> = emptyList(),
+        hasLocalRealProxies: Boolean = false,
+    ): String? {
+        if (providerCount <= 0 && allCompatibleGroups.isEmpty()) return null
+        val active = activeName.trim().ifBlank { "当前配置" }
+        val empty = emptyProviders.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val compat = allCompatibleGroups.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        return when {
+            providerCount > 0 && usableNodeCount <= 0 && !hasLocalRealProxies ->
+                "「$active」的 $providerCount 个 proxy-providers 可用节点为 0" +
+                    (if (empty.isNotEmpty()) "（空 provider：${empty.joinToString("、")}）" else "") +
+                    (if (compat.isNotEmpty()) "，策略组 ${compat.joinToString("、")} 全为 COMPATIBLE 假连接" else "") +
+                    "；内核虽已启动但没有可用出口，不视为正常就绪。请检查订阅链接与网络，provider 已强制 DIRECT 拉取并优先复用本地缓存"
+            providerCount > 0 && usableNodeCount <= 0 ->
+                "「$active」的 $providerCount 个 proxy-providers 可用节点为 0" +
+                    (if (empty.isNotEmpty()) "（空 provider：${empty.joinToString("、")}）" else "") +
+                    "，当前靠本地节点降级运行；请检查订阅链接与网络"
+            compat.isNotEmpty() ->
+                "「$active」的策略组 ${compat.joinToString("、")} 全为 COMPATIBLE 假连接，provider 节点未真正加载；请检查订阅链接与网络后重新连接"
+            empty.isNotEmpty() ->
+                "「$active」的 provider ${empty.joinToString("、")} 可用节点为 0，其余 provider 共 $usableNodeCount 个可用节点；请检查该订阅链接"
+            else -> null
+        }
+    }
+
+    /** 收集 proxy-providers / rule-providers 全部条目的直接字段（块式 / 流式 / 顶层流式均识别）。 */
+    private fun collectProviderEntries(yaml: String): List<ProviderEntryView> {
+        val out = ArrayList<ProviderEntryView>()
+        for (section in listOf("proxy-providers", "rule-providers")) {
+            val lines = normalize(yaml).split('\n')
+            val keyIdx = findTopLevelKey(lines, section)
+            if (keyIdx < 0) continue
+            val rest = stripComment(lines[keyIdx]).substringAfter(':', "").trim()
+            if (rest.startsWith("{")) {
+                val buf = StringBuilder(rest)
+                var j = keyIdx + 1
+                while (bracketBalance(buf.toString()) > 0 && j < lines.size) {
+                    val t = stripComment(lines[j]).trim()
+                    if (t.isNotEmpty()) buf.append(' ').append(t)
+                    j++
+                }
+                val inner = stripOuter(buf.toString(), '{', '}')
+                for (part in splitTopLevel(inner, ',')) {
+                    val kv = splitKeyValue(part.trim()) ?: continue
+                    val value = kv.second.trim()
+                    if (!value.startsWith("{")) continue
+                    out.add(
+                        ProviderEntryView(
+                            section,
+                            unquoteScalar(kv.first).trim(),
+                            parseFlowMap(value).orEmpty(),
+                        ),
+                    )
+                }
+                continue
+            }
+            if (rest.isNotEmpty()) continue
+            val sectionEnd = findSectionEnd(lines, keyIdx)
+            val entryStarts = providerEntryStarts(lines, keyIdx, sectionEnd)
+            for ((idx, start) in entryStarts.withIndex()) {
+                val entryEnd = if (idx + 1 < entryStarts.size) entryStarts[idx + 1] else sectionEnd
+                val headerKv = splitKeyValue(stripComment(lines[start]).trim()) ?: continue
+                val name = unquoteScalar(headerKv.first).trim()
+                val headerRest = headerKv.second.trim()
+                val fields = if (headerRest.startsWith("{")) {
+                    val joined = (start until entryEnd).joinToString(" ") { stripComment(lines[it]).trim() }
+                    parseFlowMap("{" + joined.substringAfter('{', "")).orEmpty()
+                } else if (headerRest.isEmpty()) {
+                    scanDirectFields(lines, start + 1, entryEnd).mapValues { it.value.second }
+                } else {
+                    emptyMap()
+                }
+                out.add(ProviderEntryView(section, name, fields))
+            }
+        }
+        return out
+    }
+
+    private fun providerEntryStarts(lines: List<String>, keyIdx: Int, sectionEnd: Int): List<Int> {
+        var entryIndent = -1
+        for (i in keyIdx + 1 until sectionEnd) {
+            val raw = stripComment(lines[i])
+            if (raw.isBlank()) continue
+            entryIndent = leadingIndent(raw)
+            break
+        }
+        if (entryIndent <= 0) return emptyList()
+        val starts = ArrayList<Int>()
+        for (i in keyIdx + 1 until sectionEnd) {
+            val raw = stripComment(lines[i])
+            if (raw.isBlank() || leadingIndent(raw) != entryIndent) continue
+            if (splitKeyValue(raw.trim()) != null) starts.add(i)
+        }
+        return starts
+    }
+
+    /**
+     * 扫描块式条目的直接字段：返回字段名（小写）→ (行号, 值)。
+     * 嵌套映射（header: / health-check: / override: 等）里的同名字段不算直接字段。
+     */
+    private fun scanDirectFields(
+        lines: List<String>,
+        start: Int,
+        end: Int,
+    ): Map<String, Pair<Int, String>> {
+        val fields = LinkedHashMap<String, Pair<Int, String>>()
+        val nestedParents = ArrayDeque<Int>()
+        var i = start
+        while (i < end) {
+            val raw = stripComment(lines[i])
+            if (raw.isBlank()) { i++; continue }
+            val ind = leadingIndent(raw)
+            while (nestedParents.isNotEmpty() && nestedParents.last() >= ind) nestedParents.removeLast()
+            val trimmed = raw.trim()
+            val kv = if (trimmed.startsWith("-")) null else splitKeyValue(trimmed)
+            if (kv != null && nestedParents.isEmpty()) {
+                val key = unquoteScalar(kv.first).trim().lowercase(Locale.US)
+                var value = kv.second.trim()
+                var valueLine = i
+                if ((value.isEmpty() || value.startsWith(">") || value.startsWith("|")) &&
+                    key == "url" && i + 1 < end
+                ) {
+                    value = stripComment(lines[i + 1]).trim()
+                    valueLine = i + 1
+                }
+                if (key !in fields) fields[key] = valueLine to unquoteScalar(value)
+            }
+            if (kv != null && kv.second.trim().isEmpty()) nestedParents.addLast(ind)
+            i++
+        }
+        return fields
+    }
+
+    /**
+     * 对某个 provider 段逐条目应用 [desired] 返回的字段赋值（字段名 → 值）：
+     * 已有字段原地改值（保留缩进与行尾注释），缺失字段插入到条目直接字段之后；
+     * 流式条目在闭合 `}` 前补入 / 原地改值。无任何条目需要改动时原样返回入参（幂等）。
+     */
+    private fun rewriteProviderSection(
+        yaml: String,
+        section: String,
+        desired: (ProviderEntryView) -> Map<String, String>,
+    ): String {
+        val text = normalize(yaml)
+        val lines = text.split('\n').toMutableList()
+        val keyIdx = findTopLevelKey(lines, section)
+        if (keyIdx < 0) return yaml
+        val rest = stripComment(lines[keyIdx]).substringAfter(':', "").trim()
+        if (rest.startsWith("{")) {
+            val buf = StringBuilder(rest)
+            var j = keyIdx + 1
+            while (bracketBalance(buf.toString()) > 0 && j < lines.size) {
+                val t = stripComment(lines[j]).trim()
+                if (t.isNotEmpty()) buf.append(' ').append(t)
+                j++
+            }
+            val inner = stripOuter(buf.toString(), '{', '}')
+            var changed = false
+            val parts = splitTopLevel(inner, ',').map { part ->
+                val trimmed = part.trim()
+                val kv = splitKeyValue(trimmed) ?: return@map trimmed
+                val value = kv.second.trim()
+                if (!value.startsWith("{")) return@map trimmed
+                val name = unquoteScalar(kv.first).trim()
+                val entry = ProviderEntryView(section, name, parseFlowMap(value).orEmpty())
+                val want = desired(entry)
+                if (want.isEmpty()) return@map trimmed
+                changed = true
+                "${kv.first.trim()}: ${applyFlowFields(value, want)}"
+            }
+            if (!changed) return yaml
+            val out = ArrayList<String>()
+            out.addAll(lines.subList(0, keyIdx))
+            out.add("$section: {" + parts.joinToString(", ") + "}")
+            out.addAll(lines.subList(j.coerceAtMost(lines.size), lines.size))
+            return out.joinToString("\n")
+        }
+        if (rest.isNotEmpty()) return yaml
+
+        val sectionEnd = findSectionEnd(lines, keyIdx)
+        val entryStarts = providerEntryStarts(lines, keyIdx, sectionEnd)
+        if (entryStarts.isEmpty()) return yaml
+        val insertions = ArrayList<Pair<Int, List<String>>>() // 在该行之后插入
+        val rewrites = HashMap<Int, String>()
+        for ((idx, start) in entryStarts.withIndex()) {
+            val entryEnd = if (idx + 1 < entryStarts.size) entryStarts[idx + 1] else sectionEnd
+            val headerKv = splitKeyValue(stripComment(lines[start]).trim()) ?: continue
+            val name = unquoteScalar(headerKv.first).trim()
+            val headerRest = headerKv.second.trim()
+            if (headerRest.startsWith("{")) {
+                val joined = (start until entryEnd).joinToString(" ") { stripComment(lines[it]).trim() }
+                val mapText = "{" + joined.substringAfter('{', "")
+                val entry = ProviderEntryView(section, name, parseFlowMap(mapText).orEmpty())
+                val want = desired(entry)
+                if (want.isEmpty()) continue
+                // 在闭合 } 所在行原地改写（流式条目通常单行；跨行时字段都补在闭合行前）
+                for (i in entryEnd - 1 downTo start) {
+                    val brace = lines[i].lastIndexOf('}')
+                    if (brace < 0) continue
+                    if (i == start) {
+                        val braceAt = lines[i].indexOf('{')
+                        val head = lines[i].substring(0, braceAt)
+                        val flow = lines[i].substring(braceAt, brace + 1)
+                        rewrites[i] = head + applyFlowFields(flow, want) + lines[i].substring(brace + 1)
+                    } else {
+                        val before = lines[i].substring(0, brace).trimEnd()
+                        val sep = if (before.endsWith("{") || before.endsWith(",")) " " else ", "
+                        val additions = want.entries.joinToString(", ") { "${it.key}: ${it.value}" }
+                        rewrites[i] = before + sep + additions + lines[i].substring(brace)
+                    }
+                    break
+                }
+                continue
+            }
+            if (headerRest.isNotEmpty()) continue
+            val scanned = scanDirectFields(lines, start + 1, entryEnd)
+            val entry = ProviderEntryView(section, name, scanned.mapValues { it.value.second })
+            val want = desired(entry)
+            if (want.isEmpty()) continue
+            val entryIndent = leadingIndent(lines[start])
+            val missing = ArrayList<Pair<String, String>>()
+            for ((field, value) in want) {
+                val existing = scanned[field]
+                if (existing != null) {
+                    val lineNo = existing.first
+                    val rawLine = lines[lineNo]
+                    val comment = rawLine.substring(stripComment(rawLine).length)
+                    val ind = rawLine.substring(0, leadingIndent(rawLine))
+                    rewrites[lineNo] = "$ind$field: $value$comment"
+                } else {
+                    missing.add(field to value)
+                }
+            }
+            if (missing.isNotEmpty()) {
+                // 插入锚点：直接字段里最靠后的 path/interval/format/proxy/url/type（非空值），
+                // 避免插进 header/health-check 等嵌套映射；都没有则锚点合并行 / 条目头行。
+                val anchorCandidates = listOf("path", "interval", "format", "proxy", "url", "type")
+                    .mapNotNull { scanned[it] }
+                    .filter { it.second.isNotBlank() }
+                val anchor = anchorCandidates.maxByOrNull { it.first }
+                    ?: scanned["<<"]
+                val anchorLine = anchor?.first ?: start
+                val fieldIndent = anchor?.let {
+                    lines[it.first].substring(0, leadingIndent(lines[it.first]))
+                } ?: scanned.values.firstOrNull()?.let {
+                    lines[it.first].substring(0, leadingIndent(lines[it.first]))
+                } ?: " ".repeat(entryIndent + 2)
+                insertions.add(anchorLine to missing.map { "$fieldIndent${it.first}: ${it.second}" })
+            }
+        }
+        if (insertions.isEmpty() && rewrites.isEmpty()) return yaml
+        for ((line, newText) in rewrites) lines[line] = newText
+        for ((afterLine, newLines) in insertions.sortedByDescending { it.first }) {
+            lines.addAll(afterLine + 1, newLines)
+        }
+        return lines.joinToString("\n")
+    }
+
+    /** 把字段赋值应用到流式映射文本：已有键原地改值，缺失键补在闭合 `}` 前。 */
+    private fun applyFlowFields(flowMap: String, want: Map<String, String>): String {
+        var out = flowMap
+        for ((field, value) in want) {
+            val regex = Regex("([\"']?${Regex.escape(field)}[\"']?\\s*:\\s*)(\"[^\"]*\"|'[^']*'|[^,}]+)")
+            out = if (regex.containsMatchIn(out)) {
+                regex.replace(out) { m -> m.groupValues[1] + value }
+            } else {
+                val brace = out.lastIndexOf('}')
+                if (brace < 0) out else {
+                    val before = out.substring(0, brace).trimEnd()
+                    val sep = if (before.endsWith("{") || before.endsWith(",")) " " else ", "
+                    before + sep + "$field: $value" + out.substring(brace)
+                }
+            }
+        }
+        return out
+    }
+
     /**
      * 运行时 YAML 的最终护栏：强制自身豁免（tun.exclude-package）+ 置顶中继 DIRECT 规则
-     * + rule-providers 文本规则集补 format: text（GUARD-58）。
-     * 内置配置与自定义 YAML 档案走同一套（都经过这里）。
+     * + rule-providers 文本规则集补 format: text（GUARD-58）
+     * + FLOW-104：provider 强制 `proxy: DIRECT` 拉取、补本地缓存 path、bootstrap 显式 IP、
+     *   provider 拉取域名置顶 DIRECT 规则（防拉取自走 TUN → COMPATIBLE 死循环）。
+     * 内置配置与自定义 YAML 档案走同一套（都经过这里），且整体幂等。
      */
     fun applyRuntimeGuardrails(
         yaml: String,
@@ -556,8 +1080,11 @@ object RuntimeGuardrails {
         configuredRelayUrl: String = "",
     ): String {
         var out = ensureTunExcludePackage(yaml, packageName)
-        out = prependRules(out, relayDirectRules(configuredRelayUrl))
         out = ensureRuleProviderTextFormat(out)
+        out = ensureProviderDirectFetch(out)
+        out = ensureProviderCachePaths(out)
+        out = ensureBootstrapNameserver(out)
+        out = prependRules(out, relayDirectRules(configuredRelayUrl) + providerDirectRules(out))
         return out
     }
 
