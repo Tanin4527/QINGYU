@@ -365,7 +365,7 @@ fun SettingsScreen(
         // ------------------------------------------------------------ ⑤ 扩展与自动化（低频，默认折叠）
         CollapsibleSectionHeader(
             title = "扩展与自动化",
-            summary = "Rewrite ${rewriteCounts.second} 条启用 · 脚本 ${scriptCounts.second} 个启用 · 插件 · 快捷指令与深链",
+            summary = "Rewrite ${rewriteCounts.second} 条已勾选（规划中）· 脚本 ${scriptCounts.second} 个已勾选（规划中）· 插件 · 快捷指令与深链",
             expanded = extensionsExpanded,
             onToggle = { extensionsExpanded = !extensionsExpanded },
         )
@@ -373,7 +373,7 @@ fun SettingsScreen(
             GlassGroup {
                 SettingsGroupRow(
                     title = "Rewrite 复写",
-                    sub = "${rewriteCounts.first} 条 · ${rewriteCounts.second} 条启用",
+                    sub = "${rewriteCounts.first} 条 · ${rewriteCounts.second} 条已勾选（规划中）",
                     icon = Icons.Rounded.SwapHoriz,
                     iconStart = BadgeBlue.first,
                     iconEnd = BadgeBlue.second,
@@ -382,7 +382,7 @@ fun SettingsScreen(
                 )
                 SettingsGroupRow(
                     title = "脚本管理",
-                    sub = "${scriptCounts.first} 个 · ${scriptCounts.second} 个启用",
+                    sub = "${scriptCounts.first} 个 · ${scriptCounts.second} 个已勾选（规划中）",
                     icon = Icons.Rounded.Code,
                     iconStart = BadgeIndigo.first,
                     iconEnd = BadgeIndigo.second,
