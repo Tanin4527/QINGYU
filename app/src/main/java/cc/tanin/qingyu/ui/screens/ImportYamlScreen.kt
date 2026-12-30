@@ -341,7 +341,7 @@ fun ImportYamlScreen(
                 )
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    text = "通过系统文件选择器读取：支持常见 YAML / .conf 配置文件，自动识别，兼容微信 / QQ / 浏览器下载目录中的配置文件。",
+                    text = "通过系统文件选择器读取：支持常见 YAML / .conf / .json 配置文件（含 Quantumult X / Shadowrocket / Stash / sing-box），自动识别，兼容微信 / QQ / 浏览器下载目录中的配置文件。",
                     color = c.text3,
                     fontSize = 12.sp,
                     lineHeight = 17.sp,
@@ -432,6 +432,9 @@ fun ImportYamlScreen(
                         importLabel = when {
                             parsedUrl.isFullConfig && parsedUrl.kind == ResourceKind.CLASH_YAML -> "导入并启用（完整配置）"
                             parsedUrl.isFullConfig -> "导入并启用（自动转换）"
+                            // Quantumult X / Shadowrocket / Stash / sing-box 已由对应
+                            // Importer 转换为 mihomo YAML，按钮直接导入转换产物。
+                            parsedUrl.convertedYaml.isNotBlank() -> "导入并启用（自动转换）"
                             else -> "转换并保存为配置档案"
                         },
                         onImport = {
@@ -445,7 +448,7 @@ fun ImportYamlScreen(
                 }
             }
         }
-        InfoNote("支持常见 YAML / .conf / 订阅链接，自动识别；也支持插件与模块文件（.lpx / .plugin / .sgmodule）、规则集 .list、Base64 / 纯文本节点链接、SIP008 JSON 及常见节点行格式。")
+        InfoNote("支持常见 YAML / .conf / 订阅链接，自动识别；也支持 Quantumult X、Shadowrocket、Stash YAML、sing-box JSON、插件与模块文件（.lpx / .plugin / .sgmodule）、规则集 .list、Base64 / 纯文本节点链接、SIP008 JSON 及常见节点行格式。")
 
         // ------------------------------------------------------------ 粘贴文本导入
         SectionHeader(title = "粘贴配置文本")
@@ -497,6 +500,9 @@ fun ImportYamlScreen(
                         importLabel = when {
                             pastedParsed.kind == ResourceKind.CLASH_YAML -> "导入并启用（完整配置）"
                             pastedParsed.kind == ResourceKind.LOON_CONF || pastedParsed.kind == ResourceKind.SURGE_CONF -> "导入并启用（自动转换）"
+                            // Quantumult X / Shadowrocket / Stash / sing-box：预览标题与
+                            // 实际 Importer 一致，导入的是转换后的 mihomo YAML。
+                            pastedParsed.convertedYaml.isNotBlank() -> "导入并启用（自动转换）"
                             pastedParsed.kind == ResourceKind.UNKNOWN -> "未识别的资源"
                             else -> "转换并保存为配置档案"
                         },

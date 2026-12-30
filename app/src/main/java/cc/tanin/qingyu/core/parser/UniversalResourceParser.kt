@@ -1,9 +1,20 @@
 package cc.tanin.qingyu.core.parser
 
+import cc.tanin.qingyu.core.adapter.ConfigImporter
+import cc.tanin.qingyu.core.adapter.FormatSniffer
+import cc.tanin.qingyu.core.adapter.ImportOptions
+import cc.tanin.qingyu.core.adapter.SourceFormat
+import cc.tanin.qingyu.core.adapter.engine.MihomoAdapter
+import cc.tanin.qingyu.core.adapter.importer.QuantumultXImporter
+import cc.tanin.qingyu.core.adapter.importer.ShadowrocketImporter
+import cc.tanin.qingyu.core.adapter.importer.SingBoxImporter
+import cc.tanin.qingyu.core.adapter.importer.StashImporter
 import cc.tanin.qingyu.core.loon.LoonConfConverter
 import cc.tanin.qingyu.core.loon.UriParser
 import cc.tanin.qingyu.core.loon.YamlExporter
 import cc.tanin.qingyu.core.model.NodeItem
+import cc.tanin.qingyu.core.model.ProxySpec
+import cc.tanin.qingyu.core.model.QingyuConfig
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -23,7 +34,16 @@ import java.util.Locale
  * - 纯文本 URI 列表（`ss://` `ssr://` `vmess://` `vless://` `trojan://` `hysteria2://` `hy2://` `tuic://` `anytls://` …）；
  * - SIP008 JSON（`{"servers":[…]}`）；
  * - Loon / Surge `[Proxy]` 节点行（`name = Shadowsocks/Trojan/VMess/VLESS/Hysteria2,…`，复用 [LoonConfConverter] 转换后再解析）；
- * - Quantumult X 节点行（`shadowsocks=host:port, method=…, password=…, tag=…` 等）。
+ * - Quantumult X 配置 / 节点行（`[server_local]` / `[filter_local]` 等段，或 `shadowsocks=host:port, …` 裸行）；
+ * - Shadowrocket `.conf`（`[Proxy]` / `[Rule]` / FINAL，靠其专有键与小写协议名与 Surge / Loon 区分）；
+ * - Stash YAML（Clash YAML 超集，带 script / tiles / test-url / smart 组等独有字段）；
+ * - sing-box JSON（顶层含 outbounds / route，不与 SIP008 的 servers 混淆）。
+ *
+ * 后四种格式先经 [FormatSniffer] 按优先级嗅探（高于通用 Loon / Surge /
+ * Clash / SIP008），再实际调用对应 ConfigImporter
+ * （QuantumultXImporter / ShadowrocketImporter / StashImporter /
+ * SingBoxImporter）解析为 IR 并由 MihomoAdapter 渲染为 mihomo YAML，
+ * 预览标题、计数与导出产物与实际 Importer 一一对应。
  *
  * **扩展资源（规则 / 复写 / 脚本 / MITM）**：
  * - Loon 插件 `.lpx` / `.plugin`（`[Rule]` `[Host]` `[Rewrite]` `[Script]` `[MITM]` 等）；
@@ -45,7 +65,10 @@ enum class ResourceKind(val label: String) {
     URI_LIST("节点 URI 列表"),
     SIP008("SIP008 JSON 订阅"),
     LOON_SURGE_PROXY("Loon / Surge [Proxy] 节点行"),
-    QUANTUMULT_X("Quantumult X 节点行"),
+    QUANTUMULT_X("Quantumult X 配置"),
+    SHADOWROCKET_CONF("Shadowrocket .conf 配置"),
+    STASH_YAML("Stash YAML"),
+    SING_BOX_JSON("sing-box JSON"),
     UNKNOWN("未识别的资源"),
 }
 
@@ -108,7 +131,19 @@ data class ParsedResource(
     val fakeInfoNodes: List<String> = emptyList(),
     /** 完整配置的真实解析计数（节点 / 策略组 / 规则等）；非完整配置为 null。 */
     val fullConfigSummary: FullConfigSummary? = null,
+    /**
+     * 经对应 ConfigImporter + MihomoAdapter 转换好的 mihomo YAML
+     * （Quantumult X / Shadowrocket / Stash / sing-box）；其余格式为空，
+     * 导出时由 [UniversalResourceParser.toMihomoYaml] 现场生成。
+     */
+    val convertedYaml: String = "",
 ) {
+    /**
+     * 是否把原文直接交给 ProfileManager 保存（Clash YAML / Loon·Surge
+     * .conf 由其内部处理）。Quantumult X / Shadowrocket / Stash /
+     * sing-box 已在本解析器内转换为 mihomo YAML，故不算完整配置直通，
+     * 界面与 ViewModel 应走 toMihomoYaml 导出转换产物，而不是保存原文。
+     */
     val isFullConfig: Boolean
         get() = kind == ResourceKind.CLASH_YAML || kind == ResourceKind.LOON_CONF || kind == ResourceKind.SURGE_CONF
 
@@ -116,12 +151,15 @@ data class ParsedResource(
 
     /**
      * 可导入条目总数（有效计数）：列表字段与完整配置计数取较大者，避免同一批条目重复计数。
+     * 已有转换产物时至少为 1（渲染成功即有可导入内容，如只有
+     * proxy-providers / 规则的配置），保证预览导入按钮正常放开。
      * 为 0 时预览应显示「没有可导入的条目」并禁用导入按钮。
      */
     val importableCount: Int
         get() = maxOf(
             proxies.size + rules.size + hosts.size + rewrites.size + mapLocal.size + scripts.size + mitmHosts.size,
             fullConfigSummary?.total ?: 0,
+            if (convertedYaml.isNotBlank()) 1 else 0,
         )
 }
 
@@ -209,6 +247,39 @@ object UniversalResourceParser {
         val hint = nameHint.trim()
         val lowerHint = hint.lowercase(Locale.US)
         if (text.isBlank()) return ParsedResource(ResourceKind.UNKNOWN, sourceName = hint, notes = listOf("内容为空"))
+
+        // 0) 四种新格式优先分发（PARSE-130）：FormatSniffer 已把 Quantumult X /
+        //    Shadowrocket / Stash / sing-box 的识别优先级放在通用 Loon / Surge /
+        //    Clash / SIP008 之前，这里按嗅探结果实际调用对应 Importer，避免
+        //    QX 被当 Loon .conf、Shadowrocket 被当 Surge、Stash 显示为 Clash、
+        //    sing-box 被当 SIP008 且预览为空。Base64 包裹时按内层格式分发。
+        val sniffed = FormatSniffer.sniff(text, hint)
+        val effectiveFormat =
+            if (sniffed.format == SourceFormat.BASE64_SUBSCRIPTION) sniffed.innerFormat else sniffed.format
+        val effectiveText =
+            if (sniffed.format == SourceFormat.BASE64_SUBSCRIPTION && sniffed.decodedText.isNotBlank()) {
+                sniffed.decodedText
+            } else {
+                text
+            }
+        when (effectiveFormat) {
+            SourceFormat.QUANTUMULT_X ->
+                return parseQuantumultXViaImporter(effectiveText, hint)
+            SourceFormat.SHADOWROCKET_INI ->
+                return parseViaImporter(
+                    ResourceKind.SHADOWROCKET_CONF, ShadowrocketImporter(), "ShadowrocketImporter",
+                    effectiveText, hint,
+                )
+            SourceFormat.STASH_YAML ->
+                return parseViaImporter(
+                    ResourceKind.STASH_YAML, StashImporter(), "StashImporter", effectiveText, hint,
+                )
+            SourceFormat.SING_BOX_JSON ->
+                return parseViaImporter(
+                    ResourceKind.SING_BOX_JSON, SingBoxImporter(), "SingBoxImporter", effectiveText, hint,
+                )
+            else -> Unit // 其余格式走下方既有分支，行为不变。
+        }
 
         val sections = sectionNames(text)
         val hasFullConfSection = sections.any {
@@ -860,6 +931,193 @@ object UniversalResourceParser {
         )
     }
 
+    // ------------------------------------------------------------ 四种新格式：Importer 接线（PARSE-130）
+
+    /**
+     * Quantumult X 优先经 [QuantumultXImporter] 导入；导入器尚未建模的
+     * hysteria2 / hy2 裸节点行（导入结果为空）回落既有节点行解析，
+     * 避免新接线反而丢掉旧入口能解析的节点。
+     */
+    private fun parseQuantumultXViaImporter(text: String, hint: String): ParsedResource {
+        val parsed = parseViaImporter(
+            ResourceKind.QUANTUMULT_X, QuantumultXImporter(), "QuantumultXImporter", text, hint,
+        )
+        if (parsed.convertedYaml.isNotBlank() || parsed.proxies.isNotEmpty()) return parsed
+        if (looksLikeQuantumultX(text)) {
+            val legacy = parseQuantumultX(text, hint)
+            if (legacy.proxies.isNotEmpty()) {
+                return legacy.copy(
+                    notes = legacy.notes + "QuantumultXImporter 未产出节点，已回落节点行解析（hysteria2 等）",
+                )
+            }
+        }
+        return parsed
+    }
+
+    /**
+     * 调用对应 ConfigImporter 把源文本解析为 IR，再由 MihomoAdapter 渲染为
+     * mihomo YAML 存入 [ParsedResource.convertedYaml]；预览计数取 IR 的
+     * 真实条目数，转换损失与校验问题写入 notes（不静默丢弃）。
+     * 导入失败时仍返回准确的 kind 标题与失败原因，importableCount 为 0，
+     * 预览按钮保持禁用，而不是误报成其它格式。
+     */
+    private fun parseViaImporter(
+        kind: ResourceKind,
+        importer: ConfigImporter,
+        importerName: String,
+        text: String,
+        hint: String,
+    ): ParsedResource {
+        val result = runCatching {
+            importer.importConfig(text, ImportOptions(sourceName = hint))
+        }.getOrElse { e ->
+            return ParsedResource(
+                kind = kind,
+                sourceName = hint,
+                notes = listOf("$importerName 导入失败：${e.message ?: e.javaClass.simpleName}"),
+            )
+        }
+        val config = result.config
+        if (config == null) {
+            val errors = result.validation.errors.map { it.message }.ifEmpty {
+                listOf("$importerName 未能导入任何条目")
+            }
+            return ParsedResource(
+                kind = kind,
+                sourceName = hint,
+                notes = errors + lossNotes(result.lossReport.items.map { it.reason }),
+            )
+        }
+        val rendered = runCatching { MihomoAdapter().render(config) }.getOrNull()
+        val yaml = rendered?.content.orEmpty()
+        val notes = ArrayList<String>()
+        notes.add("经 $importerName 导入并由 MihomoAdapter 渲染为 mihomo YAML")
+        result.validation.warnings.forEach { notes.add(it.message) }
+        if (yaml.isBlank()) {
+            val renderErrors = rendered?.validation?.errors?.map { it.message }.orEmpty()
+            notes.addAll(renderErrors.ifEmpty { listOf("转换后 YAML 为空，未产出可导入配置") })
+        }
+        notes.addAll(
+            lossNotes(
+                result.lossReport.items.map { "${it.sourceItem}：${it.reason}" } +
+                    rendered?.lossReport?.items.orEmpty().map { "${it.sourceItem}：${it.reason}" },
+            ),
+        )
+        val proxies = ArrayList<UriParser.ParsedUriNode>()
+        val skipped = ArrayList<String>()
+        for (spec in config.proxies) {
+            val node = spec.toParsedUriNode()
+            when {
+                node != null -> proxies.add(node)
+                spec is ProxySpec.BuiltIn -> Unit // DIRECT / REJECT 等内置策略不算节点
+                else -> skipped.add("${spec.name}（${spec.type} 已写入转换后 YAML，节点列表暂不单独展示）")
+            }
+        }
+        return ParsedResource(
+            kind = kind,
+            sourceName = hint,
+            rules = config.rules.map { rule ->
+                ParsedRule(
+                    type = rule.type,
+                    value = rule.payload,
+                    policy = rule.policy,
+                    noResolve = rule.options.any { it.equals("no-resolve", ignoreCase = true) },
+                )
+            },
+            hosts = config.dns.hosts.entries.map { it.key to it.value },
+            proxies = proxies,
+            skippedProxies = skipped,
+            notes = notes,
+            fullConfigSummary = importerSummary(config),
+            convertedYaml = yaml,
+        )
+    }
+
+    /** 转换损失备注：最多展开前 6 条，其余汇总计数，避免预览被刷屏。 */
+    private fun lossNotes(reasons: List<String>): List<String> {
+        val distinct = reasons.filter { it.isNotBlank() }.distinct()
+        if (distinct.isEmpty()) return emptyList()
+        val shown = distinct.take(6).map { "转换提醒：$it" }
+        return if (distinct.size > shown.size) {
+            shown + "转换提醒：其余 ${distinct.size - shown.size} 条未在此展开"
+        } else {
+            shown
+        }
+    }
+
+    /** IR 真实计数（节点不含内置策略），供预览与导入按钮判定。 */
+    private fun importerSummary(config: QingyuConfig): FullConfigSummary = FullConfigSummary(
+        proxies = config.proxies.count { it !is ProxySpec.BuiltIn },
+        providers = config.proxyProviders.size,
+        groups = config.proxyGroups.size,
+        rules = config.rules.size,
+        ruleProviders = config.ruleSets.size,
+        hosts = config.dns.hosts.size,
+        dnsPolicies = config.dns.nameserverPolicy.size,
+    )
+
+    /** IR 节点映射为预览 / 节点列表用的 [UriParser.ParsedUriNode]；未建模类型返回 null。 */
+    private fun ProxySpec.toParsedUriNode(): UriParser.ParsedUriNode? = when (this) {
+        is ProxySpec.Shadowsocks -> UriParser.ParsedUriNode(
+            name = name, code = UriParser.guessCode(name), proto = "Shadowsocks",
+            host = "$server:$port", cipher = cipher, password = password,
+            plugin = plugin, pluginOpts = pluginOpts, udp = udp,
+        )
+        is ProxySpec.Vmess -> UriParser.ParsedUriNode(
+            name = name, code = UriParser.guessCode(name), proto = "VMess",
+            host = "$server:$port", uuid = uuid, cipher = cipher,
+            transport = transport.network.ifBlank { "tcp" },
+            wsPath = transport.path.ifBlank { transport.serviceName },
+            wsHost = transport.host.ifBlank { transport.headers["Host"].orEmpty() },
+            tls = tls.enabled, sni = tls.serverName, alpn = tls.alpn.joinToString(","),
+            skipCert = tls.skipCertVerify, udp = udp,
+        )
+        is ProxySpec.Vless -> UriParser.ParsedUriNode(
+            name = name, code = UriParser.guessCode(name), proto = "VLESS",
+            host = "$server:$port", uuid = uuid, flow = flow,
+            transport = transport.network.ifBlank { "tcp" },
+            wsPath = transport.path.ifBlank { transport.serviceName },
+            wsHost = transport.host.ifBlank { transport.headers["Host"].orEmpty() },
+            tls = tls.enabled, sni = tls.serverName, alpn = tls.alpn.joinToString(","),
+            realityPublicKey = tls.realityPublicKey, realityShortId = tls.realityShortId,
+            skipCert = tls.skipCertVerify, udp = udp,
+        )
+        is ProxySpec.Trojan -> UriParser.ParsedUriNode(
+            name = name, code = UriParser.guessCode(name), proto = "Trojan",
+            host = "$server:$port", password = password,
+            transport = transport.network.ifBlank { "tcp" },
+            wsPath = transport.path.ifBlank { transport.serviceName },
+            wsHost = transport.host.ifBlank { transport.headers["Host"].orEmpty() },
+            tls = true, sni = tls.serverName, alpn = tls.alpn.joinToString(","),
+            skipCert = tls.skipCertVerify, udp = udp,
+        )
+        is ProxySpec.Hysteria2 -> UriParser.ParsedUriNode(
+            name = name, code = UriParser.guessCode(name), proto = "Hysteria2",
+            host = "$server:$port", password = password, mport = ports,
+            hopInterval = if (hopIntervalSeconds > 0) hopIntervalSeconds.toString() else "",
+            obfsPassword = obfsPassword, tls = true, sni = tls.serverName,
+            alpn = tls.alpn.joinToString(","), skipCert = tls.skipCertVerify,
+        )
+        is ProxySpec.Tuic -> UriParser.ParsedUriNode(
+            name = name, code = UriParser.guessCode(name), proto = "Tuic",
+            host = "$server:$port", uuid = uuid, password = password,
+            tuicCongestion = congestionControl, tuicUdpRelayMode = udpRelayMode,
+            tls = true, sni = tls.serverName, alpn = tls.alpn.joinToString(","),
+            skipCert = tls.skipCertVerify,
+        )
+        is ProxySpec.Socks5 -> UriParser.ParsedUriNode(
+            name = name, code = UriParser.guessCode(name), proto = "SOCKS5",
+            host = "$server:$port", username = username, password = password,
+            tls = tls.enabled, sni = tls.serverName, skipCert = tls.skipCertVerify, udp = udp,
+        )
+        is ProxySpec.Http -> UriParser.ParsedUriNode(
+            name = name, code = UriParser.guessCode(name), proto = "HTTP",
+            host = "$server:$port", username = username, password = password,
+            tls = tls.enabled, sni = tls.serverName, skipCert = tls.skipCertVerify,
+        )
+        is ProxySpec.WireGuard, is ProxySpec.BuiltIn, is ProxySpec.Unknown -> null
+    }
+
     // ------------------------------------------------------------ Quantumult X 节点行
 
     private val QX_KEYS = setOf("shadowsocks", "vmess", "trojan", "vless", "hysteria2", "hy2", "socks5", "http")
@@ -1327,6 +1585,9 @@ object UniversalResourceParser {
      * 规则里的自定义策略（不在 DIRECT / REJECT* 之列）统一映射为 [defaultTarget] 并在注释中列出。
      */
     fun toMihomoYaml(resource: ParsedResource, defaultTarget: String = "DIRECT", groupName: String? = "PROXY"): String {
+        // 四种新格式已由对应 Importer + MihomoAdapter 渲染完整 YAML
+        // （含策略组 / 规则 / DNS），直接导出，不再用节点列表重组而丢信息。
+        if (resource.convertedYaml.isNotBlank()) return resource.convertedYaml
         val out = ArrayList<String>()
         out.add("# 轻羽 v0.3.6 · 万能资源解析器转换结果（${resource.kind.label}${if (resource.sourceName.isNotBlank()) " · ${resource.sourceName}" else ""}）")
         compatLines(resource).forEach { line ->
