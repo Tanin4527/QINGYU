@@ -83,8 +83,15 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import kotlin.random.Random
 
 /**
@@ -232,6 +239,70 @@ fun currentExitNode(state: AppState): NodeItem? {
 /** 真实节点（剔除内置策略占位），与首页节点计数口径一致。 */
 private fun realNodes(state: AppState): List<NodeItem> =
     state.nodes.filter { !it.builtin && it.source != "builtin" }
+
+/**
+ * ALIVE-112：首页连接态是否必须降级为「连接异常」。
+ *
+ * ALIVE-109 只在出口标签等于无可用文案时降级；但内核 `now` 仍指向真实节点名
+ * （如 Hong Kong 03）时，即使该节点与全部叶子节点都已 `alive=false`、测速全失败，
+ * 出口链仍能解析出节点名，首页便继续报「已连接」。因此降级判定不能只看标签：
+ * 连接态下出口链解析不出可用成员（COMPATIBLE / 空选择 / 失效旧选择）即为异常；
+ * 全局直连模式不依赖代理出口，不因代理节点全死误报。
+ * 真实 `alive` 证据由周期同步写入 COMPATIBLE 选择（见 syncLiveProxySelections），
+ * 本函数是 Dashboard 顶部标签与主标题共用的唯一判定口径。
+ */
+fun dashboardExitUnavailable(state: AppState): Boolean {
+    if (!state.connected || state.mode == "direct") return false
+    return resolveExitMemberKey(state) == null
+}
+
+/**
+ * ALIVE-112：解析 GET /proxies 中叶子节点的真实 `alive`（名称 → 是否存活）。
+ *
+ * 只收带显式布尔 `alive` 字段的叶子条目：策略组（select / url-test 等）的 alive
+ * 是成员聚合值，不能当叶子计数；DIRECT / REJECT / COMPATIBLE / GLOBAL 等内置占位
+ * 永远「存活」，混进来会让「全部叶子 alive=false」永远不成立，必须剔除。
+ * 字段缺失 / 类型不对 / 响应不是 JSON 时返回空表，表示「未知」，调用方不得据此降级。
+ */
+fun parseLeafAlive(body: String): Map<String, Boolean> {
+    val root = runCatching { Json.parseToJsonElement(body).jsonObject }.getOrNull()
+        ?: return emptyMap()
+    val proxies = runCatching { root["proxies"]?.jsonObject }.getOrNull() ?: return emptyMap()
+    val groupTypes = setOf("select", "selector", "url-test", "urltest", "fallback", "load-balance", "loadbalance", "relay")
+    val placeholders = setOf("DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL")
+    val out = HashMap<String, Boolean>()
+    for ((key, el) in proxies) {
+        val obj = runCatching { el.jsonObject }.getOrNull() ?: continue
+        val name = key.trim().ifBlank {
+            runCatching { obj["name"]?.jsonPrimitive?.contentOrNull }.getOrNull()?.trim().orEmpty()
+        }
+        if (name.isBlank() || name.uppercase() in placeholders) continue
+        val type = runCatching { obj["type"]?.jsonPrimitive?.contentOrNull }.getOrNull()
+            ?.trim()?.lowercase().orEmpty()
+        if (type in groupTypes) continue
+        val alive = runCatching { obj["alive"]?.jsonPrimitive?.booleanOrNull }.getOrNull()
+            ?: continue
+        out[name] = alive
+    }
+    return out
+}
+
+/**
+ * ALIVE-112：真实 alive 证据是否要求首页强降级。
+ *
+ * [leafAlive] 为空（未读到 / 字段未知）时返回 false，绝不凭未知误报；
+ * 全部叶子 `alive=false` 时为 true；当前出口叶子明确 `alive=false` 时也为 true
+ * （select 组不会自动切到备选，出口流量实际已断，不能因别处有活节点报已连接）。
+ * [exitLeafName] 为当前出口叶子名（解析不出时传内核 now / 降级前原选择），
+ * 出口为 DIRECT 等内置策略或全局直连模式时不降级。
+ */
+fun liveExitDegraded(state: AppState, leafAlive: Map<String, Boolean>, exitLeafName: String): Boolean {
+    if (!state.connected || state.mode == "direct" || leafAlive.isEmpty()) return false
+    val exit = exitLeafName.trim()
+    if (exit.uppercase() in setOf("DIRECT", "REJECT", "REJECT-DROP", "PASS")) return false
+    if (leafAlive.values.none { it }) return true
+    return exit.isNotEmpty() && leafAlive[exit] == false
+}
 
 /**
  * ALIVE-109：当前真实选中节点所在的地区 / 策略组名（首页「当前节点」卡片点击时传出，
@@ -1118,6 +1189,9 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         }
         // VM-55：先记录切换前的选择，内核 selectProxy 失败时回滚，避免界面与内核实际选择不一致。
         val prevSelection = _state.value.groupSelections[group.id]
+        // ALIVE-112：用户手动切换即放弃此前的连接异常降级锁存，新选择由下一次
+        // alive 同步重新判定，避免周期同步把手动选择又压回 COMPATIBLE。
+        preUnavailableSelections.remove(group.id)
         mutate { it.copy(groupSelections = it.groupSelections + (group.id to itemId)) }
         val label = YamlExporter.itemLabel(_state.value, itemId)
         addLog("POLICY", "${group.name} → $label")
@@ -1510,6 +1584,12 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 // VM-55：真实测速结果取代此前估算，清除估算记录后正常持久化。
                 transientEstimatedMs.remove(nodeId)
                 mutate { s -> s.copy(nodes = s.nodes.map { if (it.id == nodeId) it.copy(ms = ms) else it }) }
+                // ALIVE-112：单节点实测成功说明至少有可用叶子，解除连接异常锁存并
+                // 立即重同步 alive / now，首页不必等下一个周期才从「连接异常」回正。
+                if (preUnavailableSelections.isNotEmpty()) {
+                    preUnavailableSelections.clear()
+                    syncLiveProxySelections()
+                }
                 addLog("TEST", "${node.name} → ${ms}ms（mihomo 实测）")
                 showToast("${node.name} ${ms} ms")
             }.onFailure { e ->
@@ -1623,6 +1703,11 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 if (allDead) {
                     addLog("TEST", "实测全部超时，首页连接状态降级为连接异常（无可用节点）")
+                } else if (okCount > 0 && preUnavailableSelections.isNotEmpty()) {
+                    // ALIVE-112：已有节点实测成功，解除全死降级锁存并立即重同步，
+                    // 让周期同步把内核真实 now 写回，首页恢复「已连接」。
+                    preUnavailableSelections.clear()
+                    syncLiveProxySelections()
                 }
                 val doneMsg = if (missing.isEmpty()) {
                     "实测完成：$okCount/${matched.size} 成功"
@@ -2639,6 +2724,36 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    /**
+     * ALIVE-112：读取 GET /proxies 的叶子节点真实 `alive`。
+     *
+     * 现有 MihomoApiClient 只暴露 now / 组摘要、丢弃了 alive 字段，而本单白名单
+     * 不含 MihomoApiClient.kt，故先在此直读本机控制器（127.0.0.1 + per-install
+     * secret，secret 只进 Authorization 头、绝不写日志）；需要维护者跟进把
+     * fetchProxiesAlive() 收进 MihomoApiClient 后删除此处直读。
+     * 任何失败（secret 缺失 / 控制器无响应 / 非 200）都返回空表表示未知，不误报降级。
+     */
+    private fun fetchLeafAlive(): Map<String, Boolean> = runCatching {
+        val secret = File(qingyuApp.filesDir, "mihomo/controller.secret")
+            .takeIf { it.exists() }?.readText()?.trim().orEmpty()
+        if (secret.isBlank()) return@runCatching emptyMap()
+        val conn = URL("http://${MihomoRuntime.API_HOST}:${MihomoRuntime.API_PORT}/proxies")
+            .openConnection() as HttpURLConnection
+        try {
+            conn.connectTimeout = 2_000
+            conn.readTimeout = 3_000
+            conn.requestMethod = "GET"
+            conn.setRequestProperty("Authorization", "Bearer $secret")
+            if (conn.responseCode != 200) {
+                emptyMap()
+            } else {
+                parseLeafAlive(conn.inputStream.bufferedReader().use { it.readText() })
+            }
+        } finally {
+            conn.disconnect()
+        }
+    }.getOrDefault(emptyMap())
+
     /** mihomo 运行中：读取控制器 `/proxies` 的实时 `now` 选择项，同步到界面策略组的当前选中项。 */
     private fun syncLiveProxySelections() {
         val api = MihomoRuntime.activeApi() ?: return
@@ -2647,14 +2762,51 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         liveSyncInFlight = true
         viewModelScope.launch {
             try {
-                val res = withContext(Dispatchers.IO) { api.fetchProxiesNow() }
+                val (res, leafAlive) = withContext(Dispatchers.IO) {
+                    api.fetchProxiesNow() to fetchLeafAlive()
+                }
                 res.onSuccess { nowMap ->
-                    if (nowMap.isEmpty()) return@onSuccess
+                    if (nowMap.isEmpty() && leafAlive.isEmpty()) return@onSuccess
                     var changed = 0
                     var unavailableGroups = 0
+                    var degradedNow = false
+                    var degradedTransition = false
                     mutate { s ->
                         var selections = s.groupSelections
+                        val mainGroup = preferredMainExitGroup(s.groups)
+                        // ALIVE-112：沿内核 now 链跟到叶子名（主入口 → 地区组 → 节点），
+                        // 供 alive 判定当前出口；链走不通时回落界面解析的出口节点名。
+                        var exitLeafName = currentExitNode(s)?.name.orEmpty()
+                        var cursor = mainGroup?.name.orEmpty()
+                        var guard = 0
+                        while (cursor.isNotBlank() && guard < 8) {
+                            guard++
+                            val now = nowMap[cursor]?.trim().orEmpty()
+                            if (now.isBlank()) break
+                            if (s.groups.any { it.name == now }) {
+                                cursor = now
+                            } else {
+                                exitLeafName = now
+                                break
+                            }
+                        }
+                        degradedNow = liveExitDegraded(s, leafAlive, exitLeafName)
+                        // ALIVE-112：测速全失败 / alive 全死写入的 COMPATIBLE 是降级锁存，
+                        // 内核 now 仍是旧节点名（如 Hong Kong 03）绝不能把它覆盖回
+                        // 「已连接」——这正是 ALIVE-109 在真机上约 20 秒后被周期同步
+                        // 冲掉、首页恢复假已连接的原因。锁存只在 alive 证明当前出口
+                        // 存活、实测成功、手动切换或断开时解除。
+                        val exitProvenAlive = leafAlive[exitLeafName] == true
+                        val latched = mainGroup != null &&
+                            selections[mainGroup.id]?.trim()
+                                .equals(COMPATIBLE_EXIT, ignoreCase = true) &&
+                            preUnavailableSelections.containsKey(mainGroup.id) &&
+                            !exitProvenAlive
                         s.groups.forEach { g ->
+                            // 主入口组在降级 / 锁存期间不接受内核 now 覆盖（见上）。
+                            if (mainGroup != null && g.id == mainGroup.id && (degradedNow || latched)) {
+                                return@forEach
+                            }
                             val now = nowMap[g.name]?.trim().orEmpty()
                             // UI-105：now=COMPATIBLE 表示该组无可用节点（provider 拉取失败等），
                             // 必须把占位写回选择，覆盖残留的旧节点名；provider 真实节点名即使
@@ -2683,7 +2835,28 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                                 changed++
                             }
                         }
+                        if (degradedNow && mainGroup != null) {
+                            val original = selections[mainGroup.id]?.trim().orEmpty()
+                            if (original.isNotBlank() &&
+                                !original.equals(COMPATIBLE_EXIT, ignoreCase = true)
+                            ) {
+                                preUnavailableSelections.putIfAbsent(mainGroup.id, original)
+                            }
+                            if (!original.equals(COMPATIBLE_EXIT, ignoreCase = true)) {
+                                selections = selections + (mainGroup.id to COMPATIBLE_EXIT)
+                                changed++
+                                degradedTransition = true
+                            }
+                        }
                         if (changed == 0) s else s.copy(groupSelections = selections)
+                    }
+                    if (degradedTransition) {
+                        val aliveCount = leafAlive.values.count { it }
+                        addLog(
+                            "POLICY",
+                            "叶子节点 alive $aliveCount/${leafAlive.size}，当前出口不可用，" +
+                                "首页连接状态强降级为连接异常",
+                        )
                     }
                     if (changed > 0) addLog("POLICY", "已从 mihomo 实时同步 ${changed} 个策略组的当前选择")
                     // ALIVE-109：周期同步无变化时不重复刷无可用日志，只在状态变化时记。

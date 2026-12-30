@@ -91,10 +91,10 @@ import cc.tanin.qingyu.ui.components.SegmentedToggle
 import cc.tanin.qingyu.ui.components.SectionHeader
 import cc.tanin.qingyu.ui.components.StatusPill
 import cc.tanin.qingyu.ui.components.rememberQyHaptics
-import cc.tanin.qingyu.ui.NO_AVAILABLE_EXIT_LABEL
 import cc.tanin.qingyu.ui.currentExitGroupName
 import cc.tanin.qingyu.ui.currentExitLabel
 import cc.tanin.qingyu.ui.currentExitNode
+import cc.tanin.qingyu.ui.dashboardExitUnavailable
 import cc.tanin.qingyu.ui.selectedExitLabel
 import cc.tanin.qingyu.ui.selectedItemId
 import cc.tanin.qingyu.ui.theme.LocalQyColors
@@ -139,9 +139,12 @@ fun DashboardScreen(
     // 只在真正影响结果的字段变化时重算，避免每次重组都遍历节点/策略组。
     val exitLabel = remember(state.nodes, state.groups, state.groupSelections) { currentExitLabel(state) }
     val exitNode = remember(state.nodes, state.groups, state.groupSelections) { currentExitNode(state) }
-    // ALIVE-109：连接态出口无可用（全死 / COMPATIBLE / 实测全超时）= 连接异常，不报已连接；
-    // 未连接时显示用户原本选中的节点，不粘连连接期间的无可用文案。
-    val exitUnavailable = state.connected && exitLabel == NO_AVAILABLE_EXIT_LABEL
+    // ALIVE-109 / ALIVE-112：连接态出口无可用（全部叶子 alive=false / 当前出口明确
+    // 不可用 / COMPATIBLE / 实测全超时）= 连接异常，不报已连接。判定统一走
+    // dashboardExitUnavailable，不再只比对出口标签——内核 now 仍是真实节点名时
+    // 标签不等于无可用文案，旧判定会漏报。顶部状态标签与 Hero 主标题共用此值，
+    // 两处同步降级为「连接异常」。未连接时显示用户原本选中的节点，不粘连无可用文案。
+    val exitUnavailable = dashboardExitUnavailable(state)
     val selectedLabel = remember(state.nodes, state.groups, state.groupSelections) {
         selectedExitLabel(state)
     }
@@ -622,7 +625,10 @@ private fun HeroCard(
                 Spacer(Modifier.height(4.dp))
                 Text(
                     // 未连接时所选节点尚未接管流量，不冒充「当前出口」。
-                    text = if (connected) {
+                    text = if (exitUnavailable) {
+                        // ALIVE-112：连接异常时不把已死的旧出口名报成「当前出口」。
+                        "当前出口 · 无可用节点"
+                    } else if (connected) {
                         "当前出口 · $exitLabel"
                     } else {
                         "已选节点（连接后生效） · $exitLabel"
