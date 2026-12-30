@@ -230,7 +230,9 @@ object UniversalResourceParser {
                     providers = it.convertedProviders,
                     filters = it.convertedFilters,
                     groups = it.convertedGroups,
-                    rules = it.convertedRules,
+                    // convertedRules 恒含转换器追加的 MATCH 兜底：无 FINAL 时扣掉自动追加的那条，
+                    // 避免只有 [General] 的空配置也被算作有 1 条规则；有 FINAL 时它本身就是真实条目。
+                    rules = (it.convertedRules - 1).coerceAtLeast(0) + if (hasFinalRule(text)) 1 else 0,
                     ruleProviders = it.convertedRuleProviders,
                     hosts = it.convertedHosts,
                     dnsPolicies = it.convertedDnsPolicies,
@@ -319,6 +321,23 @@ object UniversalResourceParser {
         if ("general" !in sections) return false
         if (sections.any { it in setOf("url rewrite", "header rewrite", "body rewrite", "map local") }) return true
         return Regex("(?im)^\\s*(loglevel|bypass-system)\\s*=").containsMatchIn(text)
+    }
+
+    /** .conf 的 [Rule] 段是否含 FINAL / MATCH 兜底规则（真实条目，而非转换器自动追加）。 */
+    private fun hasFinalRule(text: String): Boolean {
+        var inRule = false
+        for (rawLine in text.lineSequence()) {
+            val line = rawLine.trim()
+            val section = Regex("^\\[([^\\]]+)]$").find(line)
+            if (section != null) {
+                inRule = section.groupValues[1].trim().lowercase(Locale.US) == "rule"
+                continue
+            }
+            if (!inRule || line.isEmpty() || line.startsWith("#") || line.startsWith(";")) continue
+            val type = line.substringBefore(',').trim().uppercase(Locale.US)
+            if (type == "FINAL" || type == "MATCH") return true
+        }
+        return false
     }
 
     /** Clash YAML 顶层段条目计数（块风格列表项 + 非空流风格至少计 1），供完整配置预览使用。 */
