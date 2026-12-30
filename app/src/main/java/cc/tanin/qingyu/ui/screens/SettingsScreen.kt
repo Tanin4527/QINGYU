@@ -203,6 +203,19 @@ fun SettingsScreen(
     val rootFlavor = remember(context, state.runMode) {
         if (state.runMode == RunMode.ROOT) detectRootFlavor(context) else null
     }
+    // MAGISK-113：文件/包名探测在 SELinux 下看不到 /data/adb/magisk 会误判回落；
+    // Root 模式下再异步经 su 特权检测（checkRoot 内查 /data/adb/{magisk,ksu,ap}），
+    // 检测到 Magisk 显示 Magisk，未检测到保留文件/包名结果，再无则回落为 Root。
+    val privilegedManager by produceState<String?>(initialValue = null, state.runMode) {
+        value = if (state.runMode == RunMode.ROOT) {
+            withContext(Dispatchers.IO) {
+                RootManager.checkRoot().manager.takeIf { it in setOf("Magisk", "KernelSU", "APatch") }
+            }
+        } else {
+            null
+        }
+    }
+    val rootFlavorDisplay = privilegedManager ?: rootFlavor
 
     Column(
         modifier = Modifier
@@ -301,7 +314,7 @@ fun SettingsScreen(
                 title = "运行模式",
                 sub = when {
                     state.runMode != RunMode.ROOT -> "免 Root · VpnService"
-                    rootFlavor != null -> "Root · $rootFlavor · 直开 TUN"
+                    rootFlavorDisplay != null -> "Root · $rootFlavorDisplay · 直开 TUN"
                     else -> "Root · 直开 TUN"
                 },
                 icon = Icons.Rounded.Router,
