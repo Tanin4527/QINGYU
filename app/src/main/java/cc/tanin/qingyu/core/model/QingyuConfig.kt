@@ -51,6 +51,13 @@ data class GeneralSettings(
     val tcpConcurrent: Boolean = false,
     val unifiedDelay: Boolean = false,
     val externalController: String = "",
+    /**
+     * RULE-127：固定控制器（external-controller）端口。0 = 自动（首选 9090，
+     * 被占用时切随机空闲端口）；1024..65535 = 固定端口（如 9090），启动时
+     * 若被占用 / 与代理端口冲突 / 取值非法则回退随机端口，不阻塞内核启动。
+     * 带默认值，旧 JSON 反序列化缺失该字段时回落 0（自动）。
+     */
+    val fixedControllerPort: Int = 0,
     val extensions: Map<String, String> = emptyMap(),
 )
 

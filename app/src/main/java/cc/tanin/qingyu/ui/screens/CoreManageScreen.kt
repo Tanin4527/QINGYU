@@ -19,6 +19,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -33,7 +34,9 @@ import cc.tanin.qingyu.ui.components.GlassGroup
 import cc.tanin.qingyu.ui.components.InfoNote
 import cc.tanin.qingyu.ui.components.PillChip
 import cc.tanin.qingyu.ui.components.QyButton
+import cc.tanin.qingyu.ui.components.QyField
 import cc.tanin.qingyu.ui.components.QyProgress
+import cc.tanin.qingyu.ui.components.QySwitch
 import cc.tanin.qingyu.ui.components.QyTopBar
 import cc.tanin.qingyu.ui.components.SectionHeader
 import cc.tanin.qingyu.ui.components.SettingsGroupRow
@@ -64,6 +67,31 @@ fun CoreManageScreen(
     var channel by remember { mutableStateOf(CoreUpdater.CHANNEL_STABLE) }
     var confirmRestore by remember { mutableStateOf(false) }
     val hotActive = coreMeta != null
+
+    // RULE-127：固定控制器端口。Models.kt / QingyuNavHost 不在本单白名单内，
+    // 无法经 AppState / 回调传递，故与 MihomoEngine 约定同一 SharedPreferences
+    // 键：本页写入、引擎启动时读取。0 = 自动（首选 9090，被占切随机），
+    // 1024..65535 = 固定端口；非法输入不保存，引擎侧亦会回退随机端口。
+    val context = LocalContext.current
+    val controllerPrefs = remember(context) {
+        context.getSharedPreferences(
+            MihomoRuntime.FIXED_CONTROLLER_PORT_PREFS,
+            android.content.Context.MODE_PRIVATE,
+        )
+    }
+    var savedFixedPort by remember {
+        mutableStateOf(controllerPrefs.getInt(MihomoRuntime.FIXED_CONTROLLER_PORT_KEY, 0))
+    }
+    var fixedPortEnabled by remember { mutableStateOf(savedFixedPort != 0) }
+    var fixedPortText by remember {
+        mutableStateOf(if (savedFixedPort != 0) savedFixedPort.toString() else "9090")
+    }
+    val parsedFixedPort = fixedPortText.toIntOrNull()
+    val fixedPortValid = parsedFixedPort != null && parsedFixedPort in 1024..65535
+    fun saveFixedPort(port: Int) {
+        controllerPrefs.edit().putInt(MihomoRuntime.FIXED_CONTROLLER_PORT_KEY, port).apply()
+        savedFixedPort = port
+    }
 
     Column(
         modifier = Modifier
@@ -100,6 +128,76 @@ fun CoreManageScreen(
         if (hotActive) {
             Spacer(Modifier.height(8.dp))
             InfoNote("启动时优先使用已下载的内核；若其缺失、校验失败或启动失败，将自动改用内置内核 ${MihomoRuntime.BUNDLED_CORE_VERSION}，不会影响正常连接。")
+        }
+
+        SectionHeader(title = "内核与 Root · 固定控制器端口")
+        GlassGroup {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(text = "固定控制器端口", color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = if (fixedPortEnabled) {
+                                "下次启动内核时绑定 127.0.0.1 的固定端口"
+                            } else {
+                                "自动：首选 9090，被占用时切换随机空闲端口"
+                            },
+                            color = c.text3,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                        )
+                    }
+                    QySwitch(
+                        checked = fixedPortEnabled,
+                        onCheckedChange = { enabled ->
+                            fixedPortEnabled = enabled
+                            if (!enabled) {
+                                saveFixedPort(0)
+                            } else if (fixedPortValid) {
+                                saveFixedPort(parsedFixedPort!!)
+                            }
+                        },
+                    )
+                }
+                if (fixedPortEnabled) {
+                    Spacer(Modifier.height(12.dp))
+                    QyField(
+                        value = fixedPortText,
+                        onValueChange = { input ->
+                            val digits = input.filter { it.isDigit() }.take(5)
+                            fixedPortText = digits
+                            val parsed = digits.toIntOrNull()
+                            if (parsed != null && parsed in 1024..65535) {
+                                saveFixedPort(parsed)
+                            }
+                        },
+                        label = "端口（1024–65535）",
+                        placeholder = "9090",
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = if (fixedPortValid) {
+                            "已保存固定端口 $parsedFixedPort，下次启动内核时生效；" +
+                                "若该端口被占用或与代理端口冲突，将自动回退随机端口，不阻塞启动。"
+                        } else {
+                            "请输入 1024–65535 之间的整数（如 9090）；非法输入不会保存，" +
+                                "启动时将回退随机端口。"
+                        },
+                        color = if (fixedPortValid) c.text3 else c.bad,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                    )
+                } else {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = "当前为自动端口；本次运行实际控制器端口 ${MihomoRuntime.API_PORT}。",
+                        color = c.text3,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                    )
+                }
+            }
         }
 
         SectionHeader(title = "更新通道")
