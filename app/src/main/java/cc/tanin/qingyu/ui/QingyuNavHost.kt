@@ -28,6 +28,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -120,6 +121,14 @@ fun QingyuNavHost(
         viewModel.state.map { it.tabOrder }.distinctUntilChanged()
     }.collectAsState(initial = Defaults.TAB_ROUTES)
 
+    // UI-110：策略页锚点（目标组 id + 请求序号），首页「当前节点」点击时写入，
+    // PoliciesScreen 消费后回调清掉 id；序号递增保证重复点击同一组也重新定位。
+    var policyAnchorGroupId by remember { mutableStateOf<String?>(null) }
+    var policyAnchorRequest by remember { mutableIntStateOf(0) }
+    // UI-110：Dashboard「当前节点」卡片先调 onGoNodesInGroup(组名) 再调 onGoNodes，
+    // 用此标记区分它与「节点」快捷方式（只调 onGoNodes）：前者锚点跳策略页，后者进节点页。
+    var policyAnchorPending by remember { mutableStateOf(false) }
+
     LaunchedEffect(toastMessage) {
         if (toastMessage != null) {
             Toast.makeText(context, toastMessage, Toast.LENGTH_SHORT).show()
@@ -181,7 +190,25 @@ fun QingyuNavHost(
                     onGoRules = { switchTab("rules") },
                     onGoConnections = { navController.navigate("connections") { launchSingleTop = true } },
                     onTestAll = { viewModel.testAllLatency() },
-                    onGoNodes = { switchTab("nodes") },
+                    // UI-110：接线 ALIVE-109 的 onGoNodesInGroup——首页「当前节点」卡片
+                    // 传来当前选中节点所在的地区/策略组名，记为锚点；紧随其后的
+                    // onGoNodes 据此跳策略页展开该组并滚动定位高亮，不再固定落在
+                    // 某个地区。组名为空（无可用出口）时不设锚点，回落节点页。
+                    onGoNodesInGroup = { groupName ->
+                        if (groupName.isNotBlank()) {
+                            policyAnchorGroupId = groupName
+                            policyAnchorRequest++
+                            policyAnchorPending = true
+                        }
+                    },
+                    onGoNodes = {
+                        if (policyAnchorPending) {
+                            policyAnchorPending = false
+                            switchTab("policy")
+                        } else {
+                            switchTab("nodes")
+                        }
+                    },
                     onGoAi = { navController.navigate("ai_mcp") { launchSingleTop = true } },
                     onGoConfig = { navController.navigate("import_yaml") { launchSingleTop = true } },
                     onGoDns = { navController.navigate("dns") { launchSingleTop = true } },
@@ -201,6 +228,9 @@ fun QingyuNavHost(
                     onDeleteGroup = { viewModel.deleteGroup(it) },
                     onTestAll = { viewModel.testAllLatency() },
                     isRefreshing = testingAll,
+                    anchorGroupId = policyAnchorGroupId,
+                    anchorRequest = policyAnchorRequest,
+                    onAnchorConsumed = { policyAnchorGroupId = null },
                 )
             }
             composable("rules") {
