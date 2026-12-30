@@ -74,8 +74,42 @@ object UriParser {
 
     private val schemeRegex = Regex("^([a-zA-Z][a-zA-Z0-9+.-]*)://")
 
-    fun parseLines(text: String): List<ParseResult> =
-        text.split(Regex("\\r?\\n")).map { it.trim() }.filter { it.isNotEmpty() }.map { parseLine(it) }
+    /**
+     * 多行解析（URI-121）：
+     * - 整体 Base64 订阅（标准 / URL-safe / 无 padding / 换行折叠）先解码再逐行解析；
+     * - 单条坏行保留为失败结果，不影响其余节点；
+     * - 节点重名自动加后缀（`节点名`、`节点名 2`、`节点名 3`），保证名字唯一。
+     */
+    fun parseLines(text: String): List<ParseResult> {
+        val trimmed = text.trim()
+        if (trimmed.isNotEmpty() && !trimmed.contains("://")) {
+            val decoded = decodeBase64(trimmed)
+            if (decoded != null && decoded.contains("://")) {
+                return parseLines(decoded)
+            }
+        }
+        val results = trimmed.split(Regex("\\r?\\n"))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .map { parseLine(it) }
+        val usedNames = HashSet<String>()
+        return results.map { result ->
+            val node = result.node
+            if (!result.ok || node == null) {
+                result
+            } else if (usedNames.add(node.name)) {
+                result
+            } else {
+                var suffix = 2
+                var renamed = "${node.name} $suffix"
+                while (!usedNames.add(renamed)) {
+                    suffix++
+                    renamed = "${node.name} $suffix"
+                }
+                result.copy(node = node.copy(name = renamed))
+            }
+        }
+    }
 
     fun parseLine(rawLine: String): ParseResult {
         val raw = rawLine.trim()
@@ -174,6 +208,7 @@ object UriParser {
             password = safeDecode(userInfo),
             obfsPassword = q["obfs-password"] ?: "",
             tls = true,
+            skipCert = skipCertFromQuery(q),
             rawQuery = qpart,
         )
         return ParseResult(true, node = node, raw = raw)
@@ -289,7 +324,8 @@ object UriParser {
             flow = q["flow"] ?: "",
             realityPublicKey = q["pbk"] ?: "",
             realityShortId = q["sid"] ?: "",
-            tls = security == "tls" || security == "reality" || scheme == "trojan",
+            // XTLS 是 TLS 的变体（旧分享链接 security=xtls + flow=xtls-rprx-*），同样启用 TLS。
+            tls = security == "tls" || security == "reality" || security == "xtls" || scheme == "trojan",
             skipCert = skipCertFromQuery(q),
             tlsProfile = queryValue(q, "fp").trim().ifBlank { "default" },
             xhttpMode = queryValue(q, "mode", "xhttp-mode").trim().lowercase(),

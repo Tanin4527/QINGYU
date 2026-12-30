@@ -5,6 +5,7 @@ import java.util.Base64
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -245,5 +246,187 @@ class UriParserTest {
         assertEquals("cdn.example.com", xhttp.wsHost)
         assertEquals("packet-up", xhttp.xhttpMode)
         assertEquals("packet-up", UriParser.toNodeItem(xhttp, "x1", 0).xhttpMode)
+    }
+
+    // ---------------------------------------------------------- URI-121 全协议回归
+
+    private fun stdB64(text: String): String =
+        Base64.getEncoder().encodeToString(text.toByteArray(Charsets.UTF_8))
+
+    @Test
+    fun shadowsocksTraditionalWholeBase64Parses() {
+        // 传统格式：ss://Base64(method:password@host:port)#name（标准与 URL-safe 无 padding 两种）
+        val payload = "aes-256-gcm:pass123@example.com:8388"
+        for (encoded in listOf(stdB64(payload), b64(payload))) {
+            val node = parsed("ss://$encoded#SS-Traditional")
+            assertEquals("Shadowsocks", node.proto)
+            assertEquals("SS-Traditional", node.name)
+            assertEquals("example.com:8388", node.host)
+            assertEquals("aes-256-gcm", node.cipher)
+            assertEquals("pass123", node.password)
+        }
+    }
+
+    @Test
+    fun vmessStandardBase64JsonParses() {
+        val json = """{"v":"2","ps":"VMess HK","add":"example.com","port":"443",""" +
+            """"id":"11111111-1111-1111-1111-111111111111","aid":"0","scy":"auto",""" +
+            """"net":"ws","host":"cdn.example.com","path":"/ws","tls":"tls","sni":"sni.example.com"}"""
+        for (encoded in listOf(stdB64(json), b64(json))) {
+            val node = parsed("vmess://$encoded")
+            assertEquals("VMess", node.proto)
+            assertEquals("VMess HK", node.name)
+            assertEquals("example.com:443", node.host)
+            assertEquals("11111111-1111-1111-1111-111111111111", node.uuid)
+            assertEquals("auto", node.cipher)
+            assertEquals("ws", node.transport)
+            assertEquals("/ws", node.wsPath)
+            assertEquals("cdn.example.com", node.wsHost)
+            assertEquals("sni.example.com", node.sni)
+            assertTrue(node.tls)
+        }
+    }
+
+    @Test
+    fun vlessTlsWsFlowAndXtlsArePreserved() {
+        val ws = parsed(
+            "vless://aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee@example.com:443" +
+                "?encryption=none&security=tls&type=ws&path=%2Fws&host=cdn.example.com" +
+                "&sni=sni.example.com#VLESS-WS",
+        )
+        assertEquals("VLESS", ws.proto)
+        assertEquals("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", ws.uuid)
+        assertEquals("ws", ws.transport)
+        assertEquals("/ws", ws.wsPath)
+        assertEquals("cdn.example.com", ws.wsHost)
+        assertEquals("sni.example.com", ws.sni)
+        assertTrue(ws.tls)
+
+        val reality = parsed(
+            "vless://aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee@example.com:443" +
+                "?encryption=none&security=reality&pbk=public-key&sid=abcd&fp=chrome" +
+                "&flow=xtls-rprx-vision&type=tcp#VLESS-Reality",
+        )
+        assertTrue(reality.tls)
+        assertEquals("xtls-rprx-vision", reality.flow)
+        assertEquals("public-key", reality.realityPublicKey)
+        assertEquals("abcd", reality.realityShortId)
+        assertEquals("chrome", reality.tlsProfile)
+        assertEquals("xtls-rprx-vision", UriParser.toNodeItem(reality, "v1", 0).flow)
+
+        val xtls = parsed(
+            "vless://aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee@example.com:443" +
+                "?security=xtls&flow=xtls-rprx-direct&type=tcp#VLESS-XTLS",
+        )
+        assertTrue(xtls.tls)
+        assertEquals("xtls-rprx-direct", xtls.flow)
+    }
+
+    @Test
+    fun trojanWsAndSniArePreserved() {
+        val node = parsed(
+            "trojan://pass123@example.com:443?security=tls&type=ws&path=%2Ftrojan" +
+                "&host=cdn.example.com&sni=sni.example.com#Trojan-WS",
+        )
+        assertEquals("Trojan", node.proto)
+        assertEquals("Trojan-WS", node.name)
+        assertEquals("example.com:443", node.host)
+        assertEquals("pass123", node.password)
+        assertEquals("", node.uuid)
+        assertEquals("ws", node.transport)
+        assertEquals("/trojan", node.wsPath)
+        assertEquals("cdn.example.com", node.wsHost)
+        assertEquals("sni.example.com", node.sni)
+        assertTrue(node.tls)
+    }
+
+    @Test
+    fun hysteria2AndHy2AliasParseWithObfsAndInsecure() {
+        for (scheme in listOf("hysteria2", "hy2")) {
+            val node = parsed(
+                "$scheme://pass123@example.com:443?sni=sni.example.com&insecure=1" +
+                    "&obfs=salamander&obfs-password=obfs-pass&mport=20000-30000" +
+                    "&pinSHA256=AA:BB&alpn=h3#HY2-HK",
+            )
+            assertEquals(scheme, "Hysteria2", node.proto)
+            assertEquals("HY2-HK", node.name)
+            assertEquals("example.com:443", node.host)
+            assertEquals("pass123", node.password)
+            assertEquals("sni.example.com", node.sni)
+            assertEquals("obfs-pass", node.obfsPassword)
+            assertEquals("20000-30000", node.mport)
+            assertEquals("AA:BB", node.pinSHA256)
+            assertEquals("h3", node.alpn)
+            assertTrue(node.tls)
+            assertTrue(scheme, node.skipCert)
+            assertTrue(node.rawQuery.contains("obfs=salamander"))
+        }
+    }
+
+    @Test
+    fun decodeBase64AcceptsUrlSafeWithoutPadding() {
+        // ">>>???" 的标准 Base64 含 + 与 /，URL-safe 形式含 - 与 _，且无 padding 需补位。
+        assertEquals(">>>???", UriParser.decodeBase64("Pj4-Pz8_"))
+        assertEquals(">>>???", UriParser.decodeBase64("Pj4+Pz8/"))
+        assertEquals(">>>???", UriParser.decodeBase64(" Pj4-\nPz8_ "))
+        assertNull(UriParser.decodeBase64("not-valid-base64!!!"))
+        assertNull(UriParser.decodeBase64(""))
+    }
+
+    @Test
+    fun wholeBase64SubscriptionParsesAllNodes() {
+        val lines = listOf(
+            "trojan://pass123@example.com:443#节点名",
+            "vless://aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee@example.com:443?security=tls#节点名",
+            "hy2://pass123@example.com:443#HY2",
+        ).joinToString("\n")
+        // 标准带 padding、URL-safe 无 padding、以及折行三种整体编码都要能解。
+        val urlSafe = b64(lines)
+        val folded = urlSafe.chunked(16).joinToString("\n")
+        for (encoded in listOf(stdB64(lines), urlSafe, folded)) {
+            val results = UriParser.parseLines(encoded)
+            assertEquals(3, results.size)
+            assertTrue(results.all { it.ok })
+            assertEquals(
+                listOf("节点名", "节点名 2", "HY2"),
+                results.map { it.node!!.name },
+            )
+        }
+    }
+
+    @Test
+    fun badLineIsSkippedWithoutAffectingOthers() {
+        val results = UriParser.parseLines(
+            listOf(
+                "trojan://pass123@example.com:443#Good-1",
+                "not a uri line",
+                "unknown://example.com:443#Bad",
+                "vmess://not-valid-base64!!!",
+                "hy2://pass123@example.com:443#Good-2",
+            ).joinToString("\n"),
+        )
+        assertEquals(5, results.size)
+        assertEquals(
+            listOf("Good-1", "Good-2"),
+            results.filter { it.ok }.map { it.node!!.name },
+        )
+        assertTrue(results.filter { !it.ok }.all { it.error.isNotBlank() })
+    }
+
+    @Test
+    fun duplicateNamesGetSequentialSuffixes() {
+        val results = UriParser.parseLines(
+            listOf(
+                "trojan://pass123@example.com:443#节点名",
+                "trojan://pass123@example.com:8443#节点名",
+                "trojan://pass123@example.com:9443#节点名",
+                "trojan://pass123@example.com:10443#Other",
+            ).joinToString("\n"),
+        )
+        assertTrue(results.all { it.ok })
+        assertEquals(
+            listOf("节点名", "节点名 2", "节点名 3", "Other"),
+            results.map { it.node!!.name },
+        )
     }
 }
