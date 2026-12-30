@@ -1,5 +1,7 @@
 package cc.tanin.qingyu
 
+import cc.tanin.qingyu.core.adapter.FormatSniffer
+import cc.tanin.qingyu.core.adapter.SourceFormat
 import cc.tanin.qingyu.core.model.TailscaleConfig
 import cc.tanin.qingyu.core.parser.CompatStatus
 import cc.tanin.qingyu.core.parser.ResourceKind
@@ -612,6 +614,173 @@ class UniversalResourceParserTest {
         val yaml = UniversalResourceParser.toMihomoYaml(parsed)
         assertTrue(yaml, yaml.contains("  - name: \"节点选择 2\""))
         assertTrue(yaml, yaml.contains("- MATCH,节点选择"))
+    }
+
+    // ------------------------------------------------------------ PARSE-130 四种新格式接线
+
+    /**
+     * PARSE-130 集成测试：从 UI 入口函数 detect 出发，QX / Shadowrocket /
+     * Stash / sing-box 的识别优先级须高于通用 Loon / Surge / Clash / SIP008，
+     * 预览标题与实际 Importer 一一对应，预览条目非空（导入按钮放开），
+     * 且 toMihomoYaml 导出产物非空并含真实节点。样例只用 example.com 占位。
+     */
+    @Test
+    fun quantumultXConfRoutesToQxImporterNotLoon() {
+        val conf = """
+            [general]
+            dns-server = 223.5.5.5
+            [server_local]
+            shadowsocks=hk.example.com:8388, method=aes-256-gcm, password=example-pass, tag=HK-QX
+            trojan=jp.example.com:443, password=example-pass, over-tls=true, tls-host=jp.example.com, tag=JP-QX
+            [filter_local]
+            host-suffix, example.com, proxy
+            final, proxy
+            [rewrite_local]
+            ^https://ads\.example\.com/ url reject
+        """.trimIndent()
+        assertEquals(SourceFormat.QUANTUMULT_X, FormatSniffer.sniff(conf).format)
+        val parsed = UniversalResourceParser.detect(conf, "qx.conf")
+        assertEquals(ResourceKind.QUANTUMULT_X, parsed.kind)
+        assertEquals("Quantumult X 配置", parsed.kind.label)
+        assertTrue(parsed.proxies.map { it.name }.toString(), parsed.proxies.any { it.name == "HK-QX" })
+        assertTrue("预览条目非空，导入按钮应放开", parsed.importableCount > 0)
+        assertTrue(parsed.notes.any { it.contains("QuantumultXImporter") })
+        val yaml = UniversalResourceParser.toMihomoYaml(parsed)
+        assertTrue(yaml, yaml.contains("proxies:"))
+        assertTrue(yaml, yaml.contains("HK-QX"))
+        assertTrue(yaml, yaml.contains("MATCH"))
+    }
+
+    @Test
+    fun shadowrocketConfRoutesToShadowrocketImporterNotSurge() {
+        val conf = """
+            [General]
+            bypass-system = true
+            skip-proxy = 127.0.0.1, localhost
+            tun-excluded-routes = 192.0.2.0/24
+            dns-server = system, 223.5.5.5
+            [Proxy]
+            HK-SR = ss, hk.example.com, 8388, encrypt-method=aes-256-gcm, password=example-pass, udp-relay=true
+            JP-SR = trojan, jp.example.com, 443, password=example-pass, tls-host=jp.example.com
+            [Proxy Group]
+            Proxy = select, HK-SR, JP-SR, DIRECT
+            [Rule]
+            DOMAIN-SUFFIX,example.com,Proxy
+            FINAL,Proxy
+        """.trimIndent()
+        assertEquals(SourceFormat.SHADOWROCKET_INI, FormatSniffer.sniff(conf).format)
+        val parsed = UniversalResourceParser.detect(conf, "shadowrocket.conf")
+        assertEquals(ResourceKind.SHADOWROCKET_CONF, parsed.kind)
+        assertEquals("Shadowrocket .conf 配置", parsed.kind.label)
+        assertTrue(parsed.importableCount > 0)
+        assertTrue(parsed.notes.any { it.contains("ShadowrocketImporter") })
+        val yaml = UniversalResourceParser.toMihomoYaml(parsed)
+        assertTrue(yaml, yaml.contains("HK-SR"))
+        assertTrue(yaml, yaml.contains("MATCH,Proxy"))
+
+        // 只有 Surge 共用键 + 小写协议名节点行时也不被 Surge 抢判。
+        val minimal = """
+            [General]
+            bypass-system = true
+            [Proxy]
+            HK-SR = trojan, hk.example.com, 443, password=example-pass, tls-host=hk.example.com
+            [Rule]
+            FINAL,DIRECT
+        """.trimIndent()
+        assertEquals(SourceFormat.SHADOWROCKET_INI, FormatSniffer.sniff(minimal).format)
+        assertEquals(
+            ResourceKind.SHADOWROCKET_CONF,
+            UniversalResourceParser.detect(minimal, "").kind,
+        )
+    }
+
+    @Test
+    fun stashYamlRoutesToStashImporterNotClash() {
+        val yaml = """
+            mixed-port: 7890
+            proxies:
+              - name: HK-STASH
+                type: ss
+                server: hk.example.com
+                port: 8388
+                cipher: aes-128-gcm
+                password: example-pass
+            proxy-providers:
+              example-provider:
+                type: http
+                url: https://example.com/sub.yaml
+                interval: 86400
+            proxy-groups:
+              - name: PROXY
+                type: smart
+                proxies: [HK-STASH, DIRECT]
+                test-url: https://www.example.com/generate_204
+            rules:
+              - MATCH,PROXY
+            script:
+              shortcuts:
+                example-shortcut: "example-script-body"
+            tiles:
+              - name: Example Tile
+        """.trimIndent()
+        assertEquals(SourceFormat.STASH_YAML, FormatSniffer.sniff(yaml).format)
+        val parsed = UniversalResourceParser.detect(yaml, "stash.yaml")
+        assertEquals(ResourceKind.STASH_YAML, parsed.kind)
+        assertEquals("Stash YAML", parsed.kind.label)
+        assertTrue(parsed.importableCount > 0)
+        assertTrue(parsed.notes.any { it.contains("StashImporter") })
+        val exported = UniversalResourceParser.toMihomoYaml(parsed)
+        assertTrue(exported, exported.contains("HK-STASH"))
+        assertTrue(exported, exported.contains("MATCH,PROXY"))
+        assertFalse("Stash 私有脚本内容不进入导出产物", exported.contains("example-script-body"))
+
+        // 只有 tiles 独有段 + proxies 时也判 Stash，而不是通用 Clash。
+        val tilesOnly = """
+            proxies:
+              - {name: HK-STASH, type: ss, server: hk.example.com, port: 8388, cipher: aes-128-gcm, password: example-pass}
+            rules:
+              - MATCH,DIRECT
+            tiles:
+              - name: Example Tile
+        """.trimIndent()
+        assertEquals(SourceFormat.STASH_YAML, FormatSniffer.sniff(tilesOnly).format)
+        assertEquals(ResourceKind.STASH_YAML, UniversalResourceParser.detect(tilesOnly, "").kind)
+    }
+
+    @Test
+    fun singBoxJsonRoutesToSingBoxImporterNotSip008() {
+        val json = """
+            {
+              "dns": {
+                "servers": [
+                  {"type": "udp", "tag": "dns-local", "server": "192.0.2.53"}
+                ],
+                "final": "dns-local"
+              },
+              "outbounds": [
+                {"type": "selector", "tag": "proxy", "outbounds": ["ss-example", "direct"], "default": "ss-example"},
+                {"type": "shadowsocks", "tag": "ss-example", "server": "ss.example.com", "server_port": 8388, "method": "aes-128-gcm", "password": "example-pass"},
+                {"type": "direct", "tag": "direct"}
+              ],
+              "route": {
+                "rules": [
+                  {"domain_suffix": ["example.invalid"], "outbound": "direct"}
+                ],
+                "final": "proxy"
+              }
+            }
+        """.trimIndent()
+        assertEquals(SourceFormat.SING_BOX_JSON, FormatSniffer.sniff(json).format)
+        val parsed = UniversalResourceParser.detect(json, "sing-box.json")
+        assertEquals(ResourceKind.SING_BOX_JSON, parsed.kind)
+        assertEquals("sing-box JSON", parsed.kind.label)
+        assertTrue(parsed.proxies.map { it.name }.toString(), parsed.proxies.any { it.name == "ss-example" })
+        assertTrue("预览条目非空，导入按钮应放开", parsed.importableCount > 0)
+        assertTrue(parsed.notes.any { it.contains("SingBoxImporter") })
+        val yaml = UniversalResourceParser.toMihomoYaml(parsed)
+        assertTrue(yaml, yaml.contains("proxies:"))
+        assertTrue(yaml, yaml.contains("ss-example"))
+        assertTrue(yaml, yaml.contains("MATCH"))
     }
 
     // ------------------------------------------------------------ TailscaleConfig 校验（v0.3.0）

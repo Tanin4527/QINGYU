@@ -38,7 +38,7 @@ enum class SourceFormat(val id: String) {
     /** Quantumult X 节点行或其 [server_local] 等段。 */
     QUANTUMULT_X("quantumult-x"),
 
-    /** Shadowrocket INI 配置（与 Loon / Surge 同构，靠 SR 专有键 / 短协议名加权区分）。 */
+    /** Shadowrocket INI 配置（与 Loon / Surge 同构，靠 SR 专有键 / 小写协议名加权区分）。 */
     SHADOWROCKET_INI("shadowrocket"),
 
     /** 明文节点 URI 列表（ss:// / vmess:// / vless:// 等，一行一个）。 */
@@ -160,9 +160,25 @@ object FormatSniffer {
         "reconnect" to 2, "prefer-ipv6" to 2,
     )
 
-    /** Shadowrocket 短协议名节点行：`节点名 = ss, host, port, encrypt-method=…`。 */
+    /**
+     * Shadowrocket 节点行：协议名小写 / 短名，如
+     * `节点名 = ss, host, port, encrypt-method=…`、`节点名 = trojan, host, …`。
+     * Loon / Surge 的 [Proxy] 行协议名首字母大写（Shadowsocks / Trojan），
+     * 故小写形态是 Shadowrocket 的强特征（PARSE-130：带 [Proxy] / [Rule] /
+     * FINAL 的 Shadowrocket 配置不再被 Surge 通用特征抢判）。
+     */
     private val SHADOWROCKET_PROXY_LINE = Regex(
-        "^[^#=\\[].+?=\\s*(ss|ssr|custom)\\s*,",
+        "^[^#=\\[].+?=\\s*(ss|ssr|vmess|vless|trojan|hysteria2|http|https|socks5|custom)\\s*,",
+    )
+
+    /** Stash 独有顶层段 tiles（StashImporter.sniff 未覆盖，在此补齐）。 */
+    private val STASH_TILES = Regex("(?m)^tiles\\s*:")
+
+    /** Stash 独有字段标记（与 StashImporter 口径一致，另含 tiles）。 */
+    private val STASH_MARKERS = listOf(
+        Regex("(?m)^(script|script-providers|http|mitm|rewrite|tiles)\\s*:"),
+        Regex("(?m)^\\s*(test-url|benchmark-url)\\s*:"),
+        Regex("(?m)^\\s*type\\s*:\\s*[\"']?smart[\"']?\\s*(#.*)?$"),
     )
 
     private val BASE64_ALPHABET = Regex("^[A-Za-z0-9+/=_-]+$")
@@ -210,15 +226,24 @@ object FormatSniffer {
         }
 
         // 3) Clash / Mihomo YAML 顶层键（须在 URI 之前：YAML 里可含订阅 URL）。
-        //    Stash 是 Clash YAML 超集：先复用 StashImporter.sniff 判定，纯 Mihomo 仍归 MIHOMO_YAML。
-        YAML_TOP_KEY.find(text)?.let { m ->
-            if (StashImporter.sniff(text)) {
+        //    Stash 是 Clash YAML 超集：带 Stash 独有字段（script /
+        //    script-providers / http / mitm / tiles / test-url / type: smart）
+        //    时优先判 Stash（PARSE-130），纯 Mihomo 仍归 MIHOMO_YAML；
+        //    无 Clash 顶层键但同时带两个以上 Stash 独有标记也判 Stash。
+        val yamlTop = YAML_TOP_KEY.find(text)
+        if (yamlTop != null || looksLikeStashYaml(text)) {
+            if (looksLikeStashYaml(text)) {
                 return SniffResult(
                     SourceFormat.STASH_YAML,
-                    reason = "含 YAML 顶层键 ${m.groupValues[1]}: 且带 Stash 专有特征",
+                    reason = "带 Stash 独有字段（script / tiles / test-url / smart 等），优先于通用 Clash YAML",
                 )
             }
-            return SniffResult(SourceFormat.MIHOMO_YAML, reason = "含 YAML 顶层键 ${m.groupValues[1]}:")
+            if (yamlTop != null) {
+                return SniffResult(
+                    SourceFormat.MIHOMO_YAML,
+                    reason = "含 YAML 顶层键 ${yamlTop.groupValues[1]}:",
+                )
+            }
         }
 
         // 4) Quantumult X 节点行。
@@ -226,9 +251,9 @@ object FormatSniffer {
             return SniffResult(SourceFormat.QUANTUMULT_X, reason = "含 Quantumult X 节点行")
         }
 
-        // 5) Shadowrocket 裸节点行（短协议名 ss / ssr / custom，无段头）。
+        // 5) Shadowrocket 裸节点行（小写协议名 ss / trojan / vmess 等，无段头）。
         if (lines.any { SHADOWROCKET_PROXY_LINE.containsMatchIn(it) }) {
-            return SniffResult(SourceFormat.SHADOWROCKET_INI, reason = "含 Shadowrocket 短协议名节点行")
+            return SniffResult(SourceFormat.SHADOWROCKET_INI, reason = "含 Shadowrocket 小写协议名节点行")
         }
 
         // 6) Loon / Surge 裸 [Proxy] 节点行（无段头）。
@@ -333,7 +358,7 @@ object FormatSniffer {
      * doh3-server / dot-server / doq-server / real-ip 各 +2。
      * Shadowrocket 权重：[General] 的 tun-excluded-routes /
      * dns-direct-system / icmp-forwarding 等专有键 +4（见
-     * [SHADOWROCKET_GENERAL_KEYS]）；短协议名节点行（= ss / ssr /
+     * [SHADOWROCKET_GENERAL_KEYS]）；小写协议名节点行（= ss / trojan /
      * custom）+4，节点行 udp-relay / tls-host / ws-path 各 +2，
      * encrypt-method +1（与 Surge 共用，只作弱信号）。
      * Surge 分须达到 3 且严格高于 Loon 与 Shadowrocket 分才判 Surge；
@@ -389,10 +414,11 @@ object FormatSniffer {
         // Shadowrocket 节点行特征（每类只计一次，避免节点数放大权重）。
         if (lines.any { SHADOWROCKET_PROXY_LINE.containsMatchIn(it) }) {
             shadowrocketScore += 4
-            shadowrocketHits += "短协议名节点行"
+            shadowrocketHits += "小写协议名节点行"
         }
         for ((marker, weight) in listOf(
             "udp-relay=" to 2, "tls-host=" to 2, "ws-path=" to 2, "encrypt-method=" to 1,
+            "allow-insecure=" to 2, "obfs-host=" to 1,
         )) {
             if (lines.any { marker in it.lowercase(Locale.US) }) {
                 shadowrocketScore += weight
@@ -425,11 +451,24 @@ object FormatSniffer {
         }
     }
 
+    /**
+     * Stash YAML 判定：复用 [StashImporter.sniff]，另补 tiles 顶层段；
+     * 无 Clash 顶层键时须同时命中两个以上 Stash 独有标记，避免把普通
+     * YAML 里单个 script / http 字段误判为 Stash。
+     */
+    private fun looksLikeStashYaml(text: String): Boolean {
+        if (StashImporter.sniff(text)) return true
+        val markerHits = STASH_MARKERS.count { it.containsMatchIn(text) }
+        if (markerHits == 0) return false
+        if (YAML_TOP_KEY.containsMatchIn(text)) return STASH_TILES.containsMatchIn(text)
+        return markerHits >= 2
+    }
+
     private fun sniffJson(trimmed: String): SniffResult {
         // sing-box 判定复用 SingBoxImporter.sniff（outbounds/route 强键或弱键组合），
         // 保留原有 inbounds 强键与 dns/route/experimental 组合兜底，行为不回归。
         if (SING_BOX_STRONG_KEY.containsMatchIn(trimmed) || SingBoxImporter.sniff(trimmed)) {
-            return SniffResult(SourceFormat.SING_BOX_JSON, reason = "含 sing-box 顶层键 outbounds/inbounds")
+            return SniffResult(SourceFormat.SING_BOX_JSON, reason = "含 sing-box 顶层键 outbounds/route/inbounds，优先于 SIP008")
         }
         val weakHits = SING_BOX_WEAK_KEYS.count { it.containsMatchIn(trimmed) }
         if (weakHits >= 2) {
@@ -437,7 +476,7 @@ object FormatSniffer {
         }
         return unknown(
             "format.json-unknown",
-            "输入是 JSON，但缺少 sing-box 顶层键（outbounds/inbounds），无法确定其格式",
+            "输入是 JSON，但缺少 sing-box 顶层键（outbounds/route/inbounds），无法确定其格式",
         )
     }
 
