@@ -42,6 +42,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import cc.tanin.qingyu.core.diag.DiagLogCollapser
 import cc.tanin.qingyu.core.remote.DiagBundleExporter
 import cc.tanin.qingyu.ui.components.EmptyState
 import cc.tanin.qingyu.ui.components.GlassGroup
@@ -67,7 +68,7 @@ private val LogFilters = listOf(
     "CONFIG" to "CONFIG",
 )
 
-private val LogErrorKeywords = listOf("错误", "失败", "异常", "超时", "无法", "error", "fail", "exception", "timeout")
+private val LogErrorKeywords = listOf("错误", "失败", "异常", "超时", "无法", "error", "fail", "exception", "timeout", "unsupported")
 
 /** 日志行匹配（真实格式：`HH:mm:ss [TAG] 消息`；错误按关键词，其余按 [TAG] 前缀）。 */
 private fun matchesLogFilter(line: String, filter: String): Boolean = when (filter) {
@@ -105,15 +106,19 @@ fun DiagLogScreen(
     var exporting by remember { mutableStateOf(false) }
     var exportedPath by remember { mutableStateOf<String?>(null) }
 
+    // UA-134：同类 unsupported rule type: USER-AGENT 警告先折叠为 1 行汇总，
+    // 展示 / 复制 / 导出共用折叠后日志，避免 68 条同类警告刷屏淹没真错误；
+    // 原始 lines 不改动，清空仍按原始条数确认。
+    val collapsedLines = remember(lines) { DiagLogCollapser.collapse(lines) }
     // 最新日志在最上方：只在日志 / 筛选变化时过滤 + 反转一次，滚动/重组不再重复计算
-    val filtered = remember(lines, filter) { lines.filter { matchesLogFilter(it, filter) } }
+    val filtered = remember(collapsedLines, filter) { collapsedLines.filter { matchesLogFilter(it, filter) } }
     val newestFirst = remember(filtered) { filtered.asReversed() }
     val showJumpToLatest by remember {
         derivedStateOf { listState.firstVisibleItemIndex > 5 }
     }
 
     val copyLogs: () -> Unit = {
-        val out = if (filter == "all") lines else filtered
+        val out = if (filter == "all") collapsedLines else filtered
         if (out.isEmpty()) {
             Toast.makeText(context, "没有可复制的日志", Toast.LENGTH_SHORT).show()
         } else {
@@ -134,7 +139,7 @@ fun DiagLogScreen(
             exporting = true
             scope.launch {
                 val result = runCatching {
-                    withContext(Dispatchers.IO) { DiagBundleExporter.export(context, lines) }
+                    withContext(Dispatchers.IO) { DiagBundleExporter.export(context, collapsedLines) }
                 }
                 exporting = false
                 result.onSuccess { file ->
@@ -216,9 +221,9 @@ fun DiagLogScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                text = if (lines.isEmpty()) "共 0 条"
-                                else if (filter == "all") "共 ${lines.size} 条 · 最新在最上"
-                                else "筛选 ${newestFirst.size}/${lines.size} 条 · 最新在最上",
+                                text = if (collapsedLines.isEmpty()) "共 0 条"
+                                else if (filter == "all") "共 ${collapsedLines.size} 条 · 最新在最上"
+                                else "筛选 ${newestFirst.size}/${collapsedLines.size} 条 · 最新在最上",
                                 color = c.text2,
                                 fontSize = 12.5.sp,
                                 modifier = Modifier.weight(1f),
@@ -299,7 +304,7 @@ fun DiagLogScreen(
                 item(key = "note", contentType = "footer") {
                     Column {
                         Spacer(Modifier.height(6.dp))
-                        InfoNote("最新日志在最上方，最多保留 300 条。顶部可按 错误 / REMOTE / ENGINE / VPN / CONFIG 筛选；下拉或点右下角「↑ 最新」回到最新日志。")
+                        InfoNote("最新日志在最上方，最多保留 300 条；同类 unsupported rule type: USER-AGENT 警告已折叠为 1 行汇总。顶部可按 错误 / REMOTE / ENGINE / VPN / CONFIG 筛选；下拉或点右下角「↑ 最新」回到最新日志。")
                     }
                 }
             }

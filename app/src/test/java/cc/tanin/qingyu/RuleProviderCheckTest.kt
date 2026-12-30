@@ -9,7 +9,10 @@ import cc.tanin.qingyu.core.engine.MihomoRuntime
 import cc.tanin.qingyu.core.engine.cleanHtmlRuleProviderCaches
 import cc.tanin.qingyu.core.engine.externalControllerYamlLine
 import cc.tanin.qingyu.core.engine.isControllerPortFree
+import cc.tanin.qingyu.core.diag.DiagLogCollapser
 import cc.tanin.qingyu.core.engine.prefetchHttpRuleProviderCaches
+import cc.tanin.qingyu.core.engine.prefetchHttpRuleProviders
+import cc.tanin.qingyu.core.engine.rewriteRuleProvidersToFile
 import cc.tanin.qingyu.core.engine.pickControllerPort
 import cc.tanin.qingyu.core.engine.sanitizeRuleProvidersYaml
 import cc.tanin.qingyu.core.loon.YamlExporter
@@ -801,4 +804,211 @@ class RuleProviderCheckTest {
         }
     }
 
+
+    // ============================================================ UA-134 预处理落盘 + 日志折叠
+
+    @Test
+    fun prefetchSuccessMarksFileProviderAndRewriteDropsHttpFields() {
+        val workDir = Files.createTempDirectory("ua134").toFile()
+        try {
+            val yaml = """
+                rule-providers:
+                  ExampleA:
+                    type: http
+                    behavior: classical
+                    format: text
+                    url: "https://example.com/rules/ExampleA.list"
+                    path: ./ruleset/ExampleA.list
+                    interval: 86400
+                    proxy: DIRECT
+                  ExampleFlow: {type: http, behavior: classical, format: text, url: "https://example.com/rules/ExampleFlow.list", path: ./ruleset/ExampleFlow.list, interval: 86400}
+                  ExampleKeep:
+                    type: http
+                    behavior: classical
+                    format: text
+                    url: "https://example.invalid/rules/ExampleKeep.list"
+                    path: ./ruleset/ExampleKeep.list
+                rules:
+                  - MATCH,DIRECT
+            """.trimIndent()
+            val result = prefetchHttpRuleProviders(workDir, yaml, fetch = { url ->
+                when {
+                    url.endsWith("ExampleA.list") ->
+                        "DOMAIN-SUFFIX,example.com\nUSER-AGENT,ExampleApp*,DIRECT\n  user-agent,ExampleBot*,REJECT\n"
+                            .toByteArray(Charsets.UTF_8)
+                    url.endsWith("ExampleFlow.list") ->
+                        "DOMAIN,example.invalid\nUSER-AGENT,ExampleFlow*,DIRECT\n".toByteArray(Charsets.UTF_8)
+                    else -> null // ExampleKeep 拉取失败 -> 回退 http
+                }
+            })
+            // 拉取成功落盘过滤、标 file；失败标 http 回退；过滤汇总只一行
+            assertEquals(setOf("ExampleA", "ExampleFlow"), result.fileProviderNames)
+            assertEquals(setOf("ExampleKeep"), result.httpFallbackProviderNames)
+            assertEquals(
+                "DOMAIN-SUFFIX,example.com\n",
+                File(workDir, "ruleset/ExampleA.list").readText(),
+            )
+            assertFalse(File(workDir, "ruleset/ExampleA.list").readText().contains("USER-AGENT", ignoreCase = true))
+            assertEquals(2, result.logs.size)
+            assertTrue(result.logs[0].contains("共 3 条"))
+            assertTrue(result.logs[0].contains("type: file"))
+            assertTrue(result.logs[1].contains("type: http"))
+
+            val rewritten = rewriteRuleProvidersToFile(yaml, result.fileProviderNames)
+            assertEquals(listOf("ExampleA", "ExampleFlow"), rewritten.rewrittenNames)
+            val out = rewritten.yaml
+            // 块式：type 改 file，url / interval / proxy 去掉，path / behavior / format 保留
+            assertTrue(out.contains("  ExampleA:\n    type: file\n    behavior: classical"))
+            assertTrue(out.contains("path: ./ruleset/ExampleA.list"))
+            assertFalse(out.contains("ExampleA.list\"\n"))
+            // 流式：同样改 file 并去掉 url / interval
+            assertTrue(out.contains("ExampleFlow: {type: file, behavior: classical, format: text, path: ./ruleset/ExampleFlow.list}"))
+            // 未成功者保持 http 原样；rules 段不动
+            assertTrue(out.contains("  ExampleKeep:\n    type: http"))
+            assertTrue(out.contains("url: \"https://example.invalid/rules/ExampleKeep.list\""))
+            assertTrue(out.endsWith("rules:\n  - MATCH,DIRECT"))
+            // 幂等：已是 file 的再改写无变化
+            assertEquals(out, rewriteRuleProvidersToFile(out, result.fileProviderNames).yaml)
+            // 空名单原样返回
+            assertEquals(yaml, rewriteRuleProvidersToFile(yaml, emptySet()).yaml)
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun prefetchHtmlAndFailureFallBackToHttpWithoutWritingCache() {
+        val workDir = Files.createTempDirectory("ua134-html").toFile()
+        try {
+            val yaml = """
+                rule-providers:
+                  ExampleHtml:
+                    type: http
+                    behavior: classical
+                    format: text
+                    url: "https://example.com/rules/ExampleHtml.list"
+                    path: ./ruleset/ExampleHtml.list
+                  ExampleDown:
+                    type: http
+                    behavior: classical
+                    format: text
+                    url: "https://example.invalid/rules/ExampleDown.list"
+                    path: ./ruleset/ExampleDown.list
+                rules:
+                  - MATCH,DIRECT
+            """.trimIndent()
+            val result = prefetchHttpRuleProviders(workDir, yaml, fetch = { url ->
+                if (url.contains("ExampleHtml")) {
+                    "<!DOCTYPE html><html><body>USER-AGENT,ExampleApp*</body></html>"
+                        .toByteArray(Charsets.UTF_8)
+                } else {
+                    null
+                }
+            })
+            // HTML 防护不被绕过：不写缓存、不改 file，全部回退 http
+            assertEquals(emptySet<String>(), result.fileProviderNames)
+            assertEquals(setOf("ExampleHtml", "ExampleDown"), result.httpFallbackProviderNames)
+            assertFalse(File(workDir, "ruleset/ExampleHtml.list").exists())
+            assertFalse(File(workDir, "ruleset/ExampleDown.list").exists())
+            assertEquals(yaml, rewriteRuleProvidersToFile(yaml, result.fileProviderNames).yaml)
+            assertTrue(result.logs.any { it.contains("HTML") && it.contains("type: http") })
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun freshCacheReusedAsFileAndStaleCacheRefreshedOrFallsBack() {
+        val workDir = Files.createTempDirectory("ua134-cache").toFile()
+        try {
+            val ruleset = File(workDir, "ruleset").apply { mkdirs() }
+            val cache = File(ruleset, "Example.list").apply {
+                writeText("DOMAIN-SUFFIX,example.com\nUSER-AGENT,ExampleApp*,DIRECT\n")
+            }
+            val yaml = """
+                rule-providers:
+                  Example:
+                    type: http
+                    behavior: classical
+                    format: text
+                    url: "https://example.com/rules/Example.list"
+                    path: ./ruleset/Example.list
+                    interval: 3600
+                rules:
+                  - MATCH,DIRECT
+            """.trimIndent()
+            val now = System.currentTimeMillis()
+            cache.setLastModified(now)
+            // 未过期缓存：不拉取、就地过滤残留 USER-AGENT 行后改 file 复用
+            val fresh = prefetchHttpRuleProviders(
+                workDir, yaml,
+                fetch = { throw AssertionError("未过期缓存不应拉取") },
+                nowMillis = now,
+            )
+            assertEquals(setOf("Example"), fresh.fileProviderNames)
+            assertEquals("DOMAIN-SUFFIX,example.com\n", cache.readText())
+            assertEquals(1, fresh.logs.size)
+            assertTrue(fresh.logs[0].contains("共 1 条"))
+
+            // 过期缓存刷新成功：覆盖为新过滤内容，仍改 file
+            cache.setLastModified(now - 7_200_000)
+            val refreshed = prefetchHttpRuleProviders(
+                workDir, yaml,
+                fetch = { "DOMAIN,example.invalid\nUSER-AGENT,ExampleNew*,DIRECT\n".toByteArray(Charsets.UTF_8) },
+                nowMillis = now,
+            )
+            assertEquals(setOf("Example"), refreshed.fileProviderNames)
+            assertEquals("DOMAIN,example.invalid\n", cache.readText())
+
+            // 过期缓存刷新失败：回退 http，旧缓存保留在盘上
+            cache.setLastModified(now - 7_200_000)
+            val failed = prefetchHttpRuleProviders(
+                workDir, yaml,
+                fetch = { null },
+                nowMillis = now,
+            )
+            assertEquals(emptySet<String>(), failed.fileProviderNames)
+            assertEquals(setOf("Example"), failed.httpFallbackProviderNames)
+            assertEquals("DOMAIN,example.invalid\n", cache.readText())
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun diagLogCollapserFoldsUserAgentWarningsIntoOneSummary() {
+        val warnings = (1..68).map { i ->
+            "12:00:${"%02d".format(i % 60)} [ENGINE] level=warning msg=\"[Rule] unsupported rule type: USER-AGENT\""
+        }
+        val lines = listOf("12:00:00 [ENGINE] 启动") + warnings.take(10) +
+            listOf("12:01:00 [VPN] 已连接") + warnings.drop(10) +
+            listOf("12:02:00 [ENGINE] 就绪")
+        val collapsed = DiagLogCollapser.collapse(lines)
+        // 全量同类警告只剩 1 行汇总，其余日志顺序保留，汇总落在首条警告位置
+        assertEquals(4, collapsed.size)
+        assertEquals("12:00:00 [ENGINE] 启动", collapsed[0])
+        assertTrue(collapsed[1].startsWith("[汇总] 已折叠 68 条 unsupported rule type: USER-AGENT"))
+        assertEquals("12:01:00 [VPN] 已连接", collapsed[2])
+        assertEquals("12:02:00 [ENGINE] 就绪", collapsed[3])
+        // 幂等：汇总行不重复计数
+        assertEquals(collapsed, DiagLogCollapser.collapse(collapsed))
+        // 0 / 1 条警告原样返回；大小写与间距变体也识别
+        assertEquals(listOf("a", "b"), DiagLogCollapser.collapse(listOf("a", "b")))
+        val single = listOf("unsupported rule type: USER-AGENT")
+        assertEquals(single, DiagLogCollapser.collapse(single))
+        val variants = DiagLogCollapser.collapse(
+            listOf(
+                "Unsupported Rule Type:USER-AGENT",
+                "unsupported rule type:  user-agent",
+                "unsupported rule type: DOMAIN-SUFFIX",
+            ),
+        )
+        assertEquals(2, variants.size)
+        assertTrue(variants[0].contains("已折叠 2 条"))
+        assertEquals("unsupported rule type: DOMAIN-SUFFIX", variants[1])
+        // 文本版（导出层整段日志）同样折叠
+        val text = DiagLogCollapser.collapseText(lines.joinToString("\n") + "\n")
+        assertEquals(1, text.lines().count { it.startsWith("[汇总] 已折叠 68 条") })
+        assertFalse(text.contains("level=warning"))
+    }
 }
