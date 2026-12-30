@@ -33,6 +33,9 @@ enum class SourceFormat(val id: String) {
     /** Quantumult X 节点行或其 [server_local] 等段。 */
     QUANTUMULT_X("quantumult-x"),
 
+    /** Shadowrocket INI 配置（与 Loon / Surge 同构，靠 SR 专有键 / 短协议名加权区分）。 */
+    SHADOWROCKET_INI("shadowrocket"),
+
     /** 明文节点 URI 列表（ss:// / vmess:// / vless:// 等，一行一个）。 */
     URI_LIST("uri-list"),
 
@@ -131,6 +134,32 @@ object FormatSniffer {
         "doq-server" to 2, "real-ip" to 2,
     )
 
+    /**
+     * Quantumult X 专有段权重（归一化名）：节点 / 规则段最强，
+     * rewrite / task 等私有段次之，policy / server-dns 较弱。
+     * [general] 与 Loon 共用，零权重不入表。
+     */
+    private val QX_SECTION_WEIGHTS = mapOf(
+        "serverlocal" to 4, "filterlocal" to 4,
+        "serverremote" to 3, "filterremote" to 3,
+        "rewritelocal" to 3, "rewriteremote" to 3, "tasklocal" to 3,
+        "serverdns" to 2, "policy" to 2,
+    )
+
+    /** Shadowrocket [General] 专有键权重（与 Surge / Loon 共用键零权重不入表）。 */
+    private val SHADOWROCKET_GENERAL_KEYS = mapOf(
+        "tun-excluded-routes" to 4, "dns-direct-system" to 4,
+        "icmp-forwarding" to 4, "use-local-host-item-for-proxy" to 4,
+        "udp-policy-not-supported-behaviour" to 4, "dns-direct-fallback-proxy" to 4,
+        "always-real-ip" to 3, "private-ip-answer" to 3,
+        "reconnect" to 2, "prefer-ipv6" to 2,
+    )
+
+    /** Shadowrocket 短协议名节点行：`节点名 = ss, host, port, encrypt-method=…`。 */
+    private val SHADOWROCKET_PROXY_LINE = Regex(
+        "^[^#=\\[].+?=\\s*(ss|ssr|custom)\\s*,",
+    )
+
     private val BASE64_ALPHABET = Regex("^[A-Za-z0-9+/=_-]+$")
 
     /**
@@ -158,11 +187,16 @@ object FormatSniffer {
             SECTION_REGEX.find(line)?.groupValues?.get(1)?.let { canonicalSection(it) }
         }
 
-        // 2) INI 段头：QX 专有段优先于 Loon（两边都有 [general]）。
+        // 2) INI 段头：QX 专有段按权重计分并优先于 Loon（两边都有 [general]）。
         if (sections.isNotEmpty()) {
-            val qxOnly = sections.filter { it in QX_SECTIONS && it !in LOON_SECTIONS }
-            if (qxOnly.isNotEmpty()) {
-                return SniffResult(SourceFormat.QUANTUMULT_X, reason = "含 Quantumult X 段 [${qxOnly.first()}]")
+            val qxHits = sections.toSet().filter { it in QX_SECTIONS && it !in LOON_SECTIONS }
+            val qxScore = qxHits.sumOf { QX_SECTION_WEIGHTS[it] ?: 1 }
+            if (qxScore > 0) {
+                return SniffResult(
+                    SourceFormat.QUANTUMULT_X,
+                    reason = "Quantumult X 段特征加权命中（$qxScore 分，" +
+                        qxHits.joinToString(", ") { "[$it]" } + "）",
+                )
             }
             val loon = sections.filter { it in LOON_SECTIONS }
             if (loon.isNotEmpty()) {
@@ -180,7 +214,12 @@ object FormatSniffer {
             return SniffResult(SourceFormat.QUANTUMULT_X, reason = "含 Quantumult X 节点行")
         }
 
-        // 5) Loon / Surge 裸 [Proxy] 节点行（无段头）。
+        // 5) Shadowrocket 裸节点行（短协议名 ss / ssr / custom，无段头）。
+        if (lines.any { SHADOWROCKET_PROXY_LINE.containsMatchIn(it) }) {
+            return SniffResult(SourceFormat.SHADOWROCKET_INI, reason = "含 Shadowrocket 短协议名节点行")
+        }
+
+        // 6) Loon / Surge 裸 [Proxy] 节点行（无段头）。
         if (lines.any { LOON_PROXY_LINE.containsMatchIn(it) }) {
             return SniffResult(SourceFormat.LOON_INI, reason = "含 Loon / Surge 节点行（裸节点行两家同构，按 Loon 处理）")
         }
@@ -207,7 +246,7 @@ object FormatSniffer {
         val hintNote = if (hint.isBlank()) "" else "（hint=$hint 不足以判定）"
         return unknown(
             "format.unknown",
-            "无法识别输入格式：不是 YAML / sing-box JSON / Loon·Surge INI / Quantumult X / URI 列表 / Base64 订阅$hintNote",
+            "无法识别输入格式：不是 YAML / sing-box JSON / Loon·Surge·Shadowrocket INI / Quantumult X / URI 列表 / Base64 订阅$hintNote",
         )
     }
 
@@ -268,9 +307,10 @@ object FormatSniffer {
     }
 
     /**
-     * Loon / Surge 加权区分（URI-120）：两家 INI 语法高度重叠，
-     * 只给专有特征计分，共用键（dns-server / skip-proxy）零权重，
-     * 不让它们把 Surge 配置抢判成 Loon。
+     * Loon / Surge / Shadowrocket 加权区分（URI-120 / IMP-125）：
+     * 三家 INI 语法高度重叠，只给专有特征计分，共用键
+     * （dns-server / skip-proxy）零权重，不让它们把 Surge /
+     * Shadowrocket 配置抢判成 Loon。
      *
      * Surge 权重：[URL Rewrite] / [Header Rewrite] / [Body Rewrite] /
      * [Map Local] 段与 %APPEND% 各 +4；[General] 的 loglevel /
@@ -279,15 +319,24 @@ object FormatSniffer {
      * [Proxy Chain] / [Plugin] / [Rewrite] 各 +4；[General] 的
      * resource-parser / geoip-url / bypass-tun 各 +3，doh-server /
      * doh3-server / dot-server / doq-server / real-ip 各 +2。
-     * Surge 分须达到 3 且严格高于 Loon 分才判 Surge；其余（无区分
-     * 特征或打平）按既有行为判 Loon，保证向后兼容。
+     * Shadowrocket 权重：[General] 的 tun-excluded-routes /
+     * dns-direct-system / icmp-forwarding 等专有键 +4（见
+     * [SHADOWROCKET_GENERAL_KEYS]）；短协议名节点行（= ss / ssr /
+     * custom）+4，节点行 udp-relay / tls-host / ws-path 各 +2，
+     * encrypt-method +1（与 Surge 共用，只作弱信号）。
+     * Surge 分须达到 3 且严格高于 Loon 与 Shadowrocket 分才判 Surge；
+     * Shadowrocket 分须达到 4 且严格高于 Surge 与 Loon 分才判
+     * Shadowrocket；其余（无区分特征或打平）按既有行为判 Loon，
+     * 保证向后兼容。
      */
     private fun classifyIni(text: String, lines: List<String>, sections: List<String>): SniffResult {
         val distinctSections = sections.toSet()
         var surgeScore = 0
         var loonScore = 0
+        var shadowrocketScore = 0
         val surgeHits = mutableListOf<String>()
         val loonHits = mutableListOf<String>()
+        val shadowrocketHits = mutableListOf<String>()
 
         for (section in distinctSections) {
             when (section) {
@@ -318,22 +367,49 @@ object FormatSniffer {
             if (surgeWeight > 0) { surgeScore += surgeWeight; surgeHits += key }
             val loonWeight = LOON_GENERAL_KEYS[key] ?: 0
             if (loonWeight > 0) { loonScore += loonWeight; loonHits += key }
+            val shadowrocketWeight = SHADOWROCKET_GENERAL_KEYS[key] ?: 0
+            if (shadowrocketWeight > 0) {
+                shadowrocketScore += shadowrocketWeight
+                shadowrocketHits += key
+            }
         }
 
-        return if (surgeScore >= 3 && surgeScore > loonScore) {
-            SniffResult(
-                SourceFormat.SURGE_INI,
-                reason = "Surge 特征加权胜出（Surge $surgeScore : Loon $loonScore，" +
-                    "命中 ${surgeHits.joinToString(", ")}）",
-            )
-        } else {
-            val detail = if (loonHits.isNotEmpty()) {
-                "Loon 特征加权胜出（Loon $loonScore : Surge $surgeScore，" +
-                    "命中 ${loonHits.joinToString(", ")}）"
-            } else {
-                "含 Loon 段 [${distinctSections.first()}]，无足够 Surge 专有特征"
+        // Shadowrocket 节点行特征（每类只计一次，避免节点数放大权重）。
+        if (lines.any { SHADOWROCKET_PROXY_LINE.containsMatchIn(it) }) {
+            shadowrocketScore += 4
+            shadowrocketHits += "短协议名节点行"
+        }
+        for ((marker, weight) in listOf(
+            "udp-relay=" to 2, "tls-host=" to 2, "ws-path=" to 2, "encrypt-method=" to 1,
+        )) {
+            if (lines.any { marker in it.lowercase(Locale.US) }) {
+                shadowrocketScore += weight
+                shadowrocketHits += marker.removeSuffix("=")
             }
-            SniffResult(SourceFormat.LOON_INI, reason = detail)
+        }
+
+        return when {
+            shadowrocketScore >= 4 && shadowrocketScore > surgeScore &&
+                shadowrocketScore > loonScore -> SniffResult(
+                SourceFormat.SHADOWROCKET_INI,
+                reason = "Shadowrocket 特征加权胜出（Shadowrocket $shadowrocketScore : " +
+                    "Surge $surgeScore : Loon $loonScore，命中 ${shadowrocketHits.joinToString(", ")}）",
+            )
+            surgeScore >= 3 && surgeScore > loonScore && surgeScore > shadowrocketScore ->
+                SniffResult(
+                    SourceFormat.SURGE_INI,
+                    reason = "Surge 特征加权胜出（Surge $surgeScore : Loon $loonScore : " +
+                        "Shadowrocket $shadowrocketScore，命中 ${surgeHits.joinToString(", ")}）",
+                )
+            else -> {
+                val detail = if (loonHits.isNotEmpty()) {
+                    "Loon 特征加权胜出（Loon $loonScore : Surge $surgeScore : " +
+                        "Shadowrocket $shadowrocketScore，命中 ${loonHits.joinToString(", ")}）"
+                } else {
+                    "含 Loon 段 [${distinctSections.first()}]，无足够 Surge / Shadowrocket 专有特征"
+                }
+                SniffResult(SourceFormat.LOON_INI, reason = detail)
+            }
         }
     }
 
