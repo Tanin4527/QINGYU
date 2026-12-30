@@ -330,7 +330,7 @@ class MihomoEngine(private val context: Context) : CoreEngine {
 
         val configFile = File(dir, CONFIG_NAME)
         val candidateFile = File(dir, CANDIDATE_NAME)
-        val yaml = buildRuntimeYaml(state, secret)
+        var yaml = buildRuntimeYaml(state, secret)
         val written = runCatching {
             val tmp = File(dir, "$CANDIDATE_NAME.tmp")
             tmp.writeText(yaml)
@@ -380,8 +380,31 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         // 故缓存缺失 / 为空的 HTTP 文本规则集先由本地并行预拉取、过滤
         // USER-AGENT 行并做 HTML 污染校验后写入 ruleset 缓存，内核直接复用；
         // 预拉取失败不阻塞启动，回落内核自行拉取。
-        prefetchHttpRuleProviderCaches(dir, yaml, fetch = ::fetchRuleProviderBytes).forEach { note ->
-            DiagLog.add("ENGINE", note)
+        // UA-134：预拉取成功（或已有未过期干净缓存）的 provider 在候选配置里
+        // 改写为 type: file 指向本地过滤缓存，内核不再直连 HTTP 拉取未过滤
+        // 规则集（否则 interval 到期自更新会把 USER-AGENT 行带回来刷日志）；
+        // 拉取失败 / 超时 / HTML 污染的保持 type: http 安全回退。候选配置
+        // 改写失败同样保持 http，不阻塞首启与断网恢复。
+        val prefetch = prefetchHttpRuleProviders(dir, yaml, fetch = ::fetchRuleProviderBytes)
+        prefetch.logs.forEach { note -> DiagLog.add("ENGINE", note) }
+        if (prefetch.fileProviderNames.isNotEmpty()) {
+            val rewritten = rewriteRuleProvidersToFile(yaml, prefetch.fileProviderNames)
+            if (rewritten.rewrittenNames.isNotEmpty()) {
+                if (writeTextAtomically(candidateFile, rewritten.yaml)) {
+                    yaml = rewritten.yaml
+                    DiagLog.add(
+                        "ENGINE",
+                        "UA-134 rule-provider 预处理落盘：${rewritten.rewrittenNames.size} 个 provider " +
+                            "已改 type: file 指向本地过滤缓存（内核不再直连 HTTP 拉取未过滤规则集）；" +
+                            "拉取失败的保持 type: http 回退",
+                    )
+                } else {
+                    DiagLog.add(
+                        "ENGINE",
+                        "UA-134 候选配置改写 type: file 失败，保持 type: http 回退（本地缓存已过滤，不阻塞启动）",
+                    )
+                }
+            }
         }
         val cacheState = preserveProviderCaches(dir, lastProviderCachePaths)
         if (loadedAudit.providerCount > 0 || loadedAudit.ruleProviderCount > 0) {
@@ -1900,6 +1923,8 @@ internal data class RuleProviderCacheEntry(
     val path: String,
     val type: String = "",
     val format: String = "",
+    /** UA-134：provider 自动更新间隔（秒）；0 / 缺失表示未声明，调用方按默认间隔处理。 */
+    val intervalSeconds: Long = 0,
 )
 
 /**
@@ -1937,12 +1962,13 @@ internal fun ruleProviderCacheEntries(yaml: String): List<RuleProviderCacheEntry
     var path = ""
     var type = ""
     var format = ""
+    var intervalSeconds = 0L
     var fieldIndent = -1
     fun flush() {
         if (name.isNotEmpty() && path.isNotEmpty()) {
-            entries.add(RuleProviderCacheEntry(name, url, path, type, format))
+            entries.add(RuleProviderCacheEntry(name, url, path, type, format, intervalSeconds))
         }
-        name = ""; url = ""; path = ""; type = ""; format = ""; fieldIndent = -1
+        name = ""; url = ""; path = ""; type = ""; format = ""; intervalSeconds = 0L; fieldIndent = -1
     }
     for (i in sectionStart + 1 until sectionEnd) {
         val line = lines[i]
@@ -1966,6 +1992,8 @@ internal fun ruleProviderCacheEntries(yaml: String): List<RuleProviderCacheEntry
                 format = unquote(
                     Regex("""format\s*:\s*("[^"]*"|'[^']*'|[^,}]+)""").find(flow)?.groupValues?.get(1).orEmpty(),
                 )
+                intervalSeconds = Regex("""interval\s*:\s*([0-9]+)""")
+                    .find(flow)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
             }
             continue
         }
@@ -1978,6 +2006,7 @@ internal fun ruleProviderCacheEntries(yaml: String): List<RuleProviderCacheEntry
             "path" -> path = unquote(m.groupValues[3])
             "type" -> type = unquote(m.groupValues[3])
             "format" -> format = unquote(m.groupValues[3])
+            "interval" -> intervalSeconds = unquote(m.groupValues[3]).toLongOrNull() ?: 0L
         }
     }
     flush()
@@ -2093,29 +2122,50 @@ internal fun writeTextAtomically(file: File, text: String): Boolean = runCatchin
 }.getOrDefault(false)
 
 /**
- * CORE-131：启动内核前本地预拉取缓存缺失 / 为空的 HTTP 文本 rule-provider。
+ * UA-134：[prefetchHttpRuleProviders] 结果。
+ * [fileProviderNames] 为本地缓存已落盘过滤、可改写为 `type: file` 的 provider；
+ * [httpFallbackProviderNames] 为拉取失败 / 超时 / HTML 污染、保持 `type: http`
+ * 回退内核自行拉取的 provider；[logs] 为可写诊断日志的汇总行（过滤计数只一行）。
+ */
+internal data class RuleProviderPrefetchResult(
+    val logs: List<String>,
+    val fileProviderNames: Set<String> = emptySet(),
+    val httpFallbackProviderNames: Set<String> = emptySet(),
+)
+
+/**
+ * CORE-131 / UA-134：启动内核前本地预拉取 HTTP 文本 rule-provider 并落盘过滤。
  *
  * 背景：清缓存重连后 mihomo.log 仍刷 67–68 条 `unsupported rule type:
  * USER-AGENT`——启动前清理只能处理已存在的缓存，缓存缺失时内核自行下载
- * kelee .list 并直接解析，未过滤行照样进日志。这里在内核启动前并行拉取
- * （总时限 [deadlineMillis]，超时 / 失败不阻塞启动、回落内核自行拉取），
- * 先做 HTML 污染校验（HTML 页面绝不写缓存，保留 RULE-111 防护），再过滤
- * USER-AGENT, 开头的行（大小写不敏感、允许前导空格，见
- * [YamlExporter.filterUserAgentRuleLines]）后原子写入 ruleset 缓存并刷新
- * mtime，内核启动时直接复用干净缓存。已有非空缓存不覆盖（由
- * [cleanHtmlRuleProviderCaches] 过滤），二进制格式（.mrs 等）不处理，
- * 路径逃出工作目录的条目拒绝。返回日志行：跳过计数只汇总一行，
- * 预拉取失败另汇总一行（不含 URL，避免敏感参数进日志）。
+ * kelee .list 并直接解析，未过滤行照样进日志；且只写缓存不改 provider
+ * 类型时，内核 interval 到期自更新仍会直连 HTTP 把未过滤行带回来。
+ * 这里在内核启动前并行拉取（总时限 [deadlineMillis]，超时 / 失败不阻塞
+ * 启动、回落内核自行拉取），先做 HTML 污染校验（HTML 页面绝不写缓存，
+ * 保留 RULE-111 防护），再过滤 USER-AGENT, 开头的行（大小写不敏感、
+ * 允许前导空格，见 [YamlExporter.filterUserAgentRuleLines]）后原子写入
+ * ruleset 缓存；拉取成功者由调用方把对应 provider 改写为 `type: file`
+ * 指向本地缓存（见 [rewriteRuleProvidersToFile]），失败者保持 `type: http`。
+ *
+ * 已有未过期（未超过 provider interval，未声明时按 86400 秒）的非空非 HTML
+ * 缓存不重复拉取：先就地过滤残留 USER-AGENT 行，干净后同样改 `type: file`
+ * 复用，避免每次启动都联网拉取、断网时也可用；缓存过期才尝试刷新，
+ * 刷新失败回退 `type: http`（旧缓存仍在盘上，内核可先复用再自行更新）。
+ * 二进制格式（.mrs 等）不处理，路径逃出工作目录的条目拒绝。
+ * 返回日志行：过滤跳过计数只汇总一行，预拉取失败另汇总一行（不含 URL，
+ * 避免敏感参数进日志）。
  *
  * [fetch] 可注入以便单测；默认调用方传入真实直连下载。
  */
-internal fun prefetchHttpRuleProviderCaches(
+internal fun prefetchHttpRuleProviders(
     workDir: File,
     yaml: String,
     fetch: (String) -> ByteArray?,
     deadlineMillis: Long = 10_000,
-): List<String> {
-    val base = runCatching { workDir.canonicalFile }.getOrNull() ?: return emptyList()
+    nowMillis: Long = System.currentTimeMillis(),
+): RuleProviderPrefetchResult {
+    val base = runCatching { workDir.canonicalFile }.getOrNull()
+        ?: return RuleProviderPrefetchResult(emptyList())
     fun resolveInside(relPath: String): File? {
         val rel = relPath.trim().removePrefix("./")
         if (rel.isBlank() || rel.contains("://")) return null
@@ -2126,6 +2176,10 @@ internal fun prefetchHttpRuleProviderCaches(
     }
     val textExts = setOf("list", "yaml", "yml", "txt", "lsr", "snippet", "conf", "")
     val binaryExts = setOf("mrs", "dat", "bin", "gz", "zip", "mmdb", "db")
+    val fileProviderNames = LinkedHashSet<String>()
+    val httpFallbackProviderNames = LinkedHashSet<String>()
+    var reusedFilteredLines = 0
+    var reusedFilterFailures = 0
     val candidates = ArrayList<Pair<RuleProviderCacheEntry, File>>()
     for (entry in ruleProviderCacheEntries(yaml)) {
         val url = entry.url.trim()
@@ -2139,24 +2193,59 @@ internal fun prefetchHttpRuleProviderCaches(
         val ext = cache.name.substringAfterLast('.', "").lowercase(Locale.US)
         if (ext in binaryExts) continue
         if (format.isBlank() && ext !in textExts) continue
-        if (cache.isFile && cache.length() > 0) continue
+        val cacheUsable = cache.isFile && cache.length() > 0 && !isHtmlProviderFile(cache)
+        if (cacheUsable) {
+            val intervalSeconds = entry.intervalSeconds.takeIf { it > 0 } ?: 86_400L
+            val ageMillis = nowMillis - cache.lastModified()
+            if (ageMillis < intervalSeconds * 1_000) {
+                // UA-134：未过期缓存直接复用，但先就地过滤残留 USER-AGENT 行，
+                // 保证 type: file 指向的本地缓存不含 USER-AGENT, 行。
+                var reusable = true
+                if (cache.length() <= 64L * 1024 * 1024) {
+                    val filtered = runCatching {
+                        YamlExporter.filterUserAgentRuleLines(cache.readText(Charsets.UTF_8))
+                    }.getOrNull()
+                    if (filtered != null && filtered.skipped > 0) {
+                        if (writeTextAtomically(cache, filtered.text)) {
+                            reusedFilteredLines += filtered.skipped
+                        } else {
+                            reusable = false
+                            reusedFilterFailures++
+                        }
+                    }
+                }
+                if (reusable) fileProviderNames.add(entry.name) else httpFallbackProviderNames.add(entry.name)
+                continue
+            }
+            // 缓存已过期：尝试刷新，失败回退 type: http（旧缓存保留在盘上）。
+        }
         candidates.add(entry to cache)
     }
-    if (candidates.isEmpty()) return emptyList()
+    val logs = ArrayList<String>()
+    if (candidates.isEmpty()) {
+        if (reusedFilteredLines > 0 || reusedFilterFailures > 0) {
+            logs.add(
+                "UA-134 规则集本地缓存预处理已过滤 USER-AGENT 规则行共 $reusedFilteredLines 条" +
+                    "（mihomo 不支持该类型，对应 provider 改 type: file 复用本地缓存）" +
+                    if (reusedFilterFailures > 0) "；$reusedFilterFailures 个文件写入失败，保持 type: http 回退" else "",
+            )
+        }
+        return RuleProviderPrefetchResult(logs, fileProviderNames, httpFallbackProviderNames)
+    }
 
     val pool = Executors.newFixedThreadPool(minOf(6, candidates.size)) { runnable ->
         Thread(runnable, "qingyu-rule-prefetch").apply { isDaemon = true }
     }
     val futures = candidates.map { (entry, cache) ->
-        cache to pool.submit(Callable { runCatching { fetch(entry.url.trim()) }.getOrNull() })
+        Triple(entry, cache, pool.submit(Callable { runCatching { fetch(entry.url.trim()) }.getOrNull() }))
     }
     pool.shutdown()
     var prefetched = 0
-    var filteredUserAgentLines = 0
-    var failures = 0
+    var filteredUserAgentLines = reusedFilteredLines
+    var failures = reusedFilterFailures
     var htmlRejected = 0
     val deadlineNanos = System.nanoTime() + deadlineMillis.coerceAtLeast(0) * 1_000_000
-    for ((cache, future) in futures) {
+    for ((entry, cache, future) in futures) {
         val remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000
         val bytes = if (remainingMs <= 0) {
             future.cancel(true)
@@ -2166,6 +2255,7 @@ internal fun prefetchHttpRuleProviderCaches(
         }
         if (bytes == null || bytes.isEmpty() || bytes.size > 32 * 1024 * 1024) {
             failures++
+            httpFallbackProviderNames.add(entry.name)
             continue
         }
         val text = String(bytes, Charsets.UTF_8)
@@ -2173,33 +2263,202 @@ internal fun prefetchHttpRuleProviderCaches(
         if (isHtmlProviderContent(text)) {
             htmlRejected++
             failures++
+            httpFallbackProviderNames.add(entry.name)
             continue
         }
         val filtered = YamlExporter.filterUserAgentRuleLines(text)
-        if (writeTextAtomically(cache, filtered.text)) {
-            runCatching { cache.setLastModified(System.currentTimeMillis()) }
-            prefetched++
-            filteredUserAgentLines += filtered.skipped
-        } else {
+        // 过滤后为空（整份只有 USER-AGENT 行）不写空缓存、不改 file，回退 http。
+        if (filtered.text.isBlank() || !writeTextAtomically(cache, filtered.text)) {
             failures++
+            httpFallbackProviderNames.add(entry.name)
+            continue
         }
+        runCatching { cache.setLastModified(nowMillis) }
+        prefetched++
+        filteredUserAgentLines += filtered.skipped
+        fileProviderNames.add(entry.name)
     }
-    val logs = ArrayList<String>()
-    if (prefetched > 0) {
+    if (prefetched > 0 || reusedFilteredLines > 0) {
         logs.add(
             "CORE-131 HTTP rule-provider 本地预拉取完成：$prefetched 个规则集已过滤 " +
                 "USER-AGENT 规则行共 $filteredUserAgentLines 条后写入 ruleset 缓存" +
-                "（mihomo 不支持该类型，内核启动直接复用干净缓存）",
+                "（mihomo 不支持该类型，对应 provider 改 type: file 指向本地过滤缓存，" +
+                "内核不再直连 HTTP 拉取未过滤规则集）",
         )
     }
     if (failures > 0) {
         logs.add(
             "CORE-131 HTTP rule-provider 本地预拉取失败 $failures 个" +
                 (if (htmlRejected > 0) "（其中 $htmlRejected 个返回 HTML 页面、已拒绝写入缓存）" else "") +
-                "，回落内核自行拉取，不阻塞启动",
+                "，对应 provider 保持 type: http 回落内核自行拉取，不阻塞启动",
         )
     }
-    return logs
+    return RuleProviderPrefetchResult(logs, fileProviderNames, httpFallbackProviderNames)
+}
+
+/** CORE-131 兼容入口：只取汇总日志行（新调用方用 [prefetchHttpRuleProviders] 拿改写名单）。 */
+internal fun prefetchHttpRuleProviderCaches(
+    workDir: File,
+    yaml: String,
+    fetch: (String) -> ByteArray?,
+    deadlineMillis: Long = 10_000,
+): List<String> = prefetchHttpRuleProviders(workDir, yaml, fetch, deadlineMillis).logs
+
+/** UA-134：[rewriteRuleProvidersToFile] 结果；[rewrittenNames] 为实际改成 `type: file` 的 provider。 */
+internal data class RuleProviderFileRewriteResult(
+    val yaml: String,
+    val rewrittenNames: List<String> = emptyList(),
+)
+
+/**
+ * UA-134：把顶层 `rule-providers:` 段中指定 provider 改写为 `type: file`，
+ * 指向其既有本地缓存 path，并去掉 `url` / `interval` / `proxy` 字段
+ * （file provider 不再直连 HTTP，内核 interval 自更新不会把未过滤的
+ * USER-AGENT 行带回来）。块式与流式条目都覆盖；未指定、已是 file 或
+ * 不在段内的条目原样保留。运行时 YAML 每轮启动重新生成，改写只作用于
+ * 本轮候选配置，不影响用户档案里的原始 provider 定义。
+ */
+internal fun rewriteRuleProvidersToFile(
+    yaml: String,
+    providerNames: Set<String>,
+): RuleProviderFileRewriteResult {
+    if (providerNames.isEmpty()) return RuleProviderFileRewriteResult(yaml)
+    val entriesByName = ruleProviderCacheEntries(yaml).associateBy { it.name }
+    val targets = providerNames.filter { name ->
+        val entry = entriesByName[name] ?: return@filter false
+        entry.type.isBlank() || entry.type.equals("http", ignoreCase = true)
+    }.toSet()
+    if (targets.isEmpty()) return RuleProviderFileRewriteResult(yaml)
+
+    val lines = yaml.split('\n')
+    val sectionStart = lines.indexOfFirst { Regex("""^rule-providers\s*:""").containsMatchIn(it) }
+    if (sectionStart < 0) return RuleProviderFileRewriteResult(yaml)
+    var sectionEnd = lines.size
+    for (i in sectionStart + 1 until lines.size) {
+        val line = lines[i]
+        if (Regex("""^[A-Za-z0-9_-]+\s*:""").containsMatchIn(line) ||
+            line.trim() == "---" || line.trim() == "..."
+        ) {
+            sectionEnd = i
+            break
+        }
+    }
+    var entryIndent = -1
+    for (i in sectionStart + 1 until sectionEnd) {
+        val line = lines[i]
+        if (line.isBlank() || line.trimStart().startsWith("#")) continue
+        entryIndent = line.length - line.trimStart().length
+        break
+    }
+    if (entryIndent <= 0) return RuleProviderFileRewriteResult(yaml)
+
+    fun unquote(value: String): String = value.trim().trim('"', '\'').trim()
+    val entryHeader = Regex("""^(\s+)(.+?):\s*(\{.*)?$""")
+    val fieldLine = Regex("""^(\s+)([A-Za-z0-9_-]+)\s*:\s*(.*?)\s*$""")
+    val dropFields = setOf("url", "interval", "proxy")
+    val out = ArrayList<String>(lines.size)
+    val rewritten = ArrayList<String>()
+    var currentName = ""
+    var currentIsTarget = false
+    var fieldIndent = -1
+    for (i in lines.indices) {
+        val line = lines[i]
+        if (i <= sectionStart || i >= sectionEnd) {
+            out.add(line)
+            continue
+        }
+        if (line.isBlank() || line.trimStart().startsWith("#")) {
+            out.add(line)
+            continue
+        }
+        val indent = line.length - line.trimStart().length
+        if (indent == entryIndent && !line.trimStart().startsWith("-")) {
+            val header = entryHeader.find(line)
+            if (header == null) {
+                currentName = ""
+                currentIsTarget = false
+                out.add(line)
+                continue
+            }
+            currentName = unquote(header.groupValues[2])
+            currentIsTarget = currentName in targets
+            fieldIndent = -1
+            val flow = header.groupValues[3]
+            if (currentIsTarget && flow.isNotEmpty()) {
+                // 流式条目：按顶层逗号拆字段（引号内的逗号不拆），
+                // type 改 file、去掉 url / interval / proxy，其余原样保留。
+                val inner = flow.trim().removePrefix("{").removeSuffix("}")
+                val parts = ArrayList<String>()
+                var depthQuote: Char? = null
+                var partStart = 0
+                for (j in inner.indices) {
+                    val ch = inner[j]
+                    when {
+                        depthQuote != null -> if (ch == depthQuote) depthQuote = null
+                        ch == '"' || ch == '\'' -> depthQuote = ch
+                        ch == ',' -> {
+                            parts.add(inner.substring(partStart, j))
+                            partStart = j + 1
+                        }
+                    }
+                }
+                parts.add(inner.substring(partStart))
+                var sawType = false
+                val kept = ArrayList<String>()
+                for (part in parts) {
+                    val trimmed = part.trim()
+                    if (trimmed.isEmpty()) continue
+                    val key = trimmed.substringBefore(':').trim().lowercase(Locale.US)
+                    when (key) {
+                        in dropFields -> Unit
+                        "type" -> {
+                            sawType = true
+                            kept.add("type: file")
+                        }
+                        else -> kept.add(trimmed)
+                    }
+                }
+                if (!sawType) kept.add(0, "type: file")
+                out.add("${header.groupValues[1]}${header.groupValues[2]}: {${kept.joinToString(", ")}}")
+                rewritten.add(currentName)
+                continue
+            }
+            out.add(line)
+            if (currentIsTarget && entriesByName[currentName]?.type.isNullOrBlank()) {
+                // 块式条目未声明 type：紧跟标题插入 type: file。
+                out.add(" ".repeat(entryIndent + 2) + "type: file")
+                rewritten.add(currentName)
+            }
+            continue
+        }
+        if (!currentIsTarget) {
+            out.add(line)
+            continue
+        }
+        val m = fieldLine.find(line)
+        if (m == null) {
+            out.add(line)
+            continue
+        }
+        if (fieldIndent < 0) fieldIndent = m.groupValues[1].length
+        if (m.groupValues[1].length != fieldIndent) {
+            out.add(line)
+            continue
+        }
+        when (m.groupValues[2].lowercase(Locale.US)) {
+            in dropFields -> Unit // 去掉 url / interval / proxy 行
+            "type" -> {
+                out.add("${m.groupValues[1]}type: file")
+                if (currentName !in rewritten) rewritten.add(currentName)
+            }
+            else -> out.add(line)
+        }
+    }
+    return if (rewritten.isEmpty()) {
+        RuleProviderFileRewriteResult(yaml)
+    } else {
+        RuleProviderFileRewriteResult(out.joinToString("\n"), rewritten)
+    }
 }
 
 /** RULE-111：[sanitizeRuleProvidersYaml] 结果；[notes] 为可写诊断日志的修正说明（不含完整 URL）。 */
