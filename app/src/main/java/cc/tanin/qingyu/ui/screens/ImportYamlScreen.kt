@@ -496,7 +496,7 @@ fun ImportYamlScreen(
                         sourceLabel = "粘贴内容（${text.length} 字符）",
                         importLabel = when {
                             pastedParsed.kind == ResourceKind.CLASH_YAML -> "导入并启用（完整配置）"
-                            pastedParsed.kind == ResourceKind.LOON_CONF -> "导入并启用（自动转换）"
+                            pastedParsed.kind == ResourceKind.LOON_CONF || pastedParsed.kind == ResourceKind.SURGE_CONF -> "导入并启用（自动转换）"
                             pastedParsed.kind == ResourceKind.UNKNOWN -> "未识别的资源"
                             else -> "转换并保存为配置档案"
                         },
@@ -616,9 +616,18 @@ private fun ResourcePreviewCard(
                 overflow = TextOverflow.Ellipsis,
             )
             Spacer(Modifier.height(8.dp))
-            if (lines.isEmpty()) {
+            // 仅当所有有效计数（节点 / 策略组 / 规则 / 扩展条目等）全部为 0 时才提示没有可导入条目；
+            // 有真实解析计数时由下方 compatLines 动态展示计数摘要，不再出现矛盾文案。
+            if (parsed.kind == ResourceKind.UNKNOWN) {
                 Text(
-                    text = if (parsed.kind == ResourceKind.UNKNOWN) "未识别的内容：不是受支持的配置 / 插件 / 规则集 / 节点订阅中的任何一种" else "没有可导入的条目",
+                    text = "未识别的内容：不是受支持的配置 / 插件 / 规则集 / 节点订阅中的任何一种",
+                    color = c.text2,
+                    fontSize = 12.5.sp,
+                    lineHeight = 17.sp,
+                )
+            } else if (parsed.importableCount == 0) {
+                Text(
+                    text = "没有可导入的条目",
                     color = c.text2,
                     fontSize = 12.5.sp,
                     lineHeight = 17.sp,
@@ -677,6 +686,7 @@ private fun ResourcePreviewCard(
                 QyButton(
                     text = importLabel,
                     onClick = onImport,
+                    enabled = parsed.importableCount > 0,
                     modifier = Modifier.fillMaxWidth(),
                 )
             }

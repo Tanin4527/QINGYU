@@ -29,7 +29,7 @@ import java.util.Locale
  * - Loon 插件 `.lpx` / `.plugin`（`[Rule]` `[Host]` `[Rewrite]` `[Script]` `[MITM]` 等）；
  * - Surge 模块 `.sgmodule`（`[Rule]` `[Host]` `[Map Local]` `[Script]` `[MITM]`）；
  * - 纯规则集 `.list`（`DOMAIN,` `DOMAIN-SUFFIX,` `IP-CIDR,` …）；
- * - 完整 Loon `.conf` 与 Clash YAML 也能被识别（交给 ProfileManager 处理）。
+ * - 完整 Loon / Surge `.conf`（按 Surge 特征区分标题）与 Clash YAML 也能被识别（交给 ProfileManager 处理）。
  *
  * 输出：结构化 [ParsedResource] + 兼容性摘要 [compatLines]（已生效 / 需 Root MitM / 已跳过）+ [toMihomoYaml]（mihomo 兼容 YAML）。
  * 本对象为纯 Kotlin（不依赖 android.*），可直接在 JVM 单元测试中验证。
@@ -37,6 +37,7 @@ import java.util.Locale
 enum class ResourceKind(val label: String) {
     CLASH_YAML("Clash / Mihomo YAML"),
     LOON_CONF("Loon .conf 配置"),
+    SURGE_CONF("Surge .conf 配置"),
     LOON_PLUGIN("Loon 插件 (.lpx / .plugin)"),
     SURGE_MODULE("Surge 模块 (.sgmodule)"),
     RULE_LIST("规则集 (.list)"),
@@ -68,6 +69,27 @@ data class ParsedRule(
     val noResolve: Boolean = false,
 )
 
+/**
+ * 完整配置（Clash YAML / Loon·Surge .conf）的真实解析计数。
+ *
+ * 完整配置不把节点 / 规则逐条塞进 [ParsedResource] 的列表字段（导入时由 ProfileManager
+ * 整体转换），但预览需要真实计数来判断「有没有可导入的条目」，故单独汇总计数：
+ * .conf 取 [LoonConfConverter] 转换报告的 converted* 计数，Clash YAML 取顶层段条目数。
+ */
+data class FullConfigSummary(
+    val proxies: Int = 0,
+    val providers: Int = 0,
+    val filters: Int = 0,
+    val groups: Int = 0,
+    val rules: Int = 0,
+    val ruleProviders: Int = 0,
+    val hosts: Int = 0,
+    val dnsPolicies: Int = 0,
+) {
+    val total: Int
+        get() = proxies + providers + filters + groups + rules + ruleProviders + hosts + dnsPolicies
+}
+
 data class ParsedResource(
     val kind: ResourceKind,
     val sourceName: String = "",
@@ -84,11 +106,23 @@ data class ParsedResource(
     val notes: List<String> = emptyList(),
     /** v0.3.4：被过滤掉的机场提示信息假节点名（剩余流量 / 距离下次重置 / 到期时间 / 官网 等，不是真实节点）。 */
     val fakeInfoNodes: List<String> = emptyList(),
+    /** 完整配置的真实解析计数（节点 / 策略组 / 规则等）；非完整配置为 null。 */
+    val fullConfigSummary: FullConfigSummary? = null,
 ) {
     val isFullConfig: Boolean
-        get() = kind == ResourceKind.CLASH_YAML || kind == ResourceKind.LOON_CONF
+        get() = kind == ResourceKind.CLASH_YAML || kind == ResourceKind.LOON_CONF || kind == ResourceKind.SURGE_CONF
 
     val hasNodes: Boolean get() = proxies.isNotEmpty()
+
+    /**
+     * 可导入条目总数（有效计数）：列表字段与完整配置计数取较大者，避免同一批条目重复计数。
+     * 为 0 时预览应显示「没有可导入的条目」并禁用导入按钮。
+     */
+    val importableCount: Int
+        get() = maxOf(
+            proxies.size + rules.size + hosts.size + rewrites.size + mapLocal.size + scripts.size + mitmHosts.size,
+            fullConfigSummary?.total ?: 0,
+        )
 }
 
 object UniversalResourceParser {
@@ -177,22 +211,45 @@ object UniversalResourceParser {
             it in setOf("map local", "url rewrite", "header rewrite", "body rewrite")
         }
 
-        // 1) Loon 插件 / Surge 模块（不含完整配置段）
+        // 1) 完整 Loon / Surge .conf：含完整配置段、或 [General] + 节点/策略组/规则段，
+        //    或带 Surge 特征的 [General] 片段（见 isSurgeConf）。必须排在插件 / 模块之前，
+        //    否则含 [URL Rewrite] 等段的 Surge 配置会被误判为 Surge 模块。
+        val surgeConf = isSurgeConf(text, sections, lowerHint)
         val pluginish = sections.any {
             it in setOf("rule", "host", "rewrite", "script", "mitm", "map local", "plugin", "url rewrite", "header rewrite", "body rewrite")
         }
+        if (LoonConfConverter.isLoonConf(text) && !looksLikeClashYaml(text) &&
+            !(pluginish && !hasFullConfSection && !hasGeneralWithProxy && !surgeConf)
+        ) {
+            val kind = if (surgeConf) ResourceKind.SURGE_CONF else ResourceKind.LOON_CONF
+            // 用转换报告的真实计数填充预览（节点 / 策略组 / 规则等），避免预览误报「没有可导入的条目」
+            val report = runCatching { LoonConfConverter.convert(text, hint).report }.getOrNull()
+            val summary = report?.let {
+                FullConfigSummary(
+                    proxies = it.convertedProxies,
+                    providers = it.convertedProviders,
+                    filters = it.convertedFilters,
+                    groups = it.convertedGroups,
+                    // convertedRules 恒含转换器追加的 MATCH 兜底：无 FINAL 时扣掉自动追加的那条，
+                    // 避免只有 [General] 的空配置也被算作有 1 条规则；有 FINAL 时它本身就是真实条目。
+                    rules = (it.convertedRules - 1).coerceAtLeast(0) + if (hasFinalRule(text)) 1 else 0,
+                    ruleProviders = it.convertedRuleProviders,
+                    hosts = it.convertedHosts,
+                    dnsPolicies = it.convertedDnsPolicies,
+                )
+            }
+            return ParsedResource(
+                kind = kind,
+                sourceName = hint,
+                notes = listOf("完整 ${kind.label} 会由 LoonConfConverter 转换为 mihomo YAML 后保存为配置档案"),
+                fullConfigSummary = summary,
+            )
+        }
+
+        // 2) Loon 插件 / Surge 模块（不含完整配置段）
         if (pluginish && !hasFullConfSection && !hasGeneralWithProxy) {
             val kind = if (isSurgeHint || lowerHint.endsWith(".sgmodule")) ResourceKind.SURGE_MODULE else ResourceKind.LOON_PLUGIN
             return parsePluginOrModule(text, kind, hint, sections)
-        }
-
-        // 2) 完整 Loon .conf
-        if (LoonConfConverter.isLoonConf(text) && !looksLikeClashYaml(text)) {
-            return ParsedResource(
-                kind = ResourceKind.LOON_CONF,
-                sourceName = hint,
-                notes = listOf("完整 Loon .conf 会由 LoonConfConverter 转换为 mihomo YAML 后保存为配置档案"),
-            )
         }
 
         // 3) Clash / Mihomo YAML
@@ -206,6 +263,7 @@ object UniversalResourceParser {
                 skippedProxies = nodes.filter { it.unsupportedReason.isNotBlank() }
                     .map { "${it.name}（${it.unsupportedReason}）" },
                 notes = listOf("完整 Clash YAML 可直接作为配置档案启用；解析出的 ${nodes.size} 个节点也可同步到节点列表"),
+                fullConfigSummary = clashSummary(text, nodes.count { it.unsupportedReason.isBlank() }),
             )
         }
 
@@ -243,6 +301,96 @@ object UniversalResourceParser {
         }
 
         return ParsedResource(ResourceKind.UNKNOWN, sourceName = hint, unknownLines = text.lineSequence().take(5).toList())
+    }
+
+    /**
+     * 判断完整 .conf 是否为 Surge 配置（与 Loon .conf 区分识别标题）。
+     *
+     * Surge 特征：文件名含 surge 的 .conf，或含 [General] 且带 Surge 特有键
+     * （loglevel / bypass-system）或特有段（[URL Rewrite] / [Header Rewrite] /
+     * [Body Rewrite] / [Map Local]）。出现明显 Loon 特征（skip-proxy 键、[Rewrite] /
+     * [Plugin] 段）或 .sgmodule 模块扩展名时不判为 Surge 完整配置。
+     * 无任何区分特征的 .conf 仍按 Loon 显示（两家语法高度重叠，无法可靠区分）。
+     */
+    private fun isSurgeConf(text: String, sections: List<String>, lowerHint: String): Boolean {
+        if (lowerHint.endsWith(".sgmodule") || lowerHint.endsWith(".lpx") || lowerHint.endsWith(".plugin")) return false
+        val hasLoonFeature = "rewrite" in sections || "plugin" in sections ||
+            Regex("(?im)^\\s*skip-proxy\\s*=").containsMatchIn(text)
+        if (hasLoonFeature) return false
+        if (lowerHint.endsWith(".conf") && lowerHint.contains("surge")) return true
+        if ("general" !in sections) return false
+        if (sections.any { it in setOf("url rewrite", "header rewrite", "body rewrite", "map local") }) return true
+        return Regex("(?im)^\\s*(loglevel|bypass-system)\\s*=").containsMatchIn(text)
+    }
+
+    /** .conf 的 [Rule] 段是否含 FINAL / MATCH 兜底规则（真实条目，而非转换器自动追加）。 */
+    private fun hasFinalRule(text: String): Boolean {
+        var inRule = false
+        for (rawLine in text.lineSequence()) {
+            val line = rawLine.trim()
+            val section = Regex("^\\[([^\\]]+)]$").find(line)
+            if (section != null) {
+                inRule = section.groupValues[1].trim().lowercase(Locale.US) == "rule"
+                continue
+            }
+            if (!inRule || line.isEmpty() || line.startsWith("#") || line.startsWith(";")) continue
+            val type = line.substringBefore(',').trim().uppercase(Locale.US)
+            if (type == "FINAL" || type == "MATCH") return true
+        }
+        return false
+    }
+
+    /** Clash YAML 顶层段条目计数（块风格列表项 + 非空流风格至少计 1），供完整配置预览使用。 */
+    private fun clashSummary(text: String, proxyCount: Int): FullConfigSummary {
+        var groups = 0
+        var rules = 0
+        var providers = 0
+        var ruleProviders = 0
+        var hosts = 0
+        var current = ""
+        var entryIndent = -1
+        val topKey = Regex("^([A-Za-z][A-Za-z0-9_-]*)\\s*:(.*)$")
+        for (rawLine in text.lineSequence()) {
+            val line = rawLine.trimEnd()
+            if (line.isBlank() || line.trimStart().startsWith("#")) continue
+            val top = if (!line.first().isWhitespace()) topKey.find(line) else null
+            if (top != null) {
+                current = top.groupValues[1].lowercase(Locale.US)
+                entryIndent = -1
+                val inline = top.groupValues[2].trim()
+                // 流风格非空值（如 rules: [MATCH,DIRECT]）至少有 1 条，避免预览误报为空
+                if (inline.isNotEmpty() && inline != "[]" && inline != "{}") {
+                    when (current) {
+                        "proxy-groups" -> groups = maxOf(groups, 1)
+                        "rules" -> rules = maxOf(rules, 1)
+                        "proxy-providers" -> providers = maxOf(providers, 1)
+                        "rule-providers" -> ruleProviders = maxOf(ruleProviders, 1)
+                        "hosts" -> hosts = maxOf(hosts, 1)
+                    }
+                }
+                continue
+            }
+            val trimmed = line.trimStart()
+            // 只数段内首个条目的缩进层级，嵌套列表（如策略组内的 proxies）不重复计数
+            val indent = line.length - trimmed.length
+            if (entryIndent < 0) entryIndent = indent
+            if (indent != entryIndent) continue
+            when (current) {
+                "proxy-groups" -> if (trimmed.startsWith("- ") || trimmed == "-") groups++
+                "rules" -> if (trimmed.startsWith("- ") || trimmed == "-") rules++
+                "proxy-providers" -> if (Regex("^[A-Za-z0-9_\"'][^:]*:\\s*$").matches(trimmed)) providers++
+                "rule-providers" -> if (Regex("^[A-Za-z0-9_\"'][^:]*:\\s*$").matches(trimmed)) ruleProviders++
+                "hosts" -> if (trimmed.contains(':')) hosts++
+            }
+        }
+        return FullConfigSummary(
+            proxies = proxyCount,
+            providers = providers,
+            groups = groups,
+            rules = rules,
+            ruleProviders = ruleProviders,
+            hosts = hosts,
+        )
     }
 
     // ============================================================ 节点解析
@@ -1029,17 +1177,36 @@ object UniversalResourceParser {
     /** 统一兼容性摘要：每行 = 标题 + 数量 + 状态（已生效 / 需 Root MitM / 已跳过）。 */
     fun compatLines(r: ParsedResource): List<CompatLine> {
         val out = ArrayList<CompatLine>()
-        if (r.proxies.isNotEmpty()) {
-            out.add(CompatLine("节点", r.proxies.size, CompatStatus.EFFECTIVE, "解析为真实 mihomo 节点（可写入节点列表 / proxies）"))
+        val summary = r.fullConfigSummary
+        val proxyCount = maxOf(r.proxies.size, summary?.proxies ?: 0)
+        if (proxyCount > 0) {
+            out.add(CompatLine("节点", proxyCount, CompatStatus.EFFECTIVE, "解析为真实 mihomo 节点（可写入节点列表 / proxies）"))
         }
         if (r.skippedProxies.isNotEmpty()) {
             out.add(CompatLine("不支持的节点", r.skippedProxies.size, CompatStatus.SKIPPED, r.skippedProxies.first().take(60)))
         }
-        if (r.rules.isNotEmpty()) {
-            out.add(CompatLine("规则", r.rules.size, CompatStatus.EFFECTIVE, "转换为 mihomo rules"))
+        if (summary != null && summary.providers > 0) {
+            out.add(CompatLine("订阅", summary.providers, CompatStatus.EFFECTIVE, "转换为 proxy-providers"))
         }
-        if (r.hosts.isNotEmpty()) {
-            out.add(CompatLine("Host 映射", r.hosts.size, CompatStatus.EFFECTIVE, "写入 hosts"))
+        if (summary != null && summary.filters > 0) {
+            out.add(CompatLine("筛选", summary.filters, CompatStatus.EFFECTIVE, "转换为带 filter 的策略组"))
+        }
+        if (summary != null && summary.groups > 0) {
+            out.add(CompatLine("策略组", summary.groups, CompatStatus.EFFECTIVE, "转换为 mihomo proxy-groups"))
+        }
+        val ruleCount = maxOf(r.rules.size, summary?.rules ?: 0)
+        if (ruleCount > 0) {
+            out.add(CompatLine("规则", ruleCount, CompatStatus.EFFECTIVE, "转换为 mihomo rules"))
+        }
+        if (summary != null && summary.ruleProviders > 0) {
+            out.add(CompatLine("远程规则集", summary.ruleProviders, CompatStatus.EFFECTIVE, "转换为 rule-providers"))
+        }
+        val hostCount = maxOf(r.hosts.size, summary?.hosts ?: 0)
+        if (hostCount > 0) {
+            out.add(CompatLine("Host 映射", hostCount, CompatStatus.EFFECTIVE, "写入 hosts"))
+        }
+        if (summary != null && summary.dnsPolicies > 0) {
+            out.add(CompatLine("DNS 分流", summary.dnsPolicies, CompatStatus.EFFECTIVE, "写入 dns.nameserver-policy"))
         }
         if (r.skippedRules.isNotEmpty()) {
             out.add(CompatLine("不支持的规则", r.skippedRules.size, CompatStatus.SKIPPED, r.skippedRules.first().take(60)))
@@ -1065,10 +1232,17 @@ object UniversalResourceParser {
     /** 一行摘要（日志 / 通知用）：`节点 32 · 规则 12 · 复写 3（需 Root MitM）`。 */
     fun summaryLine(r: ParsedResource): String {
         val parts = ArrayList<String>()
-        if (r.proxies.isNotEmpty()) parts.add("节点 ${r.proxies.size}")
+        val summary = r.fullConfigSummary
+        val proxyCount = maxOf(r.proxies.size, summary?.proxies ?: 0)
+        if (proxyCount > 0) parts.add("节点 $proxyCount")
         if (r.skippedProxies.isNotEmpty()) parts.add("跳过节点 ${r.skippedProxies.size}")
-        if (r.rules.isNotEmpty()) parts.add("规则 ${r.rules.size}")
-        if (r.hosts.isNotEmpty()) parts.add("Host ${r.hosts.size}")
+        if (summary != null && summary.providers > 0) parts.add("订阅 ${summary.providers}")
+        if (summary != null && summary.groups > 0) parts.add("策略组 ${summary.groups}")
+        val ruleCount = maxOf(r.rules.size, summary?.rules ?: 0)
+        if (ruleCount > 0) parts.add("规则 $ruleCount")
+        if (summary != null && summary.ruleProviders > 0) parts.add("远程规则集 ${summary.ruleProviders}")
+        val hostCount = maxOf(r.hosts.size, summary?.hosts ?: 0)
+        if (hostCount > 0) parts.add("Host $hostCount")
         if (r.skippedRules.isNotEmpty()) parts.add("跳过规则 ${r.skippedRules.size}")
         val mitm = r.rewrites.size + r.mapLocal.size + r.scripts.size + r.mitmHosts.size
         if (mitm > 0) parts.add("需 Root MitM $mitm 项")
