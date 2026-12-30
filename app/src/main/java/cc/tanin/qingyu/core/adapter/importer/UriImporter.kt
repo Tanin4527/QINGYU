@@ -13,8 +13,11 @@ import cc.tanin.qingyu.core.adapter.ValidationResult
 import cc.tanin.qingyu.core.adapter.ValidationSeverity
 import cc.tanin.qingyu.core.loon.UriParser
 import cc.tanin.qingyu.core.model.ConfigMetadata
+import cc.tanin.qingyu.core.model.ProxyGroupSpec
+import cc.tanin.qingyu.core.model.ProxyGroupType
 import cc.tanin.qingyu.core.model.ProxySpec
 import cc.tanin.qingyu.core.model.QingyuConfig
+import cc.tanin.qingyu.core.model.RuleSpec
 import cc.tanin.qingyu.core.model.TlsSpec
 import cc.tanin.qingyu.core.model.TransportSpec
 import java.util.Locale
@@ -25,6 +28,12 @@ import java.util.Locale
  * 薄封装现有 [UriParser]（解析逻辑不推倒重写），外层把
  * [UriParser.ParsedUriNode] 映射成 IR 的 [ProxySpec]，输出
  * [ImportResult]（QingyuConfig + LossReport）。
+ *
+ * 纯 URI / Base64 订阅没有策略组与规则，导入时自动补齐默认
+ * 「节点选择」（select）+「自动选择」（url-test）策略组与兜底
+ * `MATCH,节点选择` 规则，使导出 YAML 可直接通过 mihomo -t。
+ * 节点重名自动加 ` 2` / ` 3` 后缀；默认组名与 mihomo 内置策略名
+ * 预先占用，节点同名时同样改名，避免 duplicate proxy name。
  *
  * 零静默丢失：不支持的协议、缺失的必填字段、解析失败的行、
  * 未映射的查询参数、重名改名，全部写入 LossReport；损失条目只含
@@ -71,7 +80,9 @@ class UriImporter : ConfigImporter {
 
         val proxies = ArrayList<ProxySpec>()
         val losses = ArrayList<LossItem>()
-        val usedNames = HashSet<String>()
+        // 默认策略组名与 mihomo 内置策略名先占位，节点同名时自动改名，
+        // 避免 proxies 与 proxy-groups 共用命名空间时 duplicate proxy name。
+        val usedNames = HashSet(RESERVED_NAMES)
         collectLines(text, depth = 0, proxies = proxies, losses = losses, usedNames = usedNames)
 
         if (proxies.isEmpty()) {
@@ -108,6 +119,8 @@ class UriImporter : ConfigImporter {
                     sourceFormat = sniffed.format.id,
                 ),
                 proxies = proxies,
+                proxyGroups = defaultGroups(proxies),
+                rules = listOf(RuleSpec(type = "MATCH", policy = SELECT_GROUP_NAME)),
             ),
             lossReport = lossReport,
             validation = validation,
@@ -383,7 +396,32 @@ class UriImporter : ConfigImporter {
         )
     }
 
-    /** 重名节点确定性改名为 `name (2)`、`name (3)`… 并记 INFO 损失。 */
+    /**
+     * 默认策略组：「节点选择」select（首选「自动选择」，其后全部节点
+     * 与 DIRECT 兜底）+「自动选择」url-test（全部节点，测速参数与
+     * DefaultTemplate 的「自动选择」一致）。成员只引用已导入节点名
+     * （重名已去重），保证 MihomoAdapter 渲染后引用完整。
+     */
+    private fun defaultGroups(proxies: List<ProxySpec>): List<ProxyGroupSpec> {
+        val nodeNames = proxies.map { it.name }
+        return listOf(
+            ProxyGroupSpec(
+                name = SELECT_GROUP_NAME,
+                type = ProxyGroupType.SELECT,
+                proxies = listOf(AUTO_GROUP_NAME) + nodeNames + "DIRECT",
+            ),
+            ProxyGroupSpec(
+                name = AUTO_GROUP_NAME,
+                type = ProxyGroupType.URL_TEST,
+                proxies = nodeNames,
+                url = "http://www.gstatic.com/generate_204",
+                intervalSeconds = 300,
+                tolerance = 50,
+            ),
+        )
+    }
+
+    /** 重名节点确定性改名为 `name 2`、`name 3`… 并记 INFO 损失。 */
     private fun dedupeName(
         spec: ProxySpec,
         losses: MutableList<LossItem>,
@@ -391,10 +429,10 @@ class UriImporter : ConfigImporter {
     ): ProxySpec {
         if (usedNames.add(spec.name)) return spec
         var suffix = 2
-        var candidate = "${spec.name} ($suffix)"
+        var candidate = "${spec.name} $suffix"
         while (!usedNames.add(candidate)) {
             suffix++
-            candidate = "${spec.name} ($suffix)"
+            candidate = "${spec.name} $suffix"
         }
         losses += LossItem(
             severity = LossSeverity.INFO,
@@ -456,6 +494,14 @@ class UriImporter : ConfigImporter {
     }
 
     private companion object {
+        const val SELECT_GROUP_NAME = "节点选择"
+        const val AUTO_GROUP_NAME = "自动选择"
+
+        /** 与默认组 / mihomo 内置策略同名的节点必须改名。 */
+        val RESERVED_NAMES = setOf(
+            SELECT_GROUP_NAME, AUTO_GROUP_NAME,
+            "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL",
+        )
         val NONE_VALUED_KEYS = setOf("encryption", "headertype", "header-type")
         val MAPPED_QUERY_KEYS = setOf(
             "sni", "peer", "alpn", "mport", "ports", "hopinterval", "hop-interval",

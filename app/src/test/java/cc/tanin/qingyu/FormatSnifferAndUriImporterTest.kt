@@ -4,7 +4,9 @@ import cc.tanin.qingyu.core.adapter.FormatSniffer
 import cc.tanin.qingyu.core.adapter.ImportOptions
 import cc.tanin.qingyu.core.adapter.LossSeverity
 import cc.tanin.qingyu.core.adapter.SourceFormat
+import cc.tanin.qingyu.core.adapter.engine.MihomoAdapter
 import cc.tanin.qingyu.core.adapter.importer.UriImporter
+import cc.tanin.qingyu.core.model.ProxyGroupType
 import cc.tanin.qingyu.core.model.ProxySpec
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -318,7 +320,7 @@ class FormatSnifferAndUriImporterTest {
         val text = listOf(ssUri("HK"), ssUri("HK"), ssUri("HK")).joinToString("\n")
         val result = importer.importConfig(text)
         assertEquals(
-            listOf("HK", "HK (2)", "HK (3)"),
+            listOf("HK", "HK 2", "HK 3"),
             result.config!!.proxies.map { it.name },
         )
         assertEquals(2, result.lossReport.items.count { it.code == "proxy.duplicate-name" })
@@ -351,5 +353,158 @@ class FormatSnifferAndUriImporterTest {
         val empty = importer.importConfig("")
         assertNull(empty.config)
         assertEquals("format.empty", empty.validation.errors.single().code)
+    }
+
+    // ------------------------------------------------- URI-120 回归
+
+    @Test
+    fun sniffEveryUriProtocolSingleAndMultiLine() {
+        val singles = listOf(
+            ssUri(),
+            vmessUri(),
+            vlessUri(),
+            "trojan://password@sg.example.com:443?sni=sg.example.com#SG-Trojan",
+            "hysteria2://password@us.example.com:443?sni=us.example.com#US-Hy2",
+            "hy2://password@us.example.com:443?sni=us.example.com#US-Hy2-Alias",
+            "tuic://$uuid:password@kr.example.com:443?sni=kr.example.com#KR-TUIC",
+            "socks5://user:password@proxy.example.com:1080#SOCKS",
+            "socks5://proxy.example.com:1080#SOCKS-NoAuth",
+            "http://user:password@proxy.example.com:8080#HTTP",
+            "http://proxy.example.com:8080#HTTP-NoAuth",
+            "https://proxy.example.com:8443#HTTPS-NoAuth",
+        )
+        for (line in singles) {
+            assertEquals(line, SourceFormat.URI_LIST, FormatSniffer.sniff(line).format)
+        }
+        val multi = FormatSniffer.sniff(singles.joinToString("\n"))
+        assertEquals(SourceFormat.URI_LIST, multi.format)
+
+        // 带路径 / 查询串的 http(s) URL 是订阅地址，不是节点 URI。
+        assertEquals(
+            SourceFormat.UNKNOWN,
+            FormatSniffer.sniff("https://example.com:8443/sub?token=placeholder").format,
+        )
+        // 无凭据又无显式端口的 socks5 无法与普通主机名区分，不猜测。
+        assertEquals(
+            SourceFormat.UNKNOWN,
+            FormatSniffer.sniff("socks5://proxy.example.com#SOCKS").format,
+        )
+    }
+
+    @Test
+    fun sniffSurgeWeightedKeysBeatSharedKeys() {
+        // dns-server / skip-proxy 是 Loon·Surge 共用键（零权重），
+        // 不得把带 Surge 专有键的配置抢判成 Loon。
+        val surge = """
+            [General]
+            loglevel = notify
+            bypass-system = true
+            allow-wifi-access = false
+            internet-test-url = http://www.example.com/generate_204
+            proxy-test-url = http://www.example.com/generate_204
+            dns-server = 223.5.5.5
+            skip-proxy = 127.0.0.1, localhost
+            [Proxy]
+            HK = Shadowsocks, example.com, 8388, aes-256-gcm, "password"
+            [Rule]
+            FINAL,DIRECT
+        """.trimIndent()
+        val result = FormatSniffer.sniff(surge)
+        assertEquals(SourceFormat.SURGE_INI, result.format)
+        assertEquals("surge", result.format.id)
+
+        val surgeSections = """
+            [General]
+            dns-server = 223.5.5.5
+            [URL Rewrite]
+            ^https://example.com/ad reject
+            [Rule]
+            %APPEND% FINAL,DIRECT
+        """.trimIndent()
+        assertEquals(SourceFormat.SURGE_INI, FormatSniffer.sniff(surgeSections).format)
+    }
+
+    @Test
+    fun sniffLoonMarkersOutweighSurgeTestUrlKeys() {
+        // 只有 proxy-test-url（+2）不足以判 Surge，仍按 Loon（向后兼容）。
+        val loon = """
+            [General]
+            proxy-test-url = http://www.example.com/generate_204
+            resource-parser = https://example.com/parser.js
+            dns-server = 223.5.5.5
+            skip-proxy = 127.0.0.1
+            [Remote Proxy]
+            sub = https://example.com/sub
+            [Proxy]
+            HK = Shadowsocks, example.com, 8388, aes-256-gcm, "password"
+        """.trimIndent()
+        assertEquals(SourceFormat.LOON_INI, FormatSniffer.sniff(loon).format)
+    }
+
+    @Test
+    fun importAddsDefaultGroupsAndMatchRule() {
+        val text = listOf(ssUri(), "hy2://password@us.example.com:443?sni=us.example.com#US-Hy2")
+            .joinToString("\n")
+        val result = importer.importConfig(text)
+        assertTrue(result.isSuccess)
+        val config = result.config!!
+        assertEquals(listOf("HK-SS", "US-Hy2"), config.proxies.map { it.name })
+
+        assertEquals(2, config.proxyGroups.size)
+        val select = config.proxyGroups[0]
+        assertEquals("节点选择", select.name)
+        assertEquals(ProxyGroupType.SELECT, select.type)
+        assertEquals(listOf("自动选择", "HK-SS", "US-Hy2", "DIRECT"), select.proxies)
+
+        val auto = config.proxyGroups[1]
+        assertEquals("自动选择", auto.name)
+        assertEquals(ProxyGroupType.URL_TEST, auto.type)
+        assertEquals(listOf("HK-SS", "US-Hy2"), auto.proxies)
+        assertTrue(auto.url.isNotBlank())
+        assertTrue(auto.intervalSeconds > 0)
+
+        assertEquals(1, config.rules.size)
+        assertEquals("MATCH", config.rules.single().type)
+        assertEquals("节点选择", config.rules.single().policy)
+
+        // 经 MihomoAdapter 序列化合法：无校验错误，含默认组与兜底规则。
+        val adapter = MihomoAdapter()
+        assertTrue(adapter.validate(config).errors.toString(), adapter.validate(config).isValid)
+        val rendered = adapter.render(config)
+        assertTrue(rendered.validation.errors.toString(), rendered.isSuccess)
+        val yaml = rendered.content!!
+        assertTrue(yaml.contains("proxy-groups:"))
+        assertTrue(yaml.contains("type: url-test"))
+        assertTrue(yaml.contains("- \"MATCH,节点选择\""))
+    }
+
+    @Test
+    fun importBase64UrlSafeNoPaddingAlsoGetsDefaultGroups() {
+        val plain = listOf(ssUri("HK"), ssUri("HK"), "garbage line").joinToString("\n")
+        val encoded = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(plain.toByteArray(Charsets.UTF_8))
+        val result = importer.importConfig(encoded)
+        assertTrue(result.isSuccess)
+        val config = result.config!!
+        // 重名加 ` 2` 后缀，坏行进 LossReport 不中断整份订阅。
+        assertEquals(listOf("HK", "HK 2"), config.proxies.map { it.name })
+        assertTrue(result.lossReport.items.any { it.code == "import.unrecognized-line" })
+        assertTrue(result.lossReport.items.any { it.code == "proxy.duplicate-name" })
+        // 策略组成员引用去重后的节点名。
+        assertEquals(listOf("HK", "HK 2"), config.proxyGroups[1].proxies)
+        assertEquals("MATCH", config.rules.single().type)
+    }
+
+    @Test
+    fun importNodeNamedLikeDefaultGroupOrBuiltinIsRenamed() {
+        val text = listOf(ssUri("节点选择"), ssUri("自动选择"), ssUri("DIRECT")).joinToString("\n")
+        val result = importer.importConfig(text)
+        assertTrue(result.isSuccess)
+        assertEquals(
+            listOf("节点选择 2", "自动选择 2", "DIRECT 2"),
+            result.config!!.proxies.map { it.name },
+        )
+        // 节点 / 策略组共用命名空间无重名，MihomoAdapter 校验无错误。
+        assertTrue(MihomoAdapter().validate(result.config!!).isValid)
     }
 }
