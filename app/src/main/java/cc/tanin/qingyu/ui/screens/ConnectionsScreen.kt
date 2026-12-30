@@ -65,6 +65,7 @@ import cc.tanin.qingyu.ui.components.rememberQyHaptics
 import cc.tanin.qingyu.ui.theme.LocalQyColors
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Dispatchers
@@ -106,6 +107,9 @@ fun ConnectionsScreen(
     var recording by remember { mutableStateOf(true) }
     var foreground by remember { mutableStateOf(true) }
     var wsActive by remember { mutableStateOf(false) }
+    // WS-132：握手失败后的重连代次；递增即重跑下方 DisposableEffect 重新订阅。
+    var wsRetryAttempt by remember { mutableStateOf(0) }
+    val wsFailureCount = remember { AtomicInteger(0) }
     var live by remember { mutableStateOf(ConnectionsLogPolicy.cap(connections)) }
     var rates by remember { mutableStateOf<Map<String, ConnectionRate>>(emptyMap()) }
     var attributions by remember { mutableStateOf<Map<String, AppAttribution>>(emptyMap()) }
@@ -149,18 +153,37 @@ fun ConnectionsScreen(
         onDispose { owner?.lifecycle?.removeObserver(observer) }
     }
 
+    // WS-132：每次重组都取当前 activeApi（含本次运行实际端口/secret）；
+    // 控制器重启换了 api 实例时，下方 effect 以实例为键自动退订旧、订阅新。
+    val activeApi = if (connected) MihomoRuntime.activeApi() else null
+
     // WS 订阅生命周期：仅在打开页面 + 记录开启 + 前台 + 已连接时订阅，
     // 任一条件不满足或离开页面（onDispose）都显式 close 句柄释放 FD。
-    DisposableEffect(connected, recording, foreground) {
+    // 握手失败按退避自动重连（wsRetryAttempt 递增重跑本 effect），
+    // 不再一次失败就永久回落轮询；切后台/关记录时 onDispose 取消待重连。
+    DisposableEffect(activeApi, connected, recording, foreground, wsRetryAttempt) {
         if (!connected || !recording || !foreground) {
             wsActive = false
+            wsFailureCount.set(0)
             onDispose { }
         } else {
-            val api = MihomoRuntime.activeApi()
+            val api = activeApi
             if (api == null) {
                 wsActive = false
                 onDispose { }
             } else {
+                // 握手成功（onOpen）前不算已订阅，界面如实显示回落轮询。
+                wsActive = false
+                val retryScheduled = AtomicBoolean(false)
+                fun scheduleRetry() {
+                    // 同一次失败可能既走 onFailure 又被下方 isClosed 命中，只排一次。
+                    if (!retryScheduled.compareAndSet(false, true)) return
+                    val failures = wsFailureCount.incrementAndGet()
+                    handler.postDelayed(
+                        { wsRetryAttempt++ },
+                        ConnectionsLogPolicy.wsRetryDelayMs(failures),
+                    )
+                }
                 val handle = api.openConnectionsStream(
                     onSnapshot = { snapshot ->
                         val now = System.currentTimeMillis()
@@ -184,9 +207,18 @@ fun ConnectionsScreen(
                             }
                         }
                     },
-                    onFailure = { wsActive = false },
+                    onFailure = {
+                        wsActive = false
+                        scheduleRetry()
+                    },
+                    onOpen = {
+                        wsFailureCount.set(0)
+                        wsActive = true
+                    },
                 )
-                wsActive = !handle.isClosed
+                // 客户端已关闭等同步失败不会有回调：同样走退避重连，
+                // 重连时重新取 activeApi，拿到重启后的新端口/secret。
+                if (handle.isClosed) scheduleRetry()
                 onDispose {
                     handle.close()
                     handler.removeCallbacksAndMessages(null)

@@ -133,6 +133,55 @@ object ConnectionsLogPolicy {
     /** 快照里出现过的全部出口链路名（策略组筛选候选），按名称排序。 */
     fun chainNames(snapshot: MihomoConnections): List<String> =
         snapshot.connections.flatMap { it.chains }.filter { it.isNotBlank() }.distinct().sorted()
+
+    /**
+     * WS-132：/connections WS 失败后的重连退避（毫秒）。
+     * 第 1 次失败等 1 秒，之后 2 秒 / 5 秒，封顶 10 秒：控制器重启或端口
+     * 切换后能在数秒内自愈，又不会在内核未起时形成重连风暴。
+     */
+    fun wsRetryDelayMs(failureCount: Int): Long = when {
+        failureCount <= 1 -> 1_000L
+        failureCount == 2 -> 2_000L
+        failureCount == 3 -> 5_000L
+        else -> 10_000L
+    }
+}
+
+/**
+ * WS-132：/connections WebSocket URL 构建与失败原因脱敏（纯逻辑，可单测）。
+ *
+ * Mihomo 控制器的 WS 升级鉴权走 `?token=<secret>` 查询参数（浏览器 WS 无法
+ * 设置自定义 header，内核对升级请求认 token 参数）；此前只带 Authorization
+ * header，真机握手被拒、连接页恒回落轮询。这里以当前实际控制器 baseUrl
+ * （含随机端口）为基底拼 URL，secret 经 OkHttp 查询参数编码，绝不手拼字符串。
+ * URL 本身含 secret，任何日志都只能打 [redact] 处理后的文本。
+ */
+object ConnectionsWebSocketUrl {
+    /**
+     * 由控制器 baseUrl（如 `http://127.0.0.1:<实际端口>`）构建 WS URL：
+     * http→ws、https→wss，保留 host / 实际 port / 已有路径前缀，
+     * secret 非空时带 `?token=`（编码后）。baseUrl 非法时返回 null。
+     */
+    fun build(baseUrl: String, secret: String): String? {
+        val http = baseUrl.trim().trimEnd('/').toHttpUrlOrNull() ?: return null
+        val builder = http.newBuilder().addPathSegment("connections")
+        if (secret.isNotBlank()) builder.addQueryParameter("token", secret)
+        val url = builder.build().toString()
+        return if (http.isHttps) {
+            "wss://" + url.removePrefix("https://")
+        } else {
+            "ws://" + url.removePrefix("http://")
+        }
+    }
+
+    /** 失败原因脱敏：抹掉 secret 本体、`token=` 参数值与 Bearer 令牌，截断防刷屏。 */
+    fun redact(text: String?, secret: String): String {
+        var out = text.orEmpty()
+        if (secret.isNotBlank()) out = out.replace(secret, "***")
+        out = out.replace(Regex("(?i)(token=)[^&\\s]+"), "$1***")
+        out = out.replace(Regex("(?i)(Bearer\\s+)[^\\s]+"), "$1***")
+        return out.ifBlank { "未知原因" }.take(200)
+    }
 }
 
 /**
@@ -909,20 +958,34 @@ class MihomoApiClient(
     fun openConnectionsStream(
         onSnapshot: (MihomoConnections) -> Unit,
         onFailure: (Throwable?) -> Unit = {},
+        onOpen: () -> Unit = {},
     ): ConnectionsStreamHandle {
         if (isClosed) return ConnectionsStreamHandle(null)
-        val wsBase = when {
-            base().startsWith("https://") -> "wss://" + base().removePrefix("https://")
-            base().startsWith("http://") -> "ws://" + base().removePrefix("http://")
-            else -> base()
+        // WS-132：token 参数与 Authorization header 必须用同一份 secret 快照，
+        // 且 URL 以本客户端绑定的实际控制器 host/port 为基底（含随机端口）。
+        // Mihomo 对 WS 升级认 ?token=<secret>，只带 header 会被拒（真机已复现）。
+        val secret = runCatching { secretProvider() }.getOrDefault("")
+        val wsUrl = ConnectionsWebSocketUrl.build(base(), secret)
+        if (wsUrl == null) {
+            DiagLog.add("ENGINE", "/connections WebSocket 未发起：控制器地址无效")
+            runCatching { onFailure(IllegalStateException("控制器地址无效")) }
+            return ConnectionsStreamHandle(null)
         }
-        val request = authed("$wsBase/connections").get().build()
+        val request = Request.Builder()
+            .url(wsUrl)
+            .header("Authorization", "Bearer $secret")
+            .header("Accept", "application/json")
+            .get()
+            .build()
         // 回调可能在句柄赋值前就到达（连接秒失败）：先记 pending，建好句柄后补清理。
         val handleRef = java.util.concurrent.atomic.AtomicReference<ConnectionsStreamHandle?>(null)
         val pendingPeerClose = AtomicBoolean(false)
+        val pendingFailure =
+            java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
         fun peerClosed(t: Throwable?) {
             val handle = handleRef.get()
             if (handle == null) {
+                pendingFailure.set(t)
                 pendingPeerClose.set(true)
                 return
             }
@@ -931,6 +994,16 @@ class MihomoApiClient(
             if (wasOpen) runCatching { onFailure(t) }
         }
         val listener = object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                // 握手真正成功才通知 UI 切「已订阅」，不再建连即乐观置真。
+                if (handleRef.get()?.isClosed == true) return
+                DiagLog.add(
+                    "ENGINE",
+                    "/connections WebSocket 已连通（控制器端口 ${request.url.port}）",
+                )
+                runCatching { onOpen() }
+            }
+
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (handleRef.get()?.isClosed == true) return
                 // 只认带 connections 字段的帧，错误帧 / 心跳文本不推给 UI 冒充空快照。
@@ -939,10 +1012,26 @@ class MihomoApiClient(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (code != 1000) {
+                    DiagLog.add(
+                        "ENGINE",
+                        "/connections WebSocket 被对端关闭：code=$code " +
+                            ConnectionsWebSocketUrl.redact(reason, secret),
+                    )
+                }
                 peerClosed(null)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                val httpCode = response?.code
+                // 握手失败打脱敏原因（HTTP 码 + 异常），绝不打印含 token 的 URL。
+                DiagLog.add(
+                    "ENGINE",
+                    "/connections WebSocket 握手/连接失败：" +
+                        (httpCode?.let { "HTTP $it · " } ?: "") +
+                        "${t.javaClass.simpleName}: " +
+                        ConnectionsWebSocketUrl.redact(t.message, secret),
+                )
                 runCatching { response?.close() }
                 peerClosed(t)
             }
@@ -955,7 +1044,7 @@ class MihomoApiClient(
         activeConnectionStreams.add(handle)
         // close() 与建连竞态、或对端在句柄建好前已关闭时，立即清理，不能漏网成 CLOSE-WAIT。
         if (isClosed) handle.close()
-        if (pendingPeerClose.get()) peerClosed(null)
+        if (pendingPeerClose.get()) peerClosed(pendingFailure.get())
         return handle
     }
 
