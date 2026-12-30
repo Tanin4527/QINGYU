@@ -73,6 +73,55 @@ object YamlExporter {
         raw.trim().uppercase(Locale.US) in setOf("URL-REGEX", "USER-AGENT", "PROTOCOL")
 
     /**
+     * RULE-111：rule-provider URL 规范化。GitHub 网页链接
+     * （github.com/<owner>/<repo>/blob/<branch>/<path>，含 /raw/ 形式）下载到的是
+     * HTML 页面而非规则文件本身——真机上多个 ruleset 因此被下成同一份
+     * <!DOCTYPE html> 页面并刷爆 parse classical rule 日志。这里统一改写为
+     * raw.githubusercontent.com 直链；已是 raw / CDN / 其它直链的一律原样保留，
+     * /tree/ 目录页无法推断具体文件，不改写。
+     */
+    fun normalizeRuleProviderUrl(raw: String): String {
+        val url = raw.trim().trim('"', '\'')
+        val m = Regex(
+            """^https?://(?:www\.)?github\.com/([^/\s]+)/([^/\s]+)/(?:blob|raw)/(.+)$""",
+            RegexOption.IGNORE_CASE,
+        ).find(url) ?: return url
+        val (owner, repo, rest) = m.destructured
+        // 去掉网页链接常见的 ?raw=true，其余 query / fragment 原样保留
+        val path = rest.substringBefore('?').substringBefore('#')
+        val query = rest.substringAfter('?', "").substringBefore('#')
+            .split('&').filter { it.isNotEmpty() && !it.equals("raw=true", ignoreCase = true) }
+        val fragment = rest.substringAfter('#', "")
+        return buildString {
+            append("https://raw.githubusercontent.com/$owner/$repo/$path")
+            if (query.isNotEmpty()) append('?').append(query.joinToString("&"))
+            if (fragment.isNotEmpty()) append('#').append(fragment)
+        }
+    }
+
+    /**
+     * RULE-111：按 URL 路径后缀（忽略 ?query / #fragment）推断 rule-provider 的
+     * mihomo `format`：.yaml / .yml → yaml；.list / .lsr / .snippet / .txt → text
+     * （Loon 文本规则集必须显式 format: text，否则 mihomo 按默认 yaml 解析必然失败）。
+     * URL 无可识别后缀时回落到规则集名称后缀；仍无法判断（含 .mrs 二进制格式，
+     * 其 behavior 不是 classical）时返回 null，由调用方不写 format、保持原语义。
+     */
+    fun ruleProviderFormat(url: String, nameHint: String = ""): String? {
+        fun bySuffix(value: String): String? {
+            val path = value.trim().trim('"', '\'')
+                .substringBefore('?').substringBefore('#')
+                .lowercase(Locale.US)
+            return when {
+                path.endsWith(".yaml") || path.endsWith(".yml") -> "yaml"
+                path.endsWith(".list") || path.endsWith(".lsr") ||
+                    path.endsWith(".snippet") || path.endsWith(".txt") -> "text"
+                else -> null
+            }
+        }
+        return bySuffix(url) ?: bySuffix(nameHint)
+    }
+
+    /**
      * fake-ip-filter 默认清单（S-02）：系统连通性 / captive portal / NTP / STUN / 局域网 /
      * VoWiFi 等必须拿真实 IP 的域名。导出时与用户 `dns.realIp` 合并去重，用户项在前。
      */
@@ -506,12 +555,23 @@ object YamlExporter {
         if (enabledSets.isNotEmpty()) {
             push("rule-providers:")
             enabledSets.forEach { s ->
-                val pathSafe = (s.name.ifBlank { "ruleset" }).replace(Regex("[^A-Za-z0-9_.-]"), "_")
+                // RULE-111：URL 先规范化（GitHub 网页链 → raw 直链），format 与
+                // 缓存 path 后缀随 URL 实际格式走——文本规则集写 format: text +
+                // .list 缓存，不再把 .list/.lsr 当 yaml 下载解析、也不再复用可能
+                // 已被 HTML 页面污染的旧 .yaml 缓存文件。
+                val url = normalizeRuleProviderUrl(s.url)
+                val format = ruleProviderFormat(url, s.name)
+                val baseName = (s.name.ifBlank { "ruleset" })
+                    .replace(Regex("(?i)\\.(yaml|yml|list|lsr|snippet|txt|mrs)$"), "")
+                    .replace(Regex("[^A-Za-z0-9_.-]"), "_")
+                    .ifBlank { "ruleset" }
+                val cacheExt = if (format == "text") "list" else "yaml"
                 push("  ${yamlStr(s.name)}:")
                 push("    type: http")
                 push("    behavior: classical")
-                push("    url: ${yamlStr(s.url)}")
-                push("    path: ./ruleset/$pathSafe.yaml")
+                if (format != null) push("    format: $format")
+                push("    url: ${yamlStr(url)}")
+                push("    path: ./ruleset/$baseName.$cacheExt")
                 push("    interval: 86400")
             }
             push("")

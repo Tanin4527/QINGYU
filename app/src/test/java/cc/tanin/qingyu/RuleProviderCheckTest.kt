@@ -3,10 +3,19 @@ package cc.tanin.qingyu
 import cc.tanin.qingyu.core.engine.MihomoApiClient
 import cc.tanin.qingyu.core.engine.MihomoRuleProvider
 import cc.tanin.qingyu.core.engine.RuleProvidersSummary
+import cc.tanin.qingyu.core.engine.isHtmlProviderContent
+import cc.tanin.qingyu.core.engine.isHtmlProviderFile
+import cc.tanin.qingyu.core.engine.sanitizeRuleProvidersYaml
+import cc.tanin.qingyu.core.loon.YamlExporter
+import cc.tanin.qingyu.core.model.AppState
+import cc.tanin.qingyu.core.model.RuleSetItem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
 
 /**
  * RULE-64 · 规则集静默失效检测单元测试：
@@ -163,5 +172,204 @@ class RuleProviderCheckTest {
         assertFalse(client.isLikelyHtmlChallenge(""))
         assertFalse(client.isLikelyHtmlChallenge("   \n  "))
         assertFalse(client.isLikelyHtmlChallenge(null))
+    }
+
+    // ============================================================ RULE-111 HTML 污染拦截
+
+    @Test
+    fun isHtmlProviderContentDetectsHtmlPages() {
+        assertTrue(isHtmlProviderContent("<!DOCTYPE html>\n<html lang=\"en\"><head><title>x</title></head>"))
+        assertTrue(isHtmlProviderContent("  \n\t<!doctype HTML><html><body>example</body></html>"))
+        assertTrue(isHtmlProviderContent("\uFEFF<HTML><body>example</body></HTML>"))
+        assertTrue(isHtmlProviderContent("\uFEFF  \n<html>"))
+        // 前部注释后紧跟 HTML 标记同样拦截
+        assertTrue(isHtmlProviderContent("<!-- example -->\n<html><body>x</body></html>"))
+    }
+
+    @Test
+    fun isHtmlProviderContentAllowsYamlAndTextRulesets() {
+        // 正常 yaml 规则集放行
+        assertFalse(isHtmlProviderContent("payload:\n  - DOMAIN-SUFFIX,example.com\n"))
+        assertFalse(isHtmlProviderContent("# comment\npayload:\n  - '+.example.com'\n"))
+        // 正常文本规则集放行（含 html 字样的规则不误报）
+        assertFalse(
+            isHtmlProviderContent(
+                "DOMAIN-SUFFIX,example.com\nDOMAIN-KEYWORD,html\nIP-CIDR,192.0.2.0/24,no-resolve\n",
+            ),
+        )
+        assertFalse(isHtmlProviderContent(""))
+        assertFalse(isHtmlProviderContent("   \n  "))
+        assertFalse(isHtmlProviderContent(null))
+    }
+
+    @Test
+    fun isHtmlProviderFileReadsOnlyHeadAndFlagsPollutedCache() {
+        val dir = Files.createTempDirectory("rule111").toFile()
+        try {
+            val html = File(dir, "AI.yaml").apply {
+                writeText("<!DOCTYPE html>\n<html><body>" + "x".repeat(5000) + "</body></html>")
+            }
+            val yaml = File(dir, "Netflix_4.yaml").apply {
+                writeText("payload:\n  - DOMAIN-SUFFIX,example.com\n")
+            }
+            val text = File(dir, "CN.list").apply {
+                writeText("DOMAIN-SUFFIX,example.com\nDOMAIN-KEYWORD,html\n")
+            }
+            val empty = File(dir, "empty.yaml").apply { writeText("") }
+            assertTrue(isHtmlProviderFile(html))
+            assertFalse(isHtmlProviderFile(yaml))
+            assertFalse(isHtmlProviderFile(text))
+            assertFalse(isHtmlProviderFile(empty))
+            assertFalse(isHtmlProviderFile(File(dir, "missing.yaml")))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    // ============================================================ RULE-111 URL / format 核对
+
+    @Test
+    fun normalizeRuleProviderUrlRewritesGithubPageLinksToRaw() {
+        assertEquals(
+            "https://raw.githubusercontent.com/example-owner/example-repo/main/rules/AI.list",
+            YamlExporter.normalizeRuleProviderUrl(
+                "https://github.com/example-owner/example-repo/blob/main/rules/AI.list",
+            ),
+        )
+        assertEquals(
+            "https://raw.githubusercontent.com/example-owner/example-repo/main/rules/CN.lsr",
+            YamlExporter.normalizeRuleProviderUrl(
+                "https://github.com/example-owner/example-repo/blob/main/rules/CN.lsr?raw=true",
+            ),
+        )
+        assertEquals(
+            "https://raw.githubusercontent.com/example-owner/example-repo/main/rules/LAN.list",
+            YamlExporter.normalizeRuleProviderUrl(
+                "https://www.github.com/example-owner/example-repo/raw/main/rules/LAN.list",
+            ),
+        )
+        // 已是直链 / 其它 CDN 原样保留
+        assertEquals(
+            "https://raw.githubusercontent.com/example-owner/example-repo/main/rules/AI.list",
+            YamlExporter.normalizeRuleProviderUrl(
+                "https://raw.githubusercontent.com/example-owner/example-repo/main/rules/AI.list",
+            ),
+        )
+        assertEquals(
+            "https://example.com/rules/AI.list",
+            YamlExporter.normalizeRuleProviderUrl("https://example.com/rules/AI.list"),
+        )
+        // 目录页无法推断文件，不改写
+        assertEquals(
+            "https://github.com/example-owner/example-repo/tree/main/rules",
+            YamlExporter.normalizeRuleProviderUrl("https://github.com/example-owner/example-repo/tree/main/rules"),
+        )
+    }
+
+    @Test
+    fun ruleProviderFormatMatchesUrlSuffix() {
+        assertEquals("text", YamlExporter.ruleProviderFormat("https://example.com/rules/AI.list"))
+        assertEquals("text", YamlExporter.ruleProviderFormat("https://example.com/rules/CN.lsr"))
+        assertEquals("text", YamlExporter.ruleProviderFormat("https://example.com/rules/LAN.txt?v=1"))
+        assertEquals("text", YamlExporter.ruleProviderFormat("https://example.com/rules/x.snippet#frag"))
+        assertEquals("yaml", YamlExporter.ruleProviderFormat("https://example.com/rules/Netflix_4.yaml"))
+        assertEquals("yaml", YamlExporter.ruleProviderFormat("https://example.com/rules/x.yml"))
+        // URL 无后缀时回落名称后缀；都无法判断时不猜
+        assertEquals("text", YamlExporter.ruleProviderFormat("https://example.com/rules", "AI.list"))
+        assertNull(YamlExporter.ruleProviderFormat("https://example.com/rules", "AI"))
+        assertNull(YamlExporter.ruleProviderFormat("https://example.com/rules/x.mrs", "AI.mrs"))
+    }
+
+    @Test
+    fun sanitizeRuleProvidersYamlFixesUrlFormatAndPath() {
+        val yaml = """
+            proxy-providers:
+              sub:
+                type: http
+                url: "https://github.com/example-owner/example-repo/blob/main/sub.yaml"
+                path: ./providers/sub.yaml
+            rule-providers:
+              AI:
+                type: http
+                behavior: classical
+                format: yaml
+                url: "https://github.com/example-owner/example-repo/blob/main/rules/AI.list"
+                path: ./ruleset/AI.yaml
+                interval: 86400
+              Netflix_4:
+                type: http
+                behavior: classical
+                url: "https://example.com/rules/Netflix_4.yaml"
+                path: ./ruleset/Netflix_4.yaml
+            rules:
+              - RULE-SET,AI,PROXY
+              - MATCH,DIRECT
+        """.trimIndent()
+        val result = sanitizeRuleProvidersYaml(yaml)
+        // GitHub 网页链 → raw 直链，format 纠正为 text，缓存 path 对齐 .list
+        assertTrue(result.yaml.contains("https://raw.githubusercontent.com/example-owner/example-repo/main/rules/AI.list"))
+        assertTrue(result.yaml.contains("format: text"))
+        assertTrue(result.yaml.contains("path: \"./ruleset/AI.list\""))
+        // yaml 规则集补显式 format: yaml，path 不动
+        assertTrue(result.yaml.contains("format: yaml"))
+        assertTrue(result.yaml.contains("path: ./ruleset/Netflix_4.yaml"))
+        // proxy-providers 段不碰
+        assertTrue(result.yaml.contains("https://github.com/example-owner/example-repo/blob/main/sub.yaml"))
+        assertTrue(result.notes.isNotEmpty())
+        // 幂等：再修正一次无变化、无新说明
+        val again = sanitizeRuleProvidersYaml(result.yaml)
+        assertEquals(result.yaml, again.yaml)
+        assertEquals(emptyList<String>(), again.notes)
+    }
+
+    @Test
+    fun sanitizeRuleProvidersYamlLeavesCorrectConfigUntouched() {
+        val yaml = """
+            rule-providers:
+              CN_REGION:
+                type: http
+                behavior: classical
+                format: text
+                url: "https://raw.githubusercontent.com/example-owner/example-repo/main/rules/CN.lsr"
+                path: ./ruleset/CN_REGION.list
+            rules:
+              - MATCH,DIRECT
+        """.trimIndent()
+        val result = sanitizeRuleProvidersYaml(yaml)
+        assertEquals(yaml, result.yaml)
+        assertEquals(emptyList<String>(), result.notes)
+        // 无 rule-providers 段原样返回
+        assertEquals("rules:\n  - MATCH,DIRECT", sanitizeRuleProvidersYaml("rules:\n  - MATCH,DIRECT").yaml)
+    }
+
+    @Test
+    fun yamlExporterExportsMatchingFormatAndRawUrl() {
+        val state = AppState(
+            ruleSets = listOf(
+                RuleSetItem(
+                    id = "rs_ai",
+                    name = "AI",
+                    url = "https://github.com/example-owner/example-repo/blob/main/rules/AI.list",
+                    action = "proxy",
+                    target = "PROXY",
+                    on = true,
+                ),
+                RuleSetItem(
+                    id = "rs_nf",
+                    name = "Netflix_4.yaml",
+                    url = "https://example.com/rules/Netflix_4.yaml",
+                    action = "proxy",
+                    target = "PROXY",
+                    on = true,
+                ),
+            ),
+        )
+        val yaml = YamlExporter.buildYaml(state)
+        assertTrue(yaml.contains("format: text"))
+        assertTrue(yaml.contains("https://raw.githubusercontent.com/example-owner/example-repo/main/rules/AI.list"))
+        assertTrue(yaml.contains("path: ./ruleset/AI.list"))
+        assertTrue(yaml.contains("format: yaml"))
+        assertTrue(yaml.contains("path: ./ruleset/Netflix_4.yaml"))
+        assertFalse(yaml.contains("github.com/example-owner"))
     }
 }
