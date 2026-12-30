@@ -5,6 +5,7 @@ import cc.tanin.qingyu.core.engine.MihomoRuleProvider
 import cc.tanin.qingyu.core.engine.RuleProvidersSummary
 import cc.tanin.qingyu.core.engine.isHtmlProviderContent
 import cc.tanin.qingyu.core.engine.isHtmlProviderFile
+import cc.tanin.qingyu.core.engine.cleanHtmlRuleProviderCaches
 import cc.tanin.qingyu.core.engine.sanitizeRuleProvidersYaml
 import cc.tanin.qingyu.core.loon.YamlExporter
 import cc.tanin.qingyu.core.model.AppState
@@ -371,5 +372,115 @@ class RuleProviderCheckTest {
         assertTrue(yaml.contains("format: yaml"))
         assertTrue(yaml.contains("path: ./ruleset/Netflix_4.yaml"))
         assertFalse(yaml.contains("github.com/example-owner"))
+    }
+
+    // ============================================================ RULE-114 kelee 直链与缓存防污染
+
+    @Test
+    fun normalizeRuleProviderUrlRewritesKnownKeleeRulesToRealDirectLinks() {
+        val cases = mapOf(
+            "https://kelee.one/rules/TikTok.lsr" to "https://rule.kelee.one/Loon/TikTok.lsr",
+            "https://kelee.one/rules/AI.lsr" to "https://rule.kelee.one/Loon/OpenAI.lsr",
+            "https://kelee.one/rules/SpeedtestInternational.lsr" to "https://rule.kelee.one/Loon/Speedtest.lsr",
+            "https://kelee.one/rules/LAN_SPLITTER.lsr" to "https://rule.kelee.one/Loon/Lan.lsr",
+            "https://kelee.one/rules/REGION_SPLITTER.lsr" to "https://rule.kelee.one/Loon/ChinaMax.lsr",
+        )
+        for ((from, to) in cases) {
+            assertEquals(to, YamlExporter.normalizeRuleProviderUrl(from))
+            assertFalse(YamlExporter.isUnmappedKeleeRulesUrl(from))
+            // 已是真实直链原样保留
+            assertEquals(to, YamlExporter.normalizeRuleProviderUrl(to))
+        }
+        // 未知 kelee 文件不猜测映射，原样保留且可被识别为待告警
+        val unknown = "https://kelee.one/rules/UnknownExample.lsr"
+        assertEquals(unknown, YamlExporter.normalizeRuleProviderUrl(unknown))
+        assertTrue(YamlExporter.isUnmappedKeleeRulesUrl(unknown))
+        assertFalse(YamlExporter.isUnmappedKeleeRulesUrl("https://example.com/rules/AI.lsr"))
+        // 脱敏：去掉 userinfo 与 query / fragment
+        assertEquals(
+            "https://kelee.one/rules/AI.lsr",
+            YamlExporter.redactedRuleProviderUrl("https://user:example-pass@kelee.one/rules/AI.lsr?token=example-secret#frag"),
+        )
+    }
+
+    @Test
+    fun sanitizeRuleProvidersYamlRewritesKeleeAndWarnsOnUnknown() {
+        val yaml = """
+            rule-providers:
+              AI:
+                type: http
+                behavior: classical
+                url: "https://kelee.one/rules/AI.lsr"
+                path: ./ruleset/AI.yaml
+              Mystery:
+                type: http
+                behavior: classical
+                format: text
+                url: "https://kelee.one/rules/UnknownExample.lsr?token=example-secret"
+                path: ./ruleset/Mystery.list
+            rules:
+              - MATCH,DIRECT
+        """.trimIndent()
+        val result = sanitizeRuleProvidersYaml(yaml)
+        assertTrue(result.yaml.contains("https://rule.kelee.one/Loon/OpenAI.lsr"))
+        assertFalse(result.yaml.contains("kelee.one/rules/AI.lsr"))
+        // .lsr 文本规则集 format 对齐为 text，缓存 path 对齐 .list
+        assertTrue(result.yaml.contains("format: text"))
+        assertTrue(result.yaml.contains("path: \"./ruleset/AI.list\""))
+        // 未知 kelee 明确告警，且告警不含查询参数敏感值
+        val warning = result.notes.firstOrNull { it.contains("未知 kelee.one/rules") }
+        assertTrue(warning != null)
+        assertTrue(warning!!.contains("https://kelee.one/rules/UnknownExample.lsr"))
+        assertFalse(warning.contains("example-secret"))
+        // YAML 幂等：再修正一次内容不变
+        assertEquals(result.yaml, sanitizeRuleProvidersYaml(result.yaml).yaml)
+    }
+
+    @Test
+    fun cleanHtmlRuleProviderCachesDeletesPollutedAndKeepsRealRules() {
+        val workDir = Files.createTempDirectory("rule114").toFile()
+        try {
+            val ruleset = File(workDir, "ruleset").apply { mkdirs() }
+            val polluted = File(ruleset, "AI.list").apply {
+                writeText("<!DOCTYPE html>\n<html><body>" + "x".repeat(5000) + "</body></html>")
+            }
+            val orphan = File(ruleset, "Orphan.yaml").apply {
+                writeText("\uFEFF  \n<HTML><body>example</body></HTML>")
+            }
+            val real = File(ruleset, "CN.list").apply {
+                writeText("DOMAIN-SUFFIX,example.com\nDOMAIN-KEYWORD,html\n")
+            }
+            val yaml = """
+                rule-providers:
+                  AI:
+                    type: http
+                    behavior: classical
+                    format: text
+                    url: "https://rule.kelee.one/Loon/OpenAI.lsr?token=example-secret"
+                    path: ./ruleset/AI.list
+                  CN:
+                    type: http
+                    behavior: classical
+                    format: text
+                    url: "https://example.com/rules/CN.list"
+                    path: ./ruleset/CN.list
+                rules:
+                  - MATCH,DIRECT
+            """.trimIndent()
+            val warnings = cleanHtmlRuleProviderCaches(workDir, yaml)
+            // HTML 污染缓存（含孤儿文件）删除，正常规则文件放行保留
+            assertFalse(polluted.exists())
+            assertFalse(orphan.exists())
+            assertTrue(real.exists())
+            assertEquals(2, warnings.size)
+            // 已知 provider 告警含名称与脱敏 URL，不含查询参数敏感值
+            val aiWarning = warnings.first { it.contains("「AI」") }
+            assertTrue(aiWarning.contains("https://rule.kelee.one/Loon/OpenAI.lsr"))
+            assertFalse(aiWarning.contains("example-secret"))
+            // 再清理一次无新告警
+            assertEquals(emptyList<String>(), cleanHtmlRuleProviderCaches(workDir, yaml))
+        } finally {
+            workDir.deleteRecursively()
+        }
     }
 }
