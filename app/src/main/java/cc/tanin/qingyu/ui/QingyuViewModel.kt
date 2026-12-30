@@ -171,15 +171,27 @@ fun selectedItemId(state: AppState, group: ProxyGroup): String {
     return group.items.firstOrNull() ?: "direct"
 }
 
-/** 第一个策略组的当前出口名称（仪表盘「当前出口」）。 */
+/**
+ * HOTFIX-103：首页出口优先读主入口组（与 PoliciesScreen.preferredMainGroupId 同口径：
+ * 名称含「主策略 / 节点选择 / Proxy / 兜底」），否则第一个多成员 select 组；
+ * 都没有时才回落到第一个有成员的组，避免死锁在第一个地区组（如香港）。
+ */
+fun preferredMainExitGroup(groups: List<ProxyGroup>): ProxyGroup? {
+    val keywords = listOf("主策略", "节点选择", "proxy", "兜底")
+    return groups.firstOrNull { g -> keywords.any { k -> g.name.lowercase().contains(k) } }
+        ?: groups.firstOrNull { it.type == "select" && it.items.size > 1 }
+        ?: groups.firstOrNull { it.items.isNotEmpty() }
+}
+
+/** 主入口组的当前出口名称（仪表盘「当前节点」）。 */
 fun currentExitLabel(state: AppState): String {
-    val g = state.groups.firstOrNull() ?: return "-"
+    val g = preferredMainExitGroup(state.groups) ?: return "-"
     return YamlExporter.itemLabel(state, selectedItemId(state, g))
 }
 
 /** 当前出口所属节点（用于延迟 bento 卡片）；出口是策略组时取组内选中的节点。 */
 fun currentExitNode(state: AppState): NodeItem? {
-    val g = state.groups.firstOrNull() ?: return null
+    val g = preferredMainExitGroup(state.groups) ?: return null
     var sel = selectedItemId(state, g)
     var guard = 0
     while (guard < 8) {
@@ -1239,11 +1251,11 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         if (node.builtin) { showToast("${node.name} 为内置策略，无需测速"); return }
         val api = MihomoRuntime.activeApi()
         if (api == null) {
-            val ms = UriParser.estimateLatency(node.code, node.name + System.currentTimeMillis())
-            // VM-55：估算假延迟只进内存展示，不持久化写入 DataStore。
-            applyEstimatedLatency(mapOf(nodeId to ms))
-            addLog("TEST", "内核未运行：${node.name} 使用本地估算 ${ms}ms（非真实测速，未持久化）")
-            showToast("${node.name} ${ms} ms（本地估算，连接后才是真实延迟）")
+            // HOTFIX-103：未连接不跑本地估算假测速，明确提示先连接。
+            val msg = "请先点击右上角连接后，再测真实延迟"
+            addLog("TEST", "未连接测速拦截：$msg")
+            _testNotice.value = msg
+            showToast(msg)
             return
         }
         val url = _state.value.general.proxyTestUrl
@@ -1286,19 +1298,17 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun testAllLatency() {
-        val nodes = _state.value.nodes.filter { !it.builtin }
-        if (nodes.isEmpty()) { showToast("没有可测速的节点"); return }
         val api = MihomoRuntime.activeApi()
         if (api == null) {
-            val now = System.currentTimeMillis()
-            // VM-55：估算假延迟只进内存展示，不持久化写入 DataStore。
-            applyEstimatedLatency(
-                nodes.associate { n -> n.id to UriParser.estimateLatency(n.code, n.name + now) },
-            )
-            addLog("TEST", "内核未运行：全部节点使用本地估算（非真实测速，未持久化；连接后才是 mihomo 实测延迟）")
-            showToast("已完成本地估算测速（连接后才是真实延迟）")
+            // HOTFIX-103：未连接不跑本地估算假测速，明确提示先连接。
+            val msg = "请先点击右上角连接后，再测真实延迟"
+            addLog("TEST", "未连接测速拦截：$msg")
+            _testNotice.value = msg
+            showToast(msg)
             return
         }
+        val nodes = _state.value.nodes.filter { !it.builtin }
+        if (nodes.isEmpty()) { showToast("没有可测速的节点"); return }
         val url = _state.value.general.proxyTestUrl
         val timeoutMs = (_state.value.general.testTimeout.coerceIn(1, 15)) * 1000
         if (_testingAll.value) return

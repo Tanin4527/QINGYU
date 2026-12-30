@@ -203,9 +203,10 @@ fun DashboardScreen(
                 BentoCard(
                     title = "当前节点",
                     value = exitLabel,
-                    sub = "${Defaults.modeLabels[state.mode] ?: state.mode} · ${exitNode?.proto ?: "策略组"}",
+                    sub = "${Defaults.modeLabels[state.mode] ?: state.mode} · 点击选全地区节点",
                     modifier = Modifier.weight(1f),
-                    onClick = onGoPolicies,
+                    // HOTFIX-103：直达「节点」页选全地区节点，不再只进第一个地区组。
+                    onClick = onGoNodes,
                 )
                 BentoCard(
                     title = "节点延迟",
@@ -214,7 +215,7 @@ fun DashboardScreen(
                         ms == 0 -> "—"
                         else -> "$ms ms"
                     },
-                    sub = if (state.connected) "点击全部测速" else "连接后测速",
+                    sub = if (state.connected) "点击全部测速" else "请先连接后测速",
                     valueColor = msColor,
                     modifier = Modifier.weight(1f),
                     onClick = onTestAll,
@@ -226,6 +227,8 @@ fun DashboardScreen(
         val lanIp = remember { localLanIp() }
         val lanOn = state.general.allowWifiAccess
         SectionHeader(title = "快捷方式")
+        // HOTFIX-103：节点计数剔除内置策略（builtin 标记或 source 为 builtin）。
+        val nodeCount = state.nodes.count { !it.builtin && it.source != "builtin" }
         val shortcuts = listOf(
             ShortcutItem(
                 title = "AI",
@@ -236,7 +239,7 @@ fun DashboardScreen(
             ),
             ShortcutItem(
                 title = "节点",
-                value = "${state.nodes.count { !it.builtin }} 个",
+                value = "$nodeCount 个",
                 dot = c.accent,
                 icon = Icons.Rounded.Hub,
                 onClick = onGoNodes,
