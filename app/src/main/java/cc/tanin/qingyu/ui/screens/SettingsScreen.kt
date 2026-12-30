@@ -80,6 +80,8 @@ import cc.tanin.qingyu.core.model.Defaults
 import cc.tanin.qingyu.core.model.RunMode
 import cc.tanin.qingyu.core.remote.RemoteRuntime
 import cc.tanin.qingyu.core.root.RootManager
+import cc.tanin.qingyu.core.vpn.PerAppProxyMode
+import cc.tanin.qingyu.core.vpn.PerAppProxyStore
 import cc.tanin.qingyu.ui.UpdateUiState
 import cc.tanin.qingyu.ui.components.GlassGroup
 import cc.tanin.qingyu.ui.components.InfoNote
@@ -182,7 +184,14 @@ fun SettingsScreen(
         value = withContext(Dispatchers.IO) { CoreUpdater.readMeta(context.applicationContext) }
     }
 
-    val excludedApps = remember(state.appBypass) { state.appBypass.count { it.value } }
+    // NAV-133：副标题与新三态页同源（PerAppProxyStore），每次重组现读，
+    // 从分应用代理页改完模式/勾选返回即刷新，不再显示旧示例开关的排除计数。
+    val perAppProxy = PerAppProxyStore.load(context)
+    val perAppProxySub = when (perAppProxy.mode) {
+        PerAppProxyMode.OFF -> "已关闭 · 黑白名单三态"
+        PerAppProxyMode.BYPASS -> "绕过勾选（黑名单）· 已勾选 ${perAppProxy.packages.size} 个应用"
+        PerAppProxyMode.PROXY_ONLY -> "仅代理勾选（白名单）· 已勾选 ${perAppProxy.packages.size} 个应用"
+    }
     val dohCount = remember(state.dns) { state.dns.dohServer.size + state.dns.doqServer.size + state.dns.doh3Server.size }
     val enabledSsids = remember(state.ssids) { state.ssids.count { it.on } }
     // UI-110：扩展摘要实时统计真实启用数；示例项默认关的归一化标记与扩展页共用同一
@@ -252,12 +261,12 @@ fun SettingsScreen(
             )
             SettingsGroupRow(
                 title = "分应用代理",
-                sub = "已排除 $excludedApps 个应用走直连",
+                sub = perAppProxySub,
                 icon = Icons.Rounded.Apps,
                 iconStart = BadgePurple.first,
                 iconEnd = BadgePurple.second,
                 showChevron = true,
-                onClick = { onOpenRoute("per_app") },
+                onClick = { onOpenRoute("per_app") }, // NAV-133：直达新三态 PerAppProxyScreen
             )
             SettingsGroupRow(
                 title = "Wi-Fi 自动化",

@@ -59,7 +59,7 @@ import cc.tanin.qingyu.ui.screens.GeneralScreen
 import cc.tanin.qingyu.ui.screens.ImportYamlScreen
 import cc.tanin.qingyu.ui.screens.NetworkSwitchesScreen
 import cc.tanin.qingyu.ui.screens.NodesScreen
-import cc.tanin.qingyu.ui.screens.PerAppScreen
+import cc.tanin.qingyu.ui.screens.PerAppProxyScreen
 import cc.tanin.qingyu.ui.screens.PoliciesScreen
 import cc.tanin.qingyu.ui.screens.RemoteControlScreen
 import cc.tanin.qingyu.ui.screens.RootModeScreen
@@ -404,12 +404,11 @@ fun QingyuNavHost(
             }
 
             // ------------------------------------------------ 设置子页（v0.2.2 Loon / iOS 27 分级设置）
+            // NAV-133：设置首页「分应用代理」与「通用参数 -> 打开分应用代理」统一
+            // 直达新三态 PerAppProxyScreen，不再跳旧示例页 PerAppScreen（5 个示例应用）。
             composable("per_app") {
-                val state by viewModel.state.collectAsState()
-                PerAppScreen(
-                    state = state,
+                PerAppProxyScreen(
                     onBack = { navController.popBackStack() },
-                    onToggleAppBypass = { viewModel.toggleAppBypass(it) },
                 )
             }
             composable("wifi_auto") {
