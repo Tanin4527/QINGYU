@@ -92,8 +92,10 @@ import cc.tanin.qingyu.ui.components.SectionHeader
 import cc.tanin.qingyu.ui.components.StatusPill
 import cc.tanin.qingyu.ui.components.rememberQyHaptics
 import cc.tanin.qingyu.ui.NO_AVAILABLE_EXIT_LABEL
+import cc.tanin.qingyu.ui.currentExitGroupName
 import cc.tanin.qingyu.ui.currentExitLabel
 import cc.tanin.qingyu.ui.currentExitNode
+import cc.tanin.qingyu.ui.selectedExitLabel
 import cc.tanin.qingyu.ui.selectedItemId
 import cc.tanin.qingyu.ui.theme.LocalQyColors
 import java.util.Locale
@@ -124,6 +126,9 @@ fun DashboardScreen(
     onGoConnections: () -> Unit,
     onTestAll: () -> Unit,
     onGoNodes: () -> Unit = {},
+    // ALIVE-109：点击「当前节点」卡片时传出当前真实选中节点所在的地区 / 策略组名，
+    // 供上层定位到对应组（避免为空或固定落到某个地区）；未接线时仍走 onGoNodes 进节点页。
+    onGoNodesInGroup: (String) -> Unit = {},
     onGoAi: () -> Unit = {},
     onGoConfig: () -> Unit = {},
     onGoDns: () -> Unit = {},
@@ -134,6 +139,16 @@ fun DashboardScreen(
     // 只在真正影响结果的字段变化时重算，避免每次重组都遍历节点/策略组。
     val exitLabel = remember(state.nodes, state.groups, state.groupSelections) { currentExitLabel(state) }
     val exitNode = remember(state.nodes, state.groups, state.groupSelections) { currentExitNode(state) }
+    // ALIVE-109：连接态出口无可用（全死 / COMPATIBLE / 实测全超时）= 连接异常，不报已连接；
+    // 未连接时显示用户原本选中的节点，不粘连连接期间的无可用文案。
+    val exitUnavailable = state.connected && exitLabel == NO_AVAILABLE_EXIT_LABEL
+    val selectedLabel = remember(state.nodes, state.groups, state.groupSelections) {
+        selectedExitLabel(state)
+    }
+    val displayExitLabel = if (state.connected) exitLabel else selectedLabel
+    val exitGroupName = remember(state.nodes, state.groups, state.groupSelections) {
+        currentExitGroupName(state)
+    }
     val enabledRules = remember(state.rules) { state.rules.count { it.on } }
     val enabledSets = remember(state.ruleSets) { state.ruleSets.count { it.on } }
     val dnsTag = remember(state.dns) {
@@ -163,13 +178,13 @@ fun DashboardScreen(
             }
             StatusPill(
                 text = when {
-                    // UI-105：无可用出口时不报健康「已连接」。
-                    state.connected && exitLabel == NO_AVAILABLE_EXIT_LABEL -> "无可用节点"
+                    // UI-105 / ALIVE-109：无可用出口时不报健康「已连接」，降级为连接异常。
+                    exitUnavailable -> "连接异常"
                     state.connected -> "已连接"
                     connecting -> "连接中…"
                     else -> "未连接"
                 },
-                active = state.connected && exitLabel != NO_AVAILABLE_EXIT_LABEL,
+                active = state.connected && !exitUnavailable,
             )
         }
 
@@ -177,7 +192,8 @@ fun DashboardScreen(
             state = state,
             connecting = connecting,
             traffic = traffic,
-            exitLabel = exitLabel,
+            exitLabel = displayExitLabel,
+            exitUnavailable = exitUnavailable,
             onToggleConnect = onToggleConnect,
         )
 
@@ -195,7 +211,7 @@ fun DashboardScreen(
         val ms = exitNode?.ms ?: 0
         // 未连接时不展示估算延迟，避免把估算值误读为真实测速结果。
         val msColor = when {
-            !state.connected || ms == 0 -> c.text3
+            !state.connected || exitUnavailable || ms == 0 -> c.text3
             ms < 120 -> c.ok
             ms < 260 -> c.warn
             else -> c.bad
@@ -204,27 +220,38 @@ fun DashboardScreen(
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 BentoCard(
-                    // UI-105：未连接时与上方「已选节点（连接后生效）」口径一致。
+                    // UI-105：未连接时与上方「已选节点（连接后生效）」口径一致；
+                    // ALIVE-109：未连接显示原本选中的节点名，不粘连无可用文案。
                     title = if (state.connected) "当前节点" else "已选节点",
-                    value = exitLabel,
-                    valueColor = if (exitLabel == NO_AVAILABLE_EXIT_LABEL) c.bad else c.text,
-                    sub = if (exitLabel == NO_AVAILABLE_EXIT_LABEL) {
-                        "代理拉取失败 · 点击更新订阅或切换档案"
-                    } else {
-                        "${Defaults.modeLabels[state.mode] ?: state.mode} · 点击选全地区节点"
+                    value = displayExitLabel,
+                    valueColor = if (exitUnavailable) c.bad else c.text,
+                    sub = when {
+                        exitUnavailable -> "代理拉取失败 · 点击更新订阅或切换档案"
+                        // ALIVE-109：副标题显示当前选中节点真实所在的地区 / 策略组。
+                        exitGroupName.isNotBlank() -> "$exitGroupName · 点击选全地区节点"
+                        else -> "${Defaults.modeLabels[state.mode] ?: state.mode} · 点击选全地区节点"
                     },
                     modifier = Modifier.weight(1f),
                     // HOTFIX-103：直达「节点」页选全地区节点，不再只进第一个地区组。
-                    onClick = onGoNodes,
+                    // ALIVE-109：同时把当前选中节点所在的地区 / 策略组名传给上层定位。
+                    onClick = {
+                        onGoNodesInGroup(exitGroupName)
+                        onGoNodes()
+                    },
                 )
                 BentoCard(
                     title = "节点延迟",
                     value = when {
                         !state.connected -> "未测速"
-                        ms == 0 -> "—"
+                        // ALIVE-109：连接异常时不展示历史 / 估算延迟冒充实测。
+                        exitUnavailable || ms == 0 -> "—"
                         else -> "$ms ms"
                     },
-                    sub = if (state.connected) "点击全部测速" else "请先连接后测速",
+                    sub = when {
+                        exitUnavailable -> "无可用节点 · 点击全部测速"
+                        state.connected -> "点击全部测速"
+                        else -> "请先连接后测速"
+                    },
                     valueColor = msColor,
                     modifier = Modifier.weight(1f),
                     onClick = onTestAll,
@@ -527,6 +554,7 @@ private fun HeroCard(
     connecting: Boolean,
     traffic: TrafficSnapshot,
     exitLabel: String,
+    exitUnavailable: Boolean = false,
     onToggleConnect: () -> Unit,
 ) {
     val c = LocalQyColors.current
@@ -578,7 +606,7 @@ private fun HeroCard(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = when {
-                            connected && exitLabel == NO_AVAILABLE_EXIT_LABEL -> "连接异常"
+                            exitUnavailable -> "连接异常"
                             connected -> "轻羽已连接"
                             connecting -> "轻羽连接中…"
                             else -> "轻羽已就绪"
@@ -599,7 +627,7 @@ private fun HeroCard(
                     } else {
                         "已选节点（连接后生效） · $exitLabel"
                     },
-                    color = if (exitLabel == NO_AVAILABLE_EXIT_LABEL) c.bad else c.text2,
+                    color = if (exitUnavailable) c.bad else c.text2,
                     fontSize = 14.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -608,7 +636,7 @@ private fun HeroCard(
                 Text(
                     // 版本等诊断信息移入折叠抽屉，首屏只留模式与接管方式。
                     text = when {
-                        connected && exitLabel == NO_AVAILABLE_EXIT_LABEL ->
+                        exitUnavailable ->
                             "无可用节点，请更新订阅或切换配置档案"
                         connected && engineReady && isRoot -> "$modeText · Root 模式接管全部流量"
                         connected && engineReady -> "$modeText · 本机代理模式"

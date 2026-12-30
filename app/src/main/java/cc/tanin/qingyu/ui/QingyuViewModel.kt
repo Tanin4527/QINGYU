@@ -72,6 +72,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -228,6 +229,82 @@ fun currentExitNode(state: AppState): NodeItem? {
     return state.nodes.firstOrNull { it.id == sel || it.name == sel }
 }
 
+/** 真实节点（剔除内置策略占位），与首页节点计数口径一致。 */
+private fun realNodes(state: AppState): List<NodeItem> =
+    state.nodes.filter { !it.builtin && it.source != "builtin" }
+
+/**
+ * ALIVE-109：当前真实选中节点所在的地区 / 策略组名（首页「当前节点」卡片点击时传出，
+ * 避免为空或固定落到某个地区）。沿主入口组逐层跟随选择，返回直接选中出口节点的那一层组名；
+ * 出口无可用（COMPATIBLE 等）时返回出问题那一层组名；链路走不通时回落到包含已选节点的组，
+ * 再回落主入口组名，都没有才为空串。
+ */
+fun currentExitGroupName(state: AppState): String {
+    var group = preferredMainExitGroup(state.groups)
+    var guard = 0
+    while (group != null && guard < 8) {
+        guard++
+        val explicit = state.groupSelections[group.id]?.trim()
+        val sel = explicit ?: group.items.firstOrNull()?.trim().orEmpty()
+        if (sel.isBlank() || sel.equals(COMPATIBLE_EXIT, ignoreCase = true)) return group.name
+        val asGroup = state.groups.firstOrNull { it.id == sel || it.name == sel }
+        if (asGroup != null) {
+            group = asGroup
+            continue
+        }
+        // sel 是出口节点（或内置策略）：当前这一层就是它所在的地区 / 策略组。
+        return group.name
+    }
+    val selected = realNodes(state).firstOrNull { node ->
+        state.groupSelections.values.any { it == node.id || it == node.name }
+    }
+    if (selected != null) {
+        state.groups.firstOrNull { g -> g.items.any { it == selected.id || it == selected.name } }
+            ?.let { return it.name }
+    }
+    return preferredMainExitGroup(state.groups)?.name.orEmpty()
+}
+
+/**
+ * ALIVE-109：未连接时「已选节点」的显示名。连接期间内核回 COMPATIBLE 会把选择写成占位名，
+ * 断开后绝不能把「无可用节点 / 代理拉取失败」粘连在已选节点上：优先用仍有效的出口链，
+ * 其次用任一策略组里仍保存的真实节点选择（用户原本选中的节点），再回落到主入口组链路上的
+ * 第一个真实成员 / 第一个真实节点；确实一个真实节点都没有时才显示无可用文案。
+ * 仅供未连接展示，连接态的出口真相仍以 [currentExitLabel] 为准，不用本函数伪造健康出口。
+ */
+fun selectedExitLabel(state: AppState): String {
+    resolveExitMemberKey(state)?.let { return YamlExporter.itemLabel(state, it) }
+    val reals = realNodes(state)
+    if (reals.isEmpty()) return NO_AVAILABLE_EXIT_LABEL
+    // 用户原本选中的节点：任一组的保存选择仍指向真实节点时用它（主入口组优先）。
+    val mainGroup = preferredMainExitGroup(state.groups)
+    val orderedSelections = buildList {
+        mainGroup?.let { state.groupSelections[it.id]?.let(::add) }
+        addAll(state.groupSelections.values)
+    }
+    for (sel in orderedSelections) {
+        val node = reals.firstOrNull { it.id == sel.trim() || it.name == sel.trim() }
+        if (node != null) return node.name
+    }
+    // 选择已被 COMPATIBLE 覆盖（如连接异常时进程被杀、重启后未连接）：回落主入口组
+    // 链路上的第一个真实成员，至少显示用户所在地区的真实节点名而非粘连文案。
+    var group = mainGroup
+    var guard = 0
+    while (group != null && guard < 8) {
+        guard++
+        val firstReal = group.items.firstNotNullOfOrNull { item ->
+            reals.firstOrNull { it.id == item || it.name == item }
+        }
+        if (firstReal != null) return firstReal.name
+        val nextSel = state.groupSelections[group.id]?.trim().orEmpty()
+        group = state.groups.firstOrNull { it.id == nextSel || it.name == nextSel }
+            ?: group.items.firstNotNullOfOrNull { item ->
+                state.groups.firstOrNull { it.id == item || it.name == item }
+            }
+    }
+    return reals.first().name
+}
+
 /**
  * 轻羽 ViewModel。
  *
@@ -339,6 +416,16 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _coreMeta = MutableStateFlow<CoreMeta?>(null)
     val coreMeta: StateFlow<CoreMeta?> = _coreMeta.asStateFlow()
+
+    /**
+     * ALIVE-109：连接异常（内核 now=COMPATIBLE 或实测全超时）覆盖选择前，用户原本选中的
+     * 成员（groupId → 原选择）。断开连接时据此恢复「已选节点」，不让无可用文案粘连；
+     * 内核恢复真实 now 时清除对应记录。仅内存保存，不进持久化状态。
+     */
+    private val preUnavailableSelections = mutableMapOf<String, String>()
+
+    /** ALIVE-109：/proxies 周期同步防重入（上一轮未回来时不叠加请求）。 */
+    private var liveSyncInFlight = false
 
     /** 启动自动检查在每个进程里只跑一次（手动检查不受限制）。 */
     private var autoCheckDone = false
@@ -453,13 +540,41 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 _connecting.value = false
                 if (!running) _trafficHistory.value = emptyList()
                 if (_state.value.connected != running || _state.value.engineReady != running) {
-                    mutate { it.copy(connected = running, engineReady = running) }
+                    mutate { s ->
+                        var next = s.copy(connected = running, engineReady = running)
+                        if (!running && preUnavailableSelections.isNotEmpty()) {
+                            // ALIVE-109：断开后恢复用户原本选中的节点，「已选节点」不粘连
+                            // 连接期间写入的 COMPATIBLE 占位（无可用节点文案）。
+                            var selections = next.groupSelections
+                            preUnavailableSelections.forEach { (groupId, original) ->
+                                val current = selections[groupId]?.trim().orEmpty()
+                                if (current.isBlank() || current.equals(COMPATIBLE_EXIT, ignoreCase = true)) {
+                                    selections = selections + (groupId to original)
+                                }
+                            }
+                            next = next.copy(groupSelections = selections)
+                        }
+                        next
+                    }
+                    if (!running) preUnavailableSelections.clear()
                 }
                 // v0.3.1：内核运行起来后，从 mihomo /proxies 读取各策略组的实时选择项（now）同步到界面
                 // UI-105：内置 / 自定义配置都以内核 /proxies 的 now 为出口真相，不再只同步自定义 YAML。
-                if (running) syncLiveProxySelections()
+                if (running) {
+                    scrubEstimatedLatency()
+                    syncLiveProxySelections()
+                }
                 // v0.3.2：运行状态变化后刷新「当前内核档案」横幅（运行中 → 以 /proxies 实际加载为准）
                 refreshCoreProfileInfo()
+            }
+        }
+        // ALIVE-109：运行中周期重读 /proxies 的 now。provider 拉取失败 / 节点全死往往发生在
+        // 启动同步之后，只在启动时读一次会让首页一直报旧出口「已连接 + 历史延迟」；
+        // 周期同步后 now 变 COMPATIBLE 即可降级为连接异常，恢复真实节点也能自动回正。
+        viewModelScope.launch {
+            while (true) {
+                delay(20_000)
+                if (MihomoRuntime.running.value) syncLiveProxySelections()
             }
         }
         viewModelScope.launch {
@@ -553,6 +668,27 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         )
         if (next == current) return
         _state.value = next
+    }
+
+    /**
+     * ALIVE-109：连接后清掉与本地估算公式完全一致的 ms（如香港估算基数 29ms）。
+     * 这类值是导入 / 订阅刷新时写入的历史估算，不是本次实测，连接态绝不能拿它冒充
+     * 实测延迟显示「已连接 + 29ms」；清零后显示「— / 点击全部测速」，实测成功再回写真实值。
+     * 真实测速恰好与估算值相同也会被清零，重新测速即可恢复，不会误报健康。
+     */
+    private fun scrubEstimatedLatency() {
+        val current = _state.value
+        val scrubbedIds = current.nodes
+            .filter { !it.builtin && it.source != "builtin" && it.ms > 0 }
+            .filter { it.ms == UriParser.estimateLatency(it.code, it.name) }
+            .map { it.id }
+            .toSet()
+        if (scrubbedIds.isEmpty()) return
+        scrubbedIds.forEach { transientEstimatedMs.remove(it) }
+        mutate { s ->
+            s.copy(nodes = s.nodes.map { if (it.id in scrubbedIds) it.copy(ms = 0) else it })
+        }
+        addLog("TEST", "连接后清除 ${scrubbedIds.size} 个节点的历史估算延迟，等待实测回写")
     }
 
     /** 生成可落盘快照：仍显示估算值的节点还原为估算前 ms；ms 已被真实测速等改掉的节点清除估算记录。 */
@@ -1260,8 +1396,8 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             var suffix = 1
             while (!usedNames.add(name)) { suffix++; name = "${p.name} ($suffix)" }
             val id = uid("nd")
-            val ms = UriParser.estimateLatency(p.code, name)
-            newNodes.add(UriParser.toNodeItem(p, id, ms).copy(name = name))
+            // ALIVE-109：新导入节点未实测，ms=0 表示未测，不再写入本地估算延迟冒充实测。
+            newNodes.add(UriParser.toNodeItem(p, id, 0).copy(name = name))
         }
         mutate { s ->
             val firstGroup = s.groups.firstOrNull()
@@ -1283,7 +1419,8 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             code = code,
             name = template.name.trim(),
             host = template.host.trim(),
-            ms = UriParser.estimateLatency(code, template.name),
+            // ALIVE-109：手动新增节点未实测，ms=0，不写估算延迟。
+            ms = 0,
             source = "local",
             subId = "",
             builtin = false,
@@ -1454,8 +1591,13 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 // UI-105：失败/超时与不在当前内核的节点一律清零——旧估算值不得再被
                 // 汇总成「已测 N · 最快 X ms」，与策略页「未测」口径统一。
                 (msById.keys + missingIds).forEach { transientEstimatedMs.remove(it) }
+                // ALIVE-109：已加载节点实测全部超时（0 成功）时，即使有缓存节点与旧选择，
+                // 首页也必须降级为「连接异常」，不能继续报「已连接 + 旧节点」。把主入口组
+                // 选择写成 COMPATIBLE 占位（与内核无可用出口同一口径），覆盖前保存用户
+                // 原本选中的成员，断开或内核恢复真实 now 时恢复 / 清除记录。
+                val allDead = matched.isNotEmpty() && okCount == 0
                 mutate { s ->
-                    s.copy(nodes = s.nodes.map { n ->
+                    var next = s.copy(nodes = s.nodes.map { n ->
                         when {
                             n.builtin -> n
                             n.id in missingIds -> n.copy(ms = 0)
@@ -1463,6 +1605,24 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                             else -> n
                         }
                     })
+                    if (allDead) {
+                        preferredMainExitGroup(next.groups)?.let { mainGroup ->
+                            val original = next.groupSelections[mainGroup.id]?.trim().orEmpty()
+                            if (original.isNotBlank() &&
+                                !original.equals(COMPATIBLE_EXIT, ignoreCase = true)
+                            ) {
+                                preUnavailableSelections.putIfAbsent(mainGroup.id, original)
+                            }
+                            next = next.copy(
+                                groupSelections = next.groupSelections +
+                                    (mainGroup.id to COMPATIBLE_EXIT),
+                            )
+                        }
+                    }
+                    next
+                }
+                if (allDead) {
+                    addLog("TEST", "实测全部超时，首页连接状态降级为连接异常（无可用节点）")
                 }
                 val doneMsg = if (missing.isEmpty()) {
                     "实测完成：$okCount/${matched.size} 成功"
@@ -1675,8 +1835,8 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     private fun buildSubNodes(sub: SubItem, parsed: ParsedResource): List<NodeItem> {
         val used = HashSet<String>()
         val out = ArrayList<NodeItem>()
-        // UI-105：同名节点刷新后保留既有延迟（实测或估算），估算值不随刷新跳变，
-        // 也不把已实测节点打回估算值冒充「已测」。
+        // UI-105：同名节点刷新后保留既有延迟，不把已实测节点打回未测；
+        // ALIVE-109：新节点 ms=0（未测），不再写入本地估算延迟冒充实测。
         val previousMsByName = _state.value.nodes
             .filter { it.source == "sub" && it.subId == sub.id }
             .associate { it.name to it.ms }
@@ -1691,7 +1851,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             out.add(
                 UriParser.toNodeItem(
                     p, id,
-                    previousMsByName[name] ?: UriParser.estimateLatency(code, name),
+                    previousMsByName[name] ?: 0,
                 ).copy(
                     code = code,
                     name = name,
@@ -2482,36 +2642,57 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     /** mihomo 运行中：读取控制器 `/proxies` 的实时 `now` 选择项，同步到界面策略组的当前选中项。 */
     private fun syncLiveProxySelections() {
         val api = MihomoRuntime.activeApi() ?: return
+        // ALIVE-109：周期同步防重入，上一轮 /proxies 未回来时不叠加。
+        if (liveSyncInFlight) return
+        liveSyncInFlight = true
         viewModelScope.launch {
-            val res = withContext(Dispatchers.IO) { api.fetchProxiesNow() }
-            res.onSuccess { nowMap ->
-                if (nowMap.isEmpty()) return@onSuccess
-                var changed = 0
-                var unavailableGroups = 0
-                mutate { s ->
-                    var selections = s.groupSelections
-                    s.groups.forEach { g ->
-                        val now = nowMap[g.name]?.trim().orEmpty()
-                        // UI-105：now=COMPATIBLE 表示该组无可用节点（provider 拉取失败等），
-                        // 必须把占位写回选择，覆盖残留的旧节点名；provider 真实节点名即使
-                        // 不在界面成员列表里也照实同步，出口显示以 now 为准。
-                        val isUnavailable = now.equals(COMPATIBLE_EXIT, ignoreCase = true)
-                        if (isUnavailable) unavailableGroups++
-                        // 界面成员用内部 id 时把 now 名称映射回 id，策略页选中态与出口一致。
-                        val resolved = s.nodes.firstOrNull { it.name == now }?.id
-                            ?: s.groups.firstOrNull { it.name == now }?.id
-                            ?: now
-                        if (now.isNotBlank() && selections[g.id] != resolved) {
-                            selections = selections + (g.id to resolved)
-                            changed++
+            try {
+                val res = withContext(Dispatchers.IO) { api.fetchProxiesNow() }
+                res.onSuccess { nowMap ->
+                    if (nowMap.isEmpty()) return@onSuccess
+                    var changed = 0
+                    var unavailableGroups = 0
+                    mutate { s ->
+                        var selections = s.groupSelections
+                        s.groups.forEach { g ->
+                            val now = nowMap[g.name]?.trim().orEmpty()
+                            // UI-105：now=COMPATIBLE 表示该组无可用节点（provider 拉取失败等），
+                            // 必须把占位写回选择，覆盖残留的旧节点名；provider 真实节点名即使
+                            // 不在界面成员列表里也照实同步，出口显示以 now 为准。
+                            val isUnavailable = now.equals(COMPATIBLE_EXIT, ignoreCase = true)
+                            if (isUnavailable) unavailableGroups++
+                            // 界面成员用内部 id 时把 now 名称映射回 id，策略页选中态与出口一致。
+                            val resolved = s.nodes.firstOrNull { it.name == now }?.id
+                                ?: s.groups.firstOrNull { it.name == now }?.id
+                                ?: now
+                            if (now.isNotBlank() && selections[g.id] != resolved) {
+                                if (isUnavailable) {
+                                    // ALIVE-109：覆盖前保存用户原本选中的成员，断开时恢复，
+                                    // 避免「无可用节点」文案粘连到断开态的「已选节点」。
+                                    val original = selections[g.id]?.trim().orEmpty()
+                                    if (original.isNotBlank() &&
+                                        !original.equals(COMPATIBLE_EXIT, ignoreCase = true)
+                                    ) {
+                                        preUnavailableSelections.putIfAbsent(g.id, original)
+                                    }
+                                } else {
+                                    // 内核已恢复真实出口，原选择记录作废。
+                                    preUnavailableSelections.remove(g.id)
+                                }
+                                selections = selections + (g.id to resolved)
+                                changed++
+                            }
                         }
+                        if (changed == 0) s else s.copy(groupSelections = selections)
                     }
-                    if (changed == 0) s else s.copy(groupSelections = selections)
+                    if (changed > 0) addLog("POLICY", "已从 mihomo 实时同步 ${changed} 个策略组的当前选择")
+                    // ALIVE-109：周期同步无变化时不重复刷无可用日志，只在状态变化时记。
+                    if (unavailableGroups > 0 && changed > 0) {
+                        addLog("POLICY", "$unavailableGroups 个策略组当前无可用节点（COMPATIBLE），出口按无可用节点显示")
+                    }
                 }
-                if (changed > 0) addLog("POLICY", "已从 mihomo 实时同步 ${changed} 个策略组的当前选择")
-                if (unavailableGroups > 0) {
-                    addLog("POLICY", "$unavailableGroups 个策略组当前无可用节点（COMPATIBLE），出口按无可用节点显示")
-                }
+            } finally {
+                liveSyncInFlight = false
             }
         }
     }
