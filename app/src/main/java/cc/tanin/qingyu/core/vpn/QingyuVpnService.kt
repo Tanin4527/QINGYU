@@ -501,14 +501,29 @@ class QingyuVpnService : VpnService() {
                 .setSession("轻羽 · mihomo")
                 .setMtu(1500)
                 .addAddress("172.19.0.1", 30)
-            // 排除自身，避免本应用的控制器 / 下载流量进入 TUN
-            runCatching { builder.addDisallowedApplication(packageName) }
-            // 分应用绕过（true = 走直连）
-            state.appBypass.forEach { (key, bypass) ->
-                if (bypass) {
-                    val pkg = bypassPackages[key] ?: return@forEach
-                    runCatching { builder.addDisallowedApplication(pkg) }
-                }
+            // APP-128 分应用代理：独立存储三态（OFF/BYPASS/PROXY_ONLY）优先；
+            // 未显式保存过时沿用旧版示例绕过开关，避免升级后行为突变。
+            // plan() 保证自身永不进 VPN（控制器/远控链路防死锁），allowed/disallowed 不混用；
+            // 不存在的包名逐个 try/catch 容错，不让单个失效包名拖垮 TUN 建立。
+            val legacyBypass = state.appBypass.entries
+                .filter { it.value }
+                .mapNotNull { bypassPackages[it.key] }
+            val plan = PerAppProxyStore.resolvePlan(
+                config = PerAppProxyStore.load(this),
+                configured = PerAppProxyStore.isConfigured(this),
+                legacyBypassPackages = legacyBypass,
+                selfPackage = packageName,
+            )
+            if (plan.emptyProxyOnly) {
+                DiagLog.add("VPN", "分应用代理为「仅代理勾选」但未勾选任何应用，已回退为全部走代理（自身除外）")
+            }
+            plan.allowed.forEach { pkg ->
+                runCatching { builder.addAllowedApplication(pkg) }
+                    .onFailure { DiagLog.add("VPN", "分应用白名单跳过 $pkg：${it.message ?: it.javaClass.simpleName}") }
+            }
+            plan.disallowed.forEach { pkg ->
+                runCatching { builder.addDisallowedApplication(pkg) }
+                    .onFailure { DiagLog.add("VPN", "分应用黑名单跳过 $pkg：${it.message ?: it.javaClass.simpleName}") }
             }
             builder.establish()
         }.onFailure { e ->
