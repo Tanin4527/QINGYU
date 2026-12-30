@@ -5,7 +5,6 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
-import android.os.Build
 import cc.tanin.qingyu.core.loon.YamlExporter
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.GeneralConfig
@@ -1236,7 +1235,8 @@ class MihomoEngine(private val context: Context) : CoreEngine {
      *
      * 数据源合并两路：[NetworkInterface] 枚举（接口名 / up / virtual / loopback）+
      * [ConnectivityManager]（每个 Network 的 transport、validated、LinkProperties 接口名）。
-     * 默认网络是 VPN（如 Tailscale tun1）时取其 underlyingNetworks 标记为优先物理网络；
+     * 默认网络是 VPN（如 Tailscale tun1）时，靠 allNetworks 里的 Wi-Fi / 蜂窝
+     * transport + validated 扫描真实物理网络（underlyingNetworks 是隐藏 API 不可用）；
      * 任一路读不到都不阻塞启动，纯选择逻辑见 [planOutboundInterface]（可单测）。
      */
     private fun detectOutboundInterfacePlan(): OutboundInterfacePlan {
@@ -1256,19 +1256,8 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         val cm = runCatching { context.getSystemService(ConnectivityManager::class.java) }.getOrNull()
         if (cm != null) {
             val activeNetwork = runCatching { cm.activeNetwork }.getOrNull()
-            // 默认网络为 VPN 时，underlying 才是真实物理网络（API 31+；低版本靠
-            // allNetworks 里的 Wi-Fi / 蜂窝 transport 扫描兜底）。
-            val underlying: List<Network> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                runCatching {
-                    activeNetwork
-                        ?.let { cm.getNetworkCapabilities(it) }
-                        ?.underlyingNetworks
-                        ?.toList()
-                        .orEmpty()
-                }.getOrDefault(emptyList())
-            } else {
-                emptyList()
-            }
+            // 默认网络为 VPN 时，真实物理网络仍在 allNetworks 里，靠 transport +
+            // validated 区分（VPN 的 underlying 物理网络通常 validated，闲置 Wi-Fi 不）。
             val networks = runCatching { cm.allNetworks.toList() }.getOrDefault(emptyList())
             for (network in networks) {
                 val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull() ?: continue
@@ -1292,7 +1281,7 @@ class MihomoEngine(private val context: Context) : CoreEngine {
                     isLoopback = existing?.isLoopback ?: false,
                     transportRank = transportRank,
                     isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
-                    isPreferredNetwork = (!isVpn && network == activeNetwork) || network in underlying,
+                    isPreferredNetwork = !isVpn && network == activeNetwork,
                 )
             }
         }
