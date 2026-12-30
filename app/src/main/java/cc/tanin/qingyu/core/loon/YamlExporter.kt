@@ -73,15 +73,58 @@ object YamlExporter {
         raw.trim().uppercase(Locale.US) in setOf("URL-REGEX", "USER-AGENT", "PROTOCOL")
 
     /**
-     * RULE-111：rule-provider URL 规范化。GitHub 网页链接
-     * （github.com/<owner>/<repo>/blob/<branch>/<path>，含 /raw/ 形式）下载到的是
-     * HTML 页面而非规则文件本身——真机上多个 ruleset 因此被下成同一份
-     * <!DOCTYPE html> 页面并刷爆 parse classical rule 日志。这里统一改写为
-     * raw.githubusercontent.com 直链；已是 raw / CDN / 其它直链的一律原样保留，
-     * /tree/ 目录页无法推断具体文件，不改写。
+     * RULE-114：kelee.one/rules/<file>.lsr 现在是 SPA 网页（带任何 UA 都返回
+     * ~132KB HTML），真实规则直链在 rule.kelee.one/Loon/ 下，且文件名不完全
+     * 对应。以下 5 条为逐个实测 HTTP 200 的精确映射（键为小写文件名）；
+     * 未知文件不猜测映射，见 [isUnmappedKeleeRulesUrl] 的告警路径。
+     */
+    private val KELEE_RULES_REDIRECTS: Map<String, String> = mapOf(
+        "tiktok.lsr" to "TikTok.lsr",
+        "ai.lsr" to "OpenAI.lsr",
+        "speedtestinternational.lsr" to "Speedtest.lsr",
+        "lan_splitter.lsr" to "Lan.lsr",
+        "region_splitter.lsr" to "ChinaMax.lsr",
+    )
+
+    private val KELEE_RULES_URL = Regex(
+        """^https?://(?:www\.)?kelee\.one/rules/([^/\s?#]+)([?#].*)?$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /** RULE-114：kelee.one/rules/<file>.lsr 且不在已知映射内（无法改写，调用方必须告警）。 */
+    fun isUnmappedKeleeRulesUrl(raw: String): Boolean {
+        val url = raw.trim().trim('"', '\'')
+        val file = KELEE_RULES_URL.find(url)?.groupValues?.get(1) ?: return false
+        return file.lowercase(Locale.US).endsWith(".lsr") &&
+            file.lowercase(Locale.US) !in KELEE_RULES_REDIRECTS
+    }
+
+    /** RULE-114：日志用脱敏 URL——去掉 userinfo 与 query / fragment 中的敏感值。 */
+    fun redactedRuleProviderUrl(raw: String): String {
+        val url = raw.trim().trim('"', '\'')
+        val noUserInfo = url.replace(Regex("""^(https?://)[^/@\s]+@""", RegexOption.IGNORE_CASE), "$1")
+        return noUserInfo.substringBefore('?').substringBefore('#')
+    }
+
+    /**
+     * RULE-111 / RULE-114：rule-provider URL 规范化。GitHub 网页链接
+     * （github.com/<owner>/<repo>/blob/<branch>/<path>，含 /raw/ 形式）与
+     * kelee.one/rules/<file>.lsr 网页 SPA 链下载到的都是 HTML 页面而非规则文件
+     * 本身——真机上多个 ruleset 因此被下成同一份 <!DOCTYPE html> 页面并
+     * 刷爆 parse classical rule 日志。GitHub 链统一改写为
+     * raw.githubusercontent.com 直链，已知 kelee 链按 [KELEE_RULES_REDIRECTS]
+     * 精确改写为 rule.kelee.one/Loon/ 直链；已是 raw / CDN / 其它直链的
+     * 一律原样保留，/tree/ 目录页与未知 kelee 文件无法推断，不改写。
      */
     fun normalizeRuleProviderUrl(raw: String): String {
         val url = raw.trim().trim('"', '\'')
+        KELEE_RULES_URL.find(url)?.let { kelee ->
+            val target = KELEE_RULES_REDIRECTS[kelee.groupValues[1].lowercase(Locale.US)]
+            if (target != null) {
+                return "https://rule.kelee.one/Loon/$target" + kelee.groupValues[2]
+            }
+            return url
+        }
         val m = Regex(
             """^https?://(?:www\.)?github\.com/([^/\s]+)/([^/\s]+)/(?:blob|raw)/(.+)$""",
             RegexOption.IGNORE_CASE,

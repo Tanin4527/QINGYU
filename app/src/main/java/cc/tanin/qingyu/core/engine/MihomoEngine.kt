@@ -315,6 +315,12 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         lastHasLocalRealProxies = loadedAudit.realProxyCount > 0
         lastProviderCachePaths = RuntimeGuardrails.providerCachePaths(yaml)
         lastProviderWarning = ""
+        // RULE-114：启动内核前先清理 ruleset/ 下已被 HTML 页面污染的缓存
+        // （含不在当前配置里的孤儿文件），告警含 provider 名与脱敏 URL；
+        // 清理后 mihomo 才会按修正后的直链重新拉取真规则。
+        cleanHtmlRuleProviderCaches(dir, yaml).forEach { warning ->
+            DiagLog.add("ENGINE", warning)
+        }
         val cacheState = preserveProviderCaches(dir, lastProviderCachePaths)
         if (loadedAudit.providerCount > 0 || loadedAudit.ruleProviderCount > 0) {
             DiagLog.add(
@@ -1125,7 +1131,7 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         // RuntimeGuardrails 之前做，provider 拉取域名的 DIRECT 规则才能按
         // 修正后的 raw 域名生成。
         val sanitizedProviders = sanitizeRuleProvidersYaml(stripManagedTopLevel(base, managedExtra))
-        sanitizedProviders.notes.forEach { note -> DiagLog.add("ENGINE", "RULE-111 rule-provider 修正：$note") }
+        sanitizedProviders.notes.forEach { note -> DiagLog.add("ENGINE", "RULE-111/114 rule-provider 修正：$note") }
         val body = sanitizedProviders.yaml
         val sb = StringBuilder()
         // v0.3.0：Tailscale 组网（仅启用且校验通过时注入 type: tailscale 出站）
@@ -1739,6 +1745,136 @@ internal fun isHtmlProviderFile(file: File): Boolean = runCatching {
     }
 }.getOrDefault(false)
 
+/** RULE-114：运行时 YAML 中一个 rule-provider 的名称 / URL / 缓存 path（供缓存清理告警定位）。 */
+internal data class RuleProviderCacheEntry(
+    val name: String,
+    val url: String,
+    val path: String,
+)
+
+/**
+ * RULE-114：解析顶层 `rule-providers:` 段的块式与流式条目，取 name / url / path。
+ * 只做缓存清理所需的最小解析；解析不到的条目跳过（ruleset/ 目录扫描仍兜底）。
+ */
+internal fun ruleProviderCacheEntries(yaml: String): List<RuleProviderCacheEntry> {
+    val lines = yaml.split('\n')
+    val sectionStart = lines.indexOfFirst { Regex("""^rule-providers\s*:""").containsMatchIn(it) }
+    if (sectionStart < 0) return emptyList()
+    var sectionEnd = lines.size
+    for (i in sectionStart + 1 until lines.size) {
+        val line = lines[i]
+        if (Regex("""^[A-Za-z0-9_-]+\s*:""").containsMatchIn(line) ||
+            line.trim() == "---" || line.trim() == "..."
+        ) {
+            sectionEnd = i
+            break
+        }
+    }
+    fun unquote(value: String): String = value.trim().trim('"', '\'').trim()
+    val entries = ArrayList<RuleProviderCacheEntry>()
+    var entryIndent = -1
+    for (i in sectionStart + 1 until sectionEnd) {
+        val line = lines[i]
+        if (line.isBlank() || line.trimStart().startsWith("#")) continue
+        entryIndent = line.length - line.trimStart().length
+        break
+    }
+    if (entryIndent <= 0) return emptyList()
+    val entryHeader = Regex("""^(\s+)(.+?):\s*(\{.*)?$""")
+    val fieldLine = Regex("""^(\s+)([A-Za-z0-9_-]+)\s*:\s*(.*?)\s*$""")
+    var name = ""
+    var url = ""
+    var path = ""
+    var fieldIndent = -1
+    fun flush() {
+        if (name.isNotEmpty() && path.isNotEmpty()) {
+            entries.add(RuleProviderCacheEntry(name, url, path))
+        }
+        name = ""; url = ""; path = ""; fieldIndent = -1
+    }
+    for (i in sectionStart + 1 until sectionEnd) {
+        val line = lines[i]
+        if (line.isBlank() || line.trimStart().startsWith("#")) continue
+        val indent = line.length - line.trimStart().length
+        if (indent == entryIndent && !line.trimStart().startsWith("-")) {
+            val header = entryHeader.find(line) ?: continue
+            flush()
+            name = unquote(header.groupValues[2])
+            val flow = header.groupValues[3]
+            if (flow.isNotEmpty()) {
+                url = unquote(
+                    Regex("""url\s*:\s*("[^"]*"|'[^']*'|[^,}]+)""").find(flow)?.groupValues?.get(1).orEmpty(),
+                )
+                path = unquote(
+                    Regex("""path\s*:\s*("[^"]*"|'[^']*'|[^,}]+)""").find(flow)?.groupValues?.get(1).orEmpty(),
+                )
+            }
+            continue
+        }
+        if (name.isEmpty()) continue
+        val m = fieldLine.find(line) ?: continue
+        if (fieldIndent < 0) fieldIndent = m.groupValues[1].length
+        if (m.groupValues[1].length != fieldIndent) continue
+        when (m.groupValues[2].lowercase(Locale.US)) {
+            "url" -> url = unquote(m.groupValues[3])
+            "path" -> path = unquote(m.groupValues[3])
+        }
+    }
+    flush()
+    return entries
+}
+
+/**
+ * RULE-114：启动内核前清理已被 HTML 页面污染的 rule-provider 缓存。
+ * 覆盖两类文件：当前配置 rule-providers 的缓存 path，以及工作目录
+ * `ruleset/` 下的全部已有文件（含不在当前配置里的孤儿缓存与备份）。
+ * 头部（忽略 BOM / 空白 / 大小写）含 `<!doctype html` 或 `<html` 的文件
+ * 立即删除不留盘，正常规则文件原样放行；每个被删文件返回一行告警，
+ * 含 provider 名称与脱敏 URL（不含查询参数敏感值），由调用方写诊断日志。
+ * 路径逃出工作目录（绝对路径 / ../）的条目一律拒绝，防越界删除。
+ */
+internal fun cleanHtmlRuleProviderCaches(workDir: File, yaml: String): List<String> {
+    val base = runCatching { workDir.canonicalFile }.getOrNull() ?: return emptyList()
+    fun resolveInside(relPath: String): File? {
+        val rel = relPath.trim().removePrefix("./")
+        if (rel.isBlank() || rel.contains("://")) return null
+        val file = runCatching {
+            if (File(rel).isAbsolute) File(rel).canonicalFile else File(base, rel).canonicalFile
+        }.getOrNull() ?: return null
+        return if (file.path.startsWith(base.path + File.separator)) file else null
+    }
+    val byFile = LinkedHashMap<File, RuleProviderCacheEntry?>()
+    for (entry in ruleProviderCacheEntries(yaml)) {
+        val file = resolveInside(entry.path) ?: continue
+        if (file !in byFile) byFile[file] = entry
+    }
+    val rulesetDir = File(base, "ruleset")
+    if (rulesetDir.isDirectory) {
+        rulesetDir.walkTopDown().maxDepth(3)
+            .filter { it.isFile }
+            .forEach { file ->
+                val canonical = runCatching { file.canonicalFile }.getOrNull() ?: return@forEach
+                if (canonical !in byFile) byFile[canonical] = null
+            }
+    }
+    val warnings = ArrayList<String>()
+    for ((file, entry) in byFile) {
+        if (!file.isFile || !isHtmlProviderFile(file)) continue
+        val rel = file.path.removePrefix(base.path + File.separator)
+        val deleted = runCatching { file.delete() }.getOrDefault(false)
+        val providerLabel = entry?.name?.ifBlank { file.name } ?: file.name
+        val urlLabel = entry?.url?.takeIf { it.isNotBlank() }
+            ?.let { YamlExporter.redactedRuleProviderUrl(it) }
+            ?: "未知（不在当前配置中）"
+        warnings.add(
+            "RULE-114 rule-provider「$providerLabel」缓存是 HTML 页面而非规则集，" +
+                (if (deleted) "已清理等待重新拉取" else "清理失败请手动删除") +
+                "：$rel（url=$urlLabel）",
+        )
+    }
+    return warnings
+}
+
 /** RULE-111：[sanitizeRuleProvidersYaml] 结果；[notes] 为可写诊断日志的修正说明（不含完整 URL）。 */
 internal data class RuleProviderSanitizeResult(
     val yaml: String,
@@ -1749,8 +1885,10 @@ internal data class RuleProviderSanitizeResult(
  * RULE-111：修正顶层 `rule-providers:` 段的 URL / format / 缓存 path 匹配关系，
  * 内置导出与自定义 YAML 走同一套（在 [MihomoEngine] 生成运行时配置时调用）：
  * 1. GitHub 网页链（/blob/、/raw/）改写为 raw.githubusercontent.com 直链，
- *    否则 mihomo 下载到的是 HTML 页面（真机 5/6 个 ruleset 同为 132550 字节
- *    HTML、日志刷爆 parse classical rule 的根因之一）；
+ *    已知 kelee.one/rules/<file>.lsr 网页 SPA 链精确改写为 rule.kelee.one/Loon/
+ *    真实直链（RULE-114），否则 mihomo 下载到的是 HTML 页面（真机 5/6 个
+ *    ruleset 同为约 132KB HTML、日志刷爆 parse classical rule 的根因）；
+ *    未知 kelee.one/rules/<file>.lsr 无法映射时在 notes 里明确告警、不静默放过；
  * 2. 按 URL 后缀推断 format（.list/.lsr/.snippet/.txt → text，.yaml/.yml → yaml），
  *    缺失时补上、写错时纠正；
  * 3. 缓存 path 后缀与 format 对齐（text ↔ .list、yaml ↔ .yaml），避免复用
@@ -1779,14 +1917,33 @@ internal fun sanitizeRuleProvidersYaml(yaml: String): RuleProviderSanitizeResult
         """https?://(?:www\.)?github\.com/[^/\s"',}]+/[^/\s"',}]+/(?:blob|raw)/[^\s"',}]+""",
         RegexOption.IGNORE_CASE,
     )
+    val keleeRulesUrl = Regex(
+        """https?://(?:www\.)?kelee\.one/rules/[^\s"',}]+""",
+        RegexOption.IGNORE_CASE,
+    )
     for (i in sectionStart until sectionEnd) {
-        val replaced = githubPageUrl.replace(lines[i]) { m ->
+        var line = githubPageUrl.replace(lines[i]) { m ->
             YamlExporter.normalizeRuleProviderUrl(m.value)
         }
-        if (replaced != lines[i]) {
-            lines[i] = replaced
+        if (line != lines[i]) {
             notes.add("rule-provider URL 已由 GitHub 网页链改写为 raw 直链（避免下载到 HTML 页面）")
         }
+        line = keleeRulesUrl.replace(line) { m ->
+            val normalized = YamlExporter.normalizeRuleProviderUrl(m.value)
+            if (normalized != m.value) {
+                notes.add(
+                    "rule-provider URL 已由 kelee.one/rules 网页链改写为 " +
+                        "${YamlExporter.redactedRuleProviderUrl(normalized)} 真实直链（避免下载到 HTML 页面）",
+                )
+            } else if (YamlExporter.isUnmappedKeleeRulesUrl(m.value)) {
+                notes.add(
+                    "警告：未知 kelee.one/rules 规则集无法映射到 rule.kelee.one/Loon 直链，" +
+                        "原样保留但下载到的可能是 HTML 页面：${YamlExporter.redactedRuleProviderUrl(m.value)}",
+                )
+            }
+            normalized
+        }
+        lines[i] = line
     }
 
     // 2) 块式条目的 format / path 对齐
