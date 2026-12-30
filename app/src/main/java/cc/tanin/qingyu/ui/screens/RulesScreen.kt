@@ -22,8 +22,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -1161,12 +1163,17 @@ private fun RuleEditorDialog(
 
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        // IME-135：与 PolicyPicker 同理，decorFitsSystemWindows=false 让全屏
+        // Dialog 收到 IME insets，下面的 imePadding 才能避让键盘。
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .background(c.bg)
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = 16.dp)
                 .padding(top = 8.dp),
         ) {
@@ -1179,7 +1186,8 @@ private fun RuleEditorDialog(
                 modifier = Modifier
                     .fillMaxSize()
                     .verticalScroll(rememberScrollState())
-                    .padding(bottom = 24.dp),
+                    // IME-135：底部 32dp 留白，保存/删除按钮不紧贴键盘边缘。
+                    .padding(bottom = 32.dp),
             ) {
                 GlassGroup {
                     Column(modifier = Modifier.padding(14.dp)) {

@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -184,13 +185,16 @@ fun ImportYamlScreen(
         return
     }
 
+    // IME-135：imePadding 让滚动区随键盘收缩，订阅链接 / 粘贴多行输入框与
+    // 其下方主按钮可滚到键盘上方；底部 32dp 留白避免紧贴键盘边缘。
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(c.bg)
+            .imePadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
-            .padding(top = 8.dp, bottom = 24.dp),
+            .padding(top = 8.dp, bottom = 32.dp),
     ) {
         QyTopBar(title = "配置管理与导入", onBack = onBack)
 
@@ -720,13 +724,16 @@ private fun ProfileFullEditor(
 ) {
     val c = LocalQyColors.current
     val lines = remember(text) { text.count { it == '\n' } + 1 }
+    // IME-135：全文编辑器同理，imePadding + 底部 32dp 留白，
+    // 键盘弹起时编辑区与底部「校验 / 保存并覆盖」按钮清晰可见。
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(c.bg)
+            .imePadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
-            .padding(top = 8.dp, bottom = 24.dp),
+            .padding(top = 8.dp, bottom = 32.dp),
     ) {
         QyTopBar(
             title = "全文编辑 · $profileName",
