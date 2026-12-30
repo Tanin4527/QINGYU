@@ -5,14 +5,19 @@ import cc.tanin.qingyu.core.engine.MihomoRuleProvider
 import cc.tanin.qingyu.core.engine.RuleProvidersSummary
 import cc.tanin.qingyu.core.engine.isHtmlProviderContent
 import cc.tanin.qingyu.core.engine.isHtmlProviderFile
+import cc.tanin.qingyu.core.engine.MihomoRuntime
 import cc.tanin.qingyu.core.engine.cleanHtmlRuleProviderCaches
+import cc.tanin.qingyu.core.engine.pickControllerPort
 import cc.tanin.qingyu.core.engine.sanitizeRuleProvidersYaml
 import cc.tanin.qingyu.core.loon.YamlExporter
 import cc.tanin.qingyu.core.model.AppState
+import cc.tanin.qingyu.core.model.GeneralSettings
+import cc.tanin.qingyu.core.model.QingyuConfig
 import cc.tanin.qingyu.core.model.RuleSetItem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.After
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -27,6 +32,12 @@ import java.nio.file.Files
 class RuleProviderCheckTest {
 
     private val client = MihomoApiClient("http://127.0.0.1:9090") { "example-secret" }
+
+    @After
+    fun restoreControllerPort() {
+        // RULE-127：pickControllerPort 会改进程级 API_PORT，测后恢复默认，避免用例间串扰
+        MihomoRuntime.setApiPort(MihomoRuntime.DEFAULT_API_PORT)
+    }
 
     // ============================================================ /providers/rules 解析
 
@@ -483,4 +494,144 @@ class RuleProviderCheckTest {
             workDir.deleteRecursively()
         }
     }
+    // ============================================================ RULE-127 USER-AGENT 过滤
+
+    @Test
+    fun filterUserAgentRuleLinesCountsAndKeepsOtherRules() {
+        val text = listOf(
+            "DOMAIN-SUFFIX,example.com,DIRECT",
+            "USER-AGENT,ExampleApp*,DIRECT",
+            "  user-agent , *ExampleBot*,REJECT",
+            "  - 'USER-AGENT,ExampleYaml*,DIRECT'",
+            "- \"User-Agent,ExampleQuoted*,DIRECT\"",
+            "# USER-AGENT,commented-out,DIRECT",
+            "DOMAIN-SUFFIX,user-agent.example.com,DIRECT",
+            "USER-AGENTX,not-a-rule,DIRECT",
+            "MATCH,DIRECT",
+        ).joinToString("\n") + "\n"
+        val result = YamlExporter.filterUserAgentRuleLines(text)
+        assertEquals(4, result.skipped)
+        assertEquals(
+            listOf(
+                "DOMAIN-SUFFIX,example.com,DIRECT",
+                "# USER-AGENT,commented-out,DIRECT",
+                "DOMAIN-SUFFIX,user-agent.example.com,DIRECT",
+                "USER-AGENTX,not-a-rule,DIRECT",
+                "MATCH,DIRECT",
+            ).joinToString("\n") + "\n",
+            result.text,
+        )
+        // 无 USER-AGENT 行时原样返回、计数为 0
+        val clean = "DOMAIN,example.com\r\nMATCH,DIRECT\r\n"
+        val untouched = YamlExporter.filterUserAgentRuleLines(clean)
+        assertEquals(0, untouched.skipped)
+        assertEquals(clean, untouched.text)
+    }
+
+    @Test
+    fun cleanHtmlRuleProviderCachesFiltersUserAgentLinesWithSingleSummary() {
+        val workDir = Files.createTempDirectory("rule127").toFile()
+        try {
+            val ruleset = File(workDir, "ruleset").apply { mkdirs() }
+            val cache = File(ruleset, "Example.list").apply {
+                writeText(
+                    "DOMAIN-SUFFIX,example.com\n" +
+                        "USER-AGENT,ExampleApp*,DIRECT\n" +
+                        "  user-agent,ExampleBot*,REJECT\n" +
+                        "MATCH,DIRECT\n",
+                )
+            }
+            val backup = File(ruleset, "Example.list.qingyu-bak").apply {
+                writeText("USER-AGENT,ExampleBackup*,DIRECT\nDOMAIN,example.invalid\n")
+            }
+            val yaml = """
+                rule-providers:
+                  Example:
+                    type: http
+                    behavior: classical
+                    format: text
+                    url: "https://example.com/rules/Example.list"
+                    path: ./ruleset/Example.list
+                rules:
+                  - MATCH,DIRECT
+            """.trimIndent()
+            val warnings = cleanHtmlRuleProviderCaches(workDir, yaml)
+            // 全部文件只汇总一行计数（缓存 2 条 + 备份 1 条）
+            assertEquals(1, warnings.size)
+            assertTrue(warnings[0].contains("RULE-127"))
+            assertTrue(warnings[0].contains("共 3 条"))
+            assertEquals(
+                "DOMAIN-SUFFIX,example.com\nMATCH,DIRECT\n",
+                cache.readText(),
+            )
+            assertEquals("DOMAIN,example.invalid\n", backup.readText())
+            // 再处理一次无新告警（幂等）
+            assertEquals(emptyList<String>(), cleanHtmlRuleProviderCaches(workDir, yaml))
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+
+    // ============================================================ RULE-127 固定控制器端口
+
+    @Test
+    fun fixedControllerPortDefaultsToAutoAndValidatesRange() {
+        // 旧 JSON 缺失字段时靠默认值回落 0（自动）
+        assertEquals(0, QingyuConfig().general.fixedControllerPort)
+        assertEquals(0, GeneralSettings().fixedControllerPort)
+        assertEquals(9090, GeneralSettings(fixedControllerPort = 9090).fixedControllerPort)
+        assertTrue(MihomoRuntime.isValidFixedControllerPort(0))
+        assertTrue(MihomoRuntime.isValidFixedControllerPort(1024))
+        assertTrue(MihomoRuntime.isValidFixedControllerPort(9090))
+        assertTrue(MihomoRuntime.isValidFixedControllerPort(65535))
+        assertFalse(MihomoRuntime.isValidFixedControllerPort(80))
+        assertFalse(MihomoRuntime.isValidFixedControllerPort(1023))
+        assertFalse(MihomoRuntime.isValidFixedControllerPort(65536))
+        assertFalse(MihomoRuntime.isValidFixedControllerPort(-1))
+    }
+
+    @Test
+    fun pickControllerPortUsesFixedPortWhenFree() {
+        val chosen = pickControllerPort(
+            preferred = 9090,
+            fixedPort = 19090,
+            isPortFree = { true },
+            allocateFreePort = { 23456 },
+        )
+        assertEquals(19090, chosen)
+        assertEquals(19090, MihomoRuntime.API_PORT)
+    }
+
+    @Test
+    fun pickControllerPortFallsBackToRandomWhenFixedPortOccupiedOrReserved() {
+        val occupied = pickControllerPort(
+            preferred = 9090,
+            fixedPort = 19090,
+            isPortFree = { false },
+            allocateFreePort = { 23456 },
+        )
+        assertEquals(23456, occupied)
+        val reserved = pickControllerPort(
+            preferred = 9090,
+            fixedPort = 7222,
+            reservedPorts = setOf(7222, 7221),
+            isPortFree = { true },
+            allocateFreePort = { 23457 },
+        )
+        assertEquals(23457, reserved)
+    }
+
+    @Test
+    fun pickControllerPortFallsBackToRandomWhenFixedPortInvalid() {
+        for (invalid in listOf(80, 1023, 65536, -1)) {
+            val chosen = pickControllerPort(
+                preferred = 9090,
+                fixedPort = invalid,
+                isPortFree = { true },
+                allocateFreePort = { 23458 },
+            )
+            assertEquals("fixedPort=$invalid 应回退随机端口", 23458, chosen)
+        }
+    }
+
 }

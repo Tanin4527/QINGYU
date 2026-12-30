@@ -40,6 +40,20 @@ object MihomoRuntime {
     /** 首选控制器端口；被其它 mihomo 实例（如 Box for Root）占住时启动会切到空闲端口（CTRL-56）。 */
     const val DEFAULT_API_PORT = 9090
 
+    /**
+     * RULE-127：固定控制器端口的本机持久化（SharedPreferences）。
+     * Models.kt / QingyuNavHost 不在本单白名单内，无法经 AppState / 回调
+     * 传递该设置，故 CoreManageScreen 写入、[MihomoEngine] 启动时读取
+     * 同一键；语义与 QingyuConfig.GeneralSettings.fixedControllerPort 一致：
+     * 0 = 自动，1024..65535 = 固定端口。
+     */
+    const val FIXED_CONTROLLER_PORT_PREFS = "qingyu_controller"
+    const val FIXED_CONTROLLER_PORT_KEY = "fixed_controller_port"
+
+    /** RULE-127：固定控制器端口取值是否合法（0 = 自动，或 1024..65535）。 */
+    fun isValidFixedControllerPort(port: Int): Boolean =
+        port == 0 || port in 1024..65535
+
     /** 本次运行实际使用的控制器端口，默认 [DEFAULT_API_PORT]，由 [pickControllerPort] 在启动时选定。 */
     @Volatile
     var API_PORT: Int = DEFAULT_API_PORT
@@ -276,8 +290,23 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         // CTRL-56：选定本次控制器端口。旧隧道在跑时复用它正在用的端口（停旧隧道后由新内核接管，
         // 预检失败也不会动旧隧道）；冷启动首选 9090，被 Box for Root 等占住则切空闲端口，
         // 避免配置写死 9090 导致 bind 失败、却把别人的 /version 应答误判为自己就绪。
+        // RULE-127：用户在「内核管理」设了固定控制器端口时优先绑定该端口；
+        // 非法 / 被占用 / 与代理端口冲突时回退随机端口并写明日志，不阻塞启动。
+        val fixedControllerPort = runCatching {
+            context.getSharedPreferences(
+                MihomoRuntime.FIXED_CONTROLLER_PORT_PREFS,
+                Context.MODE_PRIVATE,
+            ).getInt(MihomoRuntime.FIXED_CONTROLLER_PORT_KEY, 0)
+        }.getOrElse { e ->
+            DiagLog.add(
+                "ENGINE",
+                "读取固定控制器端口设置失败：${e.message ?: e.javaClass.simpleName}，本次按自动端口启动",
+            )
+            0
+        }
         pickControllerPort(
             preferred = if (wasActive) MihomoRuntime.API_PORT else MihomoRuntime.DEFAULT_API_PORT,
+            fixedPort = fixedControllerPort,
             portFile = File(dir, API_PORT_NAME),
             reservedPorts = setOf(ports.httpPort, ports.socksPort),
             assumePreferredOurs = wasActive,
@@ -328,6 +357,8 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         // RULE-114：启动内核前先清理 ruleset/ 下已被 HTML 页面污染的缓存
         // （含不在当前配置里的孤儿文件），告警含 provider 名与脱敏 URL；
         // 清理后 mihomo 才会按修正后的直链重新拉取真规则。
+        // RULE-127：同一预处理还过滤文本规则缓存中的 USER-AGENT 行，
+        // 只返回一行跳过计数汇总，避免 mihomo.log 刷 unsupported rule type。
         cleanHtmlRuleProviderCaches(dir, yaml).forEach { warning ->
             DiagLog.add("ENGINE", warning)
         }
@@ -1867,12 +1898,15 @@ internal fun ruleProviderCacheEntries(yaml: String): List<RuleProviderCacheEntry
 }
 
 /**
- * RULE-114：启动内核前清理已被 HTML 页面污染的 rule-provider 缓存。
+ * RULE-114 / RULE-127：启动内核前预处理 rule-provider 缓存。
  * 覆盖两类文件：当前配置 rule-providers 的缓存 path，以及工作目录
- * `ruleset/` 下的全部已有文件（含不在当前配置里的孤儿缓存与备份）。
+ * `ruleset/` 下的全部已有文件（含不在当前配置里的孤儿缓存与 .qingyu-bak 备份）。
  * 头部（忽略 BOM / 空白 / 大小写）含 `<!doctype html` 或 `<html` 的文件
- * 立即删除不留盘，正常规则文件原样放行；每个被删文件返回一行告警，
- * 含 provider 名称与脱敏 URL（不含查询参数敏感值），由调用方写诊断日志。
+ * 立即删除不留盘，每个被删文件返回一行告警，含 provider 名称与脱敏 URL
+ * （不含查询参数敏感值），由调用方写诊断日志。
+ * 非 HTML 的文本规则缓存再过滤 USER-AGENT, 开头的规则行（mihomo 不支持
+ * 该类型，见 [YamlExporter.filterUserAgentRuleLines]），全部文件处理完
+ * 只返回一行跳过计数汇总；二进制缓存（.mrs 等）不读不改。
  * 路径逃出工作目录（绝对路径 / ../）的条目一律拒绝，防越界删除。
  */
 internal fun cleanHtmlRuleProviderCaches(workDir: File, yaml: String): List<String> {
@@ -1900,18 +1934,59 @@ internal fun cleanHtmlRuleProviderCaches(workDir: File, yaml: String): List<Stri
             }
     }
     val warnings = ArrayList<String>()
+    var filteredUserAgentLines = 0
+    var filteredFiles = 0
+    var filterFailures = 0
+    // RULE-127：只处理文本规则缓存；.mrs 等二进制格式读改会损坏内容，一律跳过。
+    val textExts = setOf("list", "yaml", "yml", "txt", "lsr", "snippet", "conf", "")
+    val binaryExts = setOf("mrs", "dat", "bin", "gz", "zip", "mmdb", "db")
     for ((file, entry) in byFile) {
-        if (!file.isFile || !isHtmlProviderFile(file)) continue
-        val rel = file.path.removePrefix(base.path + File.separator)
-        val deleted = runCatching { file.delete() }.getOrDefault(false)
-        val providerLabel = entry?.name?.ifBlank { file.name } ?: file.name
-        val urlLabel = entry?.url?.takeIf { it.isNotBlank() }
-            ?.let { YamlExporter.redactedRuleProviderUrl(it) }
-            ?: "未知（不在当前配置中）"
+        if (!file.isFile) continue
+        if (isHtmlProviderFile(file)) {
+            val rel = file.path.removePrefix(base.path + File.separator)
+            val deleted = runCatching { file.delete() }.getOrDefault(false)
+            val providerLabel = entry?.name?.ifBlank { file.name } ?: file.name
+            val urlLabel = entry?.url?.takeIf { it.isNotBlank() }
+                ?.let { YamlExporter.redactedRuleProviderUrl(it) }
+                ?: "未知（不在当前配置中）"
+            warnings.add(
+                "RULE-114 rule-provider「$providerLabel」缓存是 HTML 页面而非规则集，" +
+                    (if (deleted) "已清理等待重新拉取" else "清理失败请手动删除") +
+                    "：$rel（url=$urlLabel）",
+            )
+            continue
+        }
+        // 备份文件形如 <name>.list.qingyu-bak，按去掉备份后缀后的扩展名判定。
+        val effectiveName = file.name.removeSuffix(".qingyu-bak")
+        val ext = effectiveName.substringAfterLast('.', "").lowercase(Locale.US)
+        if (ext in binaryExts) continue
+        if (entry == null && ext !in textExts) continue
+        if (file.length() > 64L * 1024 * 1024) continue
+        val filtered = runCatching {
+            YamlExporter.filterUserAgentRuleLines(file.readText(Charsets.UTF_8))
+        }.getOrNull() ?: continue
+        if (filtered.skipped == 0) continue
+        val written = runCatching {
+            val tmp = File(file.parentFile, file.name + ".rule127.tmp")
+            tmp.writeText(filtered.text, Charsets.UTF_8)
+            if (file.exists()) file.delete()
+            if (!tmp.renameTo(file)) {
+                tmp.copyTo(file, overwrite = true)
+                tmp.delete()
+            }
+        }.isSuccess
+        if (written) {
+            filteredUserAgentLines += filtered.skipped
+            filteredFiles++
+        } else {
+            filterFailures++
+        }
+    }
+    if (filteredUserAgentLines > 0 || filterFailures > 0) {
         warnings.add(
-            "RULE-114 rule-provider「$providerLabel」缓存是 HTML 页面而非规则集，" +
-                (if (deleted) "已清理等待重新拉取" else "清理失败请手动删除") +
-                "：$rel（url=$urlLabel）",
+            "RULE-127 规则集缓存预处理已过滤 USER-AGENT 规则行共 $filteredUserAgentLines 条" +
+                "（$filteredFiles 个文件，mihomo 不支持该类型）" +
+                if (filterFailures > 0) "；$filterFailures 个文件写入失败，启动后日志可能仍有 USER-AGENT 报错" else "",
         )
     }
     return warnings
@@ -2110,60 +2185,101 @@ internal fun runtimePorts(wifiHttpPort: Int, wifiSocks5Port: Int): RuntimePorts 
 }
 
 /**
- * CTRL-56：选定本次运行的控制器端口并回写 [MihomoRuntime.API_PORT]。
+ * CTRL-56 / RULE-127：选定本次运行的控制器端口并回写 [MihomoRuntime.API_PORT]。
  *
- * - [preferred]（默认 9090）空闲且不与本次代理端口 [reservedPorts] 冲突时直接用它，
- *   9090 空闲时的默认行为不变；
- * - [preferred] 被占（如 Box for Root 等其它 mihomo 实例已监听 9090）或与代理端口冲突时，
- *   改用 `ServerSocket(0)` 分配的空闲端口（跳过 [reservedPorts] 与 [preferred] 本身），
- *   写诊断日志，并把实际端口落盘 [portFile]（filesDir/mihomo/api.port）；
+ * - [fixedPort] 为合法固定端口（1024..65535）且空闲、不与代理端口冲突时直接用它；
+ *   被占用 / 与 [reservedPorts] 冲突时回退随机空闲端口并写明日志，不阻塞启动；
+ * - [fixedPort] 非法（非 0 且不在 1024..65535）时直接回退随机空闲端口并写明日志；
+ * - [fixedPort] 为 0（自动）时维持 CTRL-56 行为：[preferred]（默认 9090）空闲直接用，
+ *   被占（如 Box for Root 等其它 mihomo 实例已监听 9090）或与代理端口冲突时
+ *   改用 `ServerSocket(0)` 分配的空闲端口（跳过 [reservedPorts] 与 [preferred] 本身）；
  * - [assumePreferredOurs] 为 true 时（重连、旧隧道还在跑）[preferred] 正被自家旧内核占用，
- *   直接复用，不做空闲探测——新内核在停旧隧道后接管同一端口，候选配置预检失败也不惊动旧隧道；
- * - 空闲端口分配异常时回落 [preferred] 并写日志，靠 waitUntilReady 的 /configs 指纹校验
+ *   固定端口等于 [preferred] 或自动模式时直接复用，不做空闲探测——新内核在停旧隧道后
+ *   接管同一端口，候选配置预检失败也不惊动旧隧道；
+ * - 随机端口分配异常时回落 [preferred] 并写日志，靠 waitUntilReady 的 /configs 指纹校验
  *   兜底防串台，绝不因选端口失败而崩溃启动流程。
+ * 实际端口落盘 [portFile]（filesDir/mihomo/api.port）。
  *
  * [isPortFree] / [allocateFreePort] 可注入以便单测；默认实现真实绑定 127.0.0.1 探测 / 分配。
  */
 internal fun pickControllerPort(
     preferred: Int = MihomoRuntime.DEFAULT_API_PORT,
+    fixedPort: Int = 0,
     portFile: File? = null,
     reservedPorts: Set<Int> = emptySet(),
     assumePreferredOurs: Boolean = false,
     isPortFree: (Int) -> Boolean = ::isControllerPortFree,
     allocateFreePort: () -> Int = ::allocateFreeControllerPort,
 ): Int {
-    val preferredUsable = preferred in 1..65535 && preferred !in reservedPorts &&
-        (assumePreferredOurs || runCatching { isPortFree(preferred) }.getOrDefault(false))
-    var chosen: Int? = if (preferredUsable) preferred else null
-    if (chosen == null) {
+    fun allocateRandom(exclude: Set<Int>): Int? {
         var attempts = 0
-        while (chosen == null && attempts < 16) {
+        while (attempts < 16) {
             attempts++
-            val candidate = runCatching { allocateFreePort() }.getOrNull() ?: break
-            if (candidate in 1..65535 && candidate != preferred && candidate !in reservedPorts) {
-                chosen = candidate
+            val candidate = runCatching { allocateFreePort() }.getOrNull() ?: return null
+            if (candidate in 1..65535 && candidate !in exclude && candidate !in reservedPorts) {
+                return candidate
             }
         }
-        if (chosen == null) {
-            DiagLog.add(
-                "ENGINE",
-                "控制器空闲端口分配失败，回落首选端口 127.0.0.1:$preferred；" +
-                    "就绪判定仍会校验 /configs 端口指纹，串台时拒绝判定就绪",
-            )
-            chosen = preferred
+        return null
+    }
+
+    var chosen: Int? = null
+    var logMessage: String? = null
+    when {
+        fixedPort != 0 && !MihomoRuntime.isValidFixedControllerPort(fixedPort) -> {
+            chosen = allocateRandom(setOf(preferred, fixedPort))
+            logMessage = if (chosen != null) {
+                "固定控制器端口 $fixedPort 非法（须为 1024..65535，0 为自动），" +
+                    "已回退随机空闲端口 127.0.0.1:$chosen，不阻塞内核启动"
+            } else {
+                "固定控制器端口 $fixedPort 非法且随机端口分配失败，回落首选端口 127.0.0.1:$preferred；" +
+                    "就绪判定仍会校验 /configs 端口指纹，串台时拒绝判定就绪"
+            }
+        }
+        fixedPort != 0 -> {
+            val fixedUsable = fixedPort !in reservedPorts &&
+                ((assumePreferredOurs && fixedPort == preferred) ||
+                    runCatching { isPortFree(fixedPort) }.getOrDefault(false))
+            if (fixedUsable) {
+                chosen = fixedPort
+                logMessage = "控制器端口选定 127.0.0.1:$fixedPort（固定控制器端口可用）"
+            } else {
+                chosen = allocateRandom(setOf(preferred, fixedPort))
+                val reason = if (fixedPort in reservedPorts) {
+                    "与本次代理端口冲突"
+                } else {
+                    "已被占用"
+                }
+                logMessage = if (chosen != null) {
+                    "固定控制器端口 127.0.0.1:$fixedPort $reason，" +
+                        "已回退随机空闲端口 127.0.0.1:$chosen，不阻塞内核启动"
+                } else {
+                    "固定控制器端口 127.0.0.1:$fixedPort $reason 且随机端口分配失败，" +
+                        "回落首选端口 127.0.0.1:$preferred；就绪判定仍会校验 /configs 端口指纹，串台时拒绝判定就绪"
+                }
+            }
+        }
+        else -> {
+            val preferredUsable = preferred in 1..65535 && preferred !in reservedPorts &&
+                (assumePreferredOurs || runCatching { isPortFree(preferred) }.getOrDefault(false))
+            if (preferredUsable) {
+                chosen = preferred
+                logMessage = "控制器端口选定 127.0.0.1:$preferred（首选端口可用）"
+            } else {
+                chosen = allocateRandom(setOf(preferred))
+                logMessage = if (chosen != null) {
+                    "控制器首选端口 127.0.0.1:$preferred 已被占用或与代理端口冲突（疑似 Box for Root 等其它 mihomo 实例），" +
+                        "已自动切换到空闲端口 127.0.0.1:$chosen，避免串台操控对方实例"
+                } else {
+                    "控制器空闲端口分配失败，回落首选端口 127.0.0.1:$preferred；" +
+                        "就绪判定仍会校验 /configs 端口指纹，串台时拒绝判定就绪"
+                }
+            }
         }
     }
     val port = chosen ?: preferred
     MihomoRuntime.setApiPort(port)
-    if (port != preferred) {
-        DiagLog.add(
-            "ENGINE",
-            "控制器首选端口 127.0.0.1:$preferred 已被占用或与代理端口冲突（疑似 Box for Root 等其它 mihomo 实例），" +
-                "已自动切换到空闲端口 127.0.0.1:$port，避免串台操控对方实例",
-        )
-    } else {
-        DiagLog.add("ENGINE", "控制器端口选定 127.0.0.1:$port（首选端口可用）")
-    }
+    logMessage?.let { DiagLog.add("ENGINE", it) }
     if (portFile != null) {
         runCatching {
             portFile.parentFile?.mkdirs()

@@ -72,6 +72,47 @@ object YamlExporter {
     fun isUnsupportedMihomoRuleType(raw: String): Boolean =
         raw.trim().uppercase(Locale.US) in setOf("URL-REGEX", "USER-AGENT", "PROTOCOL")
 
+    /** RULE-127：[filterUserAgentRuleLines] 结果；[skipped] 为被过滤的 USER-AGENT 行数。 */
+    data class UserAgentRuleFilterResult(
+        val text: String,
+        val skipped: Int,
+    )
+
+    // RULE-127：规则集文本 / YAML payload 里的 USER-AGENT 行——允许前导空格、
+    // YAML 列表的 "- " 前缀与引号，类型大小写不敏感，且必须以 "USER-AGENT,"
+    // 开头（注释行、DOMAIN-SUFFIX,USER-AGENT.example.com 等不误伤）。
+    private val USER_AGENT_RULE_LINE = Regex(
+        """^\s*(?:-\s*)?["']?\s*USER-AGENT\s*,""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /**
+     * RULE-127：过滤规则集拉取 / 缓存文本中的 USER-AGENT 规则行。
+     * mihomo 不支持该类型，Loon 文本规则集（如 .lsr）里每条都会在
+     * mihomo.log 刷一条 `unsupported rule type: USER-AGENT`；启动前在
+     * 缓存预处理层整行剔除，调用方按 [UserAgentRuleFilterResult.skipped]
+     * 只打印一行汇总计数日志。无可过滤行时原样返回（不改动换行等细节）。
+     */
+    fun filterUserAgentRuleLines(text: String): UserAgentRuleFilterResult {
+        if (!text.contains("USER-AGENT", ignoreCase = true)) {
+            return UserAgentRuleFilterResult(text, 0)
+        }
+        var skipped = 0
+        val kept = ArrayList<String>()
+        for (line in text.split('\n')) {
+            if (USER_AGENT_RULE_LINE.containsMatchIn(line)) {
+                skipped++
+            } else {
+                kept.add(line)
+            }
+        }
+        return if (skipped == 0) {
+            UserAgentRuleFilterResult(text, 0)
+        } else {
+            UserAgentRuleFilterResult(kept.joinToString("\n"), skipped)
+        }
+    }
+
     /**
      * RULE-114：kelee.one/rules/<file>.lsr 现在是 SPA 网页（带任何 UA 都返回
      * ~132KB HTML），真实规则直链在 rule.kelee.one/Loon/ 下，且文件名不完全
