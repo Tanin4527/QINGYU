@@ -79,6 +79,7 @@ import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.Defaults
 import cc.tanin.qingyu.core.model.RunMode
 import cc.tanin.qingyu.core.remote.RemoteRuntime
+import cc.tanin.qingyu.core.root.RootManager
 import cc.tanin.qingyu.ui.UpdateUiState
 import cc.tanin.qingyu.ui.components.GlassGroup
 import cc.tanin.qingyu.ui.components.InfoNote
@@ -121,11 +122,13 @@ private fun themeLabel(theme: String): String = when (theme) {
  */
 private fun detectRootFlavor(context: android.content.Context): String? {
     val byFile = listOf(
-        "Magisk" to listOf("/data/adb/magisk/su", "/data/adb/magisk", "/sbin/.magisk"),
+        // UI-110：Magisk 目录检测统一走 RootManager.hasMagiskDir()，与 Root 授权口径一致
+        "Magisk" to listOf("/sbin/.magisk"),
         "KernelSU" to listOf("/data/adb/ksu/bin/su", "/data/adb/ksu", "/data/adb/ksud"),
         "APatch" to listOf("/data/adb/ap/bin/su", "/data/adb/ap", "/data/adb/apd"),
-    ).filter { (_, paths) ->
-        paths.any { path -> runCatching { java.io.File(path).exists() }.getOrDefault(false) }
+    ).filter { (flavor, paths) ->
+        (flavor == "Magisk" && RootManager.hasMagiskDir()) ||
+            paths.any { path -> runCatching { java.io.File(path).exists() }.getOrDefault(false) }
     }.map { it.first }
     if (byFile.isNotEmpty()) return byFile.joinToString(" / ")
     val byPackage = listOf(
@@ -136,6 +139,22 @@ private fun detectRootFlavor(context: android.content.Context): String? {
         runCatching { context.packageManager.getPackageInfo(pkg, 0) }.isSuccess
     }.map { it.first }
     return byPackage.takeIf { it.isNotEmpty() }?.joinToString(" / ")
+}
+
+/**
+ * UI-110：扩展启用数实时统计（Rewrite 启用数 to 脚本启用数）。
+ * 与扩展页 UI-107 口径一致：内置示例项（Defaults 种子、id+名称双匹配）在一次性
+ * 归一化完成前按「默认关闭」计，不把种子数据里的 on=true 算成启用——否则默认全关时
+ * 设置页会误报「2 条启用 / 1 个启用」。归一化后尊重用户手动开关，按真实 on 统计。
+ */
+internal fun effectiveExtensionEnabledCounts(state: AppState, examplesDefaulted: Boolean): Pair<Int, Int> {
+    val rewrites = state.rewrites.count { r ->
+        r.on && (examplesDefaulted || Defaults.rewrites.none { it.id == r.id && it.name == r.name })
+    }
+    val scripts = state.scripts.count { sc ->
+        sc.on && (examplesDefaulted || Defaults.scripts.none { it.id == sc.id && it.name == sc.name })
+    }
+    return rewrites to scripts
 }
 
 /**
@@ -166,8 +185,16 @@ fun SettingsScreen(
     val excludedApps = remember(state.appBypass) { state.appBypass.count { it.value } }
     val dohCount = remember(state.dns) { state.dns.dohServer.size + state.dns.doqServer.size + state.dns.doh3Server.size }
     val enabledSsids = remember(state.ssids) { state.ssids.count { it.on } }
-    val rewriteCounts = remember(state.rewrites) { state.rewrites.size to state.rewrites.count { it.on } }
-    val scriptCounts = remember(state.scripts) { state.scripts.size to state.scripts.count { it.on } }
+    // UI-110：扩展摘要实时统计真实启用数；示例项默认关的归一化标记与扩展页共用同一
+    // SharedPreferences，每次重组现读，从扩展页改完开关返回即刷新，不写死数字。
+    val examplesDefaulted = remember(context) {
+        context.getSharedPreferences("qingyu_ui107", android.content.Context.MODE_PRIVATE)
+    }.getBoolean("examples_defaulted_off", false)
+    val extensionEnabled = remember(state.rewrites, state.scripts, examplesDefaulted) {
+        effectiveExtensionEnabledCounts(state, examplesDefaulted)
+    }
+    val rewriteCounts = state.rewrites.size to extensionEnabled.first
+    val scriptCounts = state.scripts.size to extensionEnabled.second
     val pluginArgCount = remember(state.plugins) { state.plugins.sumOf { it.argCount } }
     // UI-21：低频的「扩展与自动化」默认折叠，减少首屏平铺噪声
     var extensionsExpanded by remember { mutableStateOf(false) }
@@ -325,7 +352,7 @@ fun SettingsScreen(
         // ------------------------------------------------------------ ⑤ 扩展与自动化（低频，默认折叠）
         CollapsibleSectionHeader(
             title = "扩展与自动化",
-            summary = "Rewrite · 脚本 · 插件 · 快捷指令与深链",
+            summary = "Rewrite ${rewriteCounts.second} 条启用 · 脚本 ${scriptCounts.second} 个启用 · 插件 · 快捷指令与深链",
             expanded = extensionsExpanded,
             onToggle = { extensionsExpanded = !extensionsExpanded },
         )

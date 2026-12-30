@@ -33,6 +33,9 @@ object RootManager {
         val detail: String,
     )
 
+    /** UI-110：Magisk 安装目录；su 不在 PATH / 版本输出为空时靠它识别 Magisk。 */
+    const val MAGISK_DIR = "/data/adb/magisk"
+
     private val suPaths = listOf(
         "/system/bin/su",
         "/system/xbin/su",
@@ -74,10 +77,11 @@ object RootManager {
         val hasId = idOut.contains("uid=0")
         val available = hasId || versionOut.isNotBlank()
 
-        val manager = managerName(versionOut, idOut, found, available)
+        val manager = managerName(versionOut, idOut, found, available, hasMagiskDir())
         val detail = when {
+            available && manager == "Root" -> "已获得 Root 权限${if (versionOut.isNotBlank()) "（${versionOut.lineSequence().first()}）" else ""}"
             available -> "已获得 root（$manager${if (versionOut.isNotBlank()) " · ${versionOut.lineSequence().first()}" else ""}）"
-            else -> "未检测到可用的 su（Magisk / KernelSU 均未响应）"
+            else -> "未检测到可用的 su（Magisk / KernelSU / APatch 均未响应）"
         }
         DiagLog.add("ROOT", "su 检测：$detail")
         return RootStatus(available, manager, found ?: "su", detail)
@@ -95,8 +99,10 @@ object RootManager {
         val idOut = runSu(listOf("su", "-c", "id"), timeoutSeconds = 30)
         val granted = idOut.contains("uid=0")
         val versionOut = if (granted) runSu(listOf("su", "-v"), timeoutSeconds = 5) else ""
-        val manager = managerName(versionOut, idOut, found, granted)
-        val detail = if (granted) {
+        val manager = managerName(versionOut, idOut, found, granted, hasMagiskDir())
+        val detail = if (granted && manager == "Root") {
+            "已获得 Root 权限${if (versionOut.isNotBlank()) "（${versionOut.lineSequence().first()}）" else ""}"
+        } else if (granted) {
             "已获得 Root 权限（$manager${if (versionOut.isNotBlank()) " · ${versionOut.lineSequence().first()}" else ""}）"
         } else {
             val reason = idOut.lineSequence().firstOrNull { it.isNotBlank() } ?: "su 无响应或已超时"
@@ -106,11 +112,33 @@ object RootManager {
         return RootStatus(granted, manager, found ?: "su", detail)
     }
 
-    private fun managerName(versionOut: String, idOut: String, found: String?, available: Boolean): String = when {
-        versionOut.contains("KernelSU", ignoreCase = true) || idOut.contains("KSU") -> "KernelSU"
-        versionOut.contains("Magisk", ignoreCase = true) || found?.contains("magisk") == true -> "Magisk"
+    /**
+     * UI-110：检测 Magisk 目录 [MAGISK_DIR]（含其 su 入口）是否存在。
+     * 只做只读存在性探测，不执行 su、不弹授权；[pathExists] 可注入便于单测。
+     * SELinux 限制下普通应用可能看不到 /data/adb，此时返回 false 并回落其它信号。
+     */
+    fun hasMagiskDir(
+        pathExists: (String) -> Boolean = { path -> runCatching { java.io.File(path).exists() }.getOrDefault(false) },
+    ): Boolean = pathExists(MAGISK_DIR) || pathExists("$MAGISK_DIR/su")
+
+    /**
+     * UI-110：Root 方案识别。KernelSU / APatch 的显式信号（版本输出、su 路径）优先，
+     * 避免残留的 Magisk 目录盖掉当前方案；其次 Magisk 版本 / su 路径 / [MAGISK_DIR] 目录；
+     * 都检测不到但 su 可用时回落为通用「Root」，不可用为 "none"。
+     */
+    internal fun managerName(
+        versionOut: String,
+        idOut: String,
+        found: String?,
+        available: Boolean,
+        magiskDirDetected: Boolean = false,
+    ): String = when {
+        versionOut.contains("KernelSU", ignoreCase = true) || idOut.contains("KSU") ||
+            found?.contains("/ksu") == true -> "KernelSU"
         versionOut.contains("APatch", ignoreCase = true) || found?.contains("/ap") == true -> "APatch"
-        available -> "superuser"
+        versionOut.contains("Magisk", ignoreCase = true) || found?.contains("magisk") == true ||
+            magiskDirDetected -> "Magisk"
+        available -> "Root"
         else -> "none"
     }
 

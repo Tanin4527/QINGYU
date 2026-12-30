@@ -110,6 +110,12 @@ fun PoliciesScreen(
     onDeleteGroup: (String) -> Unit,
     onTestAll: () -> Unit,
     isRefreshing: Boolean = false,
+    // UI-110：外部锚点跳转（首页「当前节点」卡片经 NavHost 传入目标组 id）。
+    // anchorRequest 每递增一次触发一次 jumpToGroup，消费后回调清掉锚点，
+    // 避免切 Tab 恢复 / 重组时重复滚动；不传时行为与旧版一致。
+    anchorGroupId: String? = null,
+    anchorRequest: Int = 0,
+    onAnchorConsumed: () -> Unit = {},
 ) {
     val c = LocalQyColors.current
     val haptics = rememberQyHaptics()
@@ -196,6 +202,14 @@ fun PoliciesScreen(
         // expandedId 与列表下标都匹配不到，跳转静默失效。
         val target = groupsById[targetId]
             ?: state.groups.firstOrNull { it.id == targetId || it.name == targetId }
+            // UI-110：锚点也可能是当前节点键（节点 id / 名称）——落到包含它的
+            // 地区/策略组；多个组都包含时优先当前选中正是该节点的组，其次成员最少的组，
+            // 避免固定落到列表里第一个地区（如美国）。
+            ?: state.groups.filter { g -> targetId in g.items }
+                .minWithOrNull(
+                    compareBy<ProxyGroup> { g -> if (state.groupSelections[g.id] == targetId) 0 else 1 }
+                        .thenBy { it.items.size },
+                )
             ?: return
         expandedId = target.id
         // 目标在辅助分组内时先展开辅助区，否则卡片根本不在列表里、无从定位。
@@ -219,6 +233,13 @@ fun PoliciesScreen(
         val emptyOffset = if (state.groups.isEmpty() || filteredGroups.isEmpty()) 1 else 0
         listState.animateScrollToItem(3 + emptyOffset + auxHeaderOffset + idx)
         pendingJumpId = null
+    }
+    // UI-110：消费外部锚点——展开当前节点所在组并滚动定位高亮（复用 jumpToGroup）。
+    LaunchedEffect(anchorRequest, anchorGroupId) {
+        val targetId = anchorGroupId ?: return@LaunchedEffect
+        if (anchorRequest <= 0) return@LaunchedEffect
+        jumpToGroup(targetId)
+        onAnchorConsumed()
     }
     // UI-106：高亮只保留约 1.8 秒，之后恢复常规展开态样式。
     LaunchedEffect(highlightedId) {
