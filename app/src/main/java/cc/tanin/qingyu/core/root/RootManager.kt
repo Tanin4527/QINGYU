@@ -77,7 +77,15 @@ object RootManager {
         val hasId = idOut.contains("uid=0")
         val available = hasId || versionOut.isNotBlank()
 
-        val manager = managerName(versionOut, idOut, found, available, hasMagiskDir())
+        // MAGISK-113：/data/adb 普通 App 权限不可见，File.exists() 会静默误判为 false；
+        // 已确认 uid=0 时改走 su 特权检测 /data/adb/{magisk,ksu,ap}。
+        val managerDirs = if (hasId) detectManagerDirsPrivileged() else emptySet()
+        val manager = managerName(
+            versionOut, idOut, found, available,
+            magiskDirDetected = hasMagiskDir() || "magisk" in managerDirs,
+            ksuDirDetected = "ksu" in managerDirs,
+            apDirDetected = "ap" in managerDirs,
+        )
         val detail = when {
             available && manager == "Root" -> "已获得 Root 权限${if (versionOut.isNotBlank()) "（${versionOut.lineSequence().first()}）" else ""}"
             available -> "已获得 root（$manager${if (versionOut.isNotBlank()) " · ${versionOut.lineSequence().first()}" else ""}）"
@@ -99,7 +107,14 @@ object RootManager {
         val idOut = runSu(listOf("su", "-c", "id"), timeoutSeconds = 30)
         val granted = idOut.contains("uid=0")
         val versionOut = if (granted) runSu(listOf("su", "-v"), timeoutSeconds = 5) else ""
-        val manager = managerName(versionOut, idOut, found, granted, hasMagiskDir())
+        // MAGISK-113：同 checkRoot，已授权后经 su 特权检测管理器目录。
+        val managerDirs = if (granted) detectManagerDirsPrivileged() else emptySet()
+        val manager = managerName(
+            versionOut, idOut, found, granted,
+            magiskDirDetected = hasMagiskDir() || "magisk" in managerDirs,
+            ksuDirDetected = "ksu" in managerDirs,
+            apDirDetected = "ap" in managerDirs,
+        )
         val detail = if (granted && manager == "Root") {
             "已获得 Root 权限${if (versionOut.isNotBlank()) "（${versionOut.lineSequence().first()}）" else ""}"
         } else if (granted) {
@@ -122,6 +137,20 @@ object RootManager {
     ): Boolean = pathExists(MAGISK_DIR) || pathExists("$MAGISK_DIR/su")
 
     /**
+     * MAGISK-113：经 su 特权检测 /data/adb 下的管理器目录（magisk / ksu / ap），
+     * 返回存在的目录名集合。普通 App 权限下 /data/adb 不可见，[hasMagiskDir] 的
+     * File.exists() 会静默误判为 false，故已确认 uid=0 后必须走这条特权路径。
+     * 调用方须已确认 uid=0，避免为检测额外触发授权弹窗；只读，不修改任何文件。
+     */
+    private fun detectManagerDirsPrivileged(): Set<String> {
+        val out = runSu(
+            listOf("su", "-c", "for d in magisk ksu ap; do [ -e /data/adb/\$d ] && echo \$d; done"),
+            timeoutSeconds = 2,
+        )
+        return out.lineSequence().map { it.trim() }.filter { it in setOf("magisk", "ksu", "ap") }.toSet()
+    }
+
+    /**
      * UI-110：Root 方案识别。KernelSU / APatch 的显式信号（版本输出、su 路径）优先，
      * 避免残留的 Magisk 目录盖掉当前方案；其次 Magisk 版本 / su 路径 / [MAGISK_DIR] 目录；
      * 都检测不到但 su 可用时回落为通用「Root」，不可用为 "none"。
@@ -132,12 +161,18 @@ object RootManager {
         found: String?,
         available: Boolean,
         magiskDirDetected: Boolean = false,
+        ksuDirDetected: Boolean = false,
+        apDirDetected: Boolean = false,
     ): String = when {
+        // 显式信号（su -v / id / su 路径）优先于目录残留，避免旧方案目录盖掉当前方案
         versionOut.contains("KernelSU", ignoreCase = true) || idOut.contains("KSU") ||
             found?.contains("/ksu") == true -> "KernelSU"
         versionOut.contains("APatch", ignoreCase = true) || found?.contains("/ap") == true -> "APatch"
-        versionOut.contains("Magisk", ignoreCase = true) || found?.contains("magisk") == true ||
-            magiskDirDetected -> "Magisk"
+        versionOut.contains("Magisk", ignoreCase = true) || idOut.contains("magisk", ignoreCase = true) ||
+            found?.contains("magisk") == true -> "Magisk"
+        ksuDirDetected -> "KernelSU"
+        apDirDetected -> "APatch"
+        magiskDirDetected -> "Magisk"
         available -> "Root"
         else -> "none"
     }
