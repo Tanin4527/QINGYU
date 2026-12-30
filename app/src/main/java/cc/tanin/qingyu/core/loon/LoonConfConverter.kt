@@ -912,11 +912,12 @@ object LoonConfConverter {
                 warn("$ctx：URL-REGEX 规则在 mihomo 中不支持，已跳过该规则")
                 continue
             }
-            if (type == "DEST-PORT" || type == "SRC-PORT") {
+            if (type == "DEST-PORT" || type == "DST-PORT" || type == "SRC-PORT") {
                 // CFG-23：Loon 允许多端口 DEST-PORT,80,443,PROXY；若按普通三列解析，
                 // 443 会被误当策略列。末列非端口表达式时为策略，其余列均为端口，
                 // 逐个拆成独立 DST-PORT/SRC-PORT 规则（引号内 "80,443" 同样拆分）。
-                val outType = if (type == "DEST-PORT") "DST-PORT" else "SRC-PORT"
+                // CONV-115：顶层已写成 mihomo 拼写 DST-PORT 的规则同样放行，输出 DST-PORT。
+                val outType = if (type == "SRC-PORT") "SRC-PORT" else "DST-PORT"
                 var portNoResolve = false
                 val body = tokens.drop(1).map { it.value.trim() }.filter { it.isNotEmpty() }.filter { tok ->
                     if (tok.equals("no-resolve", true)) {
@@ -1906,10 +1907,11 @@ object LoonConfConverter {
                 return null
             }
             when (st) {
-                "DEST-PORT", "SRC-PORT" -> {
+                "DEST-PORT", "DST-PORT", "SRC-PORT" -> {
                     // CFG-23：子规则同样允许多端口 (DEST-PORT,80,443)，展开为嵌套 OR，
                     // 不能只取第一个端口静默丢掉其余端口。
-                    val outType = if (st == "DEST-PORT") "DST-PORT" else "SRC-PORT"
+                    // CONV-115：mihomo 原生拼写 DST-PORT 与 DEST-PORT 同等放行，输出 DST-PORT。
+                    val outType = if (st == "SRC-PORT") "SRC-PORT" else "DST-PORT"
                     val portToks = subToks.drop(1).map { it.trim() }.filter { it.isNotEmpty() }
                     if (portToks.isEmpty() || !portToks.all { isPortExpr(it) }) {
                         warnings.add("$ctx：子规则 $st,${portToks.joinToString(",")} 的端口表达式 mihomo 不支持，已跳过整条规则")
