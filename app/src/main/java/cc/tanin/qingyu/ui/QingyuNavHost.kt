@@ -42,7 +42,6 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import cc.tanin.qingyu.core.engine.DiagLog
-import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.Defaults
 import cc.tanin.qingyu.ui.screens.AppearanceThemeScreen
 import cc.tanin.qingyu.ui.screens.CoreManageScreen
@@ -96,45 +95,6 @@ private val bottomTabs = listOf(
  */
 
 /**
- * UI-110：当前出口节点所在的地区/策略组 id（首页「当前节点」锚点目标）。
- * 沿主入口组当前选中逐层穿透嵌套组，落到直接包含出口节点的组；
- * 穿透失败时回落到包含当前节点的组（优先当前选中正是该节点、成员最少者），
- * 再不行回落主入口组。无可用出口返回 null，调用方改走节点页。
- * 与 ViewModel 出口解析同口径，但只在导航层算锚点，不改状态。
- */
-internal fun currentNodeAnchorGroupId(state: AppState): String? {
-    val keywords = listOf("主策略", "主入口", "节点选择", "手动选择", "proxy", "兜底")
-    var group = state.groups.firstOrNull { g -> keywords.any { k -> g.name.lowercase().contains(k) } }
-        ?: state.groups.firstOrNull { it.type == "select" && it.items.size > 1 }
-        ?: state.groups.firstOrNull { it.items.isNotEmpty() }
-        ?: return null
-    val mainGroup = group
-    val visited = HashSet<String>()
-    var guard = 0
-    while (guard < 8 && visited.add(group.id)) {
-        guard++
-        val sel = state.groupSelections[group.id]?.trim()?.takeIf { it.isNotBlank() }
-            ?: group.items.firstOrNull()?.trim().orEmpty()
-        if (sel.isBlank() || sel.equals("COMPATIBLE", ignoreCase = true)) break
-        val asGroup = state.groups.firstOrNull { it.id == sel || it.name == sel }
-        if (asGroup == null) {
-            // sel 是出口节点 / 内置项：当前组即它所在的地区/策略组
-            return group.id
-        }
-        group = asGroup
-    }
-    val node = currentExitNode(state) ?: return mainGroup.id
-    return state.groups
-        .filter { g -> node.id in g.items || node.name in g.items }
-        .minWithOrNull(
-            compareBy<cc.tanin.qingyu.core.model.ProxyGroup> { g ->
-                val selected = state.groupSelections[g.id]
-                if (selected == node.id || selected == node.name) 0 else 1
-            }.thenBy { it.items.size },
-        )?.id ?: mainGroup.id
-}
-
-/**
  * 根导航。
  *
  * 性能要点：
@@ -164,6 +124,9 @@ fun QingyuNavHost(
     // PoliciesScreen 消费后回调清掉 id；序号递增保证重复点击同一组也重新定位。
     var policyAnchorGroupId by remember { mutableStateOf<String?>(null) }
     var policyAnchorRequest by remember { mutableIntStateOf(0) }
+    // UI-110：Dashboard「当前节点」卡片先调 onGoNodesInGroup(组名) 再调 onGoNodes，
+    // 用此标记区分它与「节点」快捷方式（只调 onGoNodes）：前者锚点跳策略页，后者进节点页。
+    var policyAnchorPending by remember { mutableStateOf(false) }
 
     LaunchedEffect(toastMessage) {
         if (toastMessage != null) {
@@ -226,15 +189,20 @@ fun QingyuNavHost(
                     onGoRules = { switchTab("rules") },
                     onGoConnections = { navController.navigate("connections") { launchSingleTop = true } },
                     onTestAll = { viewModel.testAllLatency() },
-                    // UI-110：首页「当前节点」卡片跳策略页并锚点定位当前节点所在组
-                    // （展开 + 滚动 + 高亮），不再固定落在某个地区；无可用出口时回落节点页。
-                    // 注：DashboardScreen 不在本单白名单，其「节点」快捷方式共用此回调，
-                    // 拆分回调需维护者跟进（见 PR 说明）。
-                    onGoNodes = {
-                        val anchor = currentNodeAnchorGroupId(state)
-                        if (anchor != null) {
-                            policyAnchorGroupId = anchor
+                    // UI-110：接线 ALIVE-109 的 onGoNodesInGroup——首页「当前节点」卡片
+                    // 传来当前选中节点所在的地区/策略组名，记为锚点；紧随其后的
+                    // onGoNodes 据此跳策略页展开该组并滚动定位高亮，不再固定落在
+                    // 某个地区。组名为空（无可用出口）时不设锚点，回落节点页。
+                    onGoNodesInGroup = { groupName ->
+                        if (groupName.isNotBlank()) {
+                            policyAnchorGroupId = groupName
                             policyAnchorRequest++
+                            policyAnchorPending = true
+                        }
+                    },
+                    onGoNodes = {
+                        if (policyAnchorPending) {
+                            policyAnchorPending = false
                             switchTab("policy")
                         } else {
                             switchTab("nodes")
