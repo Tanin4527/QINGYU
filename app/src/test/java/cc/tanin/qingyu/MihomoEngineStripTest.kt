@@ -4,6 +4,11 @@ import cc.tanin.qingyu.core.engine.DiagLog
 import cc.tanin.qingyu.core.engine.MihomoApiClient
 import cc.tanin.qingyu.core.engine.MihomoConfigsPorts
 import cc.tanin.qingyu.core.engine.MihomoRuntime
+import cc.tanin.qingyu.core.engine.OutboundInterfaceCandidate
+import cc.tanin.qingyu.core.engine.OutboundInterfacePlan
+import cc.tanin.qingyu.core.engine.isVirtualInterfaceName
+import cc.tanin.qingyu.core.engine.planOutboundInterface
+import cc.tanin.qingyu.core.engine.shouldRefreshOutboundInterface
 import cc.tanin.qingyu.core.engine.controllerFingerprintMatches
 import cc.tanin.qingyu.core.engine.injectTailscaleProxyYaml
 import cc.tanin.qingyu.core.engine.findOwnMihomoPids
@@ -792,5 +797,135 @@ class MihomoEngineStripTest {
         assertEquals(listOf(4601), result.remaining)
         assertTrue(pidFile.exists())
         assertTrue(apiPortFile.exists())
+    }
+
+    // ------------------------------------------------------------ TUN-108 出站接口
+
+    @Test
+    fun virtualInterfaceNamesAreRecognized() {
+        for (name in listOf(
+            "tun0", "tun1", "tap0", "tailscale0", "wg0", "ppp0", "lo", "dummy0",
+            "Meta", "meta0", "utun3", "vpn0",
+        )) {
+            assertTrue("$name 应判为虚拟接口", isVirtualInterfaceName(name))
+        }
+        for (name in listOf("wlan0", "rmnet_data0", "rmnet_ipa0", "eth0", "ccmni1", "wwan0")) {
+            assertFalse("$name 不应判为虚拟接口", isVirtualInterfaceName(name))
+        }
+    }
+
+    @Test
+    fun planExcludesTailscaleTunAndLocksPhysicalWifi() {
+        // 真机场景：Tailscale tun1 是默认接口，wlan0 是真实物理出站
+        val plan = planOutboundInterface(
+            listOf(
+                OutboundInterfaceCandidate("lo", isLoopback = true),
+                OutboundInterfaceCandidate("tun1", isVirtual = true, isPreferredNetwork = true),
+                OutboundInterfaceCandidate("tailscale0", isVirtual = true),
+                OutboundInterfaceCandidate("wg0"),
+                OutboundInterfaceCandidate("wlan0", transportRank = 0, isValidated = true),
+                OutboundInterfaceCandidate("rmnet_data0", transportRank = 1),
+            ),
+        )
+        assertEquals("wlan0", plan.physicalInterface)
+        assertEquals(listOf("lo", "tailscale0", "tun1", "wg0"), plan.excludedVirtualInterfaces)
+        assertFalse(plan.autoDetectInterface)
+        assertEquals(listOf("interface-name: \"wlan0\""), plan.topLevelYamlLines())
+        assertEquals(
+            listOf(
+                "  auto-detect-interface: false",
+                "  exclude-interface:",
+                "    - \"lo\"",
+                "    - \"tailscale0\"",
+                "    - \"tun1\"",
+                "    - \"wg0\"",
+            ),
+            plan.tunYamlLines(),
+        )
+    }
+
+    @Test
+    fun planPrefersUnderlyingCellularOverIdleWifi() {
+        // 默认 VPN 的 underlying 是蜂窝时，即使 wlan0 还在，也必须绑 rmnet
+        val plan = planOutboundInterface(
+            listOf(
+                OutboundInterfaceCandidate("tun1", isVirtual = true),
+                OutboundInterfaceCandidate("wlan0", transportRank = 0),
+                OutboundInterfaceCandidate(
+                    "rmnet_data0",
+                    transportRank = 1,
+                    isValidated = true,
+                    isPreferredNetwork = true,
+                ),
+            ),
+        )
+        assertEquals("rmnet_data0", plan.physicalInterface)
+        assertEquals(listOf("interface-name: \"rmnet_data0\""), plan.topLevelYamlLines())
+    }
+
+    @Test
+    fun planFallsBackToAutoDetectWithoutPhysicalInterface() {
+        // 只有虚拟接口 / 物理接口已 down / 名称不合法：不写假值，回落 auto-detect
+        val plan = planOutboundInterface(
+            listOf(
+                OutboundInterfaceCandidate("tun1", isVirtual = true),
+                OutboundInterfaceCandidate("wlan0", isUp = false),
+                OutboundInterfaceCandidate("bad name: injected"),
+            ),
+        )
+        assertEquals(null, plan.physicalInterface)
+        assertTrue(plan.autoDetectInterface)
+        assertTrue(plan.topLevelYamlLines().isEmpty())
+        assertEquals(
+            listOf(
+                "  auto-detect-interface: true",
+                "  exclude-interface:",
+                "    - \"tun1\"",
+            ),
+            plan.tunYamlLines(),
+        )
+        // 无任何候选时同样安全兜底，且不输出空 exclude-interface
+        val empty = planOutboundInterface(emptyList())
+        assertEquals(null, empty.physicalInterface)
+        assertEquals(listOf("  auto-detect-interface: true"), empty.tunYamlLines())
+    }
+
+    @Test
+    fun planPicksEthernetAndCellularByPrefixWithoutTransportInfo() {
+        // 仅接口枚举（无 ConnectivityManager 信息）时按前缀 wlan > eth > rmnet
+        assertEquals(
+            "eth0",
+            planOutboundInterface(
+                listOf(
+                    OutboundInterfaceCandidate("rmnet_data0"),
+                    OutboundInterfaceCandidate("eth0"),
+                    OutboundInterfaceCandidate("tun0"),
+                ),
+            ).physicalInterface,
+        )
+        assertEquals(
+            "rmnet_data0",
+            planOutboundInterface(
+                listOf(
+                    OutboundInterfaceCandidate("ccmni1"),
+                    OutboundInterfaceCandidate("rmnet_data0"),
+                ),
+            ).physicalInterface,
+        )
+    }
+
+    @Test
+    fun refreshOnlyWhenPhysicalInterfaceActuallyChanges() {
+        val wifi = OutboundInterfacePlan("wlan0", listOf("tun1"))
+        val cellular = OutboundInterfacePlan("rmnet_data0", listOf("tun1"))
+        val none = OutboundInterfacePlan(null, listOf("tun1"))
+        // Wi-Fi → 蜂窝：刷新；接口没变：不刷新
+        assertTrue(shouldRefreshOutboundInterface(wifi, cellular))
+        assertFalse(shouldRefreshOutboundInterface(wifi, wifi))
+        // 飞行模式检测不到物理接口：不重启回落 auto-detect
+        assertFalse(shouldRefreshOutboundInterface(wifi, none))
+        // 启动时未锁定、切网后检测到物理接口：刷新锁定
+        assertTrue(shouldRefreshOutboundInterface(none, wifi))
+        assertTrue(shouldRefreshOutboundInterface(null, wifi))
     }
 }

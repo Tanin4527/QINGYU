@@ -1,6 +1,10 @@
 package cc.tanin.qingyu.core.engine
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import cc.tanin.qingyu.core.loon.YamlExporter
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.GeneralConfig
@@ -13,10 +17,12 @@ import okhttp3.Call
 import java.io.File
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.security.SecureRandom
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 进程级 mihomo 运行时状态（VpnService / ViewModel / UI 共享）。
@@ -164,6 +170,18 @@ class MihomoEngine(private val context: Context) : CoreEngine {
     @Volatile private var lastHasLocalRealProxies: Boolean = false
     @Volatile private var lastProviderCachePaths: List<String> = emptyList()
     @Volatile private var lastProviderWarning: String = ""
+
+    // TUN-108：本次启动实际生效的出站接口计划（物理 interface-name + 虚拟接口排除名单）。
+    // pending 在 buildRuntimeYaml 生成、内核就绪后才转正为 applied；预检失败保留旧隧道时
+    // applied 不变，切网回调据此判断物理接口是否真的变了，避免无谓重启。
+    @Volatile private var pendingOutboundPlan: OutboundInterfacePlan? = null
+    @Volatile private var appliedOutboundPlan: OutboundInterfacePlan? = null
+    @Volatile private var lastStartState: AppState? = null
+    @Volatile private var lastStartTunFd: Int? = null
+    /** 每次 stopInternal 自增；切网重启前核对代次，防用户已停止后被回调复活。 */
+    @Volatile private var startGeneration: Int = 0
+    private var interfaceCallback: ConnectivityManager.NetworkCallback? = null
+    private val interfaceRefreshScheduled = AtomicBoolean(false)
 
     /** 内核在运行中被观察到退出时回调（VpnService 用来把 UI 状态改回未连接）。 */
     @Volatile
@@ -403,6 +421,12 @@ class MihomoEngine(private val context: Context) : CoreEngine {
                 stopInternal(keepError = true)
             } else if (waitUntilReady(api, root, dir, modeLabel, label, ports)) {
                 activeBinaryLabel = label
+                // TUN-108：就绪后才转正出站接口计划并监听物理网络切换（Wi-Fi ↔ 蜂窝）；
+                // 切网时重检接口、物理接口变了才带最新 state 重启内核刷新绑定。
+                appliedOutboundPlan = pendingOutboundPlan
+                lastStartState = state
+                lastStartTunFd = tunFd
+                registerInterfaceCallback()
                 return true
             } else {
                 lastError = MihomoRuntime.lastError.value.ifBlank { "mihomo 内核未就绪（$label）" }
@@ -844,6 +868,10 @@ class MihomoEngine(private val context: Context) : CoreEngine {
     private fun handleUnexpectedExit() {
         val wasActive = active
         active = false
+        startGeneration++
+        unregisterInterfaceCallback()
+        lastStartState = null
+        lastStartTunFd = null
         trafficCall?.cancel()
         trafficCall = null
         val code = runCatching { (appProcess ?: rootProcess)?.exitValue() }.getOrNull()
@@ -902,6 +930,12 @@ class MihomoEngine(private val context: Context) : CoreEngine {
     private fun stopInternal(keepError: Boolean = false) {
         val wasRunning = active || appProcess != null || rootProcess != null
         active = false
+        // TUN-108：停止即注销切网回调并递增代次，已排队的切网重启不得在停止后复活内核；
+        // 重连路径（start 内 stopInternal）成功后会重新注册并回填 lastStartState。
+        startGeneration++
+        unregisterInterfaceCallback()
+        lastStartState = null
+        lastStartTunFd = null
         watchThread?.interrupt()
         watchThread = null
         trafficCall?.cancel()
@@ -1089,6 +1123,22 @@ class MihomoEngine(private val context: Context) : CoreEngine {
                 },
             )
         }
+        // TUN-108：出站接口治理——真机上 Tailscale 的 tun1 成为默认接口后，mihomo 的
+        // auto-detect monitor 会把出站改绑 tun1，provider / ruleset / 节点域名拉取全
+        // timeout。每次生成配置都动态重检：锁定真实物理接口（wlan*/eth*/rmnet_* 等）
+        // 写顶层 interface-name（provider DIRECT 拉取、direct-nameserver、DIRECT 出站
+        // 共用默认拨号接口），Root TUN 再写 tun.exclude-interface 排除现存虚拟接口并
+        // 关闭 auto-detect，禁止 monitor 改绑虚拟接口；检测不到物理接口时不写假值、
+        // 回落 auto-detect。自定义 YAML 的 interface-name 已被托管剥离，不会冲突。
+        val outboundPlan = detectOutboundInterfacePlan()
+        pendingOutboundPlan = outboundPlan
+        outboundPlan.topLevelYamlLines().forEach { sb.append(it).append('\n') }
+        DiagLog.add(
+            "ENGINE",
+            "TUN-108 出站接口：物理接口=${outboundPlan.physicalInterface ?: "未检测到（不写 interface-name，回落 auto-detect）"}" +
+                "；排除虚拟接口=${outboundPlan.excludedVirtualInterfaces.joinToString(",").ifBlank { "无" }}" +
+                "；tun auto-detect-interface=${outboundPlan.autoDetectInterface}",
+        )
         if (state.runMode == RunMode.ROOT) {
             val excludePkgs = LinkedHashSet<String>()
             // 保留自定义 YAML 里原有的 exclude-package，并强制补入轻羽自身包名（防自断联）
@@ -1107,7 +1157,10 @@ class MihomoEngine(private val context: Context) : CoreEngine {
             sb.append("  stack: mixed\n")
             sb.append("  auto-route: ${state.general.tunAutoRoute}\n")
             if (!state.general.tunAutoRoute) sb.append("  # 不作为默认路由（Loon 同名选项）：不接管系统默认路由，部分流量不会进入 TUN\n")
-            sb.append("  auto-detect-interface: true\n")
+            // TUN-108：已锁定物理接口时 auto-detect-interface: false（防 monitor 改绑
+            // tun1 等虚拟接口）+ exclude-interface 排除现存虚拟接口；未检测到物理
+            // 接口时保持 auto-detect-interface: true 兜底。见 OutboundInterfacePlan。
+            outboundPlan.tunYamlLines().forEach { sb.append(it).append('\n') }
             sb.append("  dns-hijack:\n")
             hijack.forEach { sb.append("    - ${YamlExporter.yamlStr(it)}\n") }
             if (bypass.isNotEmpty()) {
@@ -1175,6 +1228,144 @@ class MihomoEngine(private val context: Context) : CoreEngine {
     private fun stripManagedTopLevel(yaml: String, extraManaged: Set<String> = emptySet()): String =
         stripManagedTopLevelKeys(yaml, extraManaged)
 
+    // ------------------------------------------------------------ TUN-108 出站接口
+
+    /**
+     * TUN-108：动态检测当前真实物理出站接口与现存虚拟接口，生成 [OutboundInterfacePlan]。
+     *
+     * 数据源合并两路：[NetworkInterface] 枚举（接口名 / up / virtual / loopback）+
+     * [ConnectivityManager]（每个 Network 的 transport、validated、LinkProperties 接口名）。
+     * 默认网络是 VPN（如 Tailscale tun1）时，靠 allNetworks 里的 Wi-Fi / 蜂窝
+     * transport + validated 扫描真实物理网络（underlyingNetworks 是隐藏 API 不可用）；
+     * 任一路读不到都不阻塞启动，纯选择逻辑见 [planOutboundInterface]（可单测）。
+     */
+    private fun detectOutboundInterfacePlan(): OutboundInterfacePlan {
+        val byName = LinkedHashMap<String, OutboundInterfaceCandidate>()
+        runCatching { NetworkInterface.getNetworkInterfaces()?.toList().orEmpty() }
+            .getOrDefault(emptyList())
+            .forEach { ni ->
+                val name = runCatching { ni.name }.getOrNull()?.trim().orEmpty()
+                if (name.isEmpty()) return@forEach
+                byName[name] = OutboundInterfaceCandidate(
+                    name = name,
+                    isUp = runCatching { ni.isUp }.getOrDefault(false),
+                    isVirtual = runCatching { ni.isVirtual }.getOrDefault(false),
+                    isLoopback = runCatching { ni.isLoopback }.getOrDefault(false),
+                )
+            }
+        val cm = runCatching { context.getSystemService(ConnectivityManager::class.java) }.getOrNull()
+        if (cm != null) {
+            val activeNetwork = runCatching { cm.activeNetwork }.getOrNull()
+            // 默认网络为 VPN 时，真实物理网络仍在 allNetworks 里，靠 transport +
+            // validated 区分（VPN 的 underlying 物理网络通常 validated，闲置 Wi-Fi 不）。
+            val networks = runCatching { cm.allNetworks.toList() }.getOrDefault(emptyList())
+            for (network in networks) {
+                val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull() ?: continue
+                val iface = runCatching { cm.getLinkProperties(network)?.interfaceName }
+                    .getOrNull()?.trim().orEmpty()
+                if (iface.isEmpty()) continue
+                val isVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                val transportRank = when {
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 0
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 1
+                    isVpn -> 3
+                    else -> 2
+                }
+                val existing = byName[iface]
+                byName[iface] = OutboundInterfaceCandidate(
+                    name = iface,
+                    // ConnectivityManager 报告的网络视为可用，即使枚举里 isUp 读不到。
+                    isUp = true,
+                    isVirtual = (existing?.isVirtual ?: false) || isVpn,
+                    isLoopback = existing?.isLoopback ?: false,
+                    transportRank = transportRank,
+                    isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+                    isPreferredNetwork = !isVpn && network == activeNetwork,
+                )
+            }
+        }
+        return planOutboundInterface(byName.values)
+    }
+
+    /**
+     * TUN-108：监听 Wi-Fi / 蜂窝 / 以太网物理网络变化。切网后防抖重检接口，
+     * 物理接口与已生效计划不同时带最新 state 重启内核，刷新 interface-name 与
+     * tun.exclude-interface；接口没变（注册时立即回调、VPN 内部变化等）不重启。
+     * 与 QingyuVpnService 的默认网络重连并存：谁先完成重启都会更新 applied 计划 /
+     * 递增代次，另一路核对后自动放弃，不重复重启、不在用户停止后复活。
+     */
+    private fun registerInterfaceCallback() {
+        if (interfaceCallback != null) return
+        val cm = runCatching { context.getSystemService(ConnectivityManager::class.java) }.getOrNull() ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) = scheduleInterfaceRefresh()
+            override fun onLost(network: Network) = scheduleInterfaceRefresh()
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) =
+                scheduleInterfaceRefresh()
+        }
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+            .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+            .build()
+        runCatching { cm.registerNetworkCallback(request, cb) }
+            .onSuccess { interfaceCallback = cb }
+            .onFailure {
+                DiagLog.add("ENGINE", "TUN-108 物理网络监听注册失败：${it.message ?: "未知错误"}（切网后靠下次启动重检接口）")
+            }
+    }
+
+    private fun unregisterInterfaceCallback() {
+        val cb = interfaceCallback ?: return
+        interfaceCallback = null
+        runCatching {
+            context.getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)
+        }
+    }
+
+    private fun scheduleInterfaceRefresh() {
+        if (!active) return
+        if (!interfaceRefreshScheduled.compareAndSet(false, true)) return
+        val generation = startGeneration
+        val t = Thread({
+            try {
+                // 防抖：切网瞬间接口可能短暂消失 / 抖动，等链路稳定再重检。
+                Thread.sleep(INTERFACE_REFRESH_DEBOUNCE_MS)
+                if (!active || generation != startGeneration) return@Thread
+                val detected = detectOutboundInterfacePlan()
+                if (!shouldRefreshOutboundInterface(appliedOutboundPlan, detected)) return@Thread
+                DiagLog.add(
+                    "ENGINE",
+                    "TUN-108 物理网络已切换：出站接口 ${appliedOutboundPlan?.physicalInterface ?: "未锁定"} → " +
+                        "${detected.physicalInterface}，重启内核刷新 interface-name / exclude-interface",
+                )
+                restartForInterfaceChange(generation)
+            } catch (e: InterruptedException) {
+                // 线程被中断（停止 / 重连路径）：放弃本次刷新。
+            } finally {
+                interfaceRefreshScheduled.set(false)
+            }
+        }, "qingyu-interface-refresh")
+        t.isDaemon = true
+        t.start()
+    }
+
+    /**
+     * TUN-108：切网重启的串行入口。与 stop() 共用同一把锁并核对代次：
+     * 用户停止先完成时代次已变、直接放弃；重启先完成时随后 stop() 会停掉新实例。
+     * 必须在独立线程调用——start() 内的 stopInternal 会中断 watch 线程。
+     */
+    @Synchronized
+    private fun restartForInterfaceChange(generation: Int) {
+        if (!active || generation != startGeneration) return
+        val state = lastStartState ?: return
+        val ok = start(state, lastStartTunFd)
+        if (!ok) {
+            DiagLog.add("ENGINE", "TUN-108 切网刷新重启失败：${MihomoRuntime.lastError.value}（见上方启动失败日志）")
+        }
+    }
+
     companion object {
         const val WORK_DIR = "mihomo"
         const val CONFIG_NAME = "config.yaml"
@@ -1190,10 +1381,137 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         const val API_PORT_NAME = "api.port"
         /** FLOW-104：provider 本地缓存备份后缀（与缓存同目录，拉取失败时恢复）。 */
         private const val PROVIDER_CACHE_BACKUP_SUFFIX = ".qingyu-bak"
+        /** TUN-108：物理网络切换后重检接口的防抖等待。 */
+        private const val INTERFACE_REFRESH_DEBOUNCE_MS = 1_500L
         private const val PRECHECK_TIMEOUT_MS = 10_000L
         private const val ROOT_PRECHECK_TIMEOUT_MS = 15_000L
         private const val PRECHECK_OUTPUT_LIMIT = 12_000
     }
+}
+
+/**
+ * TUN-108：一个候选网络接口的检测快照（纯数据，可单测）。
+ *
+ * [transportRank] 来自 ConnectivityManager：0 = Wi-Fi / 以太网，1 = 蜂窝，
+ * 2 = 其它物理 transport，3 = 未知（仅接口枚举）或 VPN。
+ * [isPreferredNetwork] 表示该接口是当前默认物理网络，或默认 VPN 的 underlying 网络。
+ */
+internal data class OutboundInterfaceCandidate(
+    val name: String,
+    val isUp: Boolean = true,
+    val isVirtual: Boolean = false,
+    val isLoopback: Boolean = false,
+    val transportRank: Int = 3,
+    val isValidated: Boolean = false,
+    val isPreferredNetwork: Boolean = false,
+)
+
+/**
+ * TUN-108：出站接口计划——锁定的真实物理接口 + 要排除的现存虚拟接口。
+ *
+ * [physicalInterface] 非空时写顶层 `interface-name` 锁定默认拨号接口，并把
+ * tun 的 auto-detect 关掉，禁止 mihomo monitor 把出站改绑到 tun1 等虚拟接口；
+ * 为空时不写假值、回落 auto-detect。虚拟接口名单写入 `tun.exclude-interface`
+ * （mihomo 支持字段：排除这些接口的路由），绝不把它们选作出站。
+ */
+internal data class OutboundInterfacePlan(
+    val physicalInterface: String?,
+    val excludedVirtualInterfaces: List<String>,
+) {
+    val autoDetectInterface: Boolean get() = physicalInterface == null
+
+    /** 顶层 YAML 行：仅检测到真实物理接口时写 `interface-name`。 */
+    fun topLevelYamlLines(): List<String> =
+        physicalInterface?.let { listOf("interface-name: ${YamlExporter.yamlStr(it)}") } ?: emptyList()
+
+    /** tun 段 YAML 行（两空格缩进）：auto-detect 开关 + 虚拟接口排除名单。 */
+    fun tunYamlLines(): List<String> {
+        val lines = ArrayList<String>()
+        if (autoDetectInterface) {
+            lines.add("  auto-detect-interface: true")
+        } else {
+            lines.add("  auto-detect-interface: false")
+        }
+        if (excludedVirtualInterfaces.isNotEmpty()) {
+            lines.add("  exclude-interface:")
+            excludedVirtualInterfaces.forEach { lines.add("    - ${YamlExporter.yamlStr(it)}") }
+        }
+        return lines
+    }
+}
+
+/** TUN-108：虚拟接口名前缀（tun/tap/tailscale/wg/ppp/dummy/meta/utun/vpn）+ 回环 lo。 */
+private val VIRTUAL_INTERFACE_PREFIXES = listOf(
+    "tun", "tap", "tailscale", "wg", "ppp", "dummy", "meta", "utun", "vpn",
+)
+
+/** 接口名只允许字母数字与 `_.-`，防异常名称注入 YAML / 配置。 */
+private val INTERFACE_NAME_REGEX = Regex("^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+internal fun isVirtualInterfaceName(name: String): Boolean {
+    val lower = name.trim().lowercase(Locale.ROOT)
+    if (lower == "lo") return true
+    return VIRTUAL_INTERFACE_PREFIXES.any { lower.startsWith(it) }
+}
+
+/** 物理接口名前缀优先级：wlan 最先，其次以太网、蜂窝（rmnet/ccmni/wwan），未知物理名最后。 */
+private fun physicalInterfacePrefixRank(name: String): Int {
+    val lower = name.lowercase(Locale.ROOT)
+    return when {
+        lower.startsWith("wlan") -> 0
+        lower.startsWith("eth") || lower.startsWith("en") -> 1
+        lower.startsWith("rmnet") -> 2
+        lower.startsWith("ccmni") || lower.startsWith("wwan") -> 3
+        else -> 4
+    }
+}
+
+/**
+ * TUN-108：从候选接口生成出站计划（纯函数，可单测）。
+ *
+ * - 排除名单：现存虚拟接口（虚拟名前缀 / [OutboundInterfaceCandidate.isVirtual] /
+ *   loopback），去重排序；名称不合法的直接丢弃。
+ * - 物理接口：在 up、非虚拟、名称合法的候选里选——优先默认 / underlying 物理网络，
+ *   其次 validated，再按 transport（Wi-Fi / 以太网 > 蜂窝 > 其它 > 未知）与
+ *   接口名前缀（wlan > eth/en > rmnet/ccmni/wwan）排序；一个都没有时返回 null，
+ *   调用方不写 interface-name、回落 auto-detect，绝不写假值。
+ */
+internal fun planOutboundInterface(candidates: Collection<OutboundInterfaceCandidate>): OutboundInterfacePlan {
+    val valid = candidates.filter { INTERFACE_NAME_REGEX.matches(it.name.trim()) }
+        .map { it.copy(name = it.name.trim()) }
+    val excluded = valid
+        .filter { it.isVirtual || it.isLoopback || isVirtualInterfaceName(it.name) }
+        .map { it.name }
+        .distinct()
+        .sorted()
+    val physical = valid
+        .filter { it.isUp && !it.isVirtual && !it.isLoopback && !isVirtualInterfaceName(it.name) }
+        .sortedWith(
+            compareByDescending<OutboundInterfaceCandidate> { it.isPreferredNetwork }
+                .thenByDescending { it.isValidated }
+                .thenBy { it.transportRank }
+                .thenBy { physicalInterfacePrefixRank(it.name) }
+                .thenBy { it.name },
+        )
+        .firstOrNull()
+        ?.name
+    return OutboundInterfacePlan(
+        physicalInterface = physical,
+        excludedVirtualInterfaces = excluded,
+    )
+}
+
+/**
+ * TUN-108：切网后是否需要重启刷新绑定（纯函数，可单测）。
+ * 仅当新检测到真实物理接口且与已生效计划不同才刷新；检测不到物理接口
+ * （飞行模式等）时不重启、不回落到可能绑虚拟接口的 auto-detect 配置。
+ */
+internal fun shouldRefreshOutboundInterface(
+    applied: OutboundInterfacePlan?,
+    detected: OutboundInterfacePlan,
+): Boolean {
+    val next = detected.physicalInterface ?: return false
+    return next != applied?.physicalInterface
 }
 
 /**
