@@ -541,9 +541,77 @@ class UniversalResourceParserTest {
         assertTrue(yaml.contains("  - name: \"香港 VMess 01\""))
         assertTrue(yaml.contains("    type: vmess"))
         assertTrue(yaml.contains("proxy-groups:"))
-        assertTrue(yaml.contains("  - name: \"PROXY\""))
-        assertTrue(yaml.contains("    proxies: [\"香港 VMess 01\", \"新加坡 SS 01\", \"DIRECT\"]"))
-        assertTrue(yaml.contains("- MATCH,PROXY"))
+        // WIRE-122：Base64 订阅走默认「节点选择 / 自动选择」，不再是旧 PROXY 组
+        assertTrue(yaml.contains("  - name: \"节点选择\""))
+        assertTrue(yaml.contains("    type: select"))
+        assertTrue(yaml.contains("    proxies: [\"自动选择\", \"香港 VMess 01\", \"新加坡 SS 01\", \"DIRECT\"]"))
+        assertTrue(yaml.contains("  - name: \"自动选择\""))
+        assertTrue(yaml.contains("    type: url-test"))
+        assertTrue(yaml.contains("    proxies: [\"香港 VMess 01\", \"新加坡 SS 01\"]"))
+        assertTrue(yaml.contains("- MATCH,节点选择"))
+        assertFalse(yaml.contains("MATCH,PROXY"))
+    }
+
+    // ------------------------------------------------------------ WIRE-122 URI/Base64 接线
+
+    private fun ssUriNamed(name: String, host: String): String =
+        "ss://" + b64("aes-128-gcm:pass123") + "@" + host + ":8388#" + name
+
+    /**
+     * WIRE-122 端到端集成测试：入口与 ImportYamlScreen 两种导入按钮一致
+     * （detect → toMihomoYaml），断言最终 YAML 字符串。3 个同名 QY-SS
+     * 必须去重为 QY-SS / QY-SS 2 / QY-SS 3（否则 mihomo -t 报
+     * duplicate name），且策略组为「节点选择 / 自动选择」+ MATCH,节点选择。
+     * 明文 URI、Base64 订阅、明文+Base64 块混合三种输入都覆盖。
+     */
+    @Test
+    fun duplicateUriNamesDedupeAndDefaultGroupsInFinalYaml() {
+        val lines = listOf(
+            ssUriNamed("QY-SS", "a.example.com"),
+            ssUriNamed("QY-SS", "b.example.com"),
+            ssUriNamed("QY-SS", "c.example.com"),
+        )
+        val inputs = listOf(
+            lines.joinToString("\n"),
+            Base64.getEncoder().encodeToString(lines.joinToString("\n").toByteArray(Charsets.UTF_8)),
+            // 混合：第一行明文，后两行打包成一个 Base64 块
+            lines[0] + "\n" + Base64.getEncoder()
+                .encodeToString(lines.drop(1).joinToString("\n").toByteArray(Charsets.UTF_8)),
+        )
+        for (input in inputs) {
+            val parsed = UniversalResourceParser.detect(input, "")
+            assertEquals(listOf("QY-SS", "QY-SS 2", "QY-SS 3"), parsed.proxies.map { it.name })
+            val yaml = UniversalResourceParser.toMihomoYaml(parsed)
+            assertTrue(yaml, yaml.contains("  - name: \"QY-SS\""))
+            assertTrue(yaml, yaml.contains("  - name: \"QY-SS 2\""))
+            assertTrue(yaml, yaml.contains("  - name: \"QY-SS 3\""))
+            assertTrue(yaml, yaml.contains("  - name: \"节点选择\""))
+            assertTrue(yaml, yaml.contains("    type: select"))
+            assertTrue(
+                yaml,
+                yaml.contains("    proxies: [\"自动选择\", \"QY-SS\", \"QY-SS 2\", \"QY-SS 3\", \"DIRECT\"]"),
+            )
+            assertTrue(yaml, yaml.contains("  - name: \"自动选择\""))
+            assertTrue(yaml, yaml.contains("    type: url-test"))
+            assertTrue(yaml, yaml.contains("    proxies: [\"QY-SS\", \"QY-SS 2\", \"QY-SS 3\"]"))
+            assertTrue(yaml, yaml.contains("- MATCH,节点选择"))
+            assertFalse(yaml, yaml.contains("PROXY"))
+        }
+    }
+
+    @Test
+    fun uriNodeNamedLikeDefaultGroupIsRenamed() {
+        // 保留名避让：节点叫「节点选择 / 自动选择 / DIRECT」时改名，不与组/内置策略撞名
+        val input = listOf(
+            ssUriNamed("节点选择", "a.example.com"),
+            ssUriNamed("自动选择", "b.example.com"),
+            ssUriNamed("DIRECT", "c.example.com"),
+        ).joinToString("\n")
+        val parsed = UniversalResourceParser.detect(input, "")
+        assertEquals(listOf("节点选择 2", "自动选择 2", "DIRECT 2"), parsed.proxies.map { it.name })
+        val yaml = UniversalResourceParser.toMihomoYaml(parsed)
+        assertTrue(yaml, yaml.contains("  - name: \"节点选择 2\""))
+        assertTrue(yaml, yaml.contains("- MATCH,节点选择"))
     }
 
     // ------------------------------------------------------------ TailscaleConfig 校验（v0.3.0）
