@@ -1,5 +1,7 @@
 package cc.tanin.qingyu.core.adapter
 
+import cc.tanin.qingyu.core.adapter.importer.SingBoxImporter
+import cc.tanin.qingyu.core.adapter.importer.StashImporter
 import cc.tanin.qingyu.core.loon.UriParser
 import java.util.Locale
 
@@ -20,6 +22,9 @@ import java.util.Locale
 enum class SourceFormat(val id: String) {
     /** Clash / Mihomo YAML（顶层含 proxies / proxy-groups 等键）。 */
     MIHOMO_YAML("mihomo-yaml"),
+
+    /** Stash YAML（Clash YAML 形态且带 Stash 专有特征，见 [StashImporter.sniff]）。 */
+    STASH_YAML("stash-yaml"),
 
     /** sing-box JSON（顶层含 outbounds / inbounds 等键）。 */
     SING_BOX_JSON("sing-box-json"),
@@ -205,7 +210,14 @@ object FormatSniffer {
         }
 
         // 3) Clash / Mihomo YAML 顶层键（须在 URI 之前：YAML 里可含订阅 URL）。
+        //    Stash 是 Clash YAML 超集：先复用 StashImporter.sniff 判定，纯 Mihomo 仍归 MIHOMO_YAML。
         YAML_TOP_KEY.find(text)?.let { m ->
+            if (StashImporter.sniff(text)) {
+                return SniffResult(
+                    SourceFormat.STASH_YAML,
+                    reason = "含 YAML 顶层键 ${m.groupValues[1]}: 且带 Stash 专有特征",
+                )
+            }
             return SniffResult(SourceFormat.MIHOMO_YAML, reason = "含 YAML 顶层键 ${m.groupValues[1]}:")
         }
 
@@ -414,7 +426,9 @@ object FormatSniffer {
     }
 
     private fun sniffJson(trimmed: String): SniffResult {
-        if (SING_BOX_STRONG_KEY.containsMatchIn(trimmed)) {
+        // sing-box 判定复用 SingBoxImporter.sniff（outbounds/route 强键或弱键组合），
+        // 保留原有 inbounds 强键与 dns/route/experimental 组合兜底，行为不回归。
+        if (SING_BOX_STRONG_KEY.containsMatchIn(trimmed) || SingBoxImporter.sniff(trimmed)) {
             return SniffResult(SourceFormat.SING_BOX_JSON, reason = "含 sing-box 顶层键 outbounds/inbounds")
         }
         val weakHits = SING_BOX_WEAK_KEYS.count { it.containsMatchIn(trimmed) }

@@ -1,8 +1,10 @@
 package cc.tanin.qingyu
 
+import cc.tanin.qingyu.core.adapter.FormatSniffer
 import cc.tanin.qingyu.core.adapter.ImportOptions
 import cc.tanin.qingyu.core.adapter.ImportResult
 import cc.tanin.qingyu.core.adapter.LossSeverity
+import cc.tanin.qingyu.core.adapter.SourceFormat
 import cc.tanin.qingyu.core.adapter.engine.MihomoAdapter
 import cc.tanin.qingyu.core.adapter.importer.ClashYamlImporter
 import cc.tanin.qingyu.core.adapter.importer.SingBoxImporter
@@ -122,6 +124,23 @@ class StashAndSingBoxImporterTest {
         assertTrue("已知来源时 hint 可放行", stashImporter.canImport(plainClash, hint = "stash.yaml"))
         assertFalse(StashImporter.sniff(""))
         assertFalse(StashImporter.sniff("""{"outbounds": []}"""))
+    }
+
+    @Test
+    fun formatSnifferRoutesStashAndSingBox() {
+        assertEquals(SourceFormat.STASH_YAML, FormatSniffer.sniff(stashYaml).format)
+        val plainClash = """
+            proxies:
+              - {name: A, type: ss, server: a.example.com, port: 8388, cipher: aes-128-gcm, password: example-password}
+            rules:
+              - MATCH,DIRECT
+        """.trimIndent()
+        assertEquals(SourceFormat.MIHOMO_YAML, FormatSniffer.sniff(plainClash).format)
+        assertEquals(SourceFormat.SING_BOX_JSON, FormatSniffer.sniff(singBoxJson).format)
+        val wrapped = java.util.Base64.getEncoder().encodeToString(stashYaml.toByteArray(Charsets.UTF_8))
+        val decoded = FormatSniffer.sniff(wrapped)
+        assertEquals(SourceFormat.BASE64_SUBSCRIPTION, decoded.format)
+        assertEquals(SourceFormat.STASH_YAML, decoded.innerFormat)
     }
 
     @Test
