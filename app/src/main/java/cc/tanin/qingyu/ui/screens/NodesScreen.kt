@@ -267,6 +267,7 @@ fun NodesScreen(
     var showAddSheet by remember { mutableStateOf(false) }
     // NODES-140：顶栏「≡」排列/删除模式开关
     var arrangeMode by rememberSaveable { mutableStateOf(false) }
+    var toolsExpanded by rememberSaveable { mutableStateOf(false) }
     // NODES-140：节点行手风琴——同一时间只展开一行详情
     var expandedNodeId by rememberSaveable { mutableStateOf<String?>(null) }
     var editingNode by remember { mutableStateOf<NodeItem?>(null) }
@@ -378,15 +379,10 @@ fun NodesScreen(
     // NODES-140：订阅区 / 本地区抽成 LazyListScope 局部函数——正常模式订阅在前、
     // 本地在后；≡ 排列模式下本地节点固定置顶（排在订阅卡之前且不可移动）。
     fun LazyListScope.subsSection() {
-        item(key = "subs_header", contentType = "header") {
-            SectionHeader(
-                title = "订阅节点",
-                actionText = if (arrangeMode) {
-                    "排列中 · ↑↓ 调整 · ✕ 删除"
-                } else {
-                    "${state.subs.size} 个订阅 · 点卡片展开"
-                },
-            )
+        if (arrangeMode) {
+            item(key = "subs_header", contentType = "header") {
+                SectionHeader(title = "订阅节点", actionText = "排列中 · ↑↓ 调整 · ✕ 删除")
+            }
         }
         if (state.subs.isEmpty()) {
             item(key = "subs_empty", contentType = "header") {
@@ -474,59 +470,73 @@ fun NodesScreen(
         // NODES-140：本地节点默认收起；搜索时强制展开；排列模式下强制展开以便 ↑↓/删除。
         val localVisible = arrangeMode || q.isNotEmpty() || localExpanded
         item(key = "local_header", contentType = "header") {
-            val localChevron by animateFloatAsState(
-                targetValue = if (localVisible) 180f else 0f,
-                animationSpec = tween(durationMillis = 200),
-                label = "localChevron",
-            )
+            val localShape = RoundedCornerShape(22.dp)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    // UI-88：本地节点头行与订阅卡同款卡片边框，不再是无边框裸行。
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(c.surface)
-                    .border(0.5.dp, c.line, RoundedCornerShape(16.dp))
+                    .padding(bottom = if (localVisible) 6.dp else 10.dp)
+                    .clip(localShape)
+                    .background(c.surface.copy(alpha = c.cardAlpha))
+                    .border(0.5.dp, c.glassBorder, localShape)
                     .clickable {
                         haptics.tick()
-                        if (q.isEmpty() && !arrangeMode) {
-                            localExpanded = !localExpanded
-                        }
+                        if (q.isEmpty() && !arrangeMode) localExpanded = !localExpanded
                     }
-                    .padding(start = 14.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
+                    .padding(horizontal = 16.dp, vertical = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                val localBestMs = localAll.map { it.ms }.filter { it > 0 }.minOrNull()
                 Box(
                     modifier = Modifier
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(latencyDotColor(localBestMs, estimated = !state.connected)),
+                        .size(width = 24.dp, height = 14.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(c.accent),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .padding(start = 3.dp)
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(Color.White),
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "本地节点",
+                        color = c.text,
+                        fontSize = 15.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (arrangeMode) {
+                        Text(text = "置顶 · 不可移动", color = c.warn, fontSize = 11.sp)
+                    }
+                }
+                Text(
+                    text = "${localAll.size}",
+                    color = c.text2,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
                 )
                 Spacer(Modifier.width(8.dp))
-                Text(
-                    text = "本地节点 · ${localAll.size} 个 · " +
-                        bestLatencyLabel(localBestMs, state.connected) +
-                        if (!localVisible) " · 已折叠" else "",
-                    color = c.text2,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                if (arrangeMode) {
-                    // NODES-140：排列模式下本地节点固定置顶，标注不可移动
-                    Tag(text = "置顶 · 不可移动", kind = "warn")
-                    Spacer(Modifier.width(4.dp))
-                }
-                Icon(
-                    imageVector = Icons.Rounded.KeyboardArrowDown,
-                    contentDescription = if (localVisible) "收起本地节点" else "展开本地节点",
-                    tint = if (localVisible) c.accent else c.text3,
+                Box(
                     modifier = Modifier
-                        .size(20.dp)
-                        .rotate(localChevron),
-                )
+                        .size(24.dp)
+                        .clip(CircleShape)
+                        .background(c.surface3.copy(alpha = 0.72f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.KeyboardArrowDown,
+                        contentDescription = if (localVisible) "收起本地节点" else "展开本地节点",
+                        tint = if (localVisible) c.accent else c.text2,
+                        modifier = Modifier
+                            .size(16.dp)
+                            .rotate(if (localVisible) 0f else -90f),
+                    )
+                }
             }
         }
         if (localVisible) {
@@ -585,7 +595,7 @@ fun NodesScreen(
         onRefresh = onRefreshSubs,
         modifier = Modifier
             .fillMaxSize()
-            .background(c.bg),
+            .background(Color.Transparent),
     ) {
     LazyColumn(
         state = listState,
@@ -601,14 +611,22 @@ fun NodesScreen(
                 onBack = onBack,
                 actions = {
                     TopActionButton(
+                        text = "↻",
+                        onClick = {
+                            haptics.confirm()
+                            onRefreshSubs()
+                        },
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    TopActionButton(
                         text = "≡",
                         onClick = {
                             haptics.tick()
-                            arrangeMode = !arrangeMode
+                            toolsExpanded = !toolsExpanded
                         },
-                        primary = arrangeMode,
+                        primary = toolsExpanded || arrangeMode,
                     )
-                    Spacer(Modifier.width(8.dp))
+                    Spacer(Modifier.width(6.dp))
                     TopActionButton(text = "+", onClick = { showAddSheet = true }, primary = true)
                 },
             )
@@ -630,106 +648,117 @@ fun NodesScreen(
             }
         }
 
-        // 快速入口：节点筛选 / 链式代理
-        item(key = "quick_tiles", contentType = "header") {
-            Column {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    QuickTile(
-                        title = "节点筛选",
-                        value = "$enabledFilters/${state.filters.size} ›",
-                        modifier = Modifier.weight(1f),
-                        onClick = { showFilters = true },
-                    )
-                    QuickTile(
-                        title = "链式代理",
-                        value = "$enabledChains/${state.chains.size} ›",
-                        modifier = Modifier.weight(1f),
-                        onClick = { showChains = true },
-                    )
+        // 工具栏（点顶栏 ≡ 展开：搜索、排序、全部测速、排列、节点筛选、链式代理、导入 Clash YAML）
+        if (toolsExpanded || q.isNotEmpty()) {
+            item(key = "search_row", contentType = "header") {
+                Column {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        QyField(
+                            value = search,
+                            onValueChange = { search = it },
+                            label = "搜索节点 / 地区 / 协议",
+                            placeholder = "如 HK、Hysteria2",
+                            modifier = Modifier.weight(1f),
+                            trailingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Search,
+                                    contentDescription = "搜索",
+                                    tint = c.text3,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            },
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TopActionButton(
+                            text = if (sortByLatency) "延迟↑" else "默认排序",
+                            onClick = { sortByLatency = !sortByLatency },
+                        )
+                        TopActionButton(
+                            text = "全部测速",
+                            onClick = {
+                                haptics.confirm()
+                                onTestAll()
+                            },
+                        )
+                        TopActionButton(
+                            text = if (arrangeMode) "完成排列" else "排列顺序",
+                            onClick = {
+                                haptics.tick()
+                                arrangeMode = !arrangeMode
+                            },
+                            primary = arrangeMode,
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
                 }
-                Spacer(Modifier.height(12.dp))
+            }
+
+            item(key = "quick_tiles", contentType = "header") {
+                Column {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        QuickTile(
+                            title = "节点筛选",
+                            value = "$enabledFilters/${state.filters.size} ›",
+                            modifier = Modifier.weight(1f),
+                            onClick = { showFilters = true },
+                        )
+                        QuickTile(
+                            title = "链式代理",
+                            value = "$enabledChains/${state.chains.size} ›",
+                            modifier = Modifier.weight(1f),
+                            onClick = { showChains = true },
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                }
+            }
+
+            item(key = "import_yaml_entry", contentType = "header") {
+                Column {
+                    GlassGroup {
+                        SettingsGroupRow(
+                            title = "导入 Clash YAML",
+                            sub = if (state.useCustomYaml && state.customYamlName.isNotBlank()) {
+                                "正在使用自定义 YAML：${state.customYamlName}"
+                            } else {
+                                "从链接下载 / 粘贴 Clash YAML，直接跑真实机场配置"
+                            },
+                            icon = Icons.Rounded.Description,
+                            iconStart = Color(0xFF5AC8FA),
+                            iconEnd = Color(0xFF0A84FF),
+                            showChevron = true,
+                            showDivider = false,
+                            trailing = if (state.useCustomYaml) {
+                                { Tag(text = "已启用", kind = "ok") }
+                            } else null,
+                            onClick = onGoImportYaml,
+                        )
+                    }
+                    Spacer(Modifier.height(12.dp))
+                }
             }
         }
 
-        // 导入 Clash YAML（v0.2.2：直接把机场 Clash / Mihomo YAML 作为内核基础配置）
-        item(key = "import_yaml_entry", contentType = "header") {
-            Column {
-                GlassGroup {
-                    SettingsGroupRow(
-                        title = "导入 Clash YAML",
-                        sub = if (state.useCustomYaml && state.customYamlName.isNotBlank()) {
-                            "正在使用自定义 YAML：${state.customYamlName}"
-                        } else {
-                            "从链接下载 / 粘贴 Clash YAML，直接跑真实机场配置"
-                        },
-                        icon = Icons.Rounded.Description,
-                        iconStart = Color(0xFF5AC8FA),
-                        iconEnd = Color(0xFF0A84FF),
-                        showChevron = true,
-                        showDivider = false,
-                        trailing = if (state.useCustomYaml) {
-                            { Tag(text = "已启用", kind = "ok") }
-                        } else null,
-                        onClick = onGoImportYaml,
-                    )
-                }
-                Spacer(Modifier.height(12.dp))
-            }
-        }
-
-        // 搜索 / 排序 / 测速
-        item(key = "search_row", contentType = "header") {
-            Column {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    QyField(
-                        value = search,
-                        onValueChange = { search = it },
-                        label = "搜索节点 / 地区 / 协议",
-                        placeholder = "如 HK、Hysteria2",
-                        modifier = Modifier.weight(1f),
-                        trailingIcon = {
-                            Icon(
-                                imageVector = Icons.Rounded.Search,
-                                contentDescription = "搜索",
-                                tint = c.text3,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        },
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    TopActionButton(
-                        text = if (sortByLatency) "延迟↑" else "默认排序",
-                        onClick = { sortByLatency = !sortByLatency },
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    TopActionButton(text = "测速", onClick = {
-                        haptics.confirm()
-                        onTestAll()
-                    }, primary = false)
-                }
-                Spacer(Modifier.height(12.dp))
-            }
-        }
-
-        // NODES-140：排列模式本地置顶；正常模式订阅在前、本地在后
         if (arrangeMode) {
             item(key = "arrange_hint", contentType = "header") {
                 Column {
                     InfoNote(
                         "排列/删除模式：本地节点固定置顶、不可移动；订阅卡与本地节点可用 ↑ / ↓ 调整顺序、✕ 删除（需确认）。" +
-                            "顺序保存在本机，冷启动后自动恢复；点顶栏 ≡ 退出排列。",
+                            "顺序保存在本机，冷启动后自动恢复；点「完成排列」退出。",
                     )
                     Spacer(Modifier.height(12.dp))
                 }
             }
-            localSection()
-            subsSection()
-        } else {
-            subsSection()
-            localSection()
         }
 
-        // ---------------------------------------------------- 配置导出
+        // 对齐 v2 原型：本地节点卡置顶，其下每个订阅一张简洁玻璃卡片
+        localSection()
+        subsSection()
+
+        // ---------------------------------------------------- 配置导出（收进 ≡ 工具栏，功能保留）
+        if (toolsExpanded) {
         item(key = "export_header", contentType = "header") {
             Column {
                 Spacer(Modifier.height(12.dp))
@@ -752,6 +781,7 @@ fun NodesScreen(
                 Spacer(Modifier.height(8.dp))
                 InfoNote("连接 mihomo 内核后测速为真实延迟（GET /proxies/{node}/delay）；未连接时为按地区估算的本地数值，不代表真实延迟。订阅更新通过 OkHttp 拉取真实链接。下拉可一键更新全部订阅。")
             }
+        }
         }
     }
     }
@@ -1138,11 +1168,12 @@ private fun SubCardHeader(
             // UI-98：折叠态摘要精简为「N 节点 · 已用 X/Y GB」（流量未知如实写未知），
             // 不再塞自动更新/已测/最快延迟一长串被 maxLines=1 硬截断；允许换行完整显示。
             text = if (!expanded) {
-                "$totalNodeCount 个节点 · " + if (sub.totalGb > 0) {
-                    "已用 ${"%.1f".format(sub.usedGb)} / ${"%.0f".format(sub.totalGb)} GB"
+                val trafficPart = if (sub.totalGb > 0) {
+                    "${"%.2f".format(sub.usedGb)} GB / ${"%.2f".format(sub.totalGb)} GB"
                 } else {
-                    "流量未知"
+                    "$totalNodeCount 个节点 · 流量未知"
                 }
+                if (sub.expire.isNotBlank() && sub.totalGb > 0) "${sub.expire}  $trafficPart" else trafficPart
             } else {
                 "自动更新 · ${sub.interval} · $totalNodeCount 个节点" +
                     (if (searchActive) "（匹配 $matchCount 个）" else "") +

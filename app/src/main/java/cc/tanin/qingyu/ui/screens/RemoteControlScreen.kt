@@ -1,5 +1,7 @@
 package cc.tanin.qingyu.ui.screens
 
+import androidx.compose.ui.graphics.Color
+
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -105,7 +107,7 @@ fun RemoteControlScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(c.bg)
+            .background(Color.Transparent)
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
             .padding(top = 8.dp, bottom = 24.dp),

@@ -1,5 +1,7 @@
 package cc.tanin.qingyu.ui.screens
 
+import androidx.compose.ui.graphics.Color
+
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -253,7 +255,7 @@ fun PoliciesScreen(
         onRefresh = onTestAll,
         modifier = Modifier
             .fillMaxSize()
-            .background(c.bg),
+            .background(Color.Transparent),
     ) {
       LazyColumn(
         modifier = Modifier
@@ -988,7 +990,7 @@ private fun GroupEditScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .background(c.bg)
+                .background(Color.Transparent)
                 .padding(horizontal = 16.dp)
                 .padding(top = 8.dp),
         ) {
