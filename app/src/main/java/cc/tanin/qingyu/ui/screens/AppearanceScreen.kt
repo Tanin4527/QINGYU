@@ -1,0 +1,516 @@
+package cc.tanin.qingyu.ui.screens
+
+import android.content.Intent
+import android.graphics.BitmapFactory
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import cc.tanin.qingyu.ui.components.GlassGroup
+import cc.tanin.qingyu.ui.components.GlassRow
+import cc.tanin.qingyu.ui.components.InfoNote
+import cc.tanin.qingyu.ui.components.PillChip
+import cc.tanin.qingyu.ui.components.QyButton
+import cc.tanin.qingyu.ui.components.QySwitch
+import cc.tanin.qingyu.ui.components.QyTopBar
+import cc.tanin.qingyu.ui.components.SectionHeader
+import cc.tanin.qingyu.ui.components.SegmentedToggle
+import cc.tanin.qingyu.ui.components.rememberQyHaptics
+import cc.tanin.qingyu.ui.theme.LocalQyColors
+import cc.tanin.qingyu.ui.theme.QyAccentPalette
+import cc.tanin.qingyu.ui.theme.QyAppearance
+import cc.tanin.qingyu.ui.theme.QyAppearanceStore
+import cc.tanin.qingyu.ui.theme.contrastRatio
+import java.util.Locale
+import kotlin.math.roundToInt
+
+private val ModeKeys = listOf("auto", "light", "dark")
+private val ModeLabels = listOf("跟随系统", "浅色", "深色")
+private val BgPresetLabels = linkedMapOf(
+    "mist" to "雾蓝",
+    "mint" to "薄荷",
+    "sunset" to "落日",
+    "graphite" to "石墨",
+)
+private val IconStyles = listOf(
+    Triple("dark", "深色", Color(0xFF1C1F26) to Color(0xFF000000)),
+    Triple("light", "浅色", Color(0xFFFFFFFF) to Color(0xFFE9EBF0)),
+    Triple("glass", "玻璃", Color(0xFFBFE3FF) to Color(0xFF7CC4FF)),
+    Triple("gold", "金色", Color(0xFFFFD98A) to Color(0xFFF5A623)),
+)
+
+/**
+ * THEME-138「外观与主题」工作室（轻羽 v2 原型 1:1 落入 Compose）。
+ *
+ * 全部选项即时写入 SharedPreferences（[QyAppearanceStore]），[cc.tanin.qingyu.ui.theme.QingyuTheme]
+ * 监听同一偏好文件并把动态令牌下发全局；深浅色与震动同时经回调同步 AppState（接线方传入）。
+ * 导航接线（以本页替换 SettingsSubpages.AppearanceThemeScreen）不在本单 filesTouched，
+ * 见 PR「需要维护者跟进」。
+ */
+@Composable
+fun AppearanceScreen(
+    onBack: () -> Unit,
+    theme: String = "auto",
+    onSetTheme: (String) -> Unit = {},
+    hapticsEnabled: Boolean = true,
+    onSetHapticsEnabled: (Boolean) -> Unit = {},
+    appIcon: String = "dark",
+    onSetAppIcon: (String) -> Unit = {},
+) {
+    val c = LocalQyColors.current
+    val context = LocalContext.current
+    val haptics = rememberQyHaptics()
+    var appearance by remember { mutableStateOf(QyAppearanceStore.load(context)) }
+    fun update(next: QyAppearance) {
+        appearance = next
+        QyAppearanceStore.save(context, next)
+    }
+
+    val wallpaperPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
+            update(appearance.copy(wallpaperUri = uri.toString()))
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            // 根容器先铺不透明底色（sanity 规则），再叠动态双色渐变
+            .background(c.bg)
+            .background(Brush.verticalGradient(listOf(c.bgStart, c.bgEnd)))
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp)
+            .padding(top = 8.dp, bottom = 24.dp),
+    ) {
+        QyTopBar(title = "外观与主题", onBack = onBack)
+
+        AppearancePreview(appearance = appearance)
+
+        SectionHeader(title = "深浅色模式")
+        val mode = appearance.mode.ifBlank { theme }
+        SegmentedToggle(
+            options = ModeLabels,
+            selectedIndex = ModeKeys.indexOf(mode).coerceAtLeast(0),
+            onSelect = { index ->
+                haptics.tick()
+                update(appearance.copy(mode = ModeKeys[index]))
+                onSetTheme(ModeKeys[index])
+            },
+        )
+
+        Spacer(Modifier.height(16.dp))
+        SectionHeader(title = "主题色")
+        GlassGroup {
+            Column(modifier = Modifier.padding(15.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    QyAccentPalette.forEach { (label, color) ->
+                        val selected = appearance.accentArgb == color.toArgb()
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(CircleShape)
+                                    .background(color)
+                                    .border(
+                                        width = if (selected) 2.5.dp else 0.5.dp,
+                                        color = if (selected) c.accent else c.lineStrong,
+                                        shape = CircleShape,
+                                    )
+                                    .clickable {
+                                        haptics.tick()
+                                        update(appearance.copy(accentArgb = color.toArgb()))
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (selected) {
+                                    Text(text = "✓", color = c.onAccent, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            Text(text = label, color = c.text2, fontSize = 11.sp)
+                        }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = "自定义取色 · 当前 #${String.format(Locale.US, "%06X", c.accent.toArgb() and 0xFFFFFF)}" +
+                        " · 按钮文字对比度 ${String.format(Locale.US, "%.1f", contrastRatio(c.accent, c.onAccent))}:1",
+                    color = c.text2,
+                    fontSize = 12.5.sp,
+                )
+                RgbSlider("红", c.accent.red) { v ->
+                    update(appearance.copy(accentArgb = Color(v, c.accent.green, c.accent.blue).toArgb()))
+                }
+                RgbSlider("绿", c.accent.green) { v ->
+                    update(appearance.copy(accentArgb = Color(c.accent.red, v, c.accent.blue).toArgb()))
+                }
+                RgbSlider("蓝", c.accent.blue) { v ->
+                    update(appearance.copy(accentArgb = Color(c.accent.red, c.accent.green, v).toArgb()))
+                }
+            }
+        }
+        InfoNote("纯白或高亮主题色下，主按钮文字与开关图标自动切深黑 #111318，保证对比度 ≥ 4.5:1。")
+
+        SectionHeader(title = "背景")
+        GlassGroup {
+            Column(modifier = Modifier.padding(15.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    BgPresetLabels.forEach { (key, label) ->
+                        PillChip(
+                            text = label,
+                            selected = appearance.bgPreset == key && appearance.bgStartArgb == 0,
+                            onClick = {
+                                haptics.tick()
+                                update(appearance.copy(bgPreset = key, bgStartArgb = 0, bgEndArgb = 0))
+                            },
+                        )
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                Text(text = "自定义双色渐变 · 起始色", color = c.text2, fontSize = 12.5.sp)
+                Spacer(Modifier.height(6.dp))
+                GradientSwatches(selectedArgb = appearance.bgStartArgb) { color ->
+                    update(
+                        appearance.copy(
+                            bgStartArgb = color.toArgb(),
+                            bgEndArgb = if (appearance.bgEndArgb == 0) c.bgEnd.toArgb() else appearance.bgEndArgb,
+                        ),
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Text(text = "自定义双色渐变 · 结束色", color = c.text2, fontSize = 12.5.sp)
+                Spacer(Modifier.height(6.dp))
+                GradientSwatches(selectedArgb = appearance.bgEndArgb) { color ->
+                    update(
+                        appearance.copy(
+                            bgEndArgb = color.toArgb(),
+                            bgStartArgb = if (appearance.bgStartArgb == 0) c.bgStart.toArgb() else appearance.bgStartArgb,
+                        ),
+                    )
+                }
+            }
+            GlassRow(
+                title = "自定义壁纸",
+                sub = if (appearance.wallpaperUri.isBlank()) "未选择 · 使用上方渐变" else "已选择 · 预览区展示",
+                showChevron = true,
+                showDivider = appearance.wallpaperUri.isNotBlank(),
+                onClick = { wallpaperPicker.launch(arrayOf("image/*")) },
+            )
+            if (appearance.wallpaperUri.isNotBlank()) {
+                GlassRow(
+                    title = "清除壁纸",
+                    titleColor = c.bad,
+                    showDivider = false,
+                    onClick = { update(appearance.copy(wallpaperUri = "")) },
+                )
+            }
+        }
+
+        Spacer(Modifier.height(16.dp))
+        SectionHeader(title = "液态玻璃")
+        GlassGroup {
+            Column(modifier = Modifier.padding(horizontal = 15.dp, vertical = 6.dp)) {
+                AppearanceSlider(
+                    label = "模糊度",
+                    valueText = "${appearance.blurDp.roundToInt()} dp",
+                    value = appearance.blurDp,
+                    range = 0f..40f,
+                ) { update(appearance.copy(blurDp = it)) }
+                AppearanceSlider(
+                    label = "卡片不透明度",
+                    valueText = "${(appearance.cardAlpha * 100).roundToInt()}%",
+                    value = appearance.cardAlpha,
+                    range = 0.2f..1f,
+                ) { update(appearance.copy(cardAlpha = it)) }
+                AppearanceSlider(
+                    label = "导航栏不透明度",
+                    valueText = "${(appearance.navAlpha * 100).roundToInt()}%",
+                    value = appearance.navAlpha,
+                    range = 0.05f..1f,
+                ) { update(appearance.copy(navAlpha = it)) }
+            }
+        }
+        InfoNote("卡片与导航栏不透明度即时作用于全局玻璃卡片与底部导航（默认导航栏 32%）；模糊度作用于背景柔光层。")
+
+        SectionHeader(title = "桌面图标")
+        GlassGroup {
+            Row(
+                modifier = Modifier.padding(15.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                IconStyles.forEach { (key, label, gradient) ->
+                    val selected = (appearance.iconStyle.ifBlank { appIcon }) == key
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Box(
+                            modifier = Modifier
+                                .size(56.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Brush.verticalGradient(listOf(gradient.first, gradient.second)))
+                                .border(
+                                    width = if (selected) 2.5.dp else 0.5.dp,
+                                    color = if (selected) c.accent else c.lineStrong,
+                                    shape = RoundedCornerShape(14.dp),
+                                )
+                                .clickable {
+                                    haptics.tick()
+                                    update(appearance.copy(iconStyle = key))
+                                    onSetAppIcon(key)
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "羽",
+                                color = if (key == "light" || key == "glass") Color(0xFF111318) else Color(0xFFFFFFFF),
+                                fontSize = 24.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                        Spacer(Modifier.height(5.dp))
+                        Text(
+                            text = label,
+                            color = if (selected) c.accent else c.text2,
+                            fontSize = 11.5.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(16.dp))
+        SectionHeader(title = "触感反馈")
+        GlassGroup {
+            GlassRow(
+                title = "操作震动反馈",
+                sub = if (hapticsEnabled) "已开启 · 点选与切换时轻微震动" else "已关闭 · 全局触感静默",
+                showDivider = false,
+                trailing = {
+                    QySwitch(
+                        checked = hapticsEnabled,
+                        onCheckedChange = { enabled ->
+                            update(appearance.copy(hapticsEnabled = enabled))
+                            onSetHapticsEnabled(enabled)
+                        },
+                    )
+                },
+            )
+        }
+
+        Spacer(Modifier.height(18.dp))
+        QyButton(
+            text = "恢复默认外观",
+            primary = false,
+            modifier = Modifier.fillMaxWidth(),
+            onClick = {
+                haptics.tick()
+                update(
+                    QyAppearance(
+                        mode = appearance.mode,
+                        iconStyle = appearance.iconStyle,
+                        hapticsEnabled = appearance.hapticsEnabled,
+                    ),
+                )
+            },
+        )
+    }
+}
+
+/** 顶部实时预览：背景渐变/壁纸 + 玻璃卡片 + 主按钮 + 导航栏不透明度。 */
+@Composable
+private fun AppearancePreview(appearance: QyAppearance) {
+    val c = LocalQyColors.current
+    val context = LocalContext.current
+    val wallpaper = remember(appearance.wallpaperUri) {
+        if (appearance.wallpaperUri.isBlank()) {
+            null
+        } else {
+            runCatching {
+                val uri = Uri.parse(appearance.wallpaperUri)
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                context.contentResolver.openInputStream(uri)?.use {
+                    BitmapFactory.decodeStream(it, null, bounds)
+                }
+                var sample = 1
+                while (bounds.outWidth / sample > 1080) sample *= 2
+                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                context.contentResolver.openInputStream(uri)?.use {
+                    BitmapFactory.decodeStream(it, null, opts)
+                }
+            }.getOrNull()
+        }
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(168.dp)
+            .clip(RoundedCornerShape(22.dp))
+            .background(Brush.verticalGradient(listOf(c.bgStart, c.bgEnd)))
+            .border(0.5.dp, c.glassBorder, RoundedCornerShape(22.dp)),
+    ) {
+        if (wallpaper != null) {
+            Image(
+                bitmap = wallpaper.asImageBitmap(),
+                contentDescription = "自定义壁纸预览",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .size(120.dp)
+                    .blur(appearance.blurDp.dp)
+                    .background(c.accent.copy(alpha = 0.35f), CircleShape),
+            )
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .size(100.dp)
+                    .blur(appearance.blurDp.dp)
+                    .background(c.accent2.copy(alpha = 0.30f), CircleShape),
+            )
+        }
+        Column(modifier = Modifier.padding(16.dp)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(c.surface.copy(alpha = appearance.cardAlpha))
+                    .border(0.5.dp, c.glassBorder, RoundedCornerShape(16.dp))
+                    .padding(14.dp),
+            ) {
+                Column {
+                    Text(text = "轻羽", color = c.text, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(3.dp))
+                    Text(text = "液态玻璃预览", color = c.text2, fontSize = 12.5.sp)
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(c.accent)
+                    .padding(horizontal = 18.dp, vertical = 9.dp),
+            ) {
+                Text(text = "连接", color = c.onAccent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .height(34.dp)
+                .background(c.surface.copy(alpha = appearance.navAlpha)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(text = "导航栏 ${((appearance.navAlpha) * 100).roundToInt()}%", color = c.text2, fontSize = 11.sp)
+        }
+    }
+    Spacer(Modifier.height(16.dp))
+}
+
+@Composable
+private fun GradientSwatches(selectedArgb: Int, onPick: (Color) -> Unit) {
+    val c = LocalQyColors.current
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        QyAccentPalette.forEach { (_, color) ->
+            Box(
+                modifier = Modifier
+                    .size(30.dp)
+                    .clip(CircleShape)
+                    .background(color)
+                    .border(
+                        width = if (selectedArgb == color.toArgb()) 2.5.dp else 0.5.dp,
+                        color = if (selectedArgb == color.toArgb()) c.accent else c.lineStrong,
+                        shape = CircleShape,
+                    )
+                    .clickable { onPick(color) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun RgbSlider(label: String, value: Float, onChange: (Float) -> Unit) {
+    AppearanceSlider(
+        label = label,
+        valueText = "${(value * 255).roundToInt()}",
+        value = value,
+        range = 0f..1f,
+        onChange = onChange,
+    )
+}
+
+@Composable
+private fun AppearanceSlider(
+    label: String,
+    valueText: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    onChange: (Float) -> Unit,
+) {
+    val c = LocalQyColors.current
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(text = label, color = c.text, fontSize = 13.5.sp, modifier = Modifier.width(96.dp))
+        Slider(
+            value = value.coerceIn(range.start, range.endInclusive),
+            onValueChange = onChange,
+            valueRange = range,
+            colors = SliderDefaults.colors(
+                thumbColor = c.accent,
+                activeTrackColor = c.accent,
+                inactiveTrackColor = c.surface3,
+            ),
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(text = valueText, color = c.text2, fontSize = 12.5.sp, modifier = Modifier.width(52.dp))
+    }
+}

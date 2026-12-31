@@ -56,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cc.tanin.qingyu.ui.theme.LocalQyColors
 import cc.tanin.qingyu.ui.theme.QyColors
+import cc.tanin.qingyu.ui.theme.onAccentFor
 
 private val PillShape = RoundedCornerShape(999.dp)
 private val TagShape = RoundedCornerShape(6.dp)
@@ -79,7 +80,7 @@ fun GlassGroup(
         modifier = modifier
             .fillMaxWidth()
             .clip(shape)
-            .background(c.surface)
+            .background(c.surface.copy(alpha = c.cardAlpha))
             .border(0.5.dp, c.glassBorder, shape),
         content = content,
     )
@@ -123,7 +124,7 @@ fun Modifier.glassGroupItem(
             ),
         )
     }
-    drawPath(bg, colors.surface)
+    drawPath(bg, colors.surface.copy(alpha = colors.cardAlpha))
 
     // 2) 外沿 0.5dp 边框（只画整组外轮廓，不画行与行之间的接缝）
     val ir = (r - inset).coerceAtLeast(0f)
@@ -600,9 +601,9 @@ fun QySwitch(checked: Boolean, onCheckedChange: (Boolean) -> Unit, enabled: Bool
         onCheckedChange = onCheckedChange,
         enabled = enabled,
         colors = SwitchDefaults.colors(
-            checkedThumbColor = Color.White,
+            checkedThumbColor = c.onAccent,
             checkedTrackColor = if (enabled) c.accent else c.text3,
-            uncheckedThumbColor = Color.White,
+            uncheckedThumbColor = c.onAccent,
             uncheckedTrackColor = c.surface3,
             uncheckedBorderColor = c.lineStrong,
         ),
@@ -638,7 +639,7 @@ fun QyButton(
             text = text,
             color = when {
                 !enabled -> c.text3
-                primary -> Color.White
+                primary -> c.onAccent
                 else -> c.accent
             },
             fontSize = 15.sp,
@@ -667,7 +668,7 @@ fun TopActionButton(
     ) {
         Text(
             text = text,
-            color = if (primary) Color.White else c.accent,
+            color = if (primary) c.onAccent else c.accent,
             fontSize = 13.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
@@ -736,7 +737,7 @@ fun SettingIconBadge(
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = Color.White,
+            tint = onAccentFor(end),
             modifier = Modifier.size(17.dp),
         )
     }
@@ -752,8 +753,8 @@ fun SettingsGroupRow(
     modifier: Modifier = Modifier,
     sub: String? = null,
     icon: ImageVector? = null,
-    iconStart: Color = Color(0xFF5AC8FA),
-    iconEnd: Color = Color(0xFF0A84FF),
+    iconStart: Color = LocalQyColors.current.accent2,
+    iconEnd: Color = LocalQyColors.current.accent,
     titleColor: Color = LocalQyColors.current.text,
     onClick: (() -> Unit)? = null,
     showChevron: Boolean = false,
@@ -844,5 +845,40 @@ fun ConfirmDialog(
                 Text(text = "取消", color = c.text2, fontWeight = FontWeight.SemiBold)
             }
         },
+    )
+}
+
+/**
+ * THEME-138 液态玻璃背景层：读取全局动态令牌（背景双色渐变 + 模糊度令牌），
+ * 在渐变上叠两团 accent / accent2 柔光。壁纸由外观工作室预览负责解码展示；
+ * 全局接线（NavHost 根层铺此背景）不在本单白名单，见 PR「需要维护者跟进」。
+ */
+@Composable
+fun QyGlassBackdrop(modifier: Modifier = Modifier) {
+    val c = LocalQyColors.current
+    Box(
+        modifier = modifier
+            .background(Brush.verticalGradient(listOf(c.bgStart, c.bgEnd)))
+            .drawBehind {
+                val blur = c.blurDp.dp.toPx().coerceAtLeast(1f)
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(c.accent.copy(alpha = 0.28f), Color.Transparent),
+                        center = Offset(size.width * 0.85f, size.height * 0.08f),
+                        radius = size.width * 0.55f + blur * 4f,
+                    ),
+                    radius = size.width * 0.55f + blur * 4f,
+                    center = Offset(size.width * 0.85f, size.height * 0.08f),
+                )
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(c.accent2.copy(alpha = 0.20f), Color.Transparent),
+                        center = Offset(size.width * 0.1f, size.height * 0.32f),
+                        radius = size.width * 0.45f + blur * 4f,
+                    ),
+                    radius = size.width * 0.45f + blur * 4f,
+                    center = Offset(size.width * 0.1f, size.height * 0.32f),
+                )
+            },
     )
 }
