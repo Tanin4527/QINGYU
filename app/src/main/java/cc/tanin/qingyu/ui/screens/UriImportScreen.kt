@@ -1,6 +1,8 @@
 package cc.tanin.qingyu.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -13,11 +15,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -59,6 +63,9 @@ fun UriImportScreen(
     val c = LocalQyColors.current
     var text by remember { mutableStateOf("") }
     var parsed by remember { mutableStateOf<List<UriParser.ParseResult>>(emptyList()) }
+    // IMPORT-144：六格式 chips 选中态 + 识别中态（与配置导入页口径一致）
+    var selectedFormat by remember { mutableStateOf<String?>(null) }
+    var recognizing by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
     fun runParse() {
@@ -69,9 +76,11 @@ fun UriImportScreen(
             return
         }
         // 解析放到 Default 线程，粘贴几十条链接时主线程不卡顿
+        recognizing = true
         scope.launch {
             val result = withContext(Dispatchers.Default) { tokens.map { UriParser.parseLine(it) } }
             parsed = result
+            recognizing = false
         }
     }
 
@@ -100,9 +109,23 @@ fun UriImportScreen(
                         fontSize = 12.sp,
                     )
                     Spacer(Modifier.height(10.dp))
+                    UriFormatChips(
+                        selected = selectedFormat,
+                        onSelect = { selectedFormat = if (selectedFormat == it) null else it },
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = selectedFormat?.let {
+                            "已选 $it：完整 $it 配置请走「配置管理与导入」自动识别；本页只导入节点分享链接（URI），入口不冲突。"
+                        } ?: "上方为六种完整配置格式；本页导入节点 URI，完整配置请走「配置管理与导入」，Clash YAML 入口不变。",
+                        color = c.text2,
+                        fontSize = 11.5.sp,
+                        lineHeight = 16.sp,
+                    )
+                    Spacer(Modifier.height(10.dp))
                     QyField(
                         value = text,
-                        onValueChange = { text = it },
+                        onValueChange = { text = it; parsed = emptyList() },
                         label = "URI 列表",
                         placeholder = "ss://...#节点名称\nvmess://Base64…\nvless://uuid@host:443?...",
                         singleLine = false,
@@ -151,11 +174,81 @@ fun UriImportScreen(
         item(key = "parse_btn", contentType = "form") {
             Column {
                 Spacer(Modifier.height(10.dp))
-                QyButton(text = "解析预览", onClick = { runParse() }, modifier = Modifier.fillMaxWidth())
+                QyButton(text = if (recognizing) "识别中…" else "解析预览", onClick = { runParse() }, enabled = !recognizing, modifier = Modifier.fillMaxWidth())
+            }
+        }
+
+        if (recognizing) {
+            item(key = "recognizing", contentType = "status") {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), color = c.accent, strokeWidth = 2.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Text(text = "识别中…正在逐条解析分享链接", color = c.text2, fontSize = 12.5.sp)
+                }
             }
         }
 
         if (parsed.isNotEmpty()) {
+            item(key = "recognize_result", contentType = "status") {
+                Column(modifier = Modifier.padding(top = 12.dp)) {
+                    if (okNodes.isEmpty()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(c.badSoft)
+                                .border(0.5.dp, c.bad, RoundedCornerShape(12.dp))
+                                .padding(12.dp),
+                        ) {
+                            Text(
+                                text = "识别失败：${parsed.firstOrNull()?.error?.ifBlank { null } ?: "没有可导入的节点链接"}",
+                                color = c.bad,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                lineHeight = 18.sp,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "最小改法：每行一条完整链接（ss:// / vmess:// / vless:// / trojan:// / hysteria2://），不要粘贴完整配置文件；完整配置请走「配置管理与导入」。",
+                                color = c.text,
+                                fontSize = 12.5.sp,
+                                lineHeight = 17.sp,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(text = "本次未导入任何节点，现有节点不受影响。", color = c.text2, fontSize = 12.sp)
+                        }
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(c.okSoft)
+                                .border(0.5.dp, c.ok, RoundedCornerShape(12.dp))
+                                .padding(12.dp),
+                        ) {
+                            Text(
+                                text = "识别成功：节点 URI 列表（可导入 ${okNodes.size} / ${parsed.size} 条）",
+                                color = c.ok,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                lineHeight = 18.sp,
+                            )
+                            if (okNodes.size < parsed.size) {
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = "其余 ${parsed.size - okNodes.size} 条识别失败，原因见下方逐条说明；导入只写入可导入的节点。",
+                                    color = c.text2,
+                                    fontSize = 12.sp,
+                                    lineHeight = 16.sp,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
             item(key = "preview_header", contentType = "header") {
                 Column {
                     Spacer(Modifier.height(10.dp))
@@ -272,5 +365,43 @@ private fun ParsedErrRow(index: Int, result: UriParser.ParseResult) {
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
+    }
+}
+
+// ---------------------------------------------------------------- IMPORT-144 六格式 chips
+
+/** 六格式（与配置导入页一致）；本页只做 URI 导入，chips 仅作入口提示。 */
+private val UriImportFormats = listOf("Loon", "Surge", "Quantumult X", "Shadowrocket", "Stash", "sing-box")
+
+/** 六格式 chips：选中态用 accent 实底 + onAccent 文字，保证对比度；可点选 / 再点取消。 */
+@Composable
+private fun UriFormatChips(selected: String?, onSelect: (String) -> Unit) {
+    val c = LocalQyColors.current
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        UriImportFormats.chunked(3).forEach { row ->
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                row.forEach { format ->
+                    val isSelected = selected == format
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (isSelected) c.accent else c.surface3)
+                            .border(1.dp, if (isSelected) c.accent else c.lineStrong, RoundedCornerShape(999.dp))
+                            .clickable { onSelect(format) }
+                            .padding(horizontal = 6.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = format,
+                            color = if (isSelected) c.onAccent else c.text,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
     }
 }

@@ -8,6 +8,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,11 +30,13 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.ToggleOn
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -72,6 +76,7 @@ import cc.tanin.qingyu.ui.components.StatusPill
 import cc.tanin.qingyu.ui.components.TopActionButton
 import cc.tanin.qingyu.ui.theme.LocalQyColors
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -127,6 +132,25 @@ fun ImportYamlScreen(
     var editorName by remember { mutableStateOf("") }
     var editorText by remember { mutableStateOf("") }
     var editorFeedback by remember { mutableStateOf<List<String>>(emptyList()) }
+    // IMPORT-144：六格式 chips 选中态（仅作提示，实际导入以自动识别为准）
+    var selectedFormat by remember { mutableStateOf<String?>(null) }
+    // IMPORT-144：粘贴识别三态——识别中 / 识别成功（格式名）/ 识别失败（原因+最小改法）
+    var pasteParsed by remember { mutableStateOf<ParsedResource?>(null) }
+    var pasteRecognizing by remember { mutableStateOf(false) }
+    LaunchedEffect(text) {
+        if (text.isBlank()) {
+            pasteParsed = null
+            pasteRecognizing = false
+        } else {
+            pasteRecognizing = true
+            pasteParsed = null
+            delay(350)
+            val parsed = withContext(Dispatchers.Default) { UniversalResourceParser.detect(text, "") }
+            pasteParsed = parsed
+            pasteRecognizing = false
+        }
+    }
+    val pasteFailed = pasteParsed?.let { it.kind == ResourceKind.UNKNOWN || it.importableCount == 0 } ?: false
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) onImportUri(uri)
@@ -197,6 +221,25 @@ fun ImportYamlScreen(
             .padding(top = 8.dp, bottom = 32.dp),
     ) {
         QyTopBar(title = "配置管理与导入", onBack = onBack)
+
+        // ------------------------------------------------------------ IMPORT-144 六格式 chips
+        SectionHeader(title = "支持的导入格式")
+        GlassGroup {
+            Column(modifier = Modifier.padding(14.dp)) {
+                ImportFormatChips(
+                    selected = selectedFormat,
+                    onSelect = { selectedFormat = if (selectedFormat == it) null else it },
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = selectedFormat?.let { importFormatHint(it) }
+                        ?: "点选格式查看文件 / 粘贴提示；实际导入仍以自动识别结果为准。Clash / Mihomo YAML 与 URI 订阅入口不变，不与上方六格式冲突。",
+                    color = c.text2,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                )
+            }
+        }
 
         // ------------------------------------------------------------ 当前状态
         SectionHeader(title = "当前状态")
@@ -483,7 +526,11 @@ fun ImportYamlScreen(
                         modifier = Modifier.weight(1f),
                     )
                     QyButton(
-                        text = "解析并导入",
+                        text = when {
+                            pasteRecognizing -> "识别中…"
+                            pasteFailed -> "识别失败，未导入"
+                            else -> "解析并导入"
+                        },
                         onClick = {
                             val parsed = UniversalResourceParser.detect(text, "")
                             val body = if (parsed.kind != ResourceKind.UNKNOWN && !parsed.isFullConfig) {
@@ -491,13 +538,72 @@ fun ImportYamlScreen(
                             } else text
                             onImportText(if (parsed.isFullConfig || parsed.kind == ResourceKind.UNKNOWN) "本地粘贴的配置" else parsed.kind.label, body)
                         },
-                        enabled = text.isNotBlank() && !importing,
+                        enabled = text.isNotBlank() && !importing && !pasteRecognizing && !pasteFailed,
                         modifier = Modifier.weight(1f),
                     )
                 }
-                val pastedParsed = remember(text) { if (text.isBlank()) null else UniversalResourceParser.detect(text, "") }
+                // IMPORT-144 识别三态：识别中 / 成功（格式名）/ 失败（原因 + 最小改法，失败不导入）
+                if (pasteRecognizing) {
+                    Spacer(Modifier.height(12.dp))
+                    Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), color = c.accent, strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text(text = "识别中…正在判断粘贴内容的格式", color = c.text2, fontSize = 12.5.sp)
+                    }
+                }
+                val pastedParsed = pasteParsed
                 if (pastedParsed != null) {
                     Spacer(Modifier.height(12.dp))
+                    if (pasteFailed) {
+                        val (reason, fix) = pasteFailureHint(text, pastedParsed)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(c.badSoft)
+                                .border(0.5.dp, c.bad, RoundedCornerShape(12.dp))
+                                .padding(12.dp),
+                        ) {
+                            Text(text = "识别失败：$reason", color = c.bad, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, lineHeight = 18.sp)
+                            Spacer(Modifier.height(4.dp))
+                            Text(text = "最小改法：$fix", color = c.text, fontSize = 12.5.sp, lineHeight = 17.sp)
+                            selectedFormat?.let {
+                                Spacer(Modifier.height(4.dp))
+                                Text(text = "已选格式 $it：${importFormatHint(it)}", color = c.text2, fontSize = 12.sp, lineHeight = 16.sp)
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            Text(text = "本次未导入任何内容，现有配置不受影响。", color = c.text2, fontSize = 12.sp)
+                        }
+                        Spacer(Modifier.height(10.dp))
+                    } else {
+                        val family = importFormatFamily(pastedParsed.kind)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(c.okSoft)
+                                .border(0.5.dp, c.ok, RoundedCornerShape(12.dp))
+                                .padding(12.dp),
+                        ) {
+                            Text(
+                                text = "识别成功：${pastedParsed.kind.label}（可导入 ${pastedParsed.importableCount} 项）",
+                                color = c.ok,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                lineHeight = 18.sp,
+                            )
+                            if (selectedFormat != null && family != null && family != selectedFormat) {
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = "与所选 $selectedFormat 不一致，已按实际识别的 $family 处理。",
+                                    color = c.text2,
+                                    fontSize = 12.sp,
+                                    lineHeight = 16.sp,
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                    }
                     ResourcePreviewCard(
                         parsed = pastedParsed,
                         sourceLabel = "粘贴内容（${text.length} 字符）",
@@ -808,4 +914,93 @@ private fun fileNameHint(url: String): String {
     val noQuery = url.trim().substringBefore('?').substringBefore('#')
     val last = noQuery.substringAfterLast('/')
     return if (last.contains('.')) last else ""
+}
+
+// ---------------------------------------------------------------- IMPORT-144 六格式 chips + 识别失败提示
+
+/** 六格式（顺序与原型一致）；Clash / URI 为既有独立入口，不占 chips。 */
+private val ImportFormats = listOf("Loon", "Surge", "Quantumult X", "Shadowrocket", "Stash", "sing-box")
+
+private fun importFormatHint(format: String): String = when (format) {
+    "Loon" -> "Loon：粘贴完整 .conf（含 [General] / [Proxy] / [Rule] 等段落），或从本地文件选择 .conf；插件 .lpx / .plugin 也可直接导入。"
+    "Surge" -> "Surge：粘贴完整 .conf（含 [General] / [Proxy] / [Rule] 等段落），或从本地文件选择 .conf；模块 .sgmodule 也可直接导入。"
+    "Quantumult X" -> "Quantumult X：粘贴完整 .conf（含 [general] / [server_local] / [filter_local] 等段落），或从本地文件选择。"
+    "Shadowrocket" -> "Shadowrocket：粘贴完整 .conf 配置原文，或从本地文件选择 .conf；单条节点链接请走 URI 导入。"
+    "Stash" -> "Stash：粘贴 Stash YAML 原文（含 proxies / proxy-groups / rules），或从本地文件选择 .yaml。"
+    "sing-box" -> "sing-box：粘贴完整 JSON 配置（含 outbounds / route 等字段），或从本地文件选择 .json。"
+    else -> "粘贴配置原文后将自动识别格式。"
+}
+
+/** 已识别类型归属的格式家族名（用于与所选 chip 对照）；不明确时返回 null。 */
+private fun importFormatFamily(kind: ResourceKind): String? = when (kind) {
+    ResourceKind.LOON_CONF, ResourceKind.LOON_PLUGIN -> "Loon"
+    ResourceKind.SURGE_CONF, ResourceKind.SURGE_MODULE -> "Surge"
+    ResourceKind.QUANTUMULT_X -> "Quantumult X"
+    ResourceKind.SHADOWROCKET_CONF -> "Shadowrocket"
+    ResourceKind.STASH_YAML -> "Stash"
+    ResourceKind.SING_BOX_JSON -> "sing-box"
+    ResourceKind.CLASH_YAML -> "Clash / Mihomo"
+    ResourceKind.URI_LIST, ResourceKind.V2RAY_BASE64, ResourceKind.SIP008 -> "URI / 订阅"
+    else -> null
+}
+
+/** 识别失败的原因 + 最小改法（只做本地启发式提示，不冒充解析结论）。 */
+private fun pasteFailureHint(text: String, parsed: ParsedResource): Pair<String, String> {
+    val t = text.trim()
+    return when {
+        parsed.kind != ResourceKind.UNKNOWN ->
+            "已识别为${parsed.kind.label}，但没有可导入的节点 / 策略组 / 规则" to
+                "确认粘贴的是完整原文而非节选，并检查节点段落是否为空；补齐后再粘贴一次。"
+        t.startsWith("http://") || t.startsWith("https://") ->
+            "粘贴的像是链接，不是配置原文" to
+                "订阅 / 配置链接请用上方「从 URL 导入配置」；这里请粘贴下载后的配置原文。"
+        t.contains("://") ->
+            "粘贴的像是节点分享链接，未组成可识别的配置" to
+                "单条或多条节点链接请走「粘贴 URI 导入」；这里请粘贴完整配置文件原文。"
+        t.startsWith("{") ->
+            "像是 JSON，但不是可识别的 sing-box / SIP008 结构" to
+                "检查括号是否闭合，sing-box 需含 outbounds 字段；确认后重新粘贴完整 JSON。"
+        t.contains("proxies:") ->
+            "像是 YAML，但未解析出可导入节点" to
+                "检查 proxies: 下每条节点的 name / type / server / port 与缩进（空格而非 Tab）。"
+        t.contains("[General]") || t.contains("[Proxy]") || t.contains("[general]") ->
+            "像是 .conf，但段落不完整或节点段为空" to
+                "粘贴完整 .conf 原文，至少包含节点段（如 [Proxy] / [server_local]）与规则段。"
+        else ->
+            "不是受支持的配置 / 插件 / 规则集 / 节点订阅中的任何一种" to
+                "确认粘贴完整原文（不要只贴一小段或截图文字）；格式可先点选上方 chips 对照提示。"
+    }
+}
+
+/** 六格式 chips：选中态用 accent 实底 + onAccent 文字，保证对比度；可点选 / 再点取消。 */
+@Composable
+private fun ImportFormatChips(selected: String?, onSelect: (String) -> Unit) {
+    val c = LocalQyColors.current
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        ImportFormats.chunked(3).forEach { row ->
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                row.forEach { format ->
+                    val isSelected = selected == format
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (isSelected) c.accent else c.surface3)
+                            .border(1.dp, if (isSelected) c.accent else c.lineStrong, RoundedCornerShape(999.dp))
+                            .clickable { onSelect(format) }
+                            .padding(horizontal = 6.dp, vertical = 8.dp),
+                        contentAlignment = androidx.compose.ui.Alignment.Center,
+                    ) {
+                        Text(
+                            text = format,
+                            color = if (isSelected) c.onAccent else c.text,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
