@@ -62,8 +62,8 @@ android {
         applicationId = "cc.tanin.qingyu"
         minSdk = 26
         targetSdk = 35
-        versionCode = 46
-        versionName = "0.3.38"
+        versionCode = 47
+        versionName = "0.4.0-beta1"
 
         vectorDrawables {
             useSupportLibrary = true
