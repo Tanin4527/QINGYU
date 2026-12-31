@@ -19,8 +19,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
@@ -37,6 +40,7 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -53,11 +57,14 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import cc.tanin.qingyu.core.engine.CoreProfileInfo
 import cc.tanin.qingyu.core.loon.YamlExporter
 import cc.tanin.qingyu.core.model.AppState
@@ -83,6 +90,7 @@ import cc.tanin.qingyu.ui.components.TopActionButton
 import cc.tanin.qingyu.ui.components.glassGroupItem
 import cc.tanin.qingyu.ui.components.rememberQyHaptics
 import cc.tanin.qingyu.ui.theme.LocalQyColors
+import org.json.JSONArray
 
 private fun matchesNode(n: NodeItem, q: String): Boolean =
     q.isEmpty() || n.name.lowercase().contains(q) || n.code.lowercase().contains(q) ||
@@ -114,6 +122,29 @@ private val StringListSaver = listSaver<List<String>, String>(
     save = { it },
     restore = { it },
 )
+
+/**
+ * NODES-147：排列顺序落盘（独立 SharedPreferences，不进 AppState，避免与配置模型碰撞）。
+ * 顺序以 JSON 数组字符串保存（保序且 id 转义安全，不能用 StringSet——会丢顺序）；
+ * 冷启动时读回，id 已不存在的条目在显示时忽略、新条目按原序补在后面（见 orderedSubs）。
+ */
+private const val NodesOrderPrefs = "qingyu_nodes_order"
+private const val KeySubOrder = "sub_order"
+private const val KeyLocalOrder = "local_order"
+
+private fun decodeOrder(raw: String?): List<String> {
+    if (raw.isNullOrBlank()) return emptyList()
+    return try {
+        val arr = JSONArray(raw)
+        (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { id -> id.isNotBlank() } }
+            .distinct()
+    } catch (_: Exception) {
+        // 落盘数据损坏时回退默认顺序，不让节点页崩溃；下一次排列会覆盖写回。
+        emptyList()
+    }
+}
+
+private fun encodeOrder(ids: List<String>): String = JSONArray(ids).toString()
 
 /**
  * NODES-140：本地节点 17 种代理协议（复刻 Loon 添加页的协议选择器）。
@@ -255,13 +286,18 @@ fun NodesScreen(
     }
     var subCollapseInitialized by rememberSaveable { mutableStateOf(false) }
     var localExpanded by rememberSaveable { mutableStateOf(false) }
-    // NODES-140：≡ 排列顺序（订阅卡 / 本地节点）。仅本地 UI 状态：
-    // 现有回调里没有顺序持久化接口，暂不写入配置，进程重建后靠 savedInstanceState 恢复。
+    // NODES-147：≡ 排列顺序（订阅卡 / 本地节点）落盘保存、冷启动恢复。
+    // 初值从 SharedPreferences 读回；rememberSaveable 仍保留，配置变更 / 进程重建
+    // 时恢复同一份顺序（每次移动都同步写盘，两处始终一致）。
+    val context = LocalContext.current
+    val orderPrefs = remember(context) {
+        context.getSharedPreferences(NodesOrderPrefs, android.content.Context.MODE_PRIVATE)
+    }
     var subOrder by rememberSaveable(stateSaver = StringListSaver) {
-        mutableStateOf<List<String>>(emptyList())
+        mutableStateOf(decodeOrder(orderPrefs.getString(KeySubOrder, null)))
     }
     var localOrder by rememberSaveable(stateSaver = StringListSaver) {
-        mutableStateOf<List<String>>(emptyList())
+        mutableStateOf(decodeOrder(orderPrefs.getString(KeyLocalOrder, null)))
     }
     LaunchedEffect(state.subs) {
         // 首次拿到真实订阅列表（冷启动首帧常为空）：默认全部收起，不再只展开当前订阅
@@ -289,7 +325,9 @@ fun NodesScreen(
         subOrder.mapNotNull { byId[it] } + state.subs.filter { it.id !in subOrder }
     }
 
-    // NODES-140：排列模式 ↑ / ↓ 移动（与相邻一项交换；顺序仅本地 UI 状态，见 subOrder 注释）
+    // NODES-140：排列模式 ↑ / ↓ 移动（与相邻一项交换）。
+    // NODES-147：移动后立即落盘（以当前完整显示顺序为准，顺带清掉已删除的旧 id、
+    // 把新条目纳入顺序），冷启动按同一顺序恢复；本地节点置顶规则不受影响。
     fun moveSub(id: String, delta: Int) {
         val ids = orderedSubs.map { it.id }.toMutableList()
         val from = ids.indexOf(id)
@@ -297,6 +335,7 @@ fun NodesScreen(
         if (from < 0 || to !in ids.indices) return
         val tmp = ids[from]; ids[from] = ids[to]; ids[to] = tmp
         subOrder = ids
+        orderPrefs.edit().putString(KeySubOrder, encodeOrder(ids)).apply()
     }
     fun moveLocalNode(id: String, delta: Int) {
         val ids = localAllOrdered.map { it.id }.toMutableList()
@@ -305,6 +344,7 @@ fun NodesScreen(
         if (from < 0 || to !in ids.indices) return
         val tmp = ids[from]; ids[from] = ids[to]; ids[to] = tmp
         localOrder = ids
+        orderPrefs.edit().putString(KeyLocalOrder, encodeOrder(ids)).apply()
     }
     val subNodesBySub = remember(state.nodes, state.subs, q, sortByLatency, state.connected) {
         val grouped = state.nodes.filter { it.source == "sub" }.groupBy { it.subId }
@@ -677,7 +717,7 @@ fun NodesScreen(
                 Column {
                     InfoNote(
                         "排列/删除模式：本地节点固定置顶、不可移动；订阅卡与本地节点可用 ↑ / ↓ 调整顺序、✕ 删除（需确认）。" +
-                            "顺序仅为本地 UI 状态，暂未持久化到配置；点顶栏 ≡ 退出排列。",
+                            "顺序保存在本机，冷启动后自动恢复；点顶栏 ≡ 退出排列。",
                     )
                     Spacer(Modifier.height(12.dp))
                 }
@@ -1421,154 +1461,183 @@ private fun AddSheetDialog(
     val canSubmitNode = nodeName.isNotBlank() && nodeHost.isNotBlank()
     val canSubmit = if (tab == 0) canSubmitSub else canSubmitNode
 
-    AlertDialog(
+    // NODES-147：原 AlertDialog 的主按钮在可滚动 text 之外，软键盘弹起时整块
+    // 底部（含「添加并设为当前」）被键盘全遮挡且无处滚动。改为自绘 Dialog：
+    // decorFitsSystemWindows=false 让窗口收到 IME insets，外层 Box 用 imePadding
+    // 把弹窗约束在键盘上方可见区；表单区 weight(1f, fill=false) 可滚动收缩，
+    // 标题与底部按钮行固定，键盘弹起时主按钮始终可见可点（同 PolicyPicker 模式）。
+    Dialog(
         onDismissRequest = onDismiss,
-        containerColor = c.surface,
-        titleContentColor = c.text,
-        title = { Text(text = "添加", fontSize = 17.sp, fontWeight = FontWeight.Bold) },
-        text = {
-            Column(
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = 16.dp, vertical = 24.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Surface(
+                color = c.surface,
+                contentColor = c.text,
+                shape = RoundedCornerShape(20.dp),
                 modifier = Modifier
-                    .heightIn(max = 560.dp)
-                    .verticalScroll(rememberScrollState()),
+                    .fillMaxWidth()
+                    .heightIn(max = 640.dp)
+                    .border(0.5.dp, c.line, RoundedCornerShape(20.dp)),
             ) {
-                // 双标签切换
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    PillChip(text = "添加订阅", selected = tab == 0, onClick = { tab = 0 })
-                    PillChip(text = "本地节点", selected = tab == 1, onClick = { tab = 1 })
-                }
-                Spacer(Modifier.height(14.dp))
+                Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp)) {
+                    Text(text = "添加", color = c.text, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(12.dp))
+                    Column(
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        // 双标签切换
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            PillChip(text = "添加订阅", selected = tab == 0, onClick = { tab = 0 })
+                            PillChip(text = "本地节点", selected = tab == 1, onClick = { tab = 1 })
+                        }
+                        Spacer(Modifier.height(14.dp))
 
-                if (tab == 0) {
-                    QyField(value = subName, onValueChange = { subName = it }, label = "订阅名称", placeholder = "如：备用机场")
-                    Spacer(Modifier.height(10.dp))
-                    QyField(value = subUrl, onValueChange = { subUrl = it }, label = "订阅链接（mihomo YAML / Loon 订阅）", placeholder = "https://example.com/sub")
-                    if (!canSubmitSub) {
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            text = "订阅名称和链接不能为空，填写后才能添加",
-                            color = c.bad,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-                    Spacer(Modifier.height(10.dp))
-                    FormLabel("自动更新周期")
-                    Spacer(Modifier.height(6.dp))
-                    ChoicePills(options = SubIntervals, selected = interval) { interval = it }
-                    QyField(value = subDns, onValueChange = { subDns = it }, label = "DNS 服务器", placeholder = "如：https://dns.example.com/dns-query，留空为默认")
-                    Spacer(Modifier.height(10.dp))
-                    FormLabel("网络接口")
-                    Spacer(Modifier.height(6.dp))
-                    ChoicePills(options = NetworkInterfaces, selected = subIface) { subIface = it }
-                    FormLabel("订阅选项（三态）")
-                    Spacer(Modifier.height(4.dp))
-                    SubTriStateOptions.forEachIndexed { index, label ->
-                        TriStateRow(label = label, value = triStates[index]) { value ->
-                            triStates = triStates.toMutableList().also { it[index] = value }
+                        if (tab == 0) {
+                            QyField(value = subName, onValueChange = { subName = it }, label = "订阅名称", placeholder = "如：备用机场")
+                            Spacer(Modifier.height(10.dp))
+                            QyField(value = subUrl, onValueChange = { subUrl = it }, label = "订阅链接（mihomo YAML / Loon 订阅）", placeholder = "https://example.com/sub")
+                            if (!canSubmitSub) {
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    text = "订阅名称和链接不能为空，填写后才能添加",
+                                    color = c.bad,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            FormLabel("自动更新周期")
+                            Spacer(Modifier.height(6.dp))
+                            ChoicePills(options = SubIntervals, selected = interval) { interval = it }
+                            QyField(value = subDns, onValueChange = { subDns = it }, label = "DNS 服务器", placeholder = "如：https://dns.example.com/dns-query，留空为默认")
+                            Spacer(Modifier.height(10.dp))
+                            FormLabel("网络接口")
+                            Spacer(Modifier.height(6.dp))
+                            ChoicePills(options = NetworkInterfaces, selected = subIface) { subIface = it }
+                            FormLabel("订阅选项（三态）")
+                            Spacer(Modifier.height(4.dp))
+                            SubTriStateOptions.forEachIndexed { index, label ->
+                                TriStateRow(label = label, value = triStates[index]) { value ->
+                                    triStates = triStates.toMutableList().also { it[index] = value }
+                                }
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            QyField(value = subIcon, onValueChange = { subIcon = it }, label = "图标（名称或 URL）", placeholder = "如：机场 / https://example.com/icon.png")
+                            Spacer(Modifier.height(10.dp))
+                            FormLabel("资源解析器")
+                            Spacer(Modifier.height(6.dp))
+                            ChoicePills(options = ResourceParsers, selected = parser, perRow = 3) { parser = it }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                QyField(value = used, onValueChange = { used = it }, label = "已用流量（GB）", placeholder = "留空为未知", modifier = Modifier.weight(1f))
+                                QyField(value = total, onValueChange = { total = it }, label = "总流量（GB）", placeholder = "留空为未知", modifier = Modifier.weight(1f))
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            QyField(value = expire, onValueChange = { expire = it }, label = "到期日期", placeholder = "YYYY-MM-DD，留空为未知")
+                            Spacer(Modifier.height(10.dp))
+                            InfoNote("DNS 服务器、网络接口、6 项三态开关、图标与资源解析器随订阅保存功能待接线：当前仅保存名称、链接、更新周期、流量与到期日，以上选项暂不落盘。")
+                        } else {
+                            FormLabel("代理协议（17 种）")
+                            Spacer(Modifier.height(6.dp))
+                            ChoicePills(options = LocalNodeProtocols, selected = proto, perRow = 2) { proto = it }
+                            QyField(value = nodeName, onValueChange = { nodeName = it }, label = "节点名称", placeholder = "如：香港-IEPL-01")
+                            Spacer(Modifier.height(10.dp))
+                            QyField(value = nodeHost, onValueChange = { nodeHost = it }, label = "服务器:端口", placeholder = "hk1.example.com:443")
+                            if (!canSubmitNode) {
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    text = "节点名称和服务器不能为空，填写后才能添加",
+                                    color = c.bad,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                QyField(
+                                    value = nodeUri,
+                                    onValueChange = { nodeUri = it },
+                                    label = "URI（可选）",
+                                    placeholder = "粘贴分享链接后走 URI 导入解析",
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                TopActionButton(text = "二维码", onClick = { showQrHint = !showQrHint })
+                            }
+                            if (showQrHint) {
+                                Spacer(Modifier.height(8.dp))
+                                InfoNote("扫码导入暂未接线：请把二维码内容复制为 URI 后粘贴导入，或打开 URI 导入页粘贴分享链接解析。")
+                                Spacer(Modifier.height(6.dp))
+                                TopActionButton(text = "打开 URI 导入页", onClick = onGoUriImport, primary = true)
+                            } else if (nodeUri.isNotBlank()) {
+                                Spacer(Modifier.height(8.dp))
+                                TopActionButton(text = "用 URI 导入页解析这条链接", onClick = onGoUriImport)
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            FormLabel("IP Mode")
+                            Spacer(Modifier.height(6.dp))
+                            ChoicePills(options = IpModes, selected = ipMode, perRow = 3) { ipMode = it }
+                            FormLabel("网络接口")
+                            Spacer(Modifier.height(6.dp))
+                            ChoicePills(options = NetworkInterfaces, selected = nodeIface) { nodeIface = it }
+                            InfoNote("IP Mode 与网络接口随本地节点保存功能待接线：当前保存名称、协议与服务器，URI 请走 URI 导入页解析后添加。")
                         }
                     }
-                    Spacer(Modifier.height(10.dp))
-                    QyField(value = subIcon, onValueChange = { subIcon = it }, label = "图标（名称或 URL）", placeholder = "如：机场 / https://example.com/icon.png")
-                    Spacer(Modifier.height(10.dp))
-                    FormLabel("资源解析器")
-                    Spacer(Modifier.height(6.dp))
-                    ChoicePills(options = ResourceParsers, selected = parser, perRow = 3) { parser = it }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        QyField(value = used, onValueChange = { used = it }, label = "已用流量（GB）", placeholder = "留空为未知", modifier = Modifier.weight(1f))
-                        QyField(value = total, onValueChange = { total = it }, label = "总流量（GB）", placeholder = "留空为未知", modifier = Modifier.weight(1f))
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextButton(onClick = onDismiss) {
+                            Text(text = "取消", color = c.text2, fontWeight = FontWeight.SemiBold)
+                        }
+                        TextButton(
+                            // 名称/链接（或名称/服务器）为空时禁用主按钮，不静默关闭弹窗。
+                            enabled = canSubmit,
+                            onClick = {
+                                if (tab == 0) {
+                                    onConfirmSub(
+                                        subName.trim(), subUrl.trim(), interval,
+                                        used.toDoubleOrNull() ?: 0.0,
+                                        total.toDoubleOrNull() ?: 0.0,
+                                        expire.trim(),
+                                    )
+                                } else {
+                                    onConfirmNode(
+                                        NodeItem(
+                                            id = "",
+                                            code = "UR",
+                                            name = nodeName.trim(),
+                                            proto = proto,
+                                            host = nodeHost.trim(),
+                                            source = "local",
+                                        ),
+                                    )
+                                }
+                            },
+                        ) {
+                            Text(
+                                text = if (tab == 0) "添加并设为当前" else "添加本地节点",
+                                color = if (canSubmit) c.accent else c.text3,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
                     }
-                    Spacer(Modifier.height(10.dp))
-                    QyField(value = expire, onValueChange = { expire = it }, label = "到期日期", placeholder = "YYYY-MM-DD，留空为未知")
-                    Spacer(Modifier.height(10.dp))
-                    InfoNote("DNS 服务器、网络接口、6 项三态开关、图标与资源解析器随订阅保存功能待接线：当前仅保存名称、链接、更新周期、流量与到期日，以上选项暂不落盘。")
-                } else {
-                    FormLabel("代理协议（17 种）")
-                    Spacer(Modifier.height(6.dp))
-                    ChoicePills(options = LocalNodeProtocols, selected = proto, perRow = 2) { proto = it }
-                    QyField(value = nodeName, onValueChange = { nodeName = it }, label = "节点名称", placeholder = "如：香港-IEPL-01")
-                    Spacer(Modifier.height(10.dp))
-                    QyField(value = nodeHost, onValueChange = { nodeHost = it }, label = "服务器:端口", placeholder = "hk1.example.com:443")
-                    if (!canSubmitNode) {
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            text = "节点名称和服务器不能为空，填写后才能添加",
-                            color = c.bad,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-                    Spacer(Modifier.height(10.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        QyField(
-                            value = nodeUri,
-                            onValueChange = { nodeUri = it },
-                            label = "URI（可选）",
-                            placeholder = "粘贴分享链接后走 URI 导入解析",
-                            modifier = Modifier.weight(1f),
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        TopActionButton(text = "二维码", onClick = { showQrHint = !showQrHint })
-                    }
-                    if (showQrHint) {
-                        Spacer(Modifier.height(8.dp))
-                        InfoNote("扫码导入暂未接线：请把二维码内容复制为 URI 后粘贴导入，或打开 URI 导入页粘贴分享链接解析。")
-                        Spacer(Modifier.height(6.dp))
-                        TopActionButton(text = "打开 URI 导入页", onClick = onGoUriImport, primary = true)
-                    } else if (nodeUri.isNotBlank()) {
-                        Spacer(Modifier.height(8.dp))
-                        TopActionButton(text = "用 URI 导入页解析这条链接", onClick = onGoUriImport)
-                    }
-                    Spacer(Modifier.height(10.dp))
-                    FormLabel("IP Mode")
-                    Spacer(Modifier.height(6.dp))
-                    ChoicePills(options = IpModes, selected = ipMode, perRow = 3) { ipMode = it }
-                    FormLabel("网络接口")
-                    Spacer(Modifier.height(6.dp))
-                    ChoicePills(options = NetworkInterfaces, selected = nodeIface) { nodeIface = it }
-                    InfoNote("IP Mode 与网络接口随本地节点保存功能待接线：当前保存名称、协议与服务器，URI 请走 URI 导入页解析后添加。")
                 }
             }
-        },
-        confirmButton = {
-            TextButton(
-                // 名称/链接（或名称/服务器）为空时禁用主按钮，不静默关闭弹窗。
-                enabled = canSubmit,
-                onClick = {
-                    if (tab == 0) {
-                        onConfirmSub(
-                            subName.trim(), subUrl.trim(), interval,
-                            used.toDoubleOrNull() ?: 0.0,
-                            total.toDoubleOrNull() ?: 0.0,
-                            expire.trim(),
-                        )
-                    } else {
-                        onConfirmNode(
-                            NodeItem(
-                                id = "",
-                                code = "UR",
-                                name = nodeName.trim(),
-                                proto = proto,
-                                host = nodeHost.trim(),
-                                source = "local",
-                            ),
-                        )
-                    }
-                },
-            ) {
-                Text(
-                    text = if (tab == 0) "添加并设为当前" else "添加本地节点",
-                    color = if (canSubmit) c.accent else c.text3,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(text = "取消", color = c.text2, fontWeight = FontWeight.SemiBold)
-            }
-        },
-    )
+        }
+    }
 }
 
 @Composable
