@@ -4,17 +4,20 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarDefaults
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
@@ -29,6 +32,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -630,12 +635,27 @@ private fun QyBottomBar(currentRoute: String, order: List<String>, onSelect: (St
         val routes = seen + known.filter { it !in seen } + "settings"
         routes.mapNotNull { route -> bottomTabs.firstOrNull { it.route == route } }
     }
+    // NAV-143：悬浮胶囊底栏（对齐 v2 原型）——四周留边距、大圆角、磨砂半透明 + 玻璃描边，
+    // 不再全宽贴边。仍放在 Scaffold bottomBar 槽位里，Scaffold 会把胶囊高度（含上下边距）
+    // 计入 innerPadding，各页列表末项不会被遮挡；二级页不显示底栏、返回路径不变。
+    val capsuleShape = RoundedCornerShape(28.dp)
+    Box(
+        modifier = Modifier
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp, vertical = 10.dp)
+            .shadow(elevation = 12.dp, shape = capsuleShape, clip = false)
+            .clip(capsuleShape)
+            .border(width = 1.dp, color = c.glassBorder, shape = capsuleShape),
+    ) {
     NavigationBar(
-        // NODES-140：透明磨砂底栏——tabBg 本身已是半透明色，再压一层 alpha
-        // 让页面内容在底栏下若隐若现（无系统级背景模糊，靠半透明 + 描边营造磨砂感）。
-        containerColor = c.tabBg.copy(alpha = 0.85f),
+        // 磨砂：tabBg 本身已是半透明色，再压一层 alpha 让页面内容在胶囊下若隐若现
+        //（无系统级背景模糊，靠半透明 + 玻璃描边营造磨砂感）。
+        // 选中态指示底色用 accentSoft（随主题色的粉底），见下方 NavigationBarItem colors。
+        containerColor = c.tabBg.copy(alpha = 0.88f),
         tonalElevation = 0.dp,
-        windowInsets = NavigationBarDefaults.windowInsets,
+        // 胶囊自身的边距已由外层 Box 处理，NavigationBar 不再叠加系统栏 insets，
+        // 避免胶囊被顶高、圆角内出现额外留白。
+        windowInsets = WindowInsets(0, 0, 0, 0),
     ) {
         ordered.forEach { tab ->
             val selected = currentRoute == tab.route
@@ -668,5 +688,6 @@ private fun QyBottomBar(currentRoute: String, order: List<String>, onSelect: (St
                 ),
             )
         }
+    }
     }
 }
