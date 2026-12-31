@@ -5,6 +5,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
@@ -28,6 +29,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -42,7 +44,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import cc.tanin.qingyu.core.engine.DiagLog
 import cc.tanin.qingyu.core.model.Defaults
-import cc.tanin.qingyu.ui.screens.AppearanceThemeScreen
+import cc.tanin.qingyu.ui.screens.AppearanceScreen
 import cc.tanin.qingyu.ui.screens.CoreManageScreen
 import cc.tanin.qingyu.ui.screens.McpScreen
 import cc.tanin.qingyu.ui.screens.TailscaleScreen
@@ -67,6 +69,7 @@ import cc.tanin.qingyu.ui.screens.SoftwareUpdateScreen
 import cc.tanin.qingyu.ui.screens.UriImportScreen
 import cc.tanin.qingyu.ui.screens.WifiAutoScreen
 import cc.tanin.qingyu.ui.screens.YamlPreviewScreen
+import cc.tanin.qingyu.ui.components.QyGlassBackdrop
 import cc.tanin.qingyu.ui.components.rememberQyHaptics
 import cc.tanin.qingyu.ui.theme.LocalQyColors
 import kotlinx.coroutines.flow.collect
@@ -149,15 +152,19 @@ fun QingyuNavHost(
         }
     }
 
-    Scaffold(
-        containerColor = LocalQyColors.current.bg,
-        bottomBar = {
-            if (currentRoute in topLevelRoutes) {
-                QyBottomBar(currentRoute = currentRoute, order = tabOrder, onSelect = { switchTab(it) })
-            }
-        },
-    ) { innerPadding ->
-        NavHost(
+    // THEME-138 接线：根层铺全局液态玻璃背景（双色渐变 + 柔光），Scaffold 透明让背景透出；
+    // 各屏自身的不透明底色保持不变（最小改动）。
+    Box(modifier = Modifier.fillMaxSize()) {
+        QyGlassBackdrop(modifier = Modifier.fillMaxSize())
+        Scaffold(
+            containerColor = Color.Transparent,
+            bottomBar = {
+                if (currentRoute in topLevelRoutes) {
+                    QyBottomBar(currentRoute = currentRoute, order = tabOrder, onSelect = { switchTab(it) })
+                }
+            },
+        ) { innerPadding ->
+            NavHost(
             navController = navController,
             startDestination = "home",
             modifier = Modifier.padding(innerPadding),
@@ -443,15 +450,16 @@ fun QingyuNavHost(
                 )
             }
             composable("appearance_theme") {
+                // THEME-138 接线：改用轻羽 v2 外观工作室（QyAppearanceStore 实时持久化）。
                 val state by viewModel.state.collectAsState()
-                AppearanceThemeScreen(
-                    theme = state.theme,
+                AppearanceScreen(
                     onBack = { navController.popBackStack() },
+                    theme = state.theme,
                     onSetTheme = { viewModel.setTheme(it) },
-                    tabOrder = state.tabOrder,
-                    onMoveTab = { route, delta -> viewModel.moveTab(route, delta) },
                     hapticsEnabled = state.hapticsEnabled,
                     onSetHapticsEnabled = { viewModel.setHapticsEnabled(it) },
+                    appIcon = state.appIcon,
+                    onSetAppIcon = { viewModel.setAppIcon(it) },
                 )
             }
             composable("software_update") {
@@ -594,6 +602,7 @@ fun QingyuNavHost(
                     onRestore = { viewModel.restoreBundledCore() },
                 )
             }
+        }
         }
     }
 }
