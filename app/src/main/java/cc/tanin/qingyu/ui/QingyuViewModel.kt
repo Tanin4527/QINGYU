@@ -2452,7 +2452,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 _lastImportReport.value = LossReport(items)
                 navigateTo("import_report")
-                )
+                // end of report block
                 if (synced.groupCount > 0 || synced.ruleCount > 0) {
                     addLog("CONFIG", "已同步策略组 ${synced.groupCount} 个 · 规则 ${synced.ruleCount} 条到界面")
                 }

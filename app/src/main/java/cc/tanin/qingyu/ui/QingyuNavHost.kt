@@ -356,7 +356,8 @@ fun QingyuNavHost(
             composable("uri_import") {
                 UriImportScreen(
                     onBack = { navController.popBackStack() },
-                    onImport = { uris -> viewModel.importUris(uris) },
+                    onImport = { viewModel.importParsedUris(it) },
+                    onToast = { viewModel.showToast(it) },
                 )
             }
             composable("yaml_preview") {
@@ -364,36 +365,16 @@ fun QingyuNavHost(
                 YamlPreviewScreen(
                     state = state,
                     onBack = { navController.popBackStack() },
-                )
-            }
-            composable("import_yaml") {
-                val state by viewModel.state.collectAsState()
-                val importing by viewModel.importing.collectAsState()
-                val profileRevision by viewModel.profileRevision.collectAsState()
-                ImportYamlScreen(
-                    state = state,
-                    importing = importing,
-                    profileRevision = profileRevision,
-                    onBack = { navController.popBackStack() },
-                    onDownload = { url, name -> viewModel.importYamlFromUrl(url, name) },
-                    onImportText = { text, name -> viewModel.importYamlFromText(text, name) },
-                    onImportUri = { uri -> viewModel.importYamlFromUri(uri) },
-                    onActivateProfile = { id -> viewModel.activateProfile(id) },
-                    onRenameProfile = { id, name -> viewModel.renameProfile(id, name) },
-                    onDeleteProfile = { id -> viewModel.deleteProfile(id) },
-                    onLoadDefaultTemplate = { viewModel.loadDefaultTemplate() },
-                    onSetUseCustomYaml = { viewModel.setUseCustomYaml(it) },
-                    onSaveProfileYaml = { id, yaml -> viewModel.saveProfileYaml(id, yaml) },
                     onToast = { viewModel.showToast(it) },
+                    onGoImportYaml = { navController.navigate("import_yaml") { launchSingleTop = true } },
                 )
             }
-            composable("import_report") {
-                val report by viewModel.lastImportReport.collectAsState()
-                ImportReportScreen(
-                    report = report,
-                    summary = "导入完成",
+            composable("diag_log") {
+                val logs by DiagLog.lines.collectAsState()
+                DiagLogScreen(
+                    lines = logs,
                     onBack = { navController.popBackStack() },
-                    onContinue = { navController.popBackStack() },
+                    onClear = { DiagLog.clear() },
                 )
             }
             composable("dns") {
@@ -402,6 +383,10 @@ fun QingyuNavHost(
                     state = state,
                     onBack = { navController.popBackStack() },
                     onSave = { viewModel.setDns(it) },
+                    onAddHostmap = { type, key, value, useInProxy ->
+                        viewModel.addHostmap(type, key, value, useInProxy)
+                    },
+                    onDeleteHostmap = { viewModel.deleteHostmap(it) },
                 )
             }
             composable("general") {
@@ -417,17 +402,22 @@ fun QingyuNavHost(
                 ExtensionsScreen(
                     state = state,
                     onBack = { navController.popBackStack() },
-                    onSaveRewrite = { viewModel.setRewrite(it) },
-                    onSaveScript = { viewModel.setScript(it) },
-                    onSavePlugin = { viewModel.setPlugin(it) },
+                    onToggleRewrite = { viewModel.toggleRewrite(it) },
+                    onDeleteRewrite = { viewModel.deleteRewrite(it) },
+                    onToggleScript = { viewModel.toggleScript(it) },
+                    onDeleteScript = { viewModel.deleteScript(it) },
+                    onTogglePlugin = { viewModel.togglePlugin(it) },
+                    onDeletePlugin = { viewModel.deletePlugin(it) },
+                    onToast = { viewModel.showToast(it) },
                 )
             }
-            composable("network_switches") {
-                val state by viewModel.state.collectAsState()
-                NetworkSwitchesScreen(
-                    state = state,
+
+            // ------------------------------------------------ 设置子页（v0.2.2 Loon / iOS 27 分级设置）
+            // NAV-133：设置首页「分应用代理」与「通用参数 -> 打开分应用代理」统一
+            // 直达新三态 PerAppProxyScreen，不再跳旧示例页 PerAppScreen（5 个示例应用）。
+            composable("per_app") {
+                PerAppProxyScreen(
                     onBack = { navController.popBackStack() },
-                    onSet = { key, value -> viewModel.setNetworkSwitch(key, value) },
                 )
             }
             composable("wifi_auto") {
@@ -435,72 +425,169 @@ fun QingyuNavHost(
                 WifiAutoScreen(
                     state = state,
                     onBack = { navController.popBackStack() },
-                    onSave = { viewModel.setWifiAuto(it) },
+                    onSetSsidTrigger = { viewModel.setSsidTrigger(it) },
+                    onAddSsid = { ssid, mode -> viewModel.addSsidRule(ssid, mode) },
+                    onToggleSsid = { viewModel.toggleSsidRule(it) },
+                    onDeleteSsid = { viewModel.deleteSsidRule(it) },
                 )
             }
-            composable("per_app_proxy") {
+            composable("network_switches") {
                 val state by viewModel.state.collectAsState()
-                PerAppProxyScreen(
+                NetworkSwitchesScreen(
                     state = state,
                     onBack = { navController.popBackStack() },
-                    onSave = { viewModel.setPerAppProxy(it) },
-                )
-            }
-            composable("appearance") {
-                val state by viewModel.state.collectAsState()
-                AppearanceScreen(
-                    state = state,
-                    onBack = { navController.popBackStack() },
-                    onSetTheme = { viewModel.setTheme(it) },
-                    onSetTabOrder = { viewModel.setTabOrder(it) },
+                    onToggleOption = { viewModel.toggleOption(it) },
+                    onSetWifiAuth = { enabled, user, pass ->
+                        viewModel.setWifiAuth(enabled, user, pass)
+                    },
                 )
             }
             composable("app_icon") {
                 val state by viewModel.state.collectAsState()
                 AppIconScreen(
-                    state = state,
+                    selected = state.appIcon,
                     onBack = { navController.popBackStack() },
-                    onSetIcon = { viewModel.setAppIcon(it) },
+                    onSetAppIcon = { viewModel.setAppIcon(it) },
+                )
+            }
+            composable("appearance_theme") {
+                // THEME-138 接线：改用轻羽 v2 外观工作室（QyAppearanceStore 实时持久化）。
+                val state by viewModel.state.collectAsState()
+                AppearanceScreen(
+                    onBack = { navController.popBackStack() },
+                    theme = state.theme,
+                    onSetTheme = { viewModel.setTheme(it) },
+                    hapticsEnabled = state.hapticsEnabled,
+                    onSetHapticsEnabled = { viewModel.setHapticsEnabled(it) },
+                    appIcon = state.appIcon,
+                    onSetAppIcon = { viewModel.setAppIcon(it) },
                 )
             }
             composable("software_update") {
+                val state by viewModel.state.collectAsState()
                 val updateState by viewModel.updateState.collectAsState()
+                val mirrorProbe by viewModel.mirrorProbe.collectAsState()
                 SoftwareUpdateScreen(
+                    state = state,
                     updateState = updateState,
+                    mirrorProbe = mirrorProbe,
                     onBack = { navController.popBackStack() },
-                    onCheck = { viewModel.checkUpdate() },
-                    onDownload = { viewModel.downloadUpdate() },
+                    onCheckUpdate = { viewModel.checkForUpdates(manual = true) },
+                    onToggleAutoCheck = { viewModel.setAutoCheckUpdate(it) },
+                    onDownloadUpdate = { viewModel.downloadUpdate(it) },
+                    onInstallUpdate = { viaRoot -> viewModel.installUpdate(viaRoot) },
+                    onDismissUpdate = { viewModel.dismissUpdate() },
+                    onDiscardUpdate = { viewModel.discardUpdate() },
+                    onSetUpdateChannel = { viewModel.setUpdateChannel(it) },
+                    onSelectMirror = { viewModel.setSelectedMirror(it) },
+                    onSetCustomMirrorUrl = { viewModel.setCustomMirrorUrl(it) },
+                    onProbeMirrors = { viewModel.probeUpdateMirrors() },
                 )
             }
             composable("data_reset") {
+                val state by viewModel.state.collectAsState()
+                val logCount by remember {
+                    DiagLog.lines.map { it.size }.distinctUntilChanged()
+                }.collectAsState(initial = DiagLog.lines.value.size)
                 DataResetScreen(
+                    state = state,
+                    logCount = logCount,
                     onBack = { navController.popBackStack() },
                     onReset = { viewModel.resetAll() },
                 )
             }
-            composable("diag_log") {
-                DiagLogScreen(
+            // ------------------------------------------------ 配置管理与导入（v0.2.3：多配置档案 + Loon 转换）
+            composable("import_yaml") {
+                val state by viewModel.state.collectAsState()
+                val importing by viewModel.yamlImporting.collectAsState()
+                val revision by viewModel.profileRevision.collectAsState()
+                ImportYamlScreen(
+                    state = state,
+                    importing = importing,
+                    profileRevision = revision,
                     onBack = { navController.popBackStack() },
-                    onClear = { viewModel.clearDiagLog() },
+                    onDownload = { url, name -> viewModel.importCustomYamlFromUrl(url, name) },
+                    onImportText = { name, text -> viewModel.importCustomYamlText(name, text) },
+                    onImportUri = { uri -> viewModel.importConfigFromUri(uri) },
+                    onActivateProfile = { viewModel.activateProfile(it) },
+                    onRenameProfile = { id, name -> viewModel.renameProfile(id, name) },
+                    onDeleteProfile = { viewModel.deleteProfile(it) },
+                    onLoadDefaultTemplate = { viewModel.loadDefaultTemplate() },
+                    onSetUseCustomYaml = { viewModel.setUseCustomYaml(it) },
+                    onSaveProfileYaml = { id, raw -> viewModel.saveProfileYaml(id, raw) },
+                    onToast = { viewModel.showToast(it) },
                 )
             }
-            composable("ai_mcp") {
+            // ------------------------------------------------ v0.3.0：AI / MCP · Tailscale 组网 · 内核管理（热更新）
+            
+            composable("import_report") {
+                val report by viewModel.lastImportReport.collectAsState()
+                ImportReportScreen(
+                    report = report,
+                    summary = "导入完成",
+                    onBack = { navController.popBackStack() },
+                    onContinue = { navController.popBackStack() },
+                )
+            }
+composable("ai_mcp") {
                 val state by viewModel.state.collectAsState()
-                var mcpResetKey by remember { mutableIntStateOf(0) }
-                var mcpBackArmed by remember { mutableStateOf(true) }
-                // MCP 页内部分层返回优先于整页弹出
-                LaunchedEffect(mcpResetKey.intValue) {
-                    mcpBackArmed.value = true
+                // NAV-102：「MCP 接入」是 McpScreen 内部子页、不是 Nav 目的地，
+                // NavController 的系统返回会把整个 ai_mcp 弹出、跳过 MCP 主页直达设置。
+                // NavHost 无法感知内部子页状态，故在目的地层做分层返回：
+                // 首次系统返回重建 McpScreen 回到 MCP 主页（内部页状态随之复位），
+                // 再次系统返回才真正弹出到上一级（设置 / 仪表盘）。
+                // 重建后只要点按屏幕（可能再次打开「MCP 接入」子页）就解除武装，
+                // 保证重开子页后返回仍先回 MCP 主页、不会跳过；
+                // 顶栏返回仍走 onBack 一次弹出，不受影响。弹窗由弹窗窗口先消费返回，
+                // 其余二级页均为真实 Nav 目的地、逐层弹出。
+                val mcpBackArmed = remember { mutableStateOf(false) }
+                val mcpResetKey = remember { mutableIntStateOf(0) }
+                Box(
+                    modifier = Modifier.pointerInput(Unit) {
+                        // 只观测不消费：小位移短按（点按，如点开「MCP 接入」行）才解除武装；
+                        // 边缘滑动返回 / 滚动拖动位移大，不解除，避免手势返回被反复拦截无法退出
+                        awaitPointerEventScope {
+                            var downId: Long? = null
+                            var downX = 0f
+                            var downY = 0f
+                            var downAt = 0L
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                for (change in event.changes) {
+                                    if (change.pressed && !change.previousPressed) {
+                                        downId = change.id.value
+                                        downX = change.position.x
+                                        downY = change.position.y
+                                        downAt = change.uptimeMillis
+                                    } else if (!change.pressed && change.previousPressed &&
+                                        change.id.value == downId
+                                    ) {
+                                        val dx = change.position.x - downX
+                                        val dy = change.position.y - downY
+                                        val slop = viewConfiguration.touchSlop
+                                        if (change.uptimeMillis - downAt < 600 &&
+                                            dx * dx + dy * dy < slop * slop
+                                        ) {
+                                            mcpBackArmed.value = false
+                                        }
+                                        downId = null
+                                    }
+                                }
+                            }
+                        }
+                    },
+                ) {
+                    key(mcpResetKey.intValue) {
+                        McpScreen(
+                            state = state,
+                            onBack = { navController.popBackStack() },
+                            onSave = { viewModel.setMcp(it) },
+                            onRotateKey = { viewModel.rotateMcpKey() },
+                            onToast = { viewModel.showToast(it) },
+                        )
+                    }
                 }
-                key(mcpResetKey.intValue) {
-                    McpScreen(
-                        state = state,
-                        onBack = { navController.popBackStack() },
-                        onSave = { viewModel.setMcp(it) },
-                        onRotateKey = { viewModel.rotateMcpKey() },
-                        onToast = { viewModel.showToast(it) },
-                    )
-                }
+                // 放在 McpScreen 之后注册，确保本层分层返回优先于 NavController 的整页弹出
                 BackHandler(enabled = !mcpBackArmed.value) {
                     mcpBackArmed.value = true
                     mcpResetKey.intValue++
