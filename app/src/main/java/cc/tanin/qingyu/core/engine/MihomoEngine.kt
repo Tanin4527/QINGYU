@@ -448,7 +448,7 @@ class MihomoEngine(private val context: Context) : CoreEngine {
             runCatching { api.close() }
             return failBeforeStop(
                 "未找到 mihomo 内核：热更目录（${hotCoreBin.absolutePath}）与内置 ${MihomoRuntime.BIN_NAME}（${bundledBin.absolutePath}）均不存在；" +
-                    "请确认安装的是含 arm64-v8a 内核的 0.3.36 安装包",
+                    "请确认安装的是含 arm64-v8a 内核的 0.3.37 安装包",
                 wasActive,
             )
         }
