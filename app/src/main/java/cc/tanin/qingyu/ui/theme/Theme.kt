@@ -83,15 +83,15 @@ val LightQyColors = QyColors(
     bad = Color(0xFFDC2626),
     badSoft = Color(0x1FDC2626),
     tabBg = Color(0xEBFFFFFF),
-    glassBorder = Color(0x140F172A),
-    glassHi = Color(0xA6FFFFFF),
+    glassBorder = Color(0xB8FFFFFF),
+    glassHi = Color(0xB3FFFFFF),
     shadowHero = Color(0x2E0A84FF),
     isDark = false,
 )
 
 val DarkQyColors = QyColors(
-    bg = Color(0xFF000000),
-    surface = Color(0xFF14161A),
+    bg = Color(0xFF0A0C10),
+    surface = Color(0xFF181C26),
     surface2 = Color(0xFF1C1F26),
     surface3 = Color(0xFF252933),
     text = Color(0xFFF4F6FA),
@@ -110,7 +110,7 @@ val DarkQyColors = QyColors(
     bad = Color(0xFFF87171),
     badSoft = Color(0x26F87171),
     tabBg = Color(0xEB14161A),
-    glassBorder = Color(0x1AFFFFFF),
+    glassBorder = Color(0x22FFFFFF),
     glassHi = Color(0x0DFFFFFF),
     shadowHero = Color(0x383B9EFF),
     isDark = true,
@@ -137,7 +137,7 @@ data class QyAppearance(
 ) {
     companion object {
         const val DEFAULT_BLUR_DP = 18f
-        const val DEFAULT_CARD_ALPHA = 0.72f
+        const val DEFAULT_CARD_ALPHA = 0.60f
         const val DEFAULT_NAV_ALPHA = 0.32f
     }
 }
