@@ -174,7 +174,7 @@ fun AvailablePoliciesSheet(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .background(c.bg)
+                .background(Color.Transparent)
                 .statusBarsPadding()
                 .navigationBarsPadding()
                 .imePadding()

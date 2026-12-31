@@ -128,7 +128,7 @@ fun AppearanceScreen(
         modifier = Modifier
             .fillMaxSize()
             // 根容器先铺不透明底色（sanity 规则），再叠动态双色渐变
-            .background(c.bg)
+            .background(Color.Transparent)
             .background(Brush.verticalGradient(listOf(c.bgStart, c.bgEnd)))
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
