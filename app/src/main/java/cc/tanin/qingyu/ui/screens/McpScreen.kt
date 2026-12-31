@@ -1,5 +1,7 @@
 package cc.tanin.qingyu.ui.screens
 
+import androidx.compose.ui.graphics.Color
+
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -281,7 +283,7 @@ private fun McpMainPage(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(c.bg)
+            .background(Color.Transparent)
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
             .padding(top = 8.dp, bottom = 24.dp),
@@ -590,7 +592,7 @@ private fun McpAccessPage(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(c.bg)
+            .background(Color.Transparent)
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
             .padding(top = 8.dp, bottom = 24.dp),

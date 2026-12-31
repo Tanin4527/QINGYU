@@ -218,7 +218,7 @@ fun ImportYamlScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(c.bg)
+            .background(Color.Transparent)
             .imePadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
@@ -839,7 +839,7 @@ private fun ProfileFullEditor(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(c.bg)
+            .background(Color.Transparent)
             .imePadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)

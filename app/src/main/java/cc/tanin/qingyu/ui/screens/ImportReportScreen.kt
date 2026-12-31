@@ -64,7 +64,7 @@ fun ImportReportScreen(
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .background(c.bg),
+            .background(Color.Transparent),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 32.dp),
     ) {
         item(key = "topbar") {
