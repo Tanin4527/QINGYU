@@ -11,6 +11,7 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -31,6 +33,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Extension
@@ -38,7 +42,11 @@ import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lan
 import androidx.compose.material.icons.rounded.Layers
+import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.SmartToy
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -67,6 +75,10 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -74,6 +86,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import cc.tanin.qingyu.R
 import cc.tanin.qingyu.core.engine.MihomoConnections
 import cc.tanin.qingyu.core.engine.MihomoRuntime
 import cc.tanin.qingyu.core.engine.RuntimeGuardrails
@@ -98,8 +113,16 @@ import cc.tanin.qingyu.ui.dashboardExitUnavailable
 import cc.tanin.qingyu.ui.selectedExitLabel
 import cc.tanin.qingyu.ui.selectedItemId
 import cc.tanin.qingyu.ui.theme.LocalQyColors
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.util.Locale
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
 
 private val dashModes = listOf("rule", "global", "direct")
 private val dashModeLabels = listOf("自动分流", "全局代理", "全局直连")
@@ -160,6 +183,27 @@ fun DashboardScreen(
     }
     val quickGroups = remember(state.groups) { state.groups.take(3) }
     val activeConnections = connections.connections.size
+    // HERO-139：公网 IP 探测状态。断开时直连探测刷新真实直连出口；连接且内核就绪时
+    // 经本机 mixed 代理探测，拿到的是代理出口而非本机直连地址。
+    var exitProbe by remember { mutableStateOf<ExitProbeInfo?>(null) }
+    var probeLoading by remember { mutableStateOf(false) }
+    var probeError by remember { mutableStateOf<String?>(null) }
+    var probeNonce by remember { mutableStateOf(0) }
+    var showIpDetail by rememberSaveable { mutableStateOf(false) }
+    var showLanDetail by rememberSaveable { mutableStateOf(false) }
+    val lanInfo = remember(state.connected) { localLanInfo() }
+    LaunchedEffect(state.connected, state.engineReady, state.mode, probeNonce) {
+        if (state.connected && !state.engineReady) return@LaunchedEffect
+        probeLoading = true
+        val result = probeExitInfo(viaProxy = state.connected && state.engineReady)
+        probeLoading = false
+        if (result != null) {
+            exitProbe = result
+            probeError = null
+        } else if (exitProbe == null) {
+            probeError = "探测失败，点击重新探测"
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -177,7 +221,23 @@ fun DashboardScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                Text(text = "轻羽", color = c.accent, fontSize = 28.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.5).sp)
+                // HERO-139：顶栏 42dp 羽标（随桌面图标风格）+ 26sp 粗体「轻羽」。
+                val logoRes = when (state.appIcon) {
+                    "light" -> R.drawable.ic_preview_light
+                    "glass" -> R.drawable.ic_preview_glass
+                    "gold" -> R.drawable.ic_preview_gold
+                    else -> R.drawable.ic_preview_dark
+                }
+                Image(
+                    painter = painterResource(id = logoRes),
+                    contentDescription = "轻羽",
+                    modifier = Modifier
+                        .size(42.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .border(Dp.Hairline, c.glassBorder, RoundedCornerShape(12.dp)),
+                )
+                Spacer(Modifier.width(10.dp))
+                Text(text = "轻羽", color = c.text, fontSize = 26.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.5).sp)
             }
             StatusPill(
                 text = when {
@@ -191,26 +251,6 @@ fun DashboardScreen(
             )
         }
 
-        HeroCard(
-            state = state,
-            connecting = connecting,
-            traffic = traffic,
-            exitLabel = displayExitLabel,
-            exitUnavailable = exitUnavailable,
-            onToggleConnect = onToggleConnect,
-        )
-
-        Spacer(Modifier.height(16.dp))
-
-        SegmentedToggle(
-            options = dashModeLabels,
-            selectedIndex = dashModes.indexOf(state.mode).coerceAtLeast(0),
-            onSelect = { idx -> onSelectMode(dashModes[idx]) },
-        )
-
-        Spacer(Modifier.height(16.dp))
-
-        // 首屏只留当前节点 + 延迟；连接/规则等低频指标收进下方折叠抽屉。
         val ms = exitNode?.ms ?: 0
         // 未连接时不展示估算延迟，避免把估算值误读为真实测速结果。
         val msColor = when {
@@ -219,47 +259,78 @@ fun DashboardScreen(
             ms < 260 -> c.warn
             else -> c.bad
         }
+        HeroCard(
+            state = state,
+            connecting = connecting,
+            traffic = traffic,
+            exitLabel = displayExitLabel,
+            exitUnavailable = exitUnavailable,
+            exitGroupName = exitGroupName,
+            delayMs = ms,
+            delayColor = msColor,
+            lanInfo = lanInfo,
+            exitProbe = exitProbe,
+            probeLoading = probeLoading,
+            onToggleConnect = onToggleConnect,
+            onSelectMode = onSelectMode,
+            onWanDetail = { showIpDetail = true },
+            onLanDetail = { showLanDetail = true },
+            onExitClick = {
+                onGoNodesInGroup(exitGroupName)
+                onGoNodes()
+            },
+            onDelayClick = onTestAll,
+        )
 
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                BentoCard(
-                    // UI-105：未连接时与上方「已选节点（连接后生效）」口径一致；
-                    // ALIVE-109：未连接显示原本选中的节点名，不粘连无可用文案。
-                    title = if (state.connected) "当前节点" else "已选节点",
-                    value = displayExitLabel,
-                    valueColor = if (exitUnavailable) c.bad else c.text,
-                    sub = when {
-                        exitUnavailable -> "代理拉取失败 · 点击更新订阅或切换档案"
-                        // ALIVE-109：副标题显示当前选中节点真实所在的地区 / 策略组。
-                        exitGroupName.isNotBlank() -> "$exitGroupName · 点击选全地区节点"
-                        else -> "${Defaults.modeLabels[state.mode] ?: state.mode} · 点击选全地区节点"
-                    },
-                    modifier = Modifier.weight(1f),
-                    // HOTFIX-103：直达「节点」页选全地区节点，不再只进第一个地区组。
-                    // ALIVE-109：同时把当前选中节点所在的地区 / 策略组名传给上层定位。
-                    onClick = {
-                        onGoNodesInGroup(exitGroupName)
-                        onGoNodes()
-                    },
-                )
-                BentoCard(
-                    title = "节点延迟",
-                    value = when {
-                        !state.connected -> "未测速"
-                        // ALIVE-109：连接异常时不展示历史 / 估算延迟冒充实测。
-                        exitUnavailable || ms == 0 -> "—"
-                        else -> "$ms ms"
-                    },
-                    sub = when {
-                        exitUnavailable -> "无可用节点 · 点击全部测速"
-                        state.connected -> "点击全部测速"
-                        else -> "请先连接后测速"
-                    },
-                    valueColor = msColor,
-                    modifier = Modifier.weight(1f),
-                    onClick = onTestAll,
-                )
-            }
+        Spacer(Modifier.height(14.dp))
+
+        // HERO-139：Loon 统计卡三联（节点 / 策略组 / 规则集）。
+        val nodeCountTop = state.nodes.count { !it.builtin && it.source != "builtin" }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            LoonStatCard(
+                title = "节点",
+                count = nodeCountTop,
+                icon = Icons.Rounded.Hub,
+                modifier = Modifier.weight(1f),
+                onClick = onGoNodes,
+            )
+            LoonStatCard(
+                title = "策略组",
+                count = state.groups.size,
+                icon = Icons.Rounded.Router,
+                modifier = Modifier.weight(1f),
+                onClick = onGoPolicies,
+            )
+            LoonStatCard(
+                title = "规则集",
+                count = state.ruleSets.size,
+                icon = Icons.Rounded.Layers,
+                modifier = Modifier.weight(1f),
+                onClick = onGoRules,
+            )
+        }
+
+        if (showIpDetail) {
+            PublicIpDetailDialog(
+                connected = state.connected,
+                exitLabel = displayExitLabel,
+                probe = exitProbe,
+                loading = probeLoading,
+                error = probeError,
+                onDismiss = { showIpDetail = false },
+                onReprobe = { probeNonce++ },
+            )
+        }
+        if (showLanDetail) {
+            LanDetailDialog(
+                lanInfo = lanInfo,
+                lanSharingOn = state.general.allowWifiAccess,
+                onDismiss = { showLanDetail = false },
+                onGoLan = {
+                    showLanDetail = false
+                    onGoLan()
+                },
+            )
         }
 
         // 2 列「快捷方式」宫格
@@ -558,7 +629,18 @@ private fun HeroCard(
     traffic: TrafficSnapshot,
     exitLabel: String,
     exitUnavailable: Boolean = false,
+    exitGroupName: String = "",
+    delayMs: Int = 0,
+    delayColor: Color = Color.Unspecified,
+    lanInfo: LanInfo? = null,
+    exitProbe: ExitProbeInfo? = null,
+    probeLoading: Boolean = false,
     onToggleConnect: () -> Unit,
+    onSelectMode: (String) -> Unit,
+    onWanDetail: () -> Unit,
+    onLanDetail: () -> Unit,
+    onExitClick: () -> Unit,
+    onDelayClick: () -> Unit,
 ) {
     val c = LocalQyColors.current
     val haptics = rememberQyHaptics()
@@ -602,20 +684,35 @@ private fun HeroCard(
             .clip(shape)
             .background(c.surface)
             .border(Dp.Hairline, if (connected) c.accent.copy(alpha = 0.35f) else c.glassBorder, shape)
-            .padding(horizontal = 20.dp, vertical = 20.dp),
+            .padding(horizontal = 18.dp, vertical = 18.dp),
     ) {
+        // 1) 连接状态 + 52dp 开关
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier
+                            .size(9.dp)
+                            .clip(CircleShape)
+                            .background(
+                                when {
+                                    exitUnavailable -> c.bad
+                                    connected -> c.ok
+                                    connecting -> c.warn
+                                    else -> c.text3
+                                },
+                            ),
+                    )
+                    Spacer(Modifier.width(8.dp))
                     Text(
                         text = when {
                             exitUnavailable -> "连接异常"
-                            connected -> "轻羽已连接"
-                            connecting -> "轻羽连接中…"
-                            else -> "轻羽已就绪"
+                            connected -> "已连接"
+                            connecting -> "连接中…"
+                            else -> "未连接"
                         },
                         color = c.text,
-                        fontSize = 22.sp,
+                        fontSize = 21.sp,
                         fontWeight = FontWeight.Bold,
                         letterSpacing = (-0.4).sp,
                     )
@@ -624,48 +721,37 @@ private fun HeroCard(
                 }
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    // 未连接时所选节点尚未接管流量，不冒充「当前出口」。
-                    text = if (exitUnavailable) {
-                        // ALIVE-112：连接异常时不把已死的旧出口名报成「当前出口」。
-                        "当前出口 · 无可用节点"
-                    } else if (connected) {
-                        "当前出口 · $exitLabel"
-                    } else {
-                        "已选节点（连接后生效） · $exitLabel"
-                    },
-                    color = if (exitUnavailable) c.bad else c.text2,
-                    fontSize = 14.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    // 版本等诊断信息移入折叠抽屉，首屏只留模式与接管方式。
                     text = when {
-                        exitUnavailable ->
-                            "无可用节点，请更新订阅或切换配置档案"
+                        exitUnavailable -> "无可用节点，请更新订阅或切换配置档案"
                         connected && engineReady && isRoot -> "$modeText · Root 模式接管全部流量"
                         connected && engineReady -> "$modeText · 本机代理模式"
                         connected -> modeText
                         connecting -> "正在启动连接服务…"
                         else -> "点击右侧开关开启连接"
                     },
-                    color = if (connected) c.accent else c.text3,
+                    color = if (connected && !exitUnavailable) c.accent else c.text3,
                     fontSize = 12.5.sp,
                     fontWeight = FontWeight.SemiBold,
-                    maxLines = 3,
+                    maxLines = 2,
                 )
             }
             Spacer(Modifier.width(12.dp))
             Box(
                 modifier = Modifier
-                    .size(72.dp)
+                    .size(52.dp)
                     .scale(if (connected || connecting) pulse else 1f)
+                    .shadow(
+                        elevation = if (connected) 12.dp else 2.dp,
+                        shape = CircleShape,
+                        ambientColor = c.accent.copy(alpha = 0.5f),
+                        spotColor = c.accent.copy(alpha = 0.5f),
+                    )
                     .clip(CircleShape)
                     .background(
                         brush = if (connected) Brush.linearGradient(listOf(c.accent, c.accent2)) else SolidColor(c.surface3),
                         shape = CircleShape,
                     )
+                    .border(Dp.Hairline, if (connected) Color.Transparent else c.glassBorder, CircleShape)
                     .clickable(enabled = !transitioning) {
                         haptics.confirm()
                         pendingToggle = true
@@ -675,7 +761,7 @@ private fun HeroCard(
             ) {
                 if (transitioning) {
                     CircularProgressIndicator(
-                        modifier = Modifier.size(30.dp),
+                        modifier = Modifier.size(24.dp),
                         color = if (connected) Color.White else c.accent,
                         strokeWidth = 3.dp,
                     )
@@ -684,14 +770,45 @@ private fun HeroCard(
                         imageVector = Icons.Filled.PowerSettingsNew,
                         contentDescription = "连接开关",
                         tint = if (connected) Color.White else c.text2,
-                        modifier = Modifier.size(30.dp),
+                        modifier = Modifier.size(25.dp),
                     )
                 }
             }
         }
 
-        Spacer(Modifier.height(20.dp))
+        Spacer(Modifier.height(16.dp))
+
+        // 2) 三模式分段器
+        SegmentedToggle(
+            options = dashModeLabels,
+            selectedIndex = dashModes.indexOf(state.mode).coerceAtLeast(0),
+            onSelect = { idx -> onSelectMode(dashModes[idx]) },
+        )
+
+        Spacer(Modifier.height(14.dp))
+
+        // 3) WAN ↔ LAN 骨架卡
+        WanLanSkeletonCard(
+            connected = connected,
+            exitLabel = exitLabel,
+            exitUnavailable = exitUnavailable,
+            exitGroupName = exitGroupName,
+            delayMs = delayMs,
+            delayColor = if (delayColor == Color.Unspecified) c.text3 else delayColor,
+            lanInfo = lanInfo,
+            lanSharingOn = state.general.allowWifiAccess,
+            exitProbe = exitProbe,
+            probeLoading = probeLoading,
+            onWanDetail = onWanDetail,
+            onLanDetail = onLanDetail,
+            onExitClick = onExitClick,
+            onDelayClick = onDelayClick,
+        )
+
+        Spacer(Modifier.height(16.dp))
         HorizontalDivider(thickness = Dp.Hairline, color = c.line)
+
+        // 4) 横排上下行速率
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -703,16 +820,16 @@ private fun HeroCard(
                 Text(
                     text = formatSpeed(if (connected && engineReady) traffic.downBytesPerSec else 0L),
                     color = c.text,
-                    style = TabularStyle.copy(fontSize = 17.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.3).sp),
+                    style = TabularStyle.copy(fontSize = 18.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.3).sp),
                 )
             }
-            Spacer(Modifier.width(22.dp))
+            Spacer(Modifier.width(26.dp))
             Column {
                 Text(text = "↑ 上行", color = c.text3, fontSize = 11.5.sp)
                 Text(
                     text = formatSpeed(if (connected && engineReady) traffic.upBytesPerSec else 0L),
                     color = c.text,
-                    style = TabularStyle.copy(fontSize = 17.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.3).sp),
+                    style = TabularStyle.copy(fontSize = 18.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.3).sp),
                 )
             }
             Spacer(Modifier.weight(1f))
@@ -722,9 +839,853 @@ private fun HeroCard(
                 fontSize = 11.sp,
             )
         }
-
     }
 }
+
+/** WAN↔LAN 骨架卡：右上出口（节点 + 延迟 + 详情）、左下内网（地址 + 详情），中段双向链路。 */
+@Composable
+private fun WanLanSkeletonCard(
+    connected: Boolean,
+    exitLabel: String,
+    exitUnavailable: Boolean,
+    exitGroupName: String,
+    delayMs: Int,
+    delayColor: Color,
+    lanInfo: LanInfo?,
+    lanSharingOn: Boolean,
+    exitProbe: ExitProbeInfo?,
+    probeLoading: Boolean,
+    onWanDetail: () -> Unit,
+    onLanDetail: () -> Unit,
+    onExitClick: () -> Unit,
+    onDelayClick: () -> Unit,
+) {
+    val c = LocalQyColors.current
+    val innerShape = RoundedCornerShape(20.dp)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(innerShape)
+            .background(c.surface2)
+            .border(Dp.Hairline, c.line, innerShape)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+    ) {
+        // 右上：出口
+        Row(modifier = Modifier.fillMaxWidth()) {
+            Spacer(Modifier.weight(1f))
+            Column(
+                modifier = Modifier.fillMaxWidth(0.86f),
+                horizontalAlignment = Alignment.End,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Rounded.Public,
+                        contentDescription = null,
+                        tint = c.accent,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = if (connected) "出口 · WAN" else "直连出口 · WAN",
+                        color = c.text2,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    DetailChip(text = "详情", onClick = onWanDetail)
+                }
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = when {
+                        exitUnavailable -> "无可用节点"
+                        connected -> exitLabel
+                        else -> exitLabel
+                    },
+                    color = if (exitUnavailable) c.bad else c.text,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.2).sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.End,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { onExitClick() }
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = exitProbe?.ipv4
+                            ?: if (probeLoading) "公网 IP 探测中…" else "公网 IP 待探测",
+                        color = c.text3,
+                        fontSize = 11.5.sp,
+                        style = TabularStyle,
+                        maxLines = 1,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(c.surface3)
+                            .clickable { onDelayClick() }
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                    ) {
+                        Text(
+                            text = when {
+                                !connected -> "未测速"
+                                exitUnavailable || delayMs == 0 -> "延迟 —"
+                                else -> "延迟 $delayMs ms"
+                            },
+                            color = delayColor,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            style = TabularStyle,
+                        )
+                    }
+                }
+                if (exitGroupName.isNotBlank() && !exitUnavailable) {
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = exitGroupName,
+                        color = c.text3,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.End,
+                    )
+                }
+            }
+        }
+
+        // 中段双向链路
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(34.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            HorizontalDivider(
+                thickness = Dp.Hairline,
+                color = if (connected && !exitUnavailable) c.accent.copy(alpha = 0.45f) else c.lineStrong,
+                modifier = Modifier.padding(horizontal = 26.dp),
+            )
+            Box(
+                modifier = Modifier
+                    .size(30.dp)
+                    .clip(CircleShape)
+                    .background(if (connected && !exitUnavailable) c.accentSoft else c.surface3)
+                    .border(
+                        Dp.Hairline,
+                        if (connected && !exitUnavailable) c.accent.copy(alpha = 0.4f) else c.line,
+                        CircleShape,
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.SwapHoriz,
+                    contentDescription = "WAN 与 LAN 链路",
+                    tint = if (connected && !exitUnavailable) c.accent else c.text3,
+                    modifier = Modifier.size(17.dp),
+                )
+            }
+        }
+
+        // 左下：内网
+        Row(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.fillMaxWidth(0.86f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Rounded.Lan,
+                        contentDescription = null,
+                        tint = c.accent2,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = "内网 · LAN",
+                        color = c.text2,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    DetailChip(text = "详情", onClick = onLanDetail)
+                }
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = lanInfo?.ipv4 ?: "未获取内网地址",
+                    color = c.text,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.2).sp,
+                    style = TabularStyle,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = listOfNotNull(
+                        lanInfo?.interfaceName?.takeIf { it.isNotBlank() },
+                        if (lanSharingOn) "局域网共享已开启 :${MihomoRuntime.MIXED_PORT}" else "局域网共享未开启",
+                    ).joinToString(" · "),
+                    color = c.text3,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.weight(1f))
+        }
+    }
+}
+
+@Composable
+private fun DetailChip(text: String, onClick: () -> Unit) {
+    val c = LocalQyColors.current
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(c.accentSoft)
+            .clickable { onClick() }
+            .padding(horizontal = 9.dp, vertical = 3.dp),
+    ) {
+        Text(text = text, color = c.accent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+/** Loon 统计卡：左上标题 + 数量、左下圆底 ›、右下发光图标。 */
+@Composable
+private fun LoonStatCard(
+    title: String,
+    count: Int,
+    icon: ImageVector,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val c = LocalQyColors.current
+    Column(
+        modifier = modifier
+            .height(108.dp)
+            .clip(BentoShape)
+            .background(c.surface)
+            .border(Dp.Hairline, c.glassBorder, BentoShape)
+            .clickable { onClick() }
+            .padding(horizontal = 13.dp, vertical = 12.dp),
+    ) {
+        Text(text = title, color = c.text2, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = count.toString(),
+            color = c.text,
+            style = TabularStyle.copy(fontSize = 25.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.4).sp),
+            maxLines = 1,
+        )
+        Spacer(Modifier.weight(1f))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.Bottom,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(24.dp)
+                    .clip(CircleShape)
+                    .background(c.surface3),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(text = "›", color = c.text2, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+            }
+            Spacer(Modifier.weight(1f))
+            Box(
+                modifier = Modifier.size(40.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(c.accent.copy(alpha = 0.14f)),
+                )
+                Box(
+                    modifier = Modifier
+                        .size(31.dp)
+                        .shadow(
+                            elevation = 10.dp,
+                            shape = CircleShape,
+                            ambientColor = c.accent.copy(alpha = 0.55f),
+                            spotColor = c.accent.copy(alpha = 0.55f),
+                        )
+                        .clip(CircleShape)
+                        .background(Brush.linearGradient(listOf(c.accent, c.accent2))),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = title,
+                        tint = Color.White,
+                        modifier = Modifier.size(17.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** 居中磨砂「公网 IP 详情」弹窗：IPv4 详尽字段 / 纯净度 / IPv6 / 复制 / 重新探测。 */
+@Composable
+private fun PublicIpDetailDialog(
+    connected: Boolean,
+    exitLabel: String,
+    probe: ExitProbeInfo?,
+    loading: Boolean,
+    error: String?,
+    onDismiss: () -> Unit,
+    onReprobe: () -> Unit,
+) {
+    val c = LocalQyColors.current
+    val clipboard = LocalClipboardManager.current
+    var copied by remember { mutableStateOf(false) }
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .shadow(elevation = 24.dp, shape = HeroShape, ambientColor = c.shadowHero, spotColor = c.shadowHero)
+                .clip(HeroShape)
+                .background(
+                    Brush.verticalGradient(
+                        listOf(c.surface.copy(alpha = 0.97f), c.surface2.copy(alpha = 0.94f)),
+                    ),
+                )
+                .border(Dp.Hairline, c.glassBorder, HeroShape)
+                .padding(horizontal = 20.dp, vertical = 18.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(c.accentSoft),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Public,
+                        contentDescription = null,
+                        tint = c.accent,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                Spacer(Modifier.width(11.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(text = "公网 IP 详情", color = c.text, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = if (connected) "代理出口 · $exitLabel" else "直连出口 · 未连接时真实状态",
+                        color = c.text3,
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(30.dp)
+                        .clip(CircleShape)
+                        .background(c.surface3)
+                        .clickable { onDismiss() },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "关闭",
+                        tint = c.text2,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 460.dp)
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                when {
+                    probe == null && loading -> {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 28.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(22.dp), color = c.accent, strokeWidth = 2.5.dp)
+                            Spacer(Modifier.width(10.dp))
+                            Text(text = "正在探测公网出口…", color = c.text2, fontSize = 13.5.sp)
+                        }
+                    }
+                    probe == null -> {
+                        Text(
+                            text = error ?: "尚未探测到公网出口",
+                            color = c.bad,
+                            fontSize = 13.5.sp,
+                            modifier = Modifier.padding(vertical = 18.dp),
+                        )
+                    }
+                    else -> {
+                        val p = probe!!
+                        Text(text = "IPv4", color = c.text3, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = p.ipv4,
+                            color = c.text,
+                            style = TabularStyle.copy(fontSize = 22.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.3).sp),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        val location = listOf(p.country, p.region, p.city)
+                            .filter { it.isNotBlank() }
+                            .distinct()
+                            .joinToString(" · ")
+                        if (location.isNotBlank()) {
+                            Spacer(Modifier.height(3.dp))
+                            Text(text = location, color = c.text2, fontSize = 13.sp)
+                        }
+
+                        Spacer(Modifier.height(14.dp))
+                        // 纯净度
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "纯净度",
+                                color = c.text2,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = p.purityScore?.let { "$it / 100 · ${purityLabel(it)}" } ?: "数据源未提供",
+                                color = p.purityScore?.let { purityColor(it, c.ok, c.warn, c.bad) } ?: c.text3,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                style = TabularStyle,
+                            )
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(8.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(c.surface3),
+                        ) {
+                            val score = p.purityScore
+                            if (score != null) {
+                                Box(
+                                    Modifier
+                                        .fillMaxWidth((score.coerceIn(0, 100)) / 100f)
+                                        .height(8.dp)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(purityColor(score, c.ok, c.warn, c.bad)),
+                                )
+                            }
+                        }
+                        val flags = listOfNotNull(
+                            p.isProxy?.let { "代理 ${if (it) "是" else "否"}" },
+                            p.isVpn?.let { "VPN ${if (it) "是" else "否"}" },
+                            p.isTor?.let { "Tor ${if (it) "是" else "否"}" },
+                        )
+                        if (flags.isNotEmpty()) {
+                            Spacer(Modifier.height(5.dp))
+                            Text(text = flags.joinToString(" · "), color = c.text3, fontSize = 11.5.sp)
+                        }
+
+                        Spacer(Modifier.height(14.dp))
+                        HorizontalDivider(thickness = Dp.Hairline, color = c.line)
+                        Spacer(Modifier.height(12.dp))
+                        val fields = listOf(
+                            "国家 / 地区" to p.country,
+                            "省 / 州" to p.region,
+                            "城市" to p.city,
+                            "ISP" to p.isp,
+                            "ASN" to p.asn,
+                            "组织" to p.org,
+                            "时区" to p.timezone,
+                            "经纬度" to p.coordinates,
+                        )
+                        fields.chunked(2).forEach { pair ->
+                            Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                                pair.forEach { (label, value) ->
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(text = label, color = c.text3, fontSize = 11.sp)
+                                        Spacer(Modifier.height(2.dp))
+                                        Text(
+                                            text = value.ifBlank { "—" },
+                                            color = c.text,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            style = TabularStyle,
+                                        )
+                                    }
+                                }
+                                if (pair.size == 1) Spacer(Modifier.weight(1f))
+                            }
+                            Spacer(Modifier.height(11.dp))
+                        }
+                        Column {
+                            Text(text = "IPv6", color = c.text3, fontSize = 11.sp)
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = p.ipv6?.takeIf { it.isNotBlank() } ?: "未探测到 IPv6 出口",
+                                color = c.text,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                style = TabularStyle,
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(c.surface3)
+                        .clickable(enabled = probe != null) {
+                            if (probe != null) {
+                                clipboard.setText(AnnotatedString(probeSummary(probe)))
+                                copied = true
+                            }
+                        }
+                        .padding(vertical = 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = null,
+                            tint = if (probe != null) c.text else c.text3,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (copied) "已复制" else "复制",
+                            color = if (probe != null) c.text else c.text3,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Brush.linearGradient(listOf(c.accent, c.accent2)))
+                        .clickable(enabled = !loading) {
+                            copied = false
+                            onReprobe()
+                        }
+                        .padding(vertical = 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (loading) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                color = Color.White,
+                                strokeWidth = 2.dp,
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (loading) "探测中…" else "重新探测",
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** 内网详情弹窗：接口 / IPv4 / IPv6 / 广播 / 共享状态。 */
+@Composable
+private fun LanDetailDialog(
+    lanInfo: LanInfo?,
+    lanSharingOn: Boolean,
+    onDismiss: () -> Unit,
+    onGoLan: () -> Unit,
+) {
+    val c = LocalQyColors.current
+    val clipboard = LocalClipboardManager.current
+    var copied by remember { mutableStateOf(false) }
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .shadow(elevation = 24.dp, shape = HeroShape, ambientColor = c.shadowHero, spotColor = c.shadowHero)
+                .clip(HeroShape)
+                .background(
+                    Brush.verticalGradient(
+                        listOf(c.surface.copy(alpha = 0.97f), c.surface2.copy(alpha = 0.94f)),
+                    ),
+                )
+                .border(Dp.Hairline, c.glassBorder, HeroShape)
+                .padding(horizontal = 20.dp, vertical = 18.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(c.accentSoft),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Lan,
+                        contentDescription = null,
+                        tint = c.accent2,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                Spacer(Modifier.width(11.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(text = "内网详情", color = c.text, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                    Text(text = "本机局域网接口", color = c.text3, fontSize = 11.5.sp)
+                }
+                Box(
+                    modifier = Modifier
+                        .size(30.dp)
+                        .clip(CircleShape)
+                        .background(c.surface3)
+                        .clickable { onDismiss() },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "关闭",
+                        tint = c.text2,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+            val fields = listOf(
+                "接口" to (lanInfo?.interfaceName ?: ""),
+                "IPv4" to (lanInfo?.ipv4 ?: ""),
+                "IPv6" to (lanInfo?.ipv6 ?: ""),
+                "广播地址" to (lanInfo?.broadcast ?: ""),
+                "局域网共享" to if (lanSharingOn) "已开启 :${MihomoRuntime.MIXED_PORT}" else "未开启",
+            )
+            fields.forEachIndexed { idx, (label, value) ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(text = label, color = c.text3, fontSize = 12.5.sp, modifier = Modifier.width(86.dp))
+                    Text(
+                        text = value.ifBlank { "—" },
+                        color = c.text,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        style = TabularStyle,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                if (idx < fields.lastIndex) {
+                    Spacer(Modifier.height(10.dp))
+                    HorizontalDivider(thickness = Dp.Hairline, color = c.line)
+                    Spacer(Modifier.height(10.dp))
+                }
+            }
+            Spacer(Modifier.height(18.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(c.surface3)
+                        .clickable(enabled = lanInfo?.ipv4 != null) {
+                            lanInfo?.ipv4?.let {
+                                clipboard.setText(AnnotatedString(it))
+                                copied = true
+                            }
+                        }
+                        .padding(vertical = 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (copied) "已复制" else "复制 IPv4",
+                        color = if (lanInfo?.ipv4 != null) c.text else c.text3,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Brush.linearGradient(listOf(c.accent, c.accent2)))
+                        .clickable { onGoLan() }
+                        .padding(vertical = 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(text = "局域网共享设置", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+}
+
+private fun purityLabel(score: Int): String = when {
+    score >= 90 -> "纯净"
+    score >= 70 -> "良好"
+    score >= 45 -> "一般"
+    else -> "风险较高"
+}
+
+private fun purityColor(score: Int, ok: Color, warn: Color, bad: Color): Color = when {
+    score >= 70 -> ok
+    score >= 45 -> warn
+    else -> bad
+}
+
+private fun probeSummary(p: ExitProbeInfo): String = buildString {
+    appendLine("公网 IP 详情")
+    appendLine("IPv4：${p.ipv4}")
+    p.ipv6?.takeIf { it.isNotBlank() }?.let { appendLine("IPv6：$it") }
+    val loc = listOf(p.country, p.region, p.city).filter { it.isNotBlank() }.distinct().joinToString(" · ")
+    if (loc.isNotBlank()) appendLine("位置：$loc")
+    if (p.isp.isNotBlank()) appendLine("ISP：${p.isp}")
+    if (p.asn.isNotBlank()) appendLine("ASN：${p.asn}")
+    if (p.org.isNotBlank()) appendLine("组织：${p.org}")
+    p.purityScore?.let { appendLine("纯净度：$it / 100 · ${purityLabel(it)}") }
+}.trimEnd()
+
+/** 公网出口探测结果（HERO-139 本文件内自包含；IP-137 的 ExitProbe 合入后可再切换）。 */
+private data class ExitProbeInfo(
+    val ipv4: String,
+    val ipv6: String?,
+    val country: String,
+    val region: String,
+    val city: String,
+    val isp: String,
+    val asn: String,
+    val org: String,
+    val timezone: String,
+    val coordinates: String,
+    val purityScore: Int?,
+    val isProxy: Boolean?,
+    val isVpn: Boolean?,
+    val isTor: Boolean?,
+)
+
+/**
+ * 探测公网出口：连接时经本机 mixed 代理（拿到代理出口），断开时直连刷新真实直连状态。
+ * 主源 ipwho.is（带 connection / security 字段时算纯净度），失败回落 ipapi.co；
+ * IPv6 单独经 api6.ipify 探测，拿不到就如实显示未探测到，不编造。
+ */
+private suspend fun probeExitInfo(viaProxy: Boolean): ExitProbeInfo? = withContext(Dispatchers.IO) {
+    runCatching {
+        val builder = OkHttpClient.Builder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .callTimeout(10, TimeUnit.SECONDS)
+        if (viaProxy) {
+            builder.proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", MihomoRuntime.MIXED_PORT)))
+        } else {
+            builder.proxy(Proxy.NO_PROXY)
+        }
+        val client = builder.build()
+        fun getJson(url: String): JSONObject? = runCatching {
+            val req = Request.Builder()
+                .url(url)
+                .header("Accept", "application/json")
+                .header("User-Agent", "Qingyu/${Defaults.APP_VERSION}")
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching null
+                val body = resp.body?.string().orEmpty()
+                if (body.isBlank()) null else JSONObject(body)
+            }
+        }.getOrNull()
+
+        var info: ExitProbeInfo? = null
+        val who = getJson("https://ipwho.is/")
+        if (who != null && who.optBoolean("success", true)) {
+            val ip = who.optString("ip")
+            if (ip.isNotBlank()) {
+                val conn = who.optJSONObject("connection")
+                val sec = who.optJSONObject("security")
+                val isProxy = sec?.takeIf { it.has("proxy") }?.optBoolean("proxy")
+                val isVpn = sec?.takeIf { it.has("vpn") }?.optBoolean("vpn")
+                val isTor = sec?.takeIf { it.has("tor") }?.optBoolean("tor")
+                val purity = if (isProxy == null && isVpn == null && isTor == null) {
+                    null
+                } else {
+                    (100 - (if (isProxy == true) 40 else 0) - (if (isVpn == true) 35 else 0) -
+                        (if (isTor == true) 50 else 0)).coerceIn(0, 100)
+                }
+                val asnRaw = conn?.opt("asn")?.toString().orEmpty()
+                info = ExitProbeInfo(
+                    ipv4 = ip,
+                    ipv6 = null,
+                    country = who.optString("country"),
+                    region = who.optString("region"),
+                    city = who.optString("city"),
+                    isp = conn?.optString("isp").orEmpty(),
+                    asn = if (asnRaw.isBlank() || asnRaw == "null") "" else "AS$asnRaw",
+                    org = conn?.optString("org").orEmpty(),
+                    timezone = who.optJSONObject("timezone")?.optString("id").orEmpty(),
+                    coordinates = formatCoordinates(who.optDouble("latitude"), who.optDouble("longitude")),
+                    purityScore = purity,
+                    isProxy = isProxy,
+                    isVpn = isVpn,
+                    isTor = isTor,
+                )
+            }
+        }
+        if (info == null) {
+            val api = getJson("https://ipapi.co/json/")
+            val ip = api?.optString("ip").orEmpty()
+            if (api != null && ip.isNotBlank()) {
+                info = ExitProbeInfo(
+                    ipv4 = ip,
+                    ipv6 = null,
+                    country = api.optString("country_name"),
+                    region = api.optString("region"),
+                    city = api.optString("city"),
+                    isp = api.optString("org"),
+                    asn = api.optString("asn"),
+                    org = api.optString("org"),
+                    timezone = api.optString("timezone"),
+                    coordinates = formatCoordinates(api.optDouble("latitude"), api.optDouble("longitude")),
+                    purityScore = null,
+                    isProxy = null,
+                    isVpn = null,
+                    isTor = null,
+                )
+            }
+        }
+        val base = info ?: return@runCatching null
+        val v6 = getJson("https://api6.ipify.org?format=json")?.optString("ip")
+            ?.takeIf { it.contains(':') }
+        base.copy(ipv6 = v6)
+    }.getOrNull()
+}
+
+private fun formatCoordinates(lat: Double, lon: Double): String =
+    if (lat.isNaN() || lon.isNaN() || (lat == 0.0 && lon == 0.0)) {
+        ""
+    } else {
+        String.format(Locale.US, "%.4f, %.4f", lat, lon)
+    }
 
 @Composable
 private fun LegendDot(color: Color) {
@@ -960,21 +1921,51 @@ private fun ShortcutCard(item: ShortcutItem, modifier: Modifier = Modifier) {
     }
 }
 
-/** 本机局域网 IPv4（局域网共享卡片用；失败返回 null，不弹权限）。 */
-private fun localLanIp(): String? = runCatching {
+/** 本机内网接口信息（WAN↔LAN 骨架卡与内网详情弹窗用）。 */
+private data class LanInfo(
+    val interfaceName: String,
+    val ipv4: String?,
+    val ipv6: String?,
+    val broadcast: String?,
+)
+
+/** 探测本机内网接口：优先非回环、非链路本地的 IPv4；失败返回 null，不弹权限。 */
+private fun localLanInfo(): LanInfo? = runCatching {
     val interfaces = java.net.NetworkInterface.getNetworkInterfaces() ?: return null
-    val list = ArrayList<java.net.Inet4Address>()
+    var best: LanInfo? = null
     while (interfaces.hasMoreElements()) {
         val nif = interfaces.nextElement()
         if (!nif.isUp || nif.isLoopback) continue
-        val addrs = nif.inetAddresses
-        while (addrs.hasMoreElements()) {
-            val addr = addrs.nextElement()
-            if (addr is java.net.Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) list.add(addr)
+        var v4: String? = null
+        var v6: String? = null
+        var broadcast: String? = null
+        for (ia in nif.interfaceAddresses) {
+            val addr = ia.address ?: continue
+            when {
+                addr is java.net.Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress -> {
+                    if (v4 == null) {
+                        v4 = addr.hostAddress
+                        broadcast = ia.broadcast?.hostAddress
+                    }
+                }
+                addr is java.net.Inet6Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress -> {
+                    if (v6 == null) v6 = addr.hostAddress?.substringBefore('%')
+                }
+            }
+        }
+        if (v4 != null) {
+            val info = LanInfo(nif.displayName ?: nif.name ?: "", v4, v6, broadcast)
+            // wlan / eth 等真实网卡优先于 tun / ppp 等虚拟接口。
+            val name = (nif.name ?: "").lowercase()
+            if (name.startsWith("wlan") || name.startsWith("eth") || name.startsWith("en")) return info
+            if (best == null) best = info
         }
     }
-    list.firstOrNull()?.hostAddress
+    best
 }.getOrNull()
+
+/** 本机局域网 IPv4（局域网共享卡片用；失败返回 null，不弹权限）。 */
+private fun localLanIp(): String? = localLanInfo()?.ipv4
 
 private fun formatSpeed(bytesPerSec: Long): String = when {
     bytesPerSec >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB/s", bytesPerSec / (1024.0 * 1024.0))
