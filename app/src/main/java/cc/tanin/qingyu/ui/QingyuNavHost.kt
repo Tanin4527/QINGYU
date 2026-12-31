@@ -8,9 +8,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Rule
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
@@ -77,13 +75,13 @@ import kotlinx.coroutines.flow.map
 
 private data class BottomTab(val route: String, val label: String, val icon: ImageVector)
 
-private val topLevelRoutes = setOf("home", "policy", "rules", "nodes", "settings")
+// NODES-140：底部精简为 3 栏（仪表盘 / 策略 / 设置）；规则与节点改为子页，
+// 分别从仪表盘统计卡进入并带返回，不再占用底栏。rules / nodes 路由本身保留。
+private val topLevelRoutes = setOf("home", "policy", "settings")
 
 private val bottomTabs = listOf(
     BottomTab("home", "仪表盘", Icons.Filled.Home),
     BottomTab("policy", "策略", Icons.Filled.Layers),
-    BottomTab("rules", "规则", Icons.AutoMirrored.Filled.Rule),
-    BottomTab("nodes", "节点", Icons.Filled.Hub),
     BottomTab("settings", "设置", Icons.Filled.Settings),
 )
 
@@ -101,7 +99,7 @@ private val bottomTabs = listOf(
  * 性能要点：
  * - 这里**不**直接收集 `viewModel.state` / `DiagLog.lines` / `rootStatus`，改由每个目的地页面在自身作用域内收集：
  *   任何一次状态或日志变化只重组当前可见的那一屏，不会重建 NavHost / NavGraph，也不会连带重组其它 Tab；
- * - 5 个底部 Tab 切换使用 `popUpTo + saveState + restoreState + launchSingleTop`，切回时直接恢复已保存的列表滚动位置，
+ * - 3 栏底部 Tab 切换使用 `popUpTo + saveState + restoreState + launchSingleTop`，切回时直接恢复已保存的列表滚动位置，
  *   不重建页面、不闪屏；
  * - 所有页面过渡为 None（瞬时），不再使用 alpha 叠加淡入淡出（避免旧页/新页同时绘制造成叠影）。
  */
@@ -168,7 +166,7 @@ fun QingyuNavHost(
             popEnterTransition = { EnterTransition.None },
             popExitTransition = { ExitTransition.None },
         ) {
-            // ------------------------------------------------ 5 个底部 Tab
+            // ------------------------------------------------ 3 栏底栏 + 规则 / 节点子页（NODES-140）
             composable("home") {
                 val state by viewModel.state.collectAsState()
                 val connecting by viewModel.connecting.collectAsState()
@@ -187,13 +185,14 @@ fun QingyuNavHost(
                     onSelectMode = { viewModel.setMode(it) },
                     onToggleChart = { viewModel.toggleChartType() },
                     onGoPolicies = { switchTab("policy") },
-                    onGoRules = { switchTab("rules") },
+                    // NODES-140：规则不再是底栏 Tab，从仪表盘统计卡以子页进入（带返回）
+                    onGoRules = { navController.navigate("rules") { launchSingleTop = true } },
                     onGoConnections = { navController.navigate("connections") { launchSingleTop = true } },
                     onTestAll = { viewModel.testAllLatency() },
                     // UI-110：接线 ALIVE-109 的 onGoNodesInGroup——首页「当前节点」卡片
                     // 传来当前选中节点所在的地区/策略组名，记为锚点；紧随其后的
                     // onGoNodes 据此跳策略页展开该组并滚动定位高亮，不再固定落在
-                    // 某个地区。组名为空（无可用出口）时不设锚点，回落节点页。
+                    // 某个地区。组名为空（无可用出口）时不设锚点，回落「所有节点」子页。
                     onGoNodesInGroup = { groupName ->
                         if (groupName.isNotBlank()) {
                             policyAnchorGroupId = groupName
@@ -206,7 +205,8 @@ fun QingyuNavHost(
                             policyAnchorPending = false
                             switchTab("policy")
                         } else {
-                            switchTab("nodes")
+                            // NODES-140：非锚点时以子页进入「所有节点」（带 ← 返回）
+                            navController.navigate("nodes") { launchSingleTop = true }
                         }
                     },
                     onGoAi = { navController.navigate("ai_mcp") { launchSingleTop = true } },
@@ -258,6 +258,7 @@ fun QingyuNavHost(
                 val subsRefreshing by viewModel.subsRefreshing.collectAsState()
                 NodesScreen(
                     state = state,
+                    onBack = { navController.popBackStack() },
                     onRefreshSubs = { viewModel.refreshSubscriptions() },
                     onUpdateSub = { viewModel.updateSubscription(it) },
                     onAddSub = { name, url, interval, used, total, expire ->
@@ -602,14 +603,17 @@ private fun QyBottomBar(currentRoute: String, order: List<String>, onSelect: (St
     val c = LocalQyColors.current
     val haptics = rememberQyHaptics()
     // v0.3.0：按用户自定义顺序排布（规范化：只保留已知路由、补齐缺失、设置固定最后）
+    // NODES-140：tabOrder 排序只在这 3 栏内生效，旧顺序里的 rules / nodes 被过滤掉。
     val ordered = remember(order) {
-        val known = Defaults.TAB_ROUTES.filter { it != "settings" }
+        val known = bottomTabs.map { it.route }.filter { it != "settings" }
         val seen = order.filter { it in known }.distinct()
         val routes = seen + known.filter { it !in seen } + "settings"
         routes.mapNotNull { route -> bottomTabs.firstOrNull { it.route == route } }
     }
     NavigationBar(
-        containerColor = c.tabBg,
+        // NODES-140：透明磨砂底栏——tabBg 本身已是半透明色，再压一层 alpha
+        // 让页面内容在底栏下若隐若现（无系统级背景模糊，靠半透明 + 描边营造磨砂感）。
+        containerColor = c.tabBg.copy(alpha = 0.85f),
         tonalElevation = 0.dp,
         windowInsets = NavigationBarDefaults.windowInsets,
     ) {

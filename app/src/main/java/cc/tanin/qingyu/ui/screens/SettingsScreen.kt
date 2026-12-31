@@ -36,7 +36,6 @@ import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Router
@@ -44,7 +43,6 @@ import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material.icons.rounded.SafetyCheck
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material.icons.rounded.Wallpaper
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
@@ -102,19 +100,12 @@ private val BadgeTeal = Color(0xFF40E0D0) to Color(0xFF0EA5A4)
 private val BadgePurple = Color(0xFFB07CFF) to Color(0xFF7C3AED)
 private val BadgeGreen = Color(0xFF5BE584) to Color(0xFF16A34A)
 private val BadgeSlate = Color(0xFF8E9AAF) to Color(0xFF5B6475)
-private val BadgeGold = Color(0xFFF7D47A) to Color(0xFFD4A017)
 private val BadgePink = Color(0xFFFF6FAE) to Color(0xFFE11D74)
 private val BadgeOrange = Color(0xFFFFB340) to Color(0xFFF97316)
 private val BadgeCyan = Color(0xFF56CCF2) to Color(0xFF2D9CDB)
 private val BadgeRed = Color(0xFFFF7A7A) to Color(0xFFDC2626)
 
 private fun onOff(v: Boolean): String = if (v) "开" else "关"
-
-private fun themeLabel(theme: String): String = when (theme) {
-    "light" -> "浅色"
-    "dark" -> "深色"
-    else -> "跟随系统"
-}
 
 /**
  * UI-107：按设备实际环境动态识别 Root 方案，不再写死 KernelSU。
@@ -162,10 +153,12 @@ internal fun effectiveExtensionEnabledCounts(state: AppState, examplesDefaulted:
 /**
  * 设置主页：分级设置架构。
  *
- * - 顶部身份卡片 [SettingsHeroCard]：当前图标缩略图 + 轻羽 + 版本胶囊 + mihomo 版本 + 运行模式 / 应用远程状态胶囊，
- *   点一下进入「桌面图标」子页；
+ * - 顶部轻羽品牌卡 [SettingsHeroCard]：当前图标缩略图 + 轻羽 + 版本胶囊 + mihomo 版本 + 运行模式 / 应用远程状态胶囊，
+ *   点一下直达「外观」子页（appearance_theme）；
  * - UI-21 减法重组：原「核心与网络」拆为 常用连接 / 网络与 DNS / 内核与 Root，
- *   加 外观与体验 / 扩展与自动化（低频，默认折叠）/ 远程与诊断 / 关于与更新；全部入口保留；
+ *   加 扩展与自动化（低频，默认折叠）/ 远程与诊断 / 关于与更新；
+ * - NODES-140：移除与品牌卡重复的「外观与体验」分组（原桌面图标 app_icon / 外观主题两行），
+ *   外观入口只保留顶部品牌卡一处；app_icon 子页路由本身保留，设置首页不再有桌面图标入口；
  * - 主界面不再塞内联开关，所有开关与表单都进各自独立子页（网络开关、外观主题、软件更新、数据与重置等）。
  */
 @Composable
@@ -241,7 +234,8 @@ fun SettingsScreen(
             state = state,
             engineVersion = engineVersion,
             remoteState = remoteState,
-            onClick = { onOpenRoute("app_icon") },
+            // NODES-140：顶部轻羽品牌卡直达外观页（原直达桌面图标页）
+            onClick = { onOpenRoute("appearance_theme") },
         )
         Spacer(Modifier.height(12.dp))
         // v0.3.2：未授予通知权限时顶部一键引导（远程 check_update 推更新需要它）
@@ -347,31 +341,7 @@ fun SettingsScreen(
             )
         }
 
-        // ------------------------------------------------------------ ④ 外观与体验
-        SectionHeader(title = "外观与体验")
-        GlassGroup {
-            SettingsGroupRow(
-                title = "桌面图标",
-                sub = "当前：${AppIconManager.label(state.appIcon)}",
-                icon = Icons.Rounded.Wallpaper,
-                iconStart = BadgeGold.first,
-                iconEnd = BadgeGold.second,
-                showChevron = true,
-                onClick = { onOpenRoute("app_icon") },
-            )
-            SettingsGroupRow(
-                title = "外观主题",
-                sub = "当前：${themeLabel(state.theme)}",
-                icon = Icons.Rounded.Palette,
-                iconStart = BadgePink.first,
-                iconEnd = BadgePink.second,
-                showChevron = true,
-                onClick = { onOpenRoute("appearance_theme") },
-                showDivider = false,
-            )
-        }
-
-        // ------------------------------------------------------------ ⑤ 扩展与自动化（低频，默认折叠）
+        // ------------------------------------------------------------ ④ 扩展与自动化（低频，默认折叠）
         CollapsibleSectionHeader(
             title = "扩展与自动化",
             summary = "Rewrite ${rewriteCounts.second} 条已勾选（规划中）· 脚本 ${scriptCounts.second} 个已勾选（规划中）· 插件 · 快捷指令与深链",
@@ -420,7 +390,7 @@ fun SettingsScreen(
             }
         }
 
-        // ------------------------------------------------------------ ⑥ 远程与诊断
+        // ------------------------------------------------------------ ⑤ 远程与诊断
         SectionHeader(title = "远程与诊断")
         GlassGroup {
             SettingsGroupRow(
@@ -461,7 +431,7 @@ fun SettingsScreen(
             )
         }
 
-        // ------------------------------------------------------------ ⑦ 关于与更新
+        // ------------------------------------------------------------ ⑥ 关于与更新
         SectionHeader(title = "关于与更新")
         GlassGroup {
             SettingsGroupRow(
