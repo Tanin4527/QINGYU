@@ -53,6 +53,9 @@ import cc.tanin.qingyu.core.model.UpdateChannel
 import cc.tanin.qingyu.core.parser.ParsedResource
 import cc.tanin.qingyu.core.parser.ResourceKind
 import cc.tanin.qingyu.core.parser.UniversalResourceParser
+import cc.tanin.qingyu.core.adapter.LossReport
+import cc.tanin.qingyu.core.adapter.LossItem
+import cc.tanin.qingyu.core.adapter.LossSeverity
 import cc.tanin.qingyu.core.net.GithubRelease
 import cc.tanin.qingyu.core.net.MirrorProbeResult
 import cc.tanin.qingyu.core.net.SubscriptionFetcher
@@ -437,6 +440,9 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
 
     /** v0.2.2：是否正在从链接下载 / 读取配置（导入页按钮状态）。 */
     private val _yamlImporting = MutableStateFlow(false)
+    /** 最近一次导入的损失报告，供报告页展示 */
+    private val _lastImportReport = MutableStateFlow(LossReport.EMPTY)
+    val lastImportReport = _lastImportReport.asStateFlow()
     val yamlImporting: StateFlow<Boolean> = _yamlImporting.asStateFlow()
 
     /** v0.2.3：配置档案列表版本号（增 / 删 / 改 / 激活后自增，供「配置管理与导入」页刷新）。 */
@@ -2429,6 +2435,23 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 addLog(
                     "CONFIG",
                     "已保存并启用配置档案「${meta.name}」：${meta.sourceLabel} · ${meta.sizeLabel} · ${meta.lineCount} 行 · ${meta.summary} · 转换/解析提醒 ${meta.warningCount} 条"
+                )
+                // 构建统一损失报告并跳转到报告页
+                val items = meta.warnings.map { w ->
+                    LossItem(
+                        severity = when {
+                            w.contains("不支持") || w.contains("Script") || w.contains("Rewrite") || w.contains("MITM") -> LossSeverity.UNSUPPORTED
+                            w.contains("忽略") || w.contains("丢弃") || w.contains("已跳过") -> LossSeverity.DROPPED
+                            w.contains("近似") || w.contains("映射") -> LossSeverity.APPROXIMATED
+                            else -> LossSeverity.INFO
+                        },
+                        code = "import.warning",
+                        sourceItem = w.take(100),
+                        reason = w,
+                    )
+                }
+                _lastImportReport.value = LossReport(items)
+                navigateTo("import_report")
                 )
                 if (synced.groupCount > 0 || synced.ruleCount > 0) {
                     addLog("CONFIG", "已同步策略组 ${synced.groupCount} 个 · 规则 ${synced.ruleCount} 条到界面")
