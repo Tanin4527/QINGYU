@@ -173,7 +173,7 @@ fun RulesScreen(
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .background(c.bg)
+            .background(Color.Transparent)
             .imePadding(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 48.dp),
     ) {
@@ -1187,7 +1187,7 @@ private fun RuleEditorDialog(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .background(c.bg)
+                .background(Color.Transparent)
                 .statusBarsPadding()
                 .navigationBarsPadding()
                 .imePadding()

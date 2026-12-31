@@ -1,5 +1,7 @@
 package cc.tanin.qingyu.ui.screens
 
+import androidx.compose.ui.graphics.Color
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -55,7 +57,7 @@ fun RootModeScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(c.bg)
+            .background(Color.Transparent)
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
             .padding(top = 8.dp, bottom = 24.dp),
@@ -70,7 +72,7 @@ fun RootModeScreen(
         )
         Spacer(Modifier.height(6.dp))
         Text(
-            text = if (isRoot) "当前：Root 模式 · 不占用系统 VPN" else "当前：免 Root 模式（占位/受限）· 本机代理端口 $configuredPort",
+            text = if (isRoot) "当前：Root 模式 · 不占用系统 VPN" else "当前：免 Root 模式 · 本机代理端口 $configuredPort · 不占用系统 VPN",
             color = c.text3,
             fontSize = 12.sp,
             modifier = Modifier.padding(start = 4.dp),
@@ -81,7 +83,7 @@ fun RootModeScreen(
             Column(modifier = Modifier.padding(14.dp)) {
                 CapabilityRow(
                     title = "免 Root（默认）",
-                    desc = "占位/受限模式：仅建立无路由的系统 VPN 占位接口，不添加默认路由、不接管或转发全部流量；内核以应用进程提供本机代理端口 $configuredPort，需手动指向该端口的应用才会走代理。此模式不包含 HTTPS 解密、系统证书与透明代理等高级功能。",
+                    desc = "端口模式：不建立系统 VPN，也不占用 VPN 槽位。内核以应用进程提供本机代理端口 $configuredPort，需把 Wi-Fi 手动代理或应用自己的代理设置指向该端口才会走代理。移动数据不受 Wi-Fi 代理影响，很多应用也会忽略系统代理。此模式不包含 HTTPS 解密、系统证书与透明代理。",
                     current = !isRoot,
                 )
                 Spacer(Modifier.height(10.dp))

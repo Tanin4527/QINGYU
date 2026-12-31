@@ -226,7 +226,7 @@ fun SettingsScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(c.bg)
+            .background(Color.Transparent)
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
             .padding(top = 8.dp, bottom = 24.dp),
@@ -553,7 +553,7 @@ private fun SettingsHeroCard(
         modifier = Modifier
             .fillMaxWidth()
             .clip(shape)
-            .background(c.surface)
+            .background(c.surface.copy(alpha = c.cardAlpha))
             .border(0.5.dp, c.glassBorder, shape)
             .clickable { onClick() }
             .padding(16.dp),
