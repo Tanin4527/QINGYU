@@ -9,10 +9,19 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
 import androidx.core.view.WindowCompat
 
 /**
@@ -43,6 +52,14 @@ data class QyColors(
     val glassHi: Color,
     val shadowHero: Color,
     val isDark: Boolean,
+    // THEME-138 动态液态玻璃令牌：由「外观与主题」工作室写入 SharedPreferences 后全局生效。
+    val onAccent: Color = Color(0xFFFFFFFF),
+    val cardAlpha: Float = 1f,
+    val navAlpha: Float = QyAppearance.DEFAULT_NAV_ALPHA,
+    val blurDp: Float = QyAppearance.DEFAULT_BLUR_DP,
+    val bgStart: Color = bg,
+    val bgEnd: Color = bg,
+    val wallpaperUri: String = "",
 )
 
 val LightQyColors = QyColors(
@@ -99,20 +116,171 @@ val DarkQyColors = QyColors(
     isDark = true,
 )
 
+
+/**
+ * THEME-138「外观与主题」工作室的全部可调项（持久化到 SharedPreferences）。
+ * [accentArgb] / [bgStartArgb] / [bgEndArgb] 为 0 表示跟随深浅色基础令牌；
+ * [mode] 为空表示跟随调用方传入的 theme（AppState.theme），工作室选过后以此为准。
+ */
+data class QyAppearance(
+    val mode: String = "",
+    val accentArgb: Int = 0,
+    val bgPreset: String = "mist",
+    val bgStartArgb: Int = 0,
+    val bgEndArgb: Int = 0,
+    val wallpaperUri: String = "",
+    val blurDp: Float = DEFAULT_BLUR_DP,
+    val cardAlpha: Float = DEFAULT_CARD_ALPHA,
+    val navAlpha: Float = DEFAULT_NAV_ALPHA,
+    val iconStyle: String = "dark",
+    val hapticsEnabled: Boolean = true,
+) {
+    companion object {
+        const val DEFAULT_BLUR_DP = 18f
+        const val DEFAULT_CARD_ALPHA = 0.72f
+        const val DEFAULT_NAV_ALPHA = 0.32f
+    }
+}
+
+/** 背景预设：key -> (浅色双色, 深色双色)，双色渐变渲染。 */
+val QyBackgroundPresets: Map<String, Pair<Pair<Color, Color>, Pair<Color, Color>>> = linkedMapOf(
+    "mist" to ((Color(0xFFE8F1FF) to Color(0xFFF2F3F7)) to (Color(0xFF0B1B33) to Color(0xFF000000))),
+    "mint" to ((Color(0xFFE2F7EE) to Color(0xFFF2F3F7)) to (Color(0xFF06231B) to Color(0xFF000000))),
+    "sunset" to ((Color(0xFFFFE9D6) to Color(0xFFF7EEF7)) to (Color(0xFF2B1408) to Color(0xFF12060F))),
+    "graphite" to ((Color(0xFFE9EBF0) to Color(0xFFF2F3F7)) to (Color(0xFF171A21) to Color(0xFF000000))),
+)
+
+/** 6 色盘（最后一格为纯白，用于验证高亮主题色的自动对比度）。 */
+val QyAccentPalette: List<Pair<String, Color>> = listOf(
+    "靛蓝" to Color(0xFF0A84FF),
+    "青" to Color(0xFF22B8CF),
+    "绿" to Color(0xFF16A34A),
+    "橙" to Color(0xFFF97316),
+    "粉" to Color(0xFFEC4899),
+    "纯白" to Color(0xFFFFFFFF),
+)
+
+/** 感知亮度（Rec.601，0..1），仅用于粗分高亮/低亮。 */
+fun perceivedLuminance(color: Color): Float =
+    0.299f * color.red + 0.587f * color.green + 0.114f * color.blue
+
+private fun relativeLuminance(color: Color): Double {
+    fun lin(v: Float): Double {
+        val d = v.toDouble()
+        return if (d <= 0.03928) d / 12.92 else ((d + 0.055) / 1.055).pow(2.4)
+    }
+    return 0.2126 * lin(color.red) + 0.7152 * lin(color.green) + 0.0722 * lin(color.blue)
+}
+
+/** WCAG 对比度（1..21）。 */
+fun contrastRatio(a: Color, b: Color): Double {
+    val la = relativeLuminance(a)
+    val lb = relativeLuminance(b)
+    return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+}
+
+/**
+ * 主题色之上的文字/图标色：保证与 [accent] 对比度 >= 4.5:1。
+ * 纯白/高亮色 -> 深黑 #111318；深色 -> 纯白；中间调两者都不足 4.5 时退到纯黑
+ * （纯黑/纯白二选一的最差对比度约 4.58:1，恒可达标）。
+ */
+fun onAccentFor(accent: Color): Color {
+    val dark = Color(0xFF111318)
+    val white = Color(0xFFFFFFFF)
+    val darkRatio = contrastRatio(accent, dark)
+    val whiteRatio = contrastRatio(accent, white)
+    return when {
+        darkRatio >= 4.5 && darkRatio >= whiteRatio -> dark
+        whiteRatio >= 4.5 -> white
+        else -> Color(0xFF000000)
+    }
+}
+
+/** THEME-138 外观偏好存储（独立 SharedPreferences，不进 AppState，避免与配置模型碰撞）。 */
+object QyAppearanceStore {
+    const val PREFS = "qingyu_appearance"
+
+    fun load(context: Context): QyAppearance {
+        val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return QyAppearance(
+            mode = p.getString("mode", "") ?: "",
+            accentArgb = p.getInt("accentArgb", 0),
+            bgPreset = p.getString("bgPreset", "mist") ?: "mist",
+            bgStartArgb = p.getInt("bgStartArgb", 0),
+            bgEndArgb = p.getInt("bgEndArgb", 0),
+            wallpaperUri = p.getString("wallpaperUri", "") ?: "",
+            blurDp = p.getFloat("blurDp", QyAppearance.DEFAULT_BLUR_DP).coerceIn(0f, 40f),
+            cardAlpha = p.getFloat("cardAlpha", QyAppearance.DEFAULT_CARD_ALPHA).coerceIn(0.2f, 1f),
+            navAlpha = p.getFloat("navAlpha", QyAppearance.DEFAULT_NAV_ALPHA).coerceIn(0.05f, 1f),
+            iconStyle = p.getString("iconStyle", "dark") ?: "dark",
+            hapticsEnabled = p.getBoolean("hapticsEnabled", true),
+        )
+    }
+
+    fun save(context: Context, a: QyAppearance) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString("mode", a.mode)
+            .putInt("accentArgb", a.accentArgb)
+            .putString("bgPreset", a.bgPreset)
+            .putInt("bgStartArgb", a.bgStartArgb)
+            .putInt("bgEndArgb", a.bgEndArgb)
+            .putString("wallpaperUri", a.wallpaperUri)
+            .putFloat("blurDp", a.blurDp)
+            .putFloat("cardAlpha", a.cardAlpha)
+            .putFloat("navAlpha", a.navAlpha)
+            .putString("iconStyle", a.iconStyle)
+            .putBoolean("hapticsEnabled", a.hapticsEnabled)
+            .apply()
+    }
+}
+
+/** 把外观偏好叠加到基础深/浅令牌上，得到全局动态令牌。 */
+fun QyColors.withAppearance(a: QyAppearance): QyColors {
+    val accentColor = if (a.accentArgb != 0) Color(a.accentArgb) else accent
+    val preset = QyBackgroundPresets[a.bgPreset] ?: QyBackgroundPresets.getValue("mist")
+    val presetPair = if (isDark) preset.second else preset.first
+    val start = if (a.bgStartArgb != 0) Color(a.bgStartArgb) else presetPair.first
+    val end = if (a.bgEndArgb != 0) Color(a.bgEndArgb) else presetPair.second
+    return copy(
+        accent = accentColor,
+        accentSoft = accentColor.copy(alpha = if (isDark) 0.16f else 0.11f),
+        onAccent = onAccentFor(accentColor),
+        shadowHero = accentColor.copy(alpha = if (isDark) 0.22f else 0.18f),
+        tabBg = surface.copy(alpha = a.navAlpha),
+        cardAlpha = a.cardAlpha,
+        navAlpha = a.navAlpha,
+        blurDp = a.blurDp,
+        bgStart = start,
+        bgEnd = end,
+        wallpaperUri = a.wallpaperUri,
+    )
+}
+
 val LocalQyColors = staticCompositionLocalOf { LightQyColors }
 
 @Composable
 fun QingyuTheme(theme: String, content: @Composable () -> Unit) {
-    val dark = when (theme) {
+    val context = LocalContext.current
+    var appearance by remember { mutableStateOf(QyAppearanceStore.load(context)) }
+    DisposableEffect(context) {
+        val prefs = context.getSharedPreferences(QyAppearanceStore.PREFS, Context.MODE_PRIVATE)
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+            appearance = QyAppearanceStore.load(context)
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+    val effectiveTheme = appearance.mode.ifBlank { theme }
+    val dark = when (effectiveTheme) {
         "dark" -> true
         "light" -> false
         else -> isSystemInDarkTheme()
     }
-    val c = if (dark) DarkQyColors else LightQyColors
+    val c = (if (dark) DarkQyColors else LightQyColors).withAppearance(appearance)
     val scheme = if (dark) {
         darkColorScheme(
             primary = c.accent,
-            onPrimary = Color.White,
+            onPrimary = c.onAccent,
             secondary = c.accent2,
             background = c.bg,
             onBackground = c.text,
@@ -122,12 +290,12 @@ fun QingyuTheme(theme: String, content: @Composable () -> Unit) {
             onSurfaceVariant = c.text2,
             outline = c.lineStrong,
             error = c.bad,
-            onError = Color.White,
+            onError = onAccentFor(c.bad),
         )
     } else {
         lightColorScheme(
             primary = c.accent,
-            onPrimary = Color.White,
+            onPrimary = c.onAccent,
             secondary = c.accent2,
             background = c.bg,
             onBackground = c.text,
@@ -137,7 +305,7 @@ fun QingyuTheme(theme: String, content: @Composable () -> Unit) {
             onSurfaceVariant = c.text2,
             outline = c.lineStrong,
             error = c.bad,
-            onError = Color.White,
+            onError = onAccentFor(c.bad),
         )
     }
 
