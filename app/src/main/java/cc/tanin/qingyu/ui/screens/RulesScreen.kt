@@ -121,6 +121,7 @@ fun RulesScreen(
     onAddRuleSet: (String, String, String, String) -> Unit,
     onToggleRuleSet: (String) -> Unit,
     onDeleteRuleSet: (String) -> Unit,
+    onBack: (() -> Unit)? = null,
 ) {
     val c = LocalQyColors.current
     val haptics = rememberQyHaptics()
@@ -179,6 +180,7 @@ fun RulesScreen(
         item(key = "topbar", contentType = "header") {
             QyTopBar(
                 title = "规则",
+                onBack = onBack,
                 actions = {
                     TopActionButton(
                         text = if (subTab == 0) "+ 规则" else "+ 规则集",

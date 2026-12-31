@@ -173,6 +173,8 @@ fun SettingsScreen(
     val c = LocalQyColors.current
     val context = LocalContext.current
     // v0.3.0：热更内核元数据（内核管理入口副标题）
+    // Lint 误报：producer lambda 内已有 value = ...，但检查器未能识别（见赋值行）
+    @Suppress("ProduceStateDoesNotAssignValue")
     val coreMeta by produceState<CoreMeta?>(initialValue = null, context) {
         value = withContext(Dispatchers.IO) { CoreUpdater.readMeta(context.applicationContext) }
     }
@@ -208,6 +210,8 @@ fun SettingsScreen(
     // MAGISK-113：文件/包名探测在 SELinux 下看不到 /data/adb/magisk 会误判回落；
     // Root 模式下再异步经 su 特权检测（checkRoot 内查 /data/adb/{magisk,ksu,ap}），
     // 检测到 Magisk 显示 Magisk，未检测到保留文件/包名结果，再无则回落为 Root。
+    // Lint 误报：producer lambda 内已有 value = ...，但检查器未能识别（见赋值行）
+    @Suppress("ProduceStateDoesNotAssignValue")
     val privilegedManager by produceState<String?>(initialValue = null, state.runMode) {
         value = if (state.runMode == RunMode.ROOT) {
             withContext(Dispatchers.IO) {
@@ -357,7 +361,7 @@ fun SettingsScreen(
                     iconStart = BadgeBlue.first,
                     iconEnd = BadgeBlue.second,
                     showChevron = true,
-                    onClick = { onOpenRoute("extensions") },
+                    onClick = { onOpenRoute("extensions?section=rewrite") },
                 )
                 SettingsGroupRow(
                     title = "脚本管理",
@@ -366,7 +370,7 @@ fun SettingsScreen(
                     iconStart = BadgeIndigo.first,
                     iconEnd = BadgeIndigo.second,
                     showChevron = true,
-                    onClick = { onOpenRoute("extensions") },
+                    onClick = { onOpenRoute("extensions?section=script") },
                 )
                 SettingsGroupRow(
                     title = "插件管理（.lpx）",
@@ -375,7 +379,7 @@ fun SettingsScreen(
                     iconStart = BadgePink.first,
                     iconEnd = BadgePink.second,
                     showChevron = true,
-                    onClick = { onOpenRoute("extensions") },
+                    onClick = { onOpenRoute("extensions?section=plugin") },
                 )
                 SettingsGroupRow(
                     title = "快捷指令与深链",
@@ -384,7 +388,7 @@ fun SettingsScreen(
                     iconStart = BadgeOrange.first,
                     iconEnd = BadgeOrange.second,
                     showChevron = true,
-                    onClick = { onOpenRoute("extensions") },
+                    onClick = { onOpenRoute("extensions?section=deeplink") },
                     showDivider = false,
                 )
             }

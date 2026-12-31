@@ -51,6 +51,8 @@ fun YamlPreviewScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     // YAML 生成放到 Default 线程：状态变化时异步重算，不再在主线程同步拼整份配置
+    // Lint 误报：producer lambda 内已有 value = ...，但检查器未能识别（见赋值行）
+    @Suppress("ProduceStateDoesNotAssignValue")
     val yamlState = produceState(initialValue = "", state) {
         value = withContext(Dispatchers.Default) { YamlExporter.buildYaml(state) }
     }
