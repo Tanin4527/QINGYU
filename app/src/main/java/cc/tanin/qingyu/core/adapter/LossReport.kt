@@ -26,6 +26,7 @@ enum class LossSeverity {
  * 单条损失记录。主构造器私有，统一经伴生 `invoke` 构造，
  * 保证 [sourceItem] / [reason] / [fallback] 必经脱敏与截断。
  */
+@ConsistentCopyVisibility
 data class LossItem private constructor(
     val severity: LossSeverity,
     /** 稳定的机器可读分类码，如 "proxy.protocol" / "rule.type"。 */

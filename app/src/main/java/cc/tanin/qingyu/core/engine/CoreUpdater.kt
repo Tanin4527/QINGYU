@@ -135,6 +135,19 @@ object CoreUpdater {
 
     fun coreDir(context: Context): File = File(workDir(context), CORE_DIR)
 
+    /**
+     * 把文件权限收紧为 700：先清掉所有人的读 / 写 / 执行位，再只给属主加上。
+     * （setXxx(flag, false) 作用于所有用户，setXxx(flag, true) 只作用于属主。）
+     */
+    internal fun restrictToOwner(file: File) {
+        file.setReadable(false, false)
+        file.setWritable(false, false)
+        file.setExecutable(false, false)
+        file.setReadable(true, true)
+        file.setWritable(true, true)
+        file.setExecutable(true, true)
+    }
+
     /** 热更内核二进制路径：`filesDir/mihomo/core/mihomo`。 */
     fun coreBinaryFile(context: Context): File = File(coreDir(context), CORE_FILE)
 
@@ -537,16 +550,19 @@ object CoreUpdater {
             // meta 记录已安装二进制的摘要，替换前先算好，hasValidHotCore 会用它复算防篡改。
             val binarySha256 = sha256(tmpFile)
 
-            // 4) chmod 755 + 原子替换
-            tmpFile.setReadable(true, false)
-            tmpFile.setExecutable(true, false)
+            // 4) chmod 700（仅属主可读写执行）+ 原子替换。
+            //    文件位于应用私有目录 filesDir/mihomo/core，属主就是本应用 uid：
+            //    应用自身读取 / 校验摘要、免 Root 回落启动都以属主身份访问；
+            //    Root 模式经 su 以 root 身份执行，root 只要文件带任意执行位即可执行，700 满足。
+            //    不再给其它用户读 / 执行权限，避免其它应用读取或替换热更内核。
+            restrictToOwner(tmpFile)
             val target = coreBinaryFile(context)
             if (target.exists() && !target.delete()) error("无法替换旧的热更内核：${target.absolutePath}")
             if (!tmpFile.renameTo(target)) {
                 tmpFile.copyTo(target, overwrite = true)
                 tmpFile.delete()
             }
-            target.setExecutable(true, false)
+            restrictToOwner(target)
 
             // 5) 元数据（sha256 为已安装二进制摘要，供 hasValidHotCore 复算）
             val meta = CoreMeta(

@@ -67,11 +67,15 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="file" />
+                <!-- Lint AppLinkUrlError：带 pathPattern 的 file scheme 需要声明 host；"*" 匹配任意 host（含空 host） -->
+                <data android:host="*" />
                 <data android:pathPattern=".*\\.yaml" />
                 <data android:pathPattern=".*\\.yml" />
                 <data android:pathPattern=".*\\.conf" />
             </intent-filter>
-            <intent-filter>
+            <!-- 仅按 MIME 类型匹配的「打开方式」入口，不是 App Link；Lint 的 AppLinkUrlError 要求声明 scheme，
+                 但补 scheme 会缩小匹配范围（只带 type 不带 URI 的 VIEW intent 将不再匹配），故只在此处忽略该项。 -->
+            <intent-filter tools:ignore="AppLinkUrlError">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />

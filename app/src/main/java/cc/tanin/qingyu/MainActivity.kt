@@ -82,6 +82,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        // 在进入组合之前取一次快照，作为 collectAsState 的初始值（首帧即正确，且不触发 Lint）
+        val initialSnapshot = viewModel.state.value
+        val initialLogCount = DiagLog.lines.value.size
         setContent {
             val toastMessage by viewModel.toast.collectAsState()
             val onToastConsumed: () -> Unit = remember { { viewModel.clearToast() } }
@@ -95,6 +98,9 @@ class MainActivity : ComponentActivity() {
                 pendingDeepLink = pendingRequest,
                 onConfirmDeepLink = { confirmPendingDeepLink() },
                 onCancelDeepLink = { cancelPendingDeepLink() },
+                initialTheme = initialSnapshot.theme,
+                initialHapticsEnabled = initialSnapshot.hapticsEnabled,
+                initialLogCount = initialLogCount,
             )
         }
         handleDeepLink(intent)
@@ -314,14 +320,18 @@ private fun QingyuRoot(
     pendingDeepLink: DeepLinkRequest?,
     onConfirmDeepLink: () -> Unit,
     onCancelDeepLink: () -> Unit,
+    // 组合开始前在 Activity.onCreate 里读到的初始值，避免在组合期间直接读 StateFlow.value（Lint StateFlowValueCalledInComposition）
+    initialTheme: String,
+    initialHapticsEnabled: Boolean,
+    initialLogCount: Int,
 ) {
     val theme by remember {
         viewModel.state.map { it.theme }.distinctUntilChanged()
-    }.collectAsState(initial = viewModel.state.value.theme)
+    }.collectAsState(initial = initialTheme)
     // v0.3.3：全局触感震动开关（设置 → 外观与主题 → 触感震动反馈），关闭后全 App 触感即时静默
     val hapticsEnabled by remember {
         viewModel.state.map { it.hapticsEnabled }.distinctUntilChanged()
-    }.collectAsState(initial = viewModel.state.value.hapticsEnabled)
+    }.collectAsState(initial = initialHapticsEnabled)
     val context = LocalContext.current
     val preflight by viewModel.preflight.collectAsState()
 
@@ -357,6 +367,7 @@ private fun QingyuRoot(
                 toastMessage = toastMessage,
                 onToastConsumed = onToastConsumed,
                 onToggleConnect = onToggleConnect,
+                initialLogCount = initialLogCount,
             )
             // v0.3.2：启动前防呆弹窗（挂在根组合，任何入口触发连接都会经过）
             preflight?.let { decision ->
