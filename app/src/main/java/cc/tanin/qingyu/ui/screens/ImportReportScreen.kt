@@ -78,7 +78,7 @@ fun ImportReportScreen(
             GlassGroup {
                 Text(
                     text = "未发现任何损失，配置已完整转换。",
-                    color = c.good,
+                    color = c.accent,
                     fontSize = 14.sp,
                     modifier = Modifier.padding(14.dp),
                 )
@@ -120,7 +120,6 @@ fun ImportReportScreen(
                 },
                 primary = false,
                 modifier = Modifier.weight(1f),
-                icon = Icons.Rounded.ContentCopy,
             )
             QyButton(
                 text = "继续使用",
