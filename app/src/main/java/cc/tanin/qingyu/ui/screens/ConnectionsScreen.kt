@@ -76,6 +76,72 @@ private fun matchesConnection(conn: MihomoConnection, q: String): Boolean =
     ConnectionsLogPolicy.matchesKeyword(conn, q)
 
 /**
+ * CONN-149 状态文案（纯逻辑）：只有「已连接 + 未暂停 + 前台 + WS 已握手」
+ * 才标已订阅；未连接 / 已暂停 / 切后台即使 wsActive 残留为 true（状态
+ * 切换瞬间）也绝不标在线，WS 未连通时如实写回落轮询。
+ */
+internal fun connectionsStatusText(
+    connected: Boolean,
+    paused: Boolean,
+    foreground: Boolean,
+    wsActive: Boolean,
+): String = when {
+    !connected -> "未连接，不订阅 /connections（非在线）"
+    paused -> "已暂停，WebSocket 已断开、列表冻结（点继续恢复订阅）"
+    !foreground -> "切后台已断开 WebSocket（非在线）"
+    wsActive -> "WebSocket 已订阅 · 1 秒节流 · 上限 500 条"
+    else -> "WebSocket 未连通，回落轮询快照（下拉可刷新）"
+}
+
+/**
+ * CONN-149 筛选反馈（纯逻辑）：空状态 / 未连接时点筛选也要有可见反馈，
+ * 说明筛选已生效、只是当前无数据，连接后自动按此筛选，不再像没反应。
+ */
+internal fun connectionsFilterFeedback(
+    label: String,
+    connected: Boolean,
+    totalCount: Int,
+    matchedCount: Int,
+): String = when {
+    totalCount == 0 && !connected ->
+        "已筛选：$label（当前未连接、无连接数据，连接后自动按此筛选）"
+    totalCount == 0 ->
+        "已筛选：$label（当前没有活跃连接，有流量后自动按此筛选）"
+    else -> "已筛选：$label · 匹配 $matchedCount/$totalCount 条"
+}
+
+/** CONN-149 清空反馈（纯逻辑）：空列表点清空也给反馈，不静默无反应。 */
+internal fun connectionsClearFeedback(clearedCount: Int): String =
+    if (clearedCount <= 0) {
+        "当前列表已为空，无可清空"
+    } else {
+        "已清空 $clearedCount 条（仅清本页列表、不断开连接；新连接仍会出现，可恢复显示）"
+    }
+
+/**
+ * CONN-149 可见列表（纯逻辑）：先剔除已清空的条目（[hiddenKeys]，按
+ * stableKey），再做策略组 + 关键词筛选（[extraMatch] 为 App 归因等
+ * 额外命中，但已清空条目不因额外命中复活）；按累计流量降序。
+ * 清空后新出现的连接不在 [hiddenKeys] 里，照常显示。
+ */
+internal fun visibleConnections(
+    connections: List<MihomoConnection>,
+    hiddenKeys: Set<String>,
+    query: String,
+    groupFilter: String,
+    extraMatch: (MihomoConnection) -> Boolean = { false },
+): List<MihomoConnection> {
+    val q = query.trim().lowercase()
+    return connections
+        .filter { it.stableKey !in hiddenKeys }
+        .filter { conn ->
+            ConnectionsLogPolicy.matchesGroup(conn, groupFilter) &&
+                (matchesConnection(conn, q) || (q.isNotEmpty() && extraMatch(conn)))
+        }
+        .sortedByDescending { it.download + it.upload }
+}
+
+/**
  * 实时连接页（CONN-124）：打开页面（且实时记录开启、在前台、已连接）时订阅
  * Mihomo /connections WebSocket，离开页面 / 切后台 / 关闭记录 / 断开时显式
  * 关闭 WS，绝不留 CLOSE-WAIT。UI 刷新 1 秒节流、内存保留上限 500 条；
@@ -113,6 +179,10 @@ fun ConnectionsScreen(
     var live by remember { mutableStateOf(ConnectionsLogPolicy.cap(connections)) }
     var rates by remember { mutableStateOf<Map<String, ConnectionRate>>(emptyMap()) }
     var attributions by remember { mutableStateOf<Map<String, AppAttribution>>(emptyMap()) }
+    // CONN-149：筛选/暂停/清空的可见反馈文案；空状态点击也不能没反应。
+    var actionFeedback by remember { mutableStateOf("") }
+    // CONN-149：清空列表 = 隐藏清空时已存在的条目（不断开连接），新连接照常出现。
+    var hiddenKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     val handler = remember { Handler(Looper.getMainLooper()) }
     val liveRef = remember { AtomicReference(live) }
@@ -250,19 +320,60 @@ fun ConnectionsScreen(
 
     val q = remember(search) { search.trim().lowercase() }
     val chainNames = remember(live) { ConnectionsLogPolicy.chainNames(live) }
-    val list = remember(live, q, groupFilter, attributions) {
-        live.connections
-            .filter { conn ->
-                ConnectionsLogPolicy.matchesGroup(conn, groupFilter) &&
-                    (matchesConnection(conn, q) ||
-                        attributions[conn.stableKey]?.let { attr ->
-                            attr.displayName.lowercase().contains(q) ||
-                                (attr.packageName?.lowercase()?.contains(q) == true)
-                        } == true)
-            }
-            .sortedByDescending { it.download + it.upload }
+    // 已清空条目里仍在快照中的才算数；连接消失后自动失效，不无限累积。
+    val effectiveHidden = remember(live, hiddenKeys) {
+        hiddenKeys.intersect(live.connections.map { it.stableKey }.toSet())
+    }
+    val list = remember(live, q, groupFilter, attributions, effectiveHidden) {
+        visibleConnections(live.connections, effectiveHidden, q, groupFilter) { conn ->
+            attributions[conn.stableKey]?.let { attr ->
+                attr.displayName.lowercase().contains(q) ||
+                    (attr.packageName?.lowercase()?.contains(q) == true)
+            } == true
+        }
     }
     val totalCount = live.connections.size
+    val visibleCount = totalCount - effectiveHidden.size
+
+    // CONN-149：点筛选（含空状态/未连接）立刻给可见反馈。
+    fun selectGroupFilter(name: String, query: String = q) {
+        haptics.tick()
+        groupFilter = name
+        val matched = visibleConnections(live.connections, effectiveHidden, query, name).size
+        actionFeedback = connectionsFilterFeedback(
+            label = name.ifBlank { "全部策略组" },
+            connected = connected,
+            totalCount = visibleCount,
+            matchedCount = matched,
+        )
+    }
+
+    // CONN-149：暂停 = 断开 WS 并冻结列表；继续 = 重新订阅（未连接时只切换状态）。
+    fun togglePaused() {
+        haptics.tick()
+        recording = !recording
+        actionFeedback = when {
+            !recording && !connected -> "已暂停（当前未连接；连接后也不会自动订阅，点继续恢复）"
+            !recording -> "已暂停，WebSocket 已断开、列表冻结"
+            !connected -> "已继续（当前未连接，连接后自动订阅）"
+            else -> "已继续，正在重新订阅 WebSocket"
+        }
+    }
+
+    // CONN-149：清空当前列表（仅本页隐藏，不断开连接）；空列表也给反馈。
+    fun clearList() {
+        haptics.confirm()
+        val toClear = live.connections.map { it.stableKey }.toSet() - effectiveHidden
+        if (toClear.isNotEmpty()) hiddenKeys = effectiveHidden + toClear
+        actionFeedback = connectionsClearFeedback(toClear.size)
+    }
+
+    fun restoreCleared() {
+        haptics.tick()
+        val restored = effectiveHidden.size
+        hiddenKeys = emptySet()
+        actionFeedback = if (restored > 0) "已恢复显示 $restored 条" else "没有已清空的条目可恢复"
+    }
 
     fun closeOne(conn: MihomoConnection) {
         haptics.confirm()
@@ -303,7 +414,18 @@ fun ConnectionsScreen(
                 Column {
                     QyField(
                         value = search,
-                        onValueChange = { search = it },
+                        onValueChange = {
+                            search = it
+                            // 空状态下输入搜索也要有反馈：筛选已生效，只是暂无数据。
+                            if (visibleCount == 0 && it.isNotBlank()) {
+                                actionFeedback = connectionsFilterFeedback(
+                                    label = "搜索「${it.trim()}」",
+                                    connected = connected,
+                                    totalCount = 0,
+                                    matchedCount = 0,
+                                )
+                            }
+                        },
                         label = "搜索主机 / 域名 / 规则 / 策略链",
                         placeholder = "如 github、openai、REJECT、自动选择",
                         trailingIcon = if (search.isNotEmpty()) {
@@ -333,16 +455,47 @@ fun ConnectionsScreen(
                         GroupChip(
                             label = "全部策略组",
                             selected = groupFilter.isBlank(),
-                            onClick = { haptics.tick(); groupFilter = "" },
+                            onClick = { selectGroupFilter("") },
                         )
                         chainNames.forEach { name ->
                             Spacer(Modifier.width(8.dp))
                             GroupChip(
                                 label = name,
                                 selected = groupFilter == name,
-                                onClick = { haptics.tick(); groupFilter = name },
+                                onClick = { selectGroupFilter(name) },
                             )
                         }
+                        if (search.isNotEmpty() || groupFilter.isNotBlank()) {
+                            Spacer(Modifier.width(8.dp))
+                            GroupChip(
+                                label = "清除筛选",
+                                selected = false,
+                                onClick = {
+                                    search = ""
+                                    selectGroupFilter("", query = "")
+                                },
+                            )
+                        }
+                    }
+                    if (chainNames.isEmpty()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = if (connected) {
+                                "暂无策略组可选（有活跃连接后会出现在这里），筛选可先点选"
+                            } else {
+                                "未连接时暂无策略组可选，筛选可先点选，连接后自动生效"
+                            },
+                            color = c.text3,
+                            fontSize = 11.5.sp,
+                        )
+                    }
+                    if (actionFeedback.isNotEmpty()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = actionFeedback,
+                            color = c.accent,
+                            fontSize = 11.5.sp,
+                        )
                     }
                     Spacer(Modifier.height(10.dp))
                 }
@@ -361,21 +514,17 @@ fun ConnectionsScreen(
                         )
                         GlassRow(
                             title = "实时记录",
-                            sub = when {
-                                !connected -> "未连接，不订阅 /connections"
-                                !recording -> "已关闭，WebSocket 已断开、列表冻结"
-                                !foreground -> "切后台已断开 WebSocket"
-                                wsActive -> "WebSocket 已订阅 · 1 秒节流 · 上限 500 条"
-                                else -> "WebSocket 未连通，回落轮询快照（下拉可刷新）"
-                            },
-                            onClick = {
-                                haptics.tick()
-                                recording = !recording
-                            },
+                            sub = connectionsStatusText(
+                                connected = connected,
+                                paused = !recording,
+                                foreground = foreground,
+                                wsActive = wsActive,
+                            ),
+                            onClick = { togglePaused() },
                             trailing = {
                                 Text(
-                                    text = if (recording) "开" else "关",
-                                    color = if (recording) c.accent else c.text3,
+                                    text = if (recording) "暂停" else "继续",
+                                    color = c.accent,
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.SemiBold,
                                 )
@@ -383,25 +532,59 @@ fun ConnectionsScreen(
                             showDivider = true,
                         )
                         GlassRow(
-                            title = if (q.isNotEmpty() || groupFilter.isNotBlank()) {
-                                "活跃连接 · 匹配 ${list.size}/$totalCount"
-                            } else {
-                                "活跃连接 · $totalCount"
+                            title = when {
+                                !connected && totalCount > 0 ->
+                                    "断开前快照 · $visibleCount 条（非活跃）"
+                                q.isNotEmpty() || groupFilter.isNotBlank() ->
+                                    "活跃连接 · 匹配 ${list.size}/$visibleCount"
+                                effectiveHidden.isNotEmpty() ->
+                                    "活跃连接 · $visibleCount（已清空 ${effectiveHidden.size} 条）"
+                                else -> "活跃连接 · $visibleCount"
                             },
                             sub = "累计 ↓ ${formatConnBytes(live.downloadTotal)} · ↑ ${formatConnBytes(live.uploadTotal)} · 内存 ${formatConnBytes(live.memory)}",
-                            showDivider = false,
+                            showDivider = true,
                         )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            GroupChip(
+                                label = if (recording) "暂停" else "继续",
+                                selected = !recording,
+                                onClick = { togglePaused() },
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            GroupChip(
+                                label = "清空列表",
+                                selected = false,
+                                onClick = { clearList() },
+                            )
+                            if (effectiveHidden.isNotEmpty()) {
+                                Spacer(Modifier.width(8.dp))
+                                GroupChip(
+                                    label = "恢复显示",
+                                    selected = false,
+                                    onClick = { restoreCleared() },
+                                )
+                            }
+                        }
                     }
                     Spacer(Modifier.height(10.dp))
                 }
             }
-            if (totalCount == 0) {
+            if (visibleCount == 0) {
                 item(key = "empty", contentType = "header") {
                     Column {
                         GlassGroup {
                             EmptyState(
-                                if (connected) "当前没有活跃连接（有流量经过时会出现在这里；下拉可立即刷新）"
-                                else "尚未连接，暂无连接数据"
+                                when {
+                                    effectiveHidden.isNotEmpty() ->
+                                        "列表已清空（${effectiveHidden.size} 条已隐藏、连接未断开；新连接会出现，或点恢复显示）"
+                                    connected -> "当前没有活跃连接（有流量经过时会出现在这里；下拉可立即刷新）"
+                                    else -> "尚未连接，暂无连接数据（筛选 / 暂停可先操作，连接后自动生效）"
+                                }
                             )
                         }
                         Spacer(Modifier.height(8.dp))
@@ -413,7 +596,7 @@ fun ConnectionsScreen(
                 }
             } else if (list.isEmpty()) {
                 item(key = "search_empty", contentType = "header") {
-                    GlassGroup { EmptyState("没有匹配当前筛选的活跃连接（共 $totalCount 条）") }
+                    GlassGroup { EmptyState("没有匹配当前筛选的活跃连接（共 $visibleCount 条，可点清除筛选）") }
                 }
             } else {
                 itemsIndexed(

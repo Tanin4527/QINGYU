@@ -9,6 +9,10 @@ import cc.tanin.qingyu.core.engine.MihomoConnection
 import cc.tanin.qingyu.core.engine.MihomoConnections
 import cc.tanin.qingyu.core.engine.ProcNetParser
 import cc.tanin.qingyu.core.engine.ProcNetUidResolver
+import cc.tanin.qingyu.ui.screens.connectionsClearFeedback
+import cc.tanin.qingyu.ui.screens.connectionsFilterFeedback
+import cc.tanin.qingyu.ui.screens.connectionsStatusText
+import cc.tanin.qingyu.ui.screens.visibleConnections
 import okhttp3.Request
 import okhttp3.WebSocket
 import okio.ByteString
@@ -331,5 +335,103 @@ class ConnectionsAndUidTest {
         )
         assertEquals(setOf("a", "b"), all.keys)
         resolver.clearCache()
+    }
+
+    // ============================================================ CONN-149 筛选反馈 / 暂停清空 / 状态诚实
+
+    @Test
+    fun statusTextNeverClaimsOnlineWhenDisconnectedPausedOrBackground() {
+        // 断开后即使 wsActive 残留 true 也不标在线/已订阅
+        val disconnected = connectionsStatusText(
+            connected = false, paused = false, foreground = true, wsActive = true,
+        )
+        assertTrue(disconnected.contains("未连接"))
+        assertFalse(disconnected.contains("已订阅"))
+        // 暂停优先于 wsActive 残留
+        val paused = connectionsStatusText(
+            connected = true, paused = true, foreground = true, wsActive = true,
+        )
+        assertTrue(paused.contains("已暂停"))
+        assertFalse(paused.contains("已订阅"))
+        // 切后台不标在线
+        val background = connectionsStatusText(
+            connected = true, paused = false, foreground = false, wsActive = true,
+        )
+        assertTrue(background.contains("切后台"))
+        assertFalse(background.contains("已订阅"))
+        // 真正订阅才标已订阅；未连通如实回落轮询
+        assertTrue(
+            connectionsStatusText(true, paused = false, foreground = true, wsActive = true)
+                .contains("WebSocket 已订阅"),
+        )
+        assertTrue(
+            connectionsStatusText(true, paused = false, foreground = true, wsActive = false)
+                .contains("回落轮询"),
+        )
+    }
+
+    @Test
+    fun filterFeedbackExplainsEmptyAndDisconnectedStates() {
+        val disconnected = connectionsFilterFeedback(
+            label = "全部策略组", connected = false, totalCount = 0, matchedCount = 0,
+        )
+        assertTrue(disconnected.contains("已筛选：全部策略组"))
+        assertTrue(disconnected.contains("未连接"))
+        assertTrue(disconnected.contains("连接后自动"))
+        val emptyConnected = connectionsFilterFeedback(
+            label = "节点选择", connected = true, totalCount = 0, matchedCount = 0,
+        )
+        assertTrue(emptyConnected.contains("没有活跃连接"))
+        val matched = connectionsFilterFeedback(
+            label = "节点选择", connected = true, totalCount = 5, matchedCount = 2,
+        )
+        assertEquals("已筛选：节点选择 · 匹配 2/5 条", matched)
+    }
+
+    @Test
+    fun clearFeedbackCoversEmptyAndCleared() {
+        assertTrue(connectionsClearFeedback(0).contains("已为空"))
+        val cleared = connectionsClearFeedback(3)
+        assertTrue(cleared.contains("已清空 3 条"))
+        assertTrue(cleared.contains("不断开连接"))
+    }
+
+    @Test
+    fun visibleConnectionsHidesClearedButShowsNewAndKeepsFilters() {
+        val a = MihomoConnection(
+            id = "a", host = "www.example.com", destination = "www.example.com:443",
+            chains = listOf("节点选择"), download = 300,
+        )
+        val b = MihomoConnection(
+            id = "b", host = "api.example.invalid", destination = "api.example.invalid:443",
+            chains = listOf("自动选择"), download = 200,
+        )
+        val fresh = MihomoConnection(
+            id = "c", host = "new.example.com", destination = "new.example.com:443",
+            chains = listOf("节点选择"), download = 100,
+        )
+        val all = listOf(a, b, fresh)
+        // 清空 a/b 后只剩新连接 c；已清空条目不因额外命中（归因）复活
+        assertEquals(
+            listOf("c"),
+            visibleConnections(all, hiddenKeys = setOf("a", "b"), query = "", groupFilter = "") { true }
+                .map { it.id },
+        )
+        // 搜索 + 策略组筛选不回归（大小写/空白归一化）
+        assertEquals(
+            listOf("a", "c"),
+            visibleConnections(all, hiddenKeys = emptySet(), query = " EXAMPLE.com ", groupFilter = "节点选择")
+                .map { it.id },
+        )
+        assertEquals(
+            listOf("b"),
+            visibleConnections(all, hiddenKeys = emptySet(), query = "", groupFilter = "自动选择")
+                .map { it.id },
+        )
+        // 无筛选时按流量降序
+        assertEquals(
+            listOf("a", "b", "c"),
+            visibleConnections(all, hiddenKeys = emptySet(), query = "", groupFilter = "").map { it.id },
+        )
     }
 }
