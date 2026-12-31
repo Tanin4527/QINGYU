@@ -1,5 +1,7 @@
 package cc.tanin.qingyu.ui.screens
 
+import androidx.compose.ui.graphics.Color
+
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -162,7 +164,7 @@ fun DiagLogScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(c.bg),
+            .background(Color.Transparent),
     ) {
         QyPullRefreshBox(
             isRefreshing = refreshing,

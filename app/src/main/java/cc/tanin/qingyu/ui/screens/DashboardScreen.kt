@@ -76,6 +76,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.text.AnnotatedString
@@ -91,6 +92,7 @@ import androidx.compose.ui.window.DialogProperties
 import cc.tanin.qingyu.R
 import cc.tanin.qingyu.core.engine.MihomoConnections
 import cc.tanin.qingyu.core.engine.MihomoRuntime
+import cc.tanin.qingyu.core.engine.localProxySnapshot
 import cc.tanin.qingyu.core.engine.RuntimeGuardrails
 import cc.tanin.qingyu.core.engine.TrafficSnapshot
 import cc.tanin.qingyu.core.loon.YamlExporter
@@ -98,6 +100,9 @@ import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.Defaults
 import cc.tanin.qingyu.core.model.ProxyGroup
 import cc.tanin.qingyu.core.model.RunMode
+import cc.tanin.qingyu.core.root.RootManager
+import cc.tanin.qingyu.core.vpn.PerAppProxyMode
+import cc.tanin.qingyu.core.vpn.PerAppProxyStore
 import cc.tanin.qingyu.ui.components.EmptyState
 import cc.tanin.qingyu.ui.components.GlassGroup
 import cc.tanin.qingyu.ui.components.GlassRow
@@ -156,8 +161,42 @@ fun DashboardScreen(
     onGoDns: () -> Unit = {},
     onGoExtensions: () -> Unit = {},
     onGoLan: () -> Unit = {},
+    onGoPerApp: () -> Unit = {},
 ) {
     val c = LocalQyColors.current
+    val context = LocalContext.current
+    // 真实连接时长（仅当 state.connected 为 true 时由当前会话计时，断开归零，绝不编造）
+    var connectedSinceMs by rememberSaveable { mutableStateOf(0L) }
+    var elapsedSec by remember { mutableStateOf(0L) }
+    LaunchedEffect(state.connected) {
+        if (state.connected) {
+            if (connectedSinceMs == 0L) connectedSinceMs = System.currentTimeMillis()
+            while (true) {
+                elapsedSec = ((System.currentTimeMillis() - connectedSinceMs) / 1000L).coerceAtLeast(0L)
+                delay(1000L)
+            }
+        } else {
+            connectedSinceMs = 0L
+            elapsedSec = 0L
+        }
+    }
+    val perAppSummary = remember(context, state.connected) {
+        val cfg = runCatching { PerAppProxyStore.load(context) }.getOrNull()
+        when (cfg?.mode) {
+            PerAppProxyMode.BYPASS -> "绕过勾选（黑名单）· 已勾选 ${cfg.packages.size} 个应用"
+            PerAppProxyMode.PROXY_ONLY -> "仅代理勾选（白名单）· 已勾选 ${cfg.packages.size} 个应用"
+            else -> "三态模式：代理 / 直连 / 绕过（当前未启用）"
+        }
+    }
+    val rootFlavor = remember(context, state.runMode) {
+        if (state.runMode != RunMode.ROOT) null
+        else when {
+            RootManager.hasMagiskDir() -> "Magisk"
+            runCatching { java.io.File("/data/adb/ksu").exists() }.getOrDefault(false) -> "KernelSU"
+            runCatching { java.io.File("/data/adb/ap").exists() }.getOrDefault(false) -> "APatch"
+            else -> null
+        }
+    }
     // 只在真正影响结果的字段变化时重算，避免每次重组都遍历节点/策略组。
     val exitLabel = remember(state.nodes, state.groups, state.groupSelections) { currentExitLabel(state) }
     val exitNode = remember(state.nodes, state.groups, state.groupSelections) { currentExitNode(state) }
@@ -252,20 +291,19 @@ fun DashboardScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(c.bg)
+            .background(Color.Transparent)
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp)
+            .padding(horizontal = 18.dp)
             .padding(top = 12.dp, bottom = 32.dp),
     ) {
-        // 顶部栏：品牌 + 连接状态胶囊
+        // 顶部栏：羽标 + 轻羽 + 真实版本号胶囊（对齐 v2 原型）
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(bottom = 18.dp),
+                .padding(bottom = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                // HERO-139：顶栏 42dp 羽标（随桌面图标风格）+ 26sp 粗体「轻羽」。
                 val logoRes = when (state.appIcon) {
                     "light" -> R.drawable.ic_preview_light
                     "glass" -> R.drawable.ic_preview_glass
@@ -276,27 +314,31 @@ fun DashboardScreen(
                     painter = painterResource(id = logoRes),
                     contentDescription = "轻羽",
                     modifier = Modifier
-                        .size(42.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .border(Dp.Hairline, c.glassBorder, RoundedCornerShape(12.dp)),
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .border(Dp.Hairline, c.glassBorder, RoundedCornerShape(11.dp)),
                 )
                 Spacer(Modifier.width(10.dp))
-                Text(text = "轻羽", color = c.text, fontSize = 26.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.5).sp)
+                Text(text = "轻羽", color = c.text, fontSize = 24.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.5).sp)
+                Spacer(Modifier.width(8.dp))
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(c.surface.copy(alpha = c.cardAlpha))
+                        .border(Dp.Hairline, c.glassBorder, RoundedCornerShape(999.dp))
+                        .padding(horizontal = 9.dp, vertical = 3.dp),
+                ) {
+                    Text(
+                        text = "v${Defaults.APP_VERSION}",
+                        color = c.text2,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
             }
-            StatusPill(
-                text = when {
-                    // UI-105 / ALIVE-109：无可用出口时不报健康「已连接」，降级为连接异常。
-                    exitUnavailable -> "连接异常"
-                    state.connected -> "已连接"
-                    connecting -> "连接中…"
-                    else -> "未连接"
-                },
-                active = state.connected && !exitUnavailable,
-            )
         }
 
         val ms = exitNode?.ms ?: 0
-        // 未连接时不展示估算延迟，避免把估算值误读为真实测速结果。
         val msColor = when {
             !state.connected || exitUnavailable || ms == 0 -> c.text3
             ms < 120 -> c.ok
@@ -306,6 +348,8 @@ fun DashboardScreen(
         HeroCard(
             state = state,
             connecting = connecting,
+            elapsedSec = elapsedSec,
+            rootFlavor = rootFlavor,
             traffic = traffic,
             exitLabel = displayExitLabel,
             exitUnavailable = exitUnavailable,
@@ -341,7 +385,7 @@ fun DashboardScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(BentoShape)
-                    .background(c.bad.copy(alpha = 0.10f))
+                    .background(c.bad.copy(alpha = 0.12f))
                     .border(Dp.Hairline, c.bad.copy(alpha = 0.35f), BentoShape)
                     .padding(horizontal = 14.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -369,13 +413,14 @@ fun DashboardScreen(
 
         Spacer(Modifier.height(14.dp))
 
-        // HERO-139：Loon 统计卡三联（节点 / 策略组 / 规则集）。
+        // 三联统计卡：节点 / 策略组 / 规则集（真实计数，对齐 v2 原型）
         val nodeCountTop = state.nodes.count { !it.builtin && it.source != "builtin" }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             LoonStatCard(
                 title = "节点",
                 count = nodeCountTop,
                 icon = Icons.Rounded.Hub,
+                iconTint = c.accent,
                 modifier = Modifier.weight(1f),
                 onClick = onGoNodes,
             )
@@ -383,6 +428,7 @@ fun DashboardScreen(
                 title = "策略组",
                 count = state.groups.size,
                 icon = Icons.Rounded.Router,
+                iconTint = c.ok,
                 modifier = Modifier.weight(1f),
                 onClick = onGoPolicies,
             )
@@ -390,6 +436,7 @@ fun DashboardScreen(
                 title = "规则集",
                 count = state.ruleSets.size,
                 icon = Icons.Rounded.Layers,
+                iconTint = Color(0xFF7C3AED),
                 modifier = Modifier.weight(1f),
                 onClick = onGoRules,
             )
@@ -418,12 +465,44 @@ fun DashboardScreen(
             )
         }
 
-        // 2 列「快捷方式」宫格
+        // 常用入口（对齐 v2 原型分组卡片，全部真实状态与文案）
+        SectionHeader(title = "常用入口")
+        GlassGroup(radius = 22.dp) {
+            ProtoEntryRow(
+                title = "配置与订阅导入",
+                sub = if (state.useCustomYaml && state.customYamlName.isNotBlank()) {
+                    "当前档案：${state.customYamlName}"
+                } else {
+                    "支持 Loon · Surge · QX · Clash · sing-box"
+                },
+                showDivider = true,
+                onClick = onGoConfig,
+            )
+            ProtoEntryRow(
+                title = "实时连接",
+                sub = when {
+                    state.connected && state.engineReady ->
+                        "$activeConnections 条活跃 · 累计 ↓ ${formatTotalBytes(connections.downloadTotal)} · ↑ ${formatTotalBytes(connections.uploadTotal)}"
+                    connecting -> "内核启动中…"
+                    else -> "未连接 · 查看连接记录与运行状态"
+                },
+                badge = if (state.connected && state.engineReady) "在线" else null,
+                showDivider = true,
+                onClick = onGoConnections,
+            )
+            ProtoEntryRow(
+                title = "分应用代理",
+                sub = perAppSummary,
+                showDivider = false,
+                onClick = onGoPerApp,
+            )
+        }
+
+        Spacer(Modifier.height(14.dp))
+
+        // 低频内容默认折叠：流量图表、快捷方式、快捷策略与版本信息（保留全部功能）。
         val lanIp = remember { localLanIp() }
         val lanOn = state.general.allowWifiAccess
-        SectionHeader(title = "快捷方式")
-        // HOTFIX-103：节点计数剔除内置策略（builtin 标记或 source 为 builtin）。
-        val nodeCount = state.nodes.count { !it.builtin && it.source != "builtin" }
         val shortcuts = listOf(
             ShortcutItem(
                 title = "AI",
@@ -431,41 +510,6 @@ fun DashboardScreen(
                 dot = c.accent,
                 icon = Icons.Rounded.SmartToy,
                 onClick = onGoAi,
-            ),
-            ShortcutItem(
-                title = "节点",
-                value = "$nodeCount 个",
-                dot = c.accent,
-                icon = Icons.Rounded.Hub,
-                onClick = onGoNodes,
-            ),
-            ShortcutItem(
-                title = "规则",
-                value = "$enabledRules 条 · $enabledSets 集",
-                dot = c.accent,
-                icon = Icons.Rounded.Layers,
-                onClick = onGoRules,
-            ),
-            ShortcutItem(
-                title = "连接",
-                value = when {
-                    state.connected -> "$activeConnections 条活跃"
-                    connecting -> "启动中…"
-                    else -> "未连接"
-                },
-                dot = if (state.connected) c.ok else c.text3,
-                icon = Icons.Rounded.SwapVert,
-                onClick = onGoConnections,
-            ),
-            ShortcutItem(
-                title = "配置",
-                value = when {
-                    state.useCustomYaml -> state.customYamlName.ifBlank { "自定义配置" }
-                    else -> "内置配置"
-                },
-                dot = if (state.useCustomYaml) c.ok else c.text3,
-                icon = Icons.Rounded.Description,
-                onClick = onGoConfig,
             ),
             ShortcutItem(
                 title = "DNS",
@@ -489,24 +533,6 @@ fun DashboardScreen(
                 onClick = onGoLan,
             ),
         )
-        // 首屏快捷入口只露前排 4 个，其余（配置/DNS/插件/局域网）进折叠抽屉，功能不删。
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            shortcuts.take(4).chunked(2).forEach { pair ->
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    pair.forEach { item ->
-                        ShortcutCard(
-                            item = item,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                    if (pair.size == 1) Spacer(Modifier.weight(1f))
-                }
-            }
-        }
-
-        Spacer(Modifier.height(20.dp))
-
-        // 低频内容默认折叠：流量图表、连接/规则指标、其余快捷入口、快捷策略与版本信息。
         var detailsExpanded by rememberSaveable { mutableStateOf(false) }
         DetailsDrawerHeader(expanded = detailsExpanded) { detailsExpanded = !detailsExpanded }
         AnimatedVisibility(
@@ -524,31 +550,9 @@ fun DashboardScreen(
                     onToggleChart = onToggleChart,
                 )
                 Spacer(Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    BentoCard(
-                        title = "实时连接",
-                        value = when {
-                            state.connected -> "$activeConnections 条连接"
-                            connecting -> "启动中…"
-                            else -> "未连接"
-                        },
-                        sub = if (state.connected) {
-                            "累计 ↓ ${formatTotalBytes(connections.downloadTotal)} · ↑ ${formatTotalBytes(connections.uploadTotal)}"
-                        } else "查看实时连接与运行状态",
-                        modifier = Modifier.weight(1f),
-                        onClick = onGoConnections,
-                    )
-                    BentoCard(
-                        title = "分流规则",
-                        value = "$enabledRules 条启用",
-                        sub = "$enabledSets 集 · $dnsTag",
-                        modifier = Modifier.weight(1f),
-                        onClick = onGoRules,
-                    )
-                }
-                Spacer(Modifier.height(10.dp))
+                SectionHeader(title = "快捷方式")
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    shortcuts.drop(4).chunked(2).forEach { pair ->
+                    shortcuts.chunked(2).forEach { pair ->
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             pair.forEach { item ->
                                 ShortcutCard(item = item, modifier = Modifier.weight(1f))
@@ -586,6 +590,70 @@ fun DashboardScreen(
     }
 }
 
+@Composable
+private fun ProtoEntryRow(
+    title: String,
+    sub: String,
+    badge: String? = null,
+    showDivider: Boolean,
+    onClick: () -> Unit,
+) {
+    val c = LocalQyColors.current
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onClick() }
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    color = c.text,
+                    fontSize = 15.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = sub,
+                    color = c.text2,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (!badge.isNullOrBlank()) {
+                Spacer(Modifier.width(8.dp))
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(c.okSoft)
+                        .padding(horizontal = 9.dp, vertical = 3.dp),
+                ) {
+                    Text(
+                        text = badge,
+                        color = c.ok,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+            Spacer(Modifier.width(8.dp))
+            Text(text = "›", color = c.text3, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+        }
+        if (showDivider) {
+            HorizontalDivider(
+                modifier = Modifier.padding(horizontal = 16.dp),
+                thickness = Dp.Hairline,
+                color = c.line,
+            )
+        }
+    }
+}
+
 /** 折叠抽屉头：整行可点，箭头随展开状态旋转。 */
 @Composable
 private fun DetailsDrawerHeader(expanded: Boolean, onToggle: () -> Unit) {
@@ -599,7 +667,7 @@ private fun DetailsDrawerHeader(expanded: Boolean, onToggle: () -> Unit) {
         modifier = Modifier
             .fillMaxWidth()
             .clip(BentoShape)
-            .background(c.surface)
+            .background(c.surface.copy(alpha = c.cardAlpha))
             .border(Dp.Hairline, c.glassBorder, BentoShape)
             .clickable { onToggle() }
             .padding(horizontal = 16.dp, vertical = 14.dp),
@@ -641,7 +709,7 @@ private fun TrafficChartCard(
         modifier = Modifier
             .fillMaxWidth()
             .clip(BentoShape)
-            .background(c.surface)
+            .background(c.surface.copy(alpha = c.cardAlpha))
             .border(Dp.Hairline, c.glassBorder, BentoShape)
             .padding(horizontal = 16.dp, vertical = 14.dp),
     ) {
@@ -707,10 +775,19 @@ private fun QuickPolicyRow(state: AppState, group: ProxyGroup, showDivider: Bool
     )
 }
 
+private fun formatDuration(totalSec: Long): String {
+    val h = totalSec / 3600
+    val m = (totalSec % 3600) / 60
+    val s = totalSec % 60
+    return String.format(Locale.US, "%02d:%02d:%02d", h, m, s)
+}
+
 @Composable
 private fun HeroCard(
     state: AppState,
     connecting: Boolean,
+    elapsedSec: Long,
+    rootFlavor: String?,
     traffic: TrafficSnapshot,
     exitLabel: String,
     exitUnavailable: Boolean = false,
@@ -734,8 +811,6 @@ private fun HeroCard(
     val engineReady = state.engineReady
     val shape = HeroShape
     val isRoot = state.runMode == RunMode.ROOT
-    val modeText = Defaults.modeLabels[state.mode] ?: state.mode
-    // 主状态呼吸感：连接中/已连接时开关轻微缩放，未连接静止。
     val pulseTransition = rememberInfiniteTransition(label = "heroPulse")
     val pulse by pulseTransition.animateFloat(
         initialValue = 1f,
@@ -743,19 +818,13 @@ private fun HeroCard(
         animationSpec = infiniteRepeatable(animation = tween(1600), repeatMode = RepeatMode.Reverse),
         label = "heroPulseScale",
     )
-    // 启停过渡：点击后立即进入 loading，直到连接态翻转或 connecting 回落；
-    // 15 秒兜底清掉，避免启动失败且状态未变化时开关被永久禁用。
     var pendingToggle by remember { mutableStateOf(false) }
     var sawConnecting by remember { mutableStateOf(false) }
     val transitioning = connecting || pendingToggle
     LaunchedEffect(connected) { pendingToggle = false }
     LaunchedEffect(connecting) {
-        if (connecting) {
-            sawConnecting = true
-        } else if (sawConnecting) {
-            sawConnecting = false
-            pendingToggle = false
-        }
+        if (connecting) sawConnecting = true
+        else if (sawConnecting) { sawConnecting = false; pendingToggle = false }
     }
     LaunchedEffect(pendingToggle) {
         if (pendingToggle) {
@@ -764,67 +833,97 @@ private fun HeroCard(
         }
     }
 
+    var showLan by rememberSaveable { mutableStateOf(false) }
+    val probe = exitProbe?.takeIf { it.viaProxy == connected }
+    val probeFailed = connected && probeError != null
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(shape)
-            .background(c.surface)
-            .border(Dp.Hairline, if (connected) c.accent.copy(alpha = 0.35f) else c.glassBorder, shape)
-            .padding(horizontal = 18.dp, vertical = 18.dp),
+            .background(c.surface.copy(alpha = c.cardAlpha))
+            .border(
+                width = if (connected && !exitUnavailable) 1.dp else Dp.Hairline,
+                color = if (connected && !exitUnavailable) c.accent.copy(alpha = 0.40f) else c.glassBorder,
+                shape = shape,
+            )
+            .padding(horizontal = 16.dp, vertical = 16.dp),
     ) {
-        // 1) 连接状态 + 52dp 开关
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        // 1) 状态胶囊 + 元信息 chips + 54dp 圆形电源键
+        Row(verticalAlignment = Alignment.Top) {
             Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                val statusBg = when {
+                    exitUnavailable -> c.badSoft
+                    connected -> c.okSoft
+                    connecting -> c.warnSoft
+                    else -> c.surface3.copy(alpha = 0.72f)
+                }
+                val statusFg = when {
+                    exitUnavailable -> c.bad
+                    connected -> c.ok
+                    connecting -> c.warn
+                    else -> c.text2
+                }
+                val statusLabel = when {
+                    exitUnavailable -> "连接异常"
+                    connected -> "已连接 · ${formatDuration(elapsedSec)}"
+                    connecting -> "连接中…"
+                    else -> "未连接"
+                }
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(statusBg)
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Box(
                         Modifier
-                            .size(9.dp)
+                            .size(7.dp)
                             .clip(CircleShape)
-                            .background(
-                                when {
-                                    exitUnavailable -> c.bad
-                                    connected -> c.ok
-                                    connecting -> c.warn
-                                    else -> c.text3
-                                },
-                            ),
+                            .background(statusFg),
                     )
-                    Spacer(Modifier.width(8.dp))
+                    Spacer(Modifier.width(6.dp))
                     Text(
-                        text = when {
-                            exitUnavailable -> "连接异常"
-                            connected -> "已连接"
-                            connecting -> "连接中…"
-                            else -> "未连接"
-                        },
-                        color = c.text,
-                        fontSize = 21.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = (-0.4).sp,
+                        text = statusLabel,
+                        color = statusFg,
+                        style = TabularStyle.copy(fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold),
+                        maxLines = 1,
                     )
-                    Spacer(Modifier.width(8.dp))
-                    ModePill(text = if (isRoot) "Root" else "免 Root", isRoot = isRoot)
                 }
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = when {
-                        exitUnavailable -> "无可用节点，请更新订阅或切换配置档案"
-                        connected && engineReady && isRoot -> "$modeText · Root 模式接管全部流量"
-                        connected && engineReady -> "$modeText · 本机代理模式"
-                        connected -> modeText
-                        connecting -> "正在启动连接服务…"
-                        else -> "点击右侧开关开启连接"
-                    },
-                    color = if (connected && !exitUnavailable) c.accent else c.text3,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 2,
-                )
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val modeChipText = when {
+                        isRoot && !rootFlavor.isNullOrBlank() -> "Root · $rootFlavor"
+                        isRoot -> "Root 模式"
+                        else -> "免 Root"
+                    }
+                    HeroMetaChip(
+                        text = modeChipText,
+                        bg = if (isRoot) c.accentSoft else c.surface3.copy(alpha = 0.72f),
+                        fg = if (isRoot) c.accent else c.text2,
+                    )
+                    if (state.tailscale.enabled) {
+                        HeroMetaChip(
+                            text = "Tailscale 共存",
+                            bg = c.okSoft,
+                            fg = c.ok,
+                        )
+                    }
+                    HeroMetaChip(
+                        text = "端口 ${MihomoRuntime.API_PORT}",
+                        bg = c.surface3.copy(alpha = 0.72f),
+                        fg = c.text2,
+                    )
+                }
             }
             Spacer(Modifier.width(12.dp))
             Box(
                 modifier = Modifier
-                    .size(52.dp)
+                    .size(54.dp)
                     .scale(if (connected || connecting) pulse else 1f)
                     .shadow(
                         elevation = if (connected) 12.dp else 2.dp,
@@ -834,7 +933,7 @@ private fun HeroCard(
                     )
                     .clip(CircleShape)
                     .background(
-                        brush = if (connected) Brush.linearGradient(listOf(c.accent, c.accent2)) else SolidColor(c.surface3),
+                        brush = if (connected) Brush.linearGradient(listOf(c.accent, c.accent2)) else SolidColor(c.surface3.copy(alpha = 0.85f)),
                         shape = CircleShape,
                     )
                     .border(Dp.Hairline, if (connected) Color.Transparent else c.glassBorder, CircleShape)
@@ -856,384 +955,287 @@ private fun HeroCard(
                         imageVector = Icons.Filled.PowerSettingsNew,
                         contentDescription = "连接开关",
                         tint = if (connected) Color.White else c.text2,
-                        modifier = Modifier.size(25.dp),
+                        modifier = Modifier.size(26.dp),
                     )
                 }
             }
         }
 
-        Spacer(Modifier.height(16.dp))
+        if (!isRoot) {
+            val proxySnap = localProxySnapshot(
+                wifiHttpPort = state.general.wifiHttpPort,
+                wifiSocks5Port = state.general.wifiSocks5Port,
+                allowLan = state.general.allowWifiAccess,
+                lanIpv4 = lanInfo?.ipv4,
+                connected = connected && engineReady,
+                runtimeMixedPort = MihomoRuntime.MIXED_PORT,
+            )
+            var showPortGuide by rememberSaveable { mutableStateOf(false) }
+            Spacer(Modifier.height(12.dp))
+            LocalProxyPortBlock(
+                snapshot = proxySnap,
+                connected = connected,
+                onGuide = { showPortGuide = true },
+            )
+            if (showPortGuide) {
+                PortModeGuideDialog(
+                    snapshot = proxySnap,
+                    allowLan = state.general.allowWifiAccess,
+                    onDismiss = { showPortGuide = false },
+                )
+            }
+        }
 
-        // 2) 三模式分段器
+        Spacer(Modifier.height(14.dp))
+
+        // 2) 模式分段器
         SegmentedToggle(
             options = dashModeLabels,
             selectedIndex = dashModes.indexOf(state.mode).coerceAtLeast(0),
             onSelect = { idx -> onSelectMode(dashModes[idx]) },
         )
 
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(12.dp))
 
-        // 3) WAN ↔ LAN 骨架卡
-        WanLanSkeletonCard(
-            connected = connected,
-            exitLabel = exitLabel,
-            exitUnavailable = exitUnavailable,
-            exitGroupName = exitGroupName,
-            delayMs = delayMs,
-            delayColor = if (delayColor == Color.Unspecified) c.text3 else delayColor,
-            lanInfo = lanInfo,
-            lanSharingOn = state.general.allowWifiAccess,
-            exitProbe = exitProbe,
-            probeLoading = probeLoading,
-            probeError = probeError,
-            onWanDetail = onWanDetail,
-            onLanDetail = onLanDetail,
-            onExitClick = onExitClick,
-            onDelayClick = onDelayClick,
-        )
-
-        Spacer(Modifier.height(16.dp))
-        HorizontalDivider(thickness = Dp.Hairline, color = c.line)
-
-        // 4) 横排上下行速率
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 14.dp),
-            verticalAlignment = Alignment.Bottom,
-        ) {
-            Column {
-                Text(text = "↓ 下行", color = c.text3, fontSize = 11.5.sp)
-                Text(
-                    text = formatSpeed(if (connected && engineReady) traffic.downBytesPerSec else 0L),
-                    color = c.text,
-                    style = TabularStyle.copy(fontSize = 18.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.3).sp),
-                )
-            }
-            Spacer(Modifier.width(26.dp))
-            Column {
-                Text(text = "↑ 上行", color = c.text3, fontSize = 11.5.sp)
-                Text(
-                    text = formatSpeed(if (connected && engineReady) traffic.upBytesPerSec else 0L),
-                    color = c.text,
-                    style = TabularStyle.copy(fontSize = 18.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.3).sp),
-                )
-            }
-            Spacer(Modifier.weight(1f))
-            Text(
-                text = if (connected && engineReady) "实时速率" else "尚未接管流量",
-                color = c.text3,
-                fontSize = 11.sp,
-            )
-        }
-    }
-}
-
-/**
- * WAN↔LAN 骨架卡（HERO-141）：点 ⇄ 图标或 WAN/LAN 标签互切上下位置，
- * 「详情」弹窗入口保留不变。未连接时 WAN 只标直连出口、不并列已选节点名；
- * 已连接但探针失败时显式降级为「探测失败/连接异常」，不显示直连 IP，
- * 延迟未知显式标注。
- */
-@Composable
-private fun WanLanSkeletonCard(
-    connected: Boolean,
-    exitLabel: String,
-    exitUnavailable: Boolean,
-    exitGroupName: String,
-    delayMs: Int,
-    delayColor: Color,
-    lanInfo: LanInfo?,
-    lanSharingOn: Boolean,
-    exitProbe: ExitProbeInfo?,
-    probeLoading: Boolean,
-    probeError: String? = null,
-    onWanDetail: () -> Unit,
-    onLanDetail: () -> Unit,
-    onExitClick: () -> Unit,
-    onDelayClick: () -> Unit,
-) {
-    val c = LocalQyColors.current
-    val innerShape = RoundedCornerShape(20.dp)
-    var wanFirst by rememberSaveable { mutableStateOf(true) }
-    val toggleOrder = { wanFirst = !wanFirst }
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(innerShape)
-            .background(c.surface2)
-            .border(Dp.Hairline, c.line, innerShape)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-    ) {
-        if (wanFirst) {
-            WanSection(
-                connected = connected,
-                exitLabel = exitLabel,
-                exitUnavailable = exitUnavailable,
-                exitGroupName = exitGroupName,
-                delayMs = delayMs,
-                delayColor = delayColor,
-                exitProbe = exitProbe,
-                probeLoading = probeLoading,
-                probeError = probeError,
-                onToggleOrder = toggleOrder,
-                onWanDetail = onWanDetail,
-                onExitClick = onExitClick,
-                onDelayClick = onDelayClick,
-            )
-        } else {
-            LanSection(
-                lanInfo = lanInfo,
-                lanSharingOn = lanSharingOn,
-                onToggleOrder = toggleOrder,
-                onLanDetail = onLanDetail,
-            )
-        }
-
-        // 中段双向链路：⇄ 图标可点互切 WAN/LAN 位置
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(34.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            HorizontalDivider(
-                thickness = Dp.Hairline,
-                color = if (connected && !exitUnavailable) c.accent.copy(alpha = 0.45f) else c.lineStrong,
-                modifier = Modifier.padding(horizontal = 26.dp),
-            )
-            Box(
-                modifier = Modifier
-                    .size(30.dp)
-                    .clip(CircleShape)
-                    .background(if (connected && !exitUnavailable) c.accentSoft else c.surface3)
-                    .border(
-                        Dp.Hairline,
-                        if (connected && !exitUnavailable) c.accent.copy(alpha = 0.4f) else c.line,
-                        CircleShape,
-                    )
-                    .clickable { toggleOrder() },
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.SwapHoriz,
-                    contentDescription = "互切 WAN 与 LAN 位置",
-                    tint = if (connected && !exitUnavailable) c.accent else c.text3,
-                    modifier = Modifier.size(17.dp),
-                )
-            }
-        }
-
-        if (wanFirst) {
-            LanSection(
-                lanInfo = lanInfo,
-                lanSharingOn = lanSharingOn,
-                onToggleOrder = toggleOrder,
-                onLanDetail = onLanDetail,
-            )
-        } else {
-            WanSection(
-                connected = connected,
-                exitLabel = exitLabel,
-                exitUnavailable = exitUnavailable,
-                exitGroupName = exitGroupName,
-                delayMs = delayMs,
-                delayColor = delayColor,
-                exitProbe = exitProbe,
-                probeLoading = probeLoading,
-                probeError = probeError,
-                onToggleOrder = toggleOrder,
-                onWanDetail = onWanDetail,
-                onExitClick = onExitClick,
-                onDelayClick = onDelayClick,
-            )
-        }
-    }
-}
-
-/** 出口段（右对齐）：标签可点互切，详情 chip 独立打开公网 IP 弹窗。 */
-@Composable
-private fun WanSection(
-    connected: Boolean,
-    exitLabel: String,
-    exitUnavailable: Boolean,
-    exitGroupName: String,
-    delayMs: Int,
-    delayColor: Color,
-    exitProbe: ExitProbeInfo?,
-    probeLoading: Boolean,
-    probeError: String?,
-    onToggleOrder: () -> Unit,
-    onWanDetail: () -> Unit,
-    onExitClick: () -> Unit,
-    onDelayClick: () -> Unit,
-) {
-    val c = LocalQyColors.current
-    // 只认与当前连接态同源的探针结果：连接态只显代理出口，未连接只显直连出口。
-    val probe = exitProbe?.takeIf { it.viaProxy == connected }
-    val probeFailed = connected && probeError != null
-    Row(modifier = Modifier.fillMaxWidth()) {
-        Spacer(Modifier.weight(1f))
+        // 3) WAN / LAN 内嵌玻璃卡（点 WAN/LAN 互切）
+        val innerShape = RoundedCornerShape(18.dp)
+        val innerBg = if (c.isDark) c.surface2.copy(alpha = 0.55f) else c.surface2.copy(alpha = 0.68f)
         Column(
-            modifier = Modifier.fillMaxWidth(0.86f),
-            horizontalAlignment = Alignment.End,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(innerShape)
+                .background(innerBg)
+                .border(Dp.Hairline, c.glassBorder, innerShape)
+                .padding(horizontal = 14.dp, vertical = 12.dp),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
-                        .clickable { onToggleOrder() }
-                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                        .clickable {
+                            haptics.tick()
+                            showLan = !showLan
+                        }
+                        .padding(horizontal = 2.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Public,
-                        contentDescription = null,
-                        tint = c.accent,
-                        modifier = Modifier.size(15.dp),
-                    )
-                    Spacer(Modifier.width(5.dp))
                     Text(
-                        text = if (connected) "出口 · WAN ⇄" else "直连出口 · WAN ⇄",
+                        text = if (showLan) "LAN" else "WAN",
                         color = c.text2,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Icon(
+                        imageVector = Icons.Rounded.SwapHoriz,
+                        contentDescription = "切换 WAN / LAN",
+                        tint = c.text3,
+                        modifier = Modifier.size(14.dp),
                     )
                 }
-                Spacer(Modifier.width(8.dp))
-                DetailChip(text = "详情", onClick = onWanDetail)
+                Spacer(Modifier.weight(1f))
+                if (showLan) {
+                    HeroMetaChip(text = "内网", bg = c.surface3.copy(alpha = 0.72f), fg = c.text2)
+                    Spacer(Modifier.width(6.dp))
+                    DetailChip(text = "详情", onClick = onLanDetail)
+                } else {
+                    HeroMetaChip(
+                        text = if (connected) "出口" else "直连",
+                        bg = c.surface3.copy(alpha = 0.72f),
+                        fg = c.text2,
+                    )
+                    if (connected && !exitUnavailable && delayMs > 0) {
+                        Spacer(Modifier.width(6.dp))
+                        val dColor = if (delayColor == Color.Unspecified) c.warn else delayColor
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(dColor.copy(alpha = 0.16f))
+                                .clickable { onDelayClick() }
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                        ) {
+                            Text(
+                                text = "$delayMs ms",
+                                color = dColor,
+                                style = TabularStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    DetailChip(text = "详情", onClick = onWanDetail)
+                }
             }
-            Spacer(Modifier.height(3.dp))
-            Text(
-                text = when {
-                    exitUnavailable -> "无可用节点"
-                    probeFailed -> "探测失败/连接异常"
-                    connected -> exitLabel
-                    probe != null -> probe.ipv4
-                    probeLoading -> "直连出口探测中…"
-                    probeError != null -> "直连出口探测失败"
-                    else -> "直连出口待探测"
-                },
-                color = if (exitUnavailable || probeFailed) c.bad else c.text,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = (-0.2).sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                textAlign = TextAlign.End,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable { if (connected) onExitClick() else onWanDetail() }
-                    .padding(horizontal = 4.dp, vertical = 2.dp),
-            )
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = when {
-                        probeFailed -> "未能确认代理出口，未显示直连 IP"
-                        connected -> probe?.ipv4
-                            ?: if (probeLoading) "公网 IP 探测中…" else "公网 IP 待探测"
-                        else -> "未连接 · 当前为直连"
-                    },
-                    color = if (probeFailed) c.bad else c.text3,
-                    fontSize = 11.5.sp,
-                    style = TabularStyle,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+
+            Spacer(Modifier.height(10.dp))
+
+            if (showLan) {
+                WanKvRow(
+                    label = "IP",
+                    value = lanInfo?.ipv4 ?: "未检测到内网 IP",
+                    isMono = true,
+                    onClick = onLanDetail,
                 )
-                Spacer(Modifier.width(8.dp))
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(c.surface3)
-                        .clickable { onDelayClick() }
-                        .padding(horizontal = 8.dp, vertical = 3.dp),
-                ) {
-                    Text(
-                        text = when {
-                            probeFailed || !connected || exitUnavailable || delayMs == 0 -> "延迟未知"
-                            else -> "延迟 $delayMs ms"
-                        },
-                        color = delayColor,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        style = TabularStyle,
-                    )
+                Spacer(Modifier.height(6.dp))
+                WanKvRow(
+                    label = "接口",
+                    value = lanInfo?.interfaceName ?: "无",
+                    isMono = true,
+                    onClick = onLanDetail,
+                )
+            } else {
+                val ipText = when {
+                    exitUnavailable -> "无可用节点"
+                    probeFailed -> "探测失败"
+                    probe != null -> probe.ipv4
+                    probeLoading -> "探测中…"
+                    else -> "待探测"
                 }
-            }
-            if (connected && exitGroupName.isNotBlank() && !exitUnavailable) {
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    text = exitGroupName,
-                    color = c.text3,
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    textAlign = TextAlign.End,
+                val regionText = when {
+                    exitUnavailable -> "请切换节点或检查订阅"
+                    probeFailed -> "未确认代理出口"
+                    probe != null -> {
+                        val loc = listOf(probe.country, probe.region, probe.city)
+                            .filter { it.isNotBlank() }
+                            .distinct()
+                            .joinToString("-")
+                        loc.ifBlank { if (connected) exitLabel else "本地直连" }
+                    }
+                    connected -> exitLabel
+                    else -> "本地直连"
+                }
+                WanKvRow(
+                    label = "IP",
+                    value = ipText,
+                    valueColor = if (exitUnavailable || probeFailed) c.bad else c.text,
+                    isMono = true,
+                    onClick = onWanDetail,
+                )
+                Spacer(Modifier.height(6.dp))
+                WanKvRow(
+                    label = "地区",
+                    value = regionText,
+                    valueColor = if (exitUnavailable || probeFailed) c.bad else c.text,
+                    isMono = false,
+                    onClick = { if (connected) onExitClick() else onWanDetail() },
                 )
             }
         }
-    }
-}
 
-/** 内网段（左对齐）：标签可点互切，详情 chip 独立打开 LAN 弹窗。 */
-@Composable
-private fun LanSection(
-    lanInfo: LanInfo?,
-    lanSharingOn: Boolean,
-    onToggleOrder: () -> Unit,
-    onLanDetail: () -> Unit,
-) {
-    val c = LocalQyColors.current
-    Row(modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.fillMaxWidth(0.86f)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { onToggleOrder() }
-                        .padding(horizontal = 4.dp, vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Lan,
-                        contentDescription = null,
-                        tint = c.accent2,
-                        modifier = Modifier.size(15.dp),
-                    )
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        text = "内网 · LAN ⇄",
-                        color = c.text2,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-                Spacer(Modifier.width(8.dp))
-                DetailChip(text = "详情", onClick = onLanDetail)
-            }
-            Spacer(Modifier.height(3.dp))
-            Text(
-                text = lanInfo?.ipv4 ?: "未获取内网地址",
-                color = c.text,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = (-0.2).sp,
-                style = TabularStyle,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+        Spacer(Modifier.height(10.dp))
+
+        // 4) 下行实时 / 上行实时 双槽位
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            SpeedTile(
+                label = "下行实时",
+                value = formatSpeed(if (connected && engineReady) traffic.downBytesPerSec else 0L),
+                modifier = Modifier.weight(1f),
             )
+            SpeedTile(
+                label = "上行实时",
+                value = formatSpeed(if (connected && engineReady) traffic.upBytesPerSec else 0L),
+                modifier = Modifier.weight(1f),
+            )
+        }
+
+        if (!connected && !connecting) {
+            Spacer(Modifier.height(8.dp))
             Text(
-                text = listOfNotNull(
-                    lanInfo?.interfaceName?.takeIf { it.isNotBlank() },
-                    if (lanSharingOn) "局域网共享已开启 :${MihomoRuntime.MIXED_PORT}" else "局域网共享未开启",
-                ).joinToString(" · "),
+                text = if (isRoot) "未连接 · 点击右上角开关启动 Root 内核" else "未连接 · 点击右上角开关启动代理",
                 color = c.text3,
                 fontSize = 11.5.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth(),
+                textAlign = TextAlign.Center,
             )
         }
+    }
+}
+
+@Composable
+private fun HeroMetaChip(text: String, bg: Color, fg: Color) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(bg)
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+    ) {
+        Text(
+            text = text,
+            color = fg,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun WanKvRow(
+    label: String,
+    value: String,
+    valueColor: Color = Color.Unspecified,
+    isMono: Boolean,
+    onClick: () -> Unit,
+) {
+    val c = LocalQyColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(6.dp))
+            .clickable { onClick() }
+            .padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = label,
+            color = c.text2,
+            fontSize = 13.sp,
+            modifier = Modifier.width(44.dp),
+        )
+        Text(
+            text = value,
+            color = if (valueColor == Color.Unspecified) c.text else valueColor,
+            style = if (isMono) TabularStyle.copy(fontSize = 15.5.sp, fontWeight = FontWeight.Bold) else TextStyle(fontSize = 15.5.sp, fontWeight = FontWeight.Bold),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.End,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
+private fun SpeedTile(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier,
+) {
+    val c = LocalQyColors.current
+    val shape = RoundedCornerShape(14.dp)
+    val bg = if (c.isDark) c.surface2.copy(alpha = 0.55f) else c.surface2.copy(alpha = 0.68f)
+    Row(
+        modifier = modifier
+            .clip(shape)
+            .background(bg)
+            .border(Dp.Hairline, c.glassBorder, shape)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = label,
+            color = c.text3,
+            fontSize = 11.5.sp,
+            maxLines = 1,
+        )
         Spacer(Modifier.weight(1f))
+        Text(
+            text = value,
+            color = c.text,
+            style = TabularStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.Bold),
+            maxLines = 1,
+        )
     }
 }
 
@@ -1257,6 +1259,7 @@ private fun LoonStatCard(
     title: String,
     count: Int,
     icon: ImageVector,
+    iconTint: Color = Color.Unspecified,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
@@ -1265,7 +1268,7 @@ private fun LoonStatCard(
         modifier = modifier
             .height(108.dp)
             .clip(BentoShape)
-            .background(c.surface)
+            .background(c.surface.copy(alpha = c.cardAlpha))
             .border(Dp.Hairline, c.glassBorder, BentoShape)
             .clickable { onClick() }
             .padding(horizontal = 13.dp, vertical = 12.dp),
@@ -2021,7 +2024,7 @@ private fun BentoCard(
     Column(
         modifier = modifier
             .clip(shape)
-            .background(c.surface)
+            .background(c.surface.copy(alpha = c.cardAlpha))
             .border(Dp.Hairline, c.glassBorder, shape)
             .clickable { onClick() }
             .padding(14.dp),
@@ -2068,7 +2071,7 @@ private fun ShortcutCard(item: ShortcutItem, modifier: Modifier = Modifier) {
     Column(
         modifier = modifier
             .clip(shape)
-            .background(c.surface)
+            .background(c.surface.copy(alpha = c.cardAlpha))
             .border(Dp.Hairline, c.glassBorder, shape)
             .clickable { item.onClick() }
             .padding(horizontal = 13.dp, vertical = 11.dp),
