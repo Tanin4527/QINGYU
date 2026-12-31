@@ -375,8 +375,8 @@ else:
 app_gradle = (ROOT / "app/build.gradle.kts").read_text(encoding="utf-8")
 for needle in [
     'applicationId = "cc.tanin.qingyu"',
-    'versionName = "0.3.38"',
-    "versionCode = 46",
+    'versionName = "0.4.0-beta1"',
+    "versionCode = 47",
     "compileSdk = 35",
     "minSdk = 26",
     "targetSdk = 35",
@@ -408,9 +408,9 @@ for needle in ["cc.tanin.qingyu.core.model.**", "cc.tanin.qingyu.core.net.**", "
 
 # 版本号一致性（gradle / Defaults.APP_VERSION / YamlExporter / SubscriptionFetcher UA）
 ver_files = {
-    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.3.38"',
-    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.3.38"',
-    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.3.38 (Android)",
+    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.4.0-beta1"',
+    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.4.0-beta1"',
+    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.4.0-beta1 (Android)",
 }
 for rel_path, needle in ver_files.items():
     p = ROOT / rel_path
@@ -510,23 +510,31 @@ else:
 if not (ROOT / "app/src/main/java/cc/tanin/qingyu/ui/screens/ConnectionsScreen.kt").exists():
     errors.append("缺少 ui/screens/ConnectionsScreen.kt（实时连接页）")
 
-# 切 Tab 叠影修复：NavHost 使用无过渡动画 + 每个页面根容器有 background(c.bg)
+# 切 Tab 叠影修复：NavHost 无过渡动画；页面根须有背景（不透明 c.bg，或 Color.Transparent 透出全局玻璃底）。
 nav_host = ROOT / "app/src/main/java/cc/tanin/qingyu/ui/QingyuNavHost.kt"
 if nav_host.exists():
     nh_text = nav_host.read_text(encoding="utf-8")
     for needle in ["EnterTransition.None", "ExitTransition.None"]:
         if needle not in nh_text:
             errors.append(f"QingyuNavHost.kt 未使用 {needle}（切 Tab 叠影修复）")
+    if "QyGlassBackdrop" not in nh_text:
+        errors.append("QingyuNavHost.kt 缺少 QyGlassBackdrop（全局液态玻璃底）")
 screens_dir = ROOT / "app/src/main/java/cc/tanin/qingyu/ui/screens"
 bg_missing = []
 bg_targets = sorted(screens_dir.glob("*Screen.kt")) + [screens_dir / "SettingsSubpages.kt"]
-for p in bg_targets:
-    if not p.exists():
+for sp in bg_targets:
+    if not sp.exists():
         continue
-    if ".background(c.bg)" not in p.read_text(encoding="utf-8"):
-        bg_missing.append(p.name)
+    text = sp.read_text(encoding="utf-8")
+    has_opaque = ".background(c.bg)" in text
+    has_glass = "Color.Transparent" in text and ".background(" in text
+    if not (has_opaque or has_glass):
+        bg_missing.append(sp.name)
 if bg_missing:
-    errors.append("以下页面根容器缺少不透明背景 .background(c.bg)：" + "、".join(bg_missing))
+    errors.append(
+        "以下页面根容器缺少背景（.background(c.bg) 或不透明→透明透出玻璃的 Color.Transparent）："
+        + "、".join(bg_missing)
+    )
 
 # 启动图标（v0.2.1）：4 套可切换羽毛图标（dark / light / glass / gold）+ activity-alias + 通知小图标
 ICON_KEYS = ["dark", "light", "glass", "gold"]
@@ -1187,8 +1195,8 @@ else:
 if "relay · 链式代理" not in (ROOT / "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt").read_text(encoding="utf-8"):
     errors.append("Defaults.kt 缺少（v0.3.1 策略组类型）：relay · 链式代理")
 
-if '请确认安装的是含 arm64-v8a 内核的 0.3.38 安装包' not in engine_text:
-    errors.append("MihomoEngine.kt 缺少（v0.3.1 版本文案）：0.3.38 安装包")
+if '请确认安装的是含 arm64-v8a 内核的 0.4.0-beta1 安装包' not in engine_text:
+    errors.append("MihomoEngine.kt 缺少（v0.3.1 版本文案）：0.4.0-beta1 安装包")
 
 # ---------------------------------------------------------------- v0.3.2 五大防呆功能
 rg_file = engine_dir / "RuntimeGuardrails.kt"
