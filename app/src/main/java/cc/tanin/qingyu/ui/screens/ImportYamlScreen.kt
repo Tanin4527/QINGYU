@@ -156,6 +156,8 @@ fun ImportYamlScreen(
         if (uri != null) onImportUri(uri)
     }
 
+    // Lint 误报：producer lambda 内已有 value = ...，但检查器未能识别（见赋值行）
+    @Suppress("ProduceStateDoesNotAssignValue")
     val profilesState = produceState(
         initialValue = emptyList<ProfileMeta>(),
         state.customYamlProfileId,
@@ -166,6 +168,8 @@ fun ImportYamlScreen(
     }
     val profiles = profilesState.value
 
+    // Lint 误报：producer lambda 内已有 value = ...，但检查器未能识别（见赋值行）
+    @Suppress("ProduceStateDoesNotAssignValue")
     val statsState = produceState(
         initialValue = CustomYaml.Stats(),
         state.useCustomYaml,

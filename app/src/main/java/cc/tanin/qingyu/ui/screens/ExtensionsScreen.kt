@@ -68,6 +68,8 @@ fun ExtensionsScreen(
     onTogglePlugin: (String) -> Unit,
     onDeletePlugin: (String) -> Unit,
     onToast: (String) -> Unit,
+    /** 从设置页某个扩展入口进入时定位到对应段：rewrite / script / plugin / deeplink；空串表示顶部。 */
+    initialSection: String = "",
 ) {
     val c = LocalQyColors.current
     val clipboard = LocalClipboardManager.current
@@ -102,6 +104,16 @@ fun ExtensionsScreen(
     val scriptHeaderIndex = rewriteHeaderIndex + 1 + maxOf(1, state.rewrites.size)
     val pluginHeaderIndex = scriptHeaderIndex + 1 + maxOf(1, state.scripts.size) + 1
     val deeplinkHeaderIndex = pluginHeaderIndex + 1 + maxOf(1, state.plugins.size) + 1
+    LaunchedEffect(initialSection) {
+        val target = when (initialSection) {
+            "rewrite" -> rewriteHeaderIndex
+            "script" -> scriptHeaderIndex
+            "plugin" -> pluginHeaderIndex
+            "deeplink" -> deeplinkHeaderIndex
+            else -> null
+        }
+        if (target != null) listState.scrollToItem(target)
+    }
 
     LazyColumn(
         state = listState,

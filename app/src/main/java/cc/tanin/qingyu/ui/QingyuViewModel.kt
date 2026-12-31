@@ -84,6 +84,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -452,6 +453,10 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     /** 最近一次导入的损失报告，供报告页展示 */
     private val _lastImportReport = MutableStateFlow(LossReport.EMPTY)
     val lastImportReport = _lastImportReport.asStateFlow()
+
+    /** 最近一次导入的概览文字（档案名 / 来源 / 大小 / 行数 / 摘要），供转换报告页「概览」展示。 */
+    private val _lastImportSummary = MutableStateFlow("")
+    val lastImportSummary = _lastImportSummary.asStateFlow()
     val yamlImporting: StateFlow<Boolean> = _yamlImporting.asStateFlow()
 
     /** v0.2.3：配置档案列表版本号（增 / 删 / 改 / 激活后自增，供「配置管理与导入」页刷新）。 */
@@ -803,11 +808,15 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun mutate(transform: (AppState) -> AppState) {
-        val current = _state.value
-        val next = transform(current)
+        // 原子读改写：updateAndGet 内部用 CAS 循环，并发调用不会互相覆盖丢失更新。
+        // transform 必须无副作用（CAS 冲突时可能被重复执行）。
+        var current: AppState = _state.value
+        val next = _state.updateAndGet { cur ->
+            current = cur
+            transform(cur)
+        }
         // 避免「点了没变化」也生成新状态对象、触发整屏重组与写盘。
         if (next == current) return
-        _state.value = next
         // VM-55：latestState 与 DataStore 只接收剥离了估算假延迟的快照。
         val persistable = snapshotForPersist(next)
         qingyuApp.updateState(persistable)
@@ -2467,6 +2476,19 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                         reason = w,
                     )
                 }
+                _lastImportSummary.value = listOf(
+                    "档案「${meta.name}」",
+                    meta.sourceLabel,
+                    meta.sizeLabel,
+                    "${meta.lineCount} 行",
+                    meta.summary,
+                ).filter { it.isNotBlank() }.joinToString(" · ") +
+                    " · 转换/解析提醒 ${meta.warningCount} 条" +
+                    if (synced.groupCount > 0 || synced.ruleCount > 0) {
+                        " · 已同步策略组 ${synced.groupCount} 个、规则 ${synced.ruleCount} 条"
+                    } else {
+                        ""
+                    }
                 _lastImportReport.value = LossReport(items)
                 navigateTo("import_report")
                 // end of report block
