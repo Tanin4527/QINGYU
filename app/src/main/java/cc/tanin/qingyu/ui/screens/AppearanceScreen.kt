@@ -24,6 +24,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
@@ -42,9 +43,11 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import cc.tanin.qingyu.R
 import cc.tanin.qingyu.ui.components.GlassGroup
 import cc.tanin.qingyu.ui.components.GlassRow
 import cc.tanin.qingyu.ui.components.InfoNote
@@ -71,11 +74,13 @@ private val BgPresetLabels = linkedMapOf(
     "sunset" to "落日",
     "graphite" to "石墨",
 )
+// 预览必须与桌面实际图标一致：直接用与设置页相同的真实羽毛图标预览资源，
+// 不再用「羽」字 + 假渐变冒充（APPEAR-146）。
 private val IconStyles = listOf(
-    Triple("dark", "深色", Color(0xFF1C1F26) to Color(0xFF000000)),
-    Triple("light", "浅色", Color(0xFFFFFFFF) to Color(0xFFE9EBF0)),
-    Triple("glass", "玻璃", Color(0xFFBFE3FF) to Color(0xFF7CC4FF)),
-    Triple("gold", "金色", Color(0xFFFFD98A) to Color(0xFFF5A623)),
+    Triple("dark", "深色", R.drawable.ic_preview_dark),
+    Triple("light", "浅色", R.drawable.ic_preview_light),
+    Triple("glass", "玻璃", R.drawable.ic_preview_glass),
+    Triple("gold", "金色", R.drawable.ic_preview_gold),
 )
 
 /**
@@ -285,31 +290,35 @@ fun AppearanceScreen(
                 modifier = Modifier.padding(15.dp),
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                IconStyles.forEach { (key, label, gradient) ->
+                IconStyles.forEach { (key, label, previewRes) ->
                     val selected = (appearance.iconStyle.ifBlank { appIcon }) == key
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Box(
                             modifier = Modifier
                                 .size(56.dp)
                                 .clip(RoundedCornerShape(14.dp))
-                                .background(Brush.verticalGradient(listOf(gradient.first, gradient.second)))
-                                .border(
-                                    width = if (selected) 2.5.dp else 0.5.dp,
-                                    color = if (selected) c.accent else c.lineStrong,
-                                    shape = RoundedCornerShape(14.dp),
-                                )
                                 .clickable {
+                                    // 已选中再点不重复切别名，避免无谓的组件状态写入。
+                                    if (selected) return@clickable
                                     haptics.tick()
                                     update(appearance.copy(iconStyle = key))
                                     onSetAppIcon(key)
                                 },
-                            contentAlignment = Alignment.Center,
                         ) {
-                            Text(
-                                text = "羽",
-                                color = if (key == "light" || key == "glass") Color(0xFF111318) else Color(0xFFFFFFFF),
-                                fontSize = 24.sp,
-                                fontWeight = FontWeight.Bold,
+                            Image(
+                                painter = painterResource(id = previewRes),
+                                contentDescription = "桌面图标预览：$label",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .border(
+                                        width = if (selected) 2.5.dp else 0.5.dp,
+                                        color = if (selected) c.accent else c.lineStrong,
+                                        shape = RoundedCornerShape(14.dp),
+                                    ),
                             )
                         }
                         Spacer(Modifier.height(5.dp))
@@ -323,6 +332,8 @@ fun AppearanceScreen(
                 }
             }
         }
+
+        InfoNote("预览与桌面实际图标一致。切换后选择已保存、新图标立即启用；旧入口会在离开 App 后移除，避免切换时退出到桌面，桌面图标刷新可能稍有延迟。")
 
         Spacer(Modifier.height(16.dp))
         SectionHeader(title = "触感反馈")
@@ -488,6 +499,7 @@ private fun RgbSlider(label: String, value: Float, onChange: (Float) -> Unit) {
     )
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AppearanceSlider(
     label: String,
@@ -503,6 +515,15 @@ private fun AppearanceSlider(
             value = value.coerceIn(range.start, range.endInclusive),
             onValueChange = onChange,
             valueRange = range,
+            // Material3 默认拇指是过长的竖条（APPEAR-146 真机反馈），改正常圆形拇指。
+            thumb = {
+                Box(
+                    modifier = Modifier
+                        .size(20.dp)
+                        .background(c.accent, CircleShape)
+                        .border(2.dp, c.surface, CircleShape),
+                )
+            },
             colors = SliderDefaults.colors(
                 thumbColor = c.accent,
                 activeTrackColor = c.accent,
