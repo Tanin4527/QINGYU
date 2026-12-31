@@ -36,6 +36,22 @@ object RootManager {
     /** UI-110：Magisk 安装目录；su 不在 PATH / 版本输出为空时靠它识别 Magisk。 */
     const val MAGISK_DIR = "/data/adb/magisk"
 
+    /**
+     * ROOT-136：已知 Root 管理器包名 -> 显示名，顺序即多包共存时的细化优先级。
+     * SukiSU Nova / KernelSU Next 等变体的 `su -v` 往往只报通用名（如 `3.0.0:KernelSU`），
+     * 须靠管理器包名区分；Kitsune Mask 隐藏后包名随机，此时回落版本关键词。
+     */
+    val knownManagerPackages: Map<String, String> = linkedMapOf(
+        "com.sukisu.nova" to "SukiSU Nova",
+        "com.sukisu.ultra" to "SukiSU Ultra",
+        "com.rifsxd.ksunext" to "KernelSU Next",
+        "io.github.huskydg.magisk" to "Kitsune Mask",
+        "me.weishu.kernelsu" to "KernelSU",
+        "me.bmax.apatch" to "APatch",
+        "com.topjohnwu.magisk" to "Magisk",
+        "com.topjohnwu.magisk.debug" to "Magisk",
+    )
+
     private val suPaths = listOf(
         "/system/bin/su",
         "/system/xbin/su",
@@ -73,18 +89,23 @@ object RootManager {
     fun checkRoot(): RootStatus {
         val found = suPaths.firstOrNull { path -> runCatching { java.io.File(path).exists() }.getOrDefault(false) }
         val versionOut = runSu(listOf("su", "-v"), timeoutSeconds = 2)
+        val versionCodeOut = runSu(listOf("su", "-V"), timeoutSeconds = 2)
         val idOut = runSu(listOf("su", "-c", "id"), timeoutSeconds = 2)
         val hasId = idOut.contains("uid=0")
         val available = hasId || versionOut.isNotBlank()
 
         // MAGISK-113：/data/adb 普通 App 权限不可见，File.exists() 会静默误判为 false；
-        // 已确认 uid=0 时改走 su 特权检测 /data/adb/{magisk,ksu,ap}。
-        val managerDirs = if (hasId) detectManagerDirsPrivileged() else emptySet()
+        // 已确认 uid=0 时改走 su 特权检测 /data/adb 目录特征与管理器包名（ROOT-136）。
+        val (managerDirs, installedPackages) =
+            if (hasId) detectManagerSignalsPrivileged() else emptySet<String>() to emptySet<String>()
         val manager = managerName(
             versionOut, idOut, found, available,
             magiskDirDetected = hasMagiskDir() || "magisk" in managerDirs,
             ksuDirDetected = "ksu" in managerDirs,
             apDirDetected = "ap" in managerDirs,
+            versionCodeOut = versionCodeOut,
+            managerDirs = managerDirs,
+            installedPackages = installedPackages,
         )
         val detail = when {
             available && manager == "Root" -> "已获得 Root 权限${if (versionOut.isNotBlank()) "（${versionOut.lineSequence().first()}）" else ""}"
@@ -107,13 +128,18 @@ object RootManager {
         val idOut = runSu(listOf("su", "-c", "id"), timeoutSeconds = 30)
         val granted = idOut.contains("uid=0")
         val versionOut = if (granted) runSu(listOf("su", "-v"), timeoutSeconds = 5) else ""
-        // MAGISK-113：同 checkRoot，已授权后经 su 特权检测管理器目录。
-        val managerDirs = if (granted) detectManagerDirsPrivileged() else emptySet()
+        val versionCodeOut = if (granted) runSu(listOf("su", "-V"), timeoutSeconds = 5) else ""
+        // MAGISK-113：同 checkRoot，已授权后经 su 特权检测管理器目录与包名（ROOT-136）。
+        val (managerDirs, installedPackages) =
+            if (granted) detectManagerSignalsPrivileged() else emptySet<String>() to emptySet<String>()
         val manager = managerName(
             versionOut, idOut, found, granted,
             magiskDirDetected = hasMagiskDir() || "magisk" in managerDirs,
             ksuDirDetected = "ksu" in managerDirs,
             apDirDetected = "ap" in managerDirs,
+            versionCodeOut = versionCodeOut,
+            managerDirs = managerDirs,
+            installedPackages = installedPackages,
         )
         val detail = if (granted && manager == "Root") {
             "已获得 Root 权限${if (versionOut.isNotBlank()) "（${versionOut.lineSequence().first()}）" else ""}"
@@ -137,23 +163,36 @@ object RootManager {
     ): Boolean = pathExists(MAGISK_DIR) || pathExists("$MAGISK_DIR/su")
 
     /**
-     * MAGISK-113：经 su 特权检测 /data/adb 下的管理器目录（magisk / ksu / ap），
-     * 返回存在的目录名集合。普通 App 权限下 /data/adb 不可见，[hasMagiskDir] 的
+     * MAGISK-113 / ROOT-136：经 su 特权检测 /data/adb 下的管理器目录特征
+     * （magisk / ksu / ksud / ap / apd）与已知管理器包名（/data/user/0/<包名>），
+     * 返回「目录名集合 to 包名集合」。普通 App 权限下 /data/adb 不可见，[hasMagiskDir] 的
      * File.exists() 会静默误判为 false，故已确认 uid=0 后必须走这条特权路径。
      * 调用方须已确认 uid=0，避免为检测额外触发授权弹窗；只读，不修改任何文件。
      */
-    private fun detectManagerDirsPrivileged(): Set<String> {
-        val out = runSu(
-            listOf("su", "-c", "for d in magisk ksu ap; do [ -e /data/adb/\$d ] && echo \$d; done"),
-            timeoutSeconds = 2,
-        )
-        return out.lineSequence().map { it.trim() }.filter { it in setOf("magisk", "ksu", "ap") }.toSet()
+    private fun detectManagerSignalsPrivileged(): Pair<Set<String>, Set<String>> {
+        val packages = knownManagerPackages.keys.joinToString(" ")
+        val script = "for d in magisk ksu ksud ap apd; do [ -e /data/adb/\$d ] && echo dir:\$d; done; " +
+            "for p in $packages; do [ -e /data/user/0/\$p ] && echo pkg:\$p; done"
+        val out = runSu(listOf("su", "-c", script), timeoutSeconds = 3)
+        val dirs = out.lineSequence().map { it.trim() }
+            .filter { it.startsWith("dir:") }.map { it.removePrefix("dir:") }
+            .filter { it in setOf("magisk", "ksu", "ksud", "ap", "apd") }.toSet()
+        val installed = out.lineSequence().map { it.trim() }
+            .filter { it.startsWith("pkg:") }.map { it.removePrefix("pkg:") }
+            .filter { it in knownManagerPackages }.toSet()
+        return dirs to installed
     }
 
     /**
-     * UI-110：Root 方案识别。KernelSU / APatch 的显式信号（版本输出、su 路径）优先，
-     * 避免残留的 Magisk 目录盖掉当前方案；其次 Magisk 版本 / su 路径 / [MAGISK_DIR] 目录；
-     * 都检测不到但 su 可用时回落为通用「Root」，不可用为 "none"。
+     * UI-110 / ROOT-136：Root 方案精准识别（纯函数，可 JVM 单测）。
+     *
+     * 优先级：① `su -v` / `su -V` / id / su 路径里的具体变体关键词
+     * （SukiSU Nova、SukiSU Ultra、KernelSU Next、Kitsune Mask）；
+     * ② 通用名（KernelSU / Magisk / APatch）再用同族管理器包名细化——
+     * Nova / Next 的 su -v 只报通用 KernelSU，靠包名区分，残留的异族包名不参与；
+     * ③ 无版本信号时依次看已知包名、/data/adb 目录特征；
+     * ④ su 可用回落通用「Root」，不可用为 "none"。
+     * 显式信号优先于目录残留，避免旧方案目录盖掉当前方案。
      */
     internal fun managerName(
         versionOut: String,
@@ -163,18 +202,56 @@ object RootManager {
         magiskDirDetected: Boolean = false,
         ksuDirDetected: Boolean = false,
         apDirDetected: Boolean = false,
-    ): String = when {
-        // 显式信号（su -v / id / su 路径）优先于目录残留，避免旧方案目录盖掉当前方案
-        versionOut.contains("KernelSU", ignoreCase = true) || idOut.contains("KSU") ||
-            found?.contains("/ksu") == true -> "KernelSU"
-        versionOut.contains("APatch", ignoreCase = true) || found?.contains("/ap") == true -> "APatch"
-        versionOut.contains("Magisk", ignoreCase = true) || idOut.contains("magisk", ignoreCase = true) ||
-            found?.contains("magisk") == true -> "Magisk"
-        ksuDirDetected -> "KernelSU"
-        apDirDetected -> "APatch"
-        magiskDirDetected -> "Magisk"
-        available -> "Root"
-        else -> "none"
+        versionCodeOut: String = "",
+        managerDirs: Set<String> = emptySet(),
+        installedPackages: Set<String> = emptySet(),
+    ): String {
+        val text = (versionOut + "\n" + versionCodeOut).lowercase()
+        val id = idOut.lowercase()
+        val path = found?.lowercase().orEmpty()
+        val dirs = managerDirs + buildSet {
+            if (magiskDirDetected) add("magisk")
+            if (ksuDirDetected) add("ksu")
+            if (apDirDetected) add("ap")
+        }
+        fun has(vararg needles: String): Boolean =
+            needles.any { it in text || it in id || it in path }
+        fun pkgName(vararg packages: String): String? =
+            packages.firstOrNull { it in installedPackages }?.let { knownManagerPackages[it] }
+
+        val ksuVersion = "kernelsu" in text || "sukisu" in text
+        val magiskVersion = "magisk" in text
+        val apatchVersion = "apatch" in text
+        return when {
+            // ① 具体变体关键词（先于通用名，如 "Magisk Kitsune"、"KernelSU Next"）
+            has("sukisu nova", "sukisu-nova", "sukisu_nova", "com.sukisu.nova") -> "SukiSU Nova"
+            has("sukisu ultra", "sukisu-ultra", "sukisu_ultra", "com.sukisu.ultra") -> "SukiSU Ultra"
+            has("kernelsu next", "kernelsu-next", "kernelsu_next", "ksunext", "ksu-next", "com.rifsxd.ksunext") ||
+                Regex("""\bksun\b""").containsMatchIn(text) -> "KernelSU Next"
+            has("kitsune", "magisk delta", "io.github.huskydg.magisk") -> "Kitsune Mask"
+            // ② 通用版本名 + 同族包名细化；裸 "sukisu" 为 Ultra 时代信号
+            //    （Nova 的 su -v 只报通用 KernelSU，已由包名在上一行细化）
+            ksuVersion -> pkgName("com.sukisu.nova", "com.sukisu.ultra", "com.rifsxd.ksunext", "me.weishu.kernelsu")
+                ?: if ("sukisu" in text) "SukiSU Ultra" else "KernelSU"
+            magiskVersion -> pkgName("io.github.huskydg.magisk", "com.topjohnwu.magisk", "com.topjohnwu.magisk.debug")
+                ?: "Magisk"
+            apatchVersion -> "APatch"
+            // id 的 SELinux context / su 路径等次级显式信号
+            "u:r:ksu:" in id || "/ksu" in path || "ksud" in path ->
+                pkgName("com.sukisu.nova", "com.sukisu.ultra", "com.rifsxd.ksunext", "me.weishu.kernelsu") ?: "KernelSU"
+            "u:r:magisk:" in id || "magisk" in path ->
+                pkgName("io.github.huskydg.magisk", "com.topjohnwu.magisk", "com.topjohnwu.magisk.debug") ?: "Magisk"
+            "u:r:apatch" in id || "/ap/" in path -> "APatch"
+            // ③ 无显式信号：已知包名（按 knownManagerPackages 优先级），再看 /data/adb 目录特征
+            else -> knownManagerPackages.entries.firstOrNull { it.key in installedPackages }?.value
+                ?: when {
+                    "ksu" in dirs || "ksud" in dirs -> "KernelSU"
+                    "ap" in dirs || "apd" in dirs -> "APatch"
+                    "magisk" in dirs -> "Magisk"
+                    available -> "Root"
+                    else -> "none"
+                }
+        }
     }
 
     private fun runSu(cmd: List<String>, timeoutSeconds: Long = 2): String {
