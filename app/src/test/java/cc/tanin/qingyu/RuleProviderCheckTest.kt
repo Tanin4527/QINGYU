@@ -15,6 +15,7 @@ import cc.tanin.qingyu.core.engine.prefetchHttpRuleProviders
 import cc.tanin.qingyu.core.engine.rewriteRuleProvidersToFile
 import cc.tanin.qingyu.core.engine.pickControllerPort
 import cc.tanin.qingyu.core.engine.sanitizeRuleProvidersYaml
+import cc.tanin.qingyu.core.engine.stripUnsupportedUserAgentRules
 import cc.tanin.qingyu.core.loon.YamlExporter
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.GeneralSettings
@@ -960,16 +961,19 @@ class RuleProviderCheckTest {
             assertEquals(setOf("Example"), refreshed.fileProviderNames)
             assertEquals("DOMAIN,example.invalid\n", cache.readText())
 
-            // 过期缓存刷新失败：回退 http，旧缓存保留在盘上
+            // LOG-148：过期缓存刷新失败不再回退 http（内核直连未过滤规则集
+            // 会把 USER-AGENT 刷屏带回来），保留已过滤旧缓存改 file
+            cache.writeText("DOMAIN,example.invalid\nUSER-AGENT,ExampleStale*,DIRECT\n")
             cache.setLastModified(now - 7_200_000)
             val failed = prefetchHttpRuleProviders(
                 workDir, yaml,
                 fetch = { null },
                 nowMillis = now,
             )
-            assertEquals(emptySet<String>(), failed.fileProviderNames)
-            assertEquals(setOf("Example"), failed.httpFallbackProviderNames)
+            assertEquals(setOf("Example"), failed.fileProviderNames)
+            assertEquals(emptySet<String>(), failed.httpFallbackProviderNames)
             assertEquals("DOMAIN,example.invalid\n", cache.readText())
+            assertTrue(failed.logs.any { it.contains("LOG-148") && it.contains("type: file") })
         } finally {
             workDir.deleteRecursively()
         }
@@ -1010,5 +1014,96 @@ class RuleProviderCheckTest {
         val text = DiagLogCollapser.collapseText(lines.joinToString("\n") + "\n")
         assertEquals(1, text.lines().count { it.startsWith("[汇总] 已折叠 68 条") })
         assertFalse(text.contains("level=warning"))
+    }
+
+    // ============================================================ LOG-148 生成侧内联过滤
+
+    @Test
+    fun stripUnsupportedUserAgentRulesCommentsInlineRulesAndKeepsRouting() {
+        val yaml = """
+            proxies:
+              - name: USER-AGENT-example
+                type: direct
+            rule-providers:
+              ExampleInline:
+                type: inline
+                behavior: classical
+                payload:
+                  - DOMAIN-SUFFIX,example.com
+                  - USER-AGENT,ExampleApp*,DIRECT
+                  - 'user-agent,ExampleBot*,REJECT'
+            rules:
+              - DOMAIN-SUFFIX,baidu.com,DIRECT
+              - DOMAIN-SUFFIX,google.com,Proxy
+              - USER-AGENT,ExampleApp*,DIRECT
+              - "USER-AGENT,ExampleQuoted*,REJECT"
+              - AND,((DOMAIN-SUFFIX,example.com),(USER-AGENT,ExampleApp*)),DIRECT
+              - DOMAIN-SUFFIX,user-agent.example.com,DIRECT
+              - MATCH,Proxy
+        """.trimIndent()
+        val result = stripUnsupportedUserAgentRules(yaml)
+        // payload 2 条 + rules 3 条（含逻辑子规则整条）被注释保留
+        assertEquals(5, result.stripped)
+        val active = result.yaml.lines().filter { it.trimStart().startsWith("-") }
+        assertFalse(active.any { it.contains("USER-AGENT,", ignoreCase = true) })
+        // 分流不回归：baidu 直连、google 走代理、值含 user-agent 的域名规则保留
+        assertTrue(result.yaml.contains("- DOMAIN-SUFFIX,baidu.com,DIRECT"))
+        assertTrue(result.yaml.contains("- DOMAIN-SUFFIX,google.com,Proxy"))
+        assertTrue(result.yaml.contains("- DOMAIN-SUFFIX,user-agent.example.com,DIRECT"))
+        assertTrue(result.yaml.contains("- MATCH,Proxy"))
+        // 注释留痕而非静默丢弃；proxies 段同名条目不动
+        assertEquals(5, result.yaml.lines().count { it.contains("[LOG-148]") })
+        assertTrue(result.yaml.contains("- name: USER-AGENT-example"))
+        // 幂等：再过滤无新增
+        assertEquals(0, stripUnsupportedUserAgentRules(result.yaml).stripped)
+        // 无 USER-AGENT 时原样返回
+        val clean = "rules:\n  - MATCH,DIRECT\n"
+        assertEquals(clean, stripUnsupportedUserAgentRules(clean).yaml)
+    }
+
+    @Test
+    fun stripUnsupportedUserAgentRulesHandlesFlowLists() {
+        val yaml = """
+            rule-providers:
+              ExampleInline:
+                type: inline
+                behavior: classical
+                payload: ['DOMAIN-SUFFIX,example.com', 'USER-AGENT,ExampleApp*,DIRECT']
+            rules: ['DOMAIN-SUFFIX,baidu.com,DIRECT', 'USER-AGENT,ExampleApp*,DIRECT', 'MATCH,Proxy']
+        """.trimIndent()
+        val result = stripUnsupportedUserAgentRules(yaml)
+        assertEquals(2, result.stripped)
+        assertTrue(result.yaml.contains("payload: ['DOMAIN-SUFFIX,example.com']"))
+        assertTrue(result.yaml.contains("rules: ['DOMAIN-SUFFIX,baidu.com,DIRECT', 'MATCH,Proxy']"))
+        assertFalse(result.yaml.contains("USER-AGENT"))
+    }
+
+    @Test
+    fun prefetchUnknownExtensionStillFiltersUserAgent() {
+        val workDir = Files.createTempDirectory("log148-ext").toFile()
+        try {
+            // URL 无后缀推断不出 format、path 扩展名不在旧白名单：此前被跳过
+            // 预拉取，内核直连未过滤规则集刷屏；现在同样预拉取过滤改 file
+            val yaml = """
+                rule-providers:
+                  ExampleOdd:
+                    type: http
+                    behavior: classical
+                    url: "https://example.com/rules/get?id=example"
+                    path: ./ruleset/ExampleOdd.rule
+                rules:
+                  - MATCH,DIRECT
+            """.trimIndent()
+            val result = prefetchHttpRuleProviders(workDir, yaml, fetch = {
+                "DOMAIN-SUFFIX,example.com\nUSER-AGENT,ExampleApp*,DIRECT\n".toByteArray(Charsets.UTF_8)
+            })
+            assertEquals(setOf("ExampleOdd"), result.fileProviderNames)
+            assertEquals(
+                "DOMAIN-SUFFIX,example.com\n",
+                File(workDir, "ruleset/ExampleOdd.rule").readText(),
+            )
+        } finally {
+            workDir.deleteRecursively()
+        }
     }
 }
