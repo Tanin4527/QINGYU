@@ -928,7 +928,7 @@ else:
     for needle in [
         "RELEASES_LATEST_URL", "releases/latest", "followRedirects(false)", "extractTag", "ALPHA_TAG",
         "Prerelease-Alpha", "EXPANDED_ASSETS_PREFIX", "expanded_assets", "ASSET_PREFIX", "mihomo-android-arm64-v8-",
-        "GZIPInputStream", "isElfHeader", "0x7F", "setExecutable(true, false)", "coreBinaryFile", "CORE_FILE",
+        "GZIPInputStream", "isElfHeader", "0x7F", "restrictToOwner", "coreBinaryFile", "CORE_FILE",
         "meta.json", "sha256", "downloadAndInstall", "fetchLatest", "restoreBundled", "MAX_CORE_BYTES",
         "hasValidHotCore", "MihomoEngine.WORK_DIR",
     ]:
