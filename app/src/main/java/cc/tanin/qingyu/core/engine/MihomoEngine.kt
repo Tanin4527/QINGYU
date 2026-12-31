@@ -10,6 +10,7 @@ import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.GeneralConfig
 import cc.tanin.qingyu.core.model.RunMode
 import cc.tanin.qingyu.core.model.TailscaleConfig
+import cc.tanin.qingyu.core.vpn.PerAppProxyStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -241,6 +242,8 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         if (CoreUpdater.hasValidHotCore(context)) {
             val meta = CoreUpdater.readMeta(context)
             val ver = meta?.versionLabel?.takeIf { it.isNotBlank() }
+            // 旧版本下载的热更内核可能仍是 755：启动前收紧为 700（属主不变，root 仍可执行带执行位的文件）。
+            if (hotCoreBin.canExecute()) runCatching { CoreUpdater.restrictToOwner(hotCoreBin) }
             out.add((if (ver != null) "热更内核 $ver" else "热更内核") to hotCoreBin)
         }
         if (bundledBin.exists()) out.add("内置构建资产 ${MihomoRuntime.BUNDLED_CORE_VERSION}" to bundledBin)
@@ -1384,10 +1387,25 @@ class MihomoEngine(private val context: Context) : CoreEngine {
                 "；tun auto-detect-interface=${outboundPlan.autoDetectInterface}",
         )
         if (state.runMode == RunMode.ROOT) {
-            val excludePkgs = LinkedHashSet<String>()
             // 保留自定义 YAML 里原有的 exclude-package，并强制补入轻羽自身包名（防自断联）
-            excludePkgs.addAll(RuntimeGuardrails.extractTunExcludePackages(base))
-            excludePkgs.add(RuntimeGuardrails.SELF_PACKAGE)
+            // AUDIT：Root TUN 同样遵守「分应用代理」三态（PerAppProxyStore），与免 Root VpnService 同源规划；
+            // 修改后需重新连接才会重新生成配置（与分应用代理页提示一致）。
+            val perAppPlan = PerAppProxyStore.resolvePlan(
+                config = PerAppProxyStore.load(context),
+                configured = PerAppProxyStore.isConfigured(context),
+                legacyBypassPackages = state.appBypass.entries
+                    .filter { it.value }
+                    .mapNotNull { LEGACY_BYPASS_PACKAGES[it.key] },
+                selfPackage = RuntimeGuardrails.SELF_PACKAGE,
+            )
+            val tunPackages = PerAppProxyStore.tunPackages(
+                plan = perAppPlan,
+                customExcludePackages = RuntimeGuardrails.extractTunExcludePackages(base),
+                selfPackage = RuntimeGuardrails.SELF_PACKAGE,
+            )
+            if (perAppPlan.emptyProxyOnly) {
+                DiagLog.add("ENGINE", "分应用代理为「仅代理勾选」但最终没有可代理的应用，Root TUN 已回退为全部走代理（自身除外）")
+            }
             val hijack = state.general.hijackDns.split(Regex("[,\\n]+"))
                 .map { it.trim() }
                 .filter { it.isNotEmpty() }
@@ -1412,8 +1430,22 @@ class MihomoEngine(private val context: Context) : CoreEngine {
                 bypass.forEach { sb.append("    - ${YamlExporter.yamlStr(it)}\n") }
             }
             // v0.3.2 防自断联：轻羽自身永远不进 TUN（否则节点不通时会把远程诊断 / 更新下载一起黑洞）
-            sb.append("  exclude-package:\n")
-            excludePkgs.forEach { sb.append("    - ${YamlExporter.yamlStr(it)}\n") }
+            if (tunPackages.include.isNotEmpty()) {
+                sb.append("  # 分应用代理：仅代理勾选（白名单），轻羽自身不在白名单内\n")
+                sb.append("  include-package:\n")
+                tunPackages.include.forEach { sb.append("    - ${YamlExporter.yamlStr(it)}\n") }
+            } else {
+                sb.append("  exclude-package:\n")
+                tunPackages.exclude.forEach { sb.append("    - ${YamlExporter.yamlStr(it)}\n") }
+            }
+            DiagLog.add(
+                "ENGINE",
+                if (tunPackages.include.isNotEmpty()) {
+                    "Root TUN 分应用代理：include-package ${tunPackages.include.size} 个应用（白名单）"
+                } else {
+                    "Root TUN 分应用代理：exclude-package ${tunPackages.exclude.size} 个应用（含自身）"
+                },
+            )
             if (state.rootOpts.tproxy) {
                 sb.append("  # TPROXY（iptables）尚未实现：不写入 tproxy-port，Root 流量一律由 /dev/tun 接管\n")
             }
@@ -1611,6 +1643,15 @@ class MihomoEngine(private val context: Context) : CoreEngine {
     }
 
     companion object {
+        /** 旧版示例绕过开关（AppState.appBypass）的 id 到包名，与 QingyuVpnService 的 bypassPackages 一致。 */
+        private val LEGACY_BYPASS_PACKAGES = mapOf(
+            "wechat" to "com.tencent.mm",
+            "amap" to "com.autonavi.minimap",
+            "chrome" to "com.android.chrome",
+            "telegram" to "org.telegram.messenger",
+            "youtube" to "com.google.android.youtube",
+        )
+
         const val WORK_DIR = "mihomo"
         const val CONFIG_NAME = "config.yaml"
         const val CANDIDATE_NAME = "config.yaml.candidate"

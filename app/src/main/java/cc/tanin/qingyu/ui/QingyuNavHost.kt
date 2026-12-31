@@ -43,7 +43,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavGraph.Companion.findStartDestination
+import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
+import androidx.navigation.navArgument
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
@@ -118,6 +120,8 @@ fun QingyuNavHost(
     toastMessage: String?,
     onToastConsumed: () -> Unit,
     onToggleConnect: () -> Unit,
+    /** 进入组合前读到的诊断日志条数，作为 collectAsState 初始值（避免组合期间读 StateFlow.value）。 */
+    initialLogCount: Int = 0,
 ) {
     val context = LocalContext.current
     val navController = rememberNavController()
@@ -262,6 +266,7 @@ fun QingyuNavHost(
                     },
                     onToggleRuleSet = { viewModel.toggleRuleSet(it) },
                     onDeleteRuleSet = { viewModel.deleteRuleSet(it) },
+                    onBack = { navController.popBackStack() },
                 )
             }
             composable("nodes") {
@@ -301,7 +306,7 @@ fun QingyuNavHost(
                 // 只在日志条数真正变化时重组设置页（而不是每来一条日志就重组整页）
                 val logCount by remember {
                     DiagLog.lines.map { it.size }.distinctUntilChanged()
-                }.collectAsState(initial = DiagLog.lines.value.size)
+                }.collectAsState(initial = initialLogCount)
                 val engineVersion by viewModel.engineVersion.collectAsState()
                 val remoteState by viewModel.remoteState.collectAsState()
                 SettingsScreen(
@@ -402,10 +407,20 @@ fun QingyuNavHost(
                     onSave = { viewModel.setGeneral(it) },
                 )
             }
-            composable("extensions") {
+            // 设置页扩展分组的四个入口带 section 参数，进入后定位到对应段（复写 / 脚本 / 插件 / 快捷指令与深链）
+            composable(
+                route = "extensions?section={section}",
+                arguments = listOf(
+                    navArgument("section") {
+                        type = NavType.StringType
+                        defaultValue = ""
+                    },
+                ),
+            ) { entry ->
                 val state by viewModel.state.collectAsState()
                 ExtensionsScreen(
                     state = state,
+                    initialSection = entry.arguments?.getString("section").orEmpty(),
                     onBack = { navController.popBackStack() },
                     onToggleRewrite = { viewModel.toggleRewrite(it) },
                     onDeleteRewrite = { viewModel.deleteRewrite(it) },
@@ -493,7 +508,7 @@ fun QingyuNavHost(
                 val state by viewModel.state.collectAsState()
                 val logCount by remember {
                     DiagLog.lines.map { it.size }.distinctUntilChanged()
-                }.collectAsState(initial = DiagLog.lines.value.size)
+                }.collectAsState(initial = initialLogCount)
                 DataResetScreen(
                     state = state,
                     logCount = logCount,
@@ -527,9 +542,10 @@ fun QingyuNavHost(
             
             composable("import_report") {
                 val report by viewModel.lastImportReport.collectAsState()
+                val importSummary by viewModel.lastImportSummary.collectAsState()
                 ImportReportScreen(
                     report = report,
-                    summary = "导入完成",
+                    summary = importSummary,
                     onBack = { navController.popBackStack() },
                     onContinue = { navController.popBackStack() },
                 )

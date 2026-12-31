@@ -1176,13 +1176,15 @@ object UpdateManager {
             return@withContext InstallOutcome(false, "安装包不存在，请重新下载")
         }
         val path = apk.absolutePath
-        // 路径里不期望有引号/换行；如果出现（极不可能），直接拒绝以免命令拼接出错。
-        if (path.contains('"') || path.contains('\n')) {
+        // 路径里不期望有换行；如果出现（极不可能），直接拒绝以免命令拼接出错。
+        if (path.contains('\n') || path.contains('\r')) {
             return@withContext InstallOutcome(false, "安装包路径包含非法字符，无法静默安装")
         }
-        DiagLog.add("UPDATE", "Root 静默安装：su -c pm install -r \"$path\"（覆盖安装后应用会重启）")
+        // 单引号安全引用：路径中的 $、反引号、反斜杠、双引号等字符都不会被 su 启动的 shell 解释。
+        val quotedPath = shQuote(path)
+        DiagLog.add("UPDATE", "Root 静默安装：su -c pm install -r $quotedPath（覆盖安装后应用会重启）")
         runCatching {
-            val process = ProcessBuilder("su", "-c", "pm install -r \"$path\"")
+            val process = ProcessBuilder("su", "-c", "pm install -r $quotedPath")
                 .redirectErrorStream(true)
                 .start()
             val output = StringBuilder()
@@ -1215,4 +1217,7 @@ object UpdateManager {
             InstallOutcome(false, "Root 静默安装失败：${e.message ?: "su 不可用或未授权 Root"}")
         }
     }
+
+    /** POSIX shell 单引号引用：整体包单引号，内部单引号写成 '\'' 。与 MihomoEngine / RootDaemonInstaller 的同名函数一致。 */
+    private fun shQuote(raw: String): String = "'" + raw.replace("'", "'\\''") + "'"
 }

@@ -105,6 +105,42 @@ object PerAppProxyStore {
     }
 
     /**
+     * Root `/dev/tun` 模式写入 mihomo `tun` 段的分应用名单。
+     * include 非空时写 `include-package`（白名单），否则写 `exclude-package`（黑名单）。
+     */
+    data class TunPackages(
+        val include: List<String> = emptyList(),
+        val exclude: List<String> = emptyList(),
+    )
+
+    /**
+     * 把 [PerAppProxyPlan] 翻译成 Root TUN 的 include-package / exclude-package：
+     * - 白名单（allowed 非空）：写 include-package = allowed − 自定义 YAML 原有 exclude − 自身；
+     *   结果为空时（例如全部被自定义 exclude 排除）回退为 exclude-package = 自身 + 自定义 exclude。
+     * - 其余：写 exclude-package = 自定义 YAML 原有 exclude + plan.disallowed + 自身。
+     * 自身包名在任何情况下都不进 TUN。三态里的「直连」与「绕过」在 TUN 层同为不进隧道，
+     * 与免 Root VpnService 的处理一致。
+     */
+    fun tunPackages(
+        plan: PerAppProxyPlan,
+        customExcludePackages: Collection<String>,
+        selfPackage: String = "cc.tanin.qingyu",
+    ): TunPackages {
+        val self = selfPackage.trim()
+        val custom = customExcludePackages.map { it.trim() }.filter { it.isNotEmpty() }
+        if (plan.allowed.isNotEmpty()) {
+            val include = (normalizePackages(plan.allowed) - custom.toSet() - self).toList()
+            if (include.isNotEmpty()) return TunPackages(include = include)
+            return TunPackages(exclude = (listOf(self) + custom).distinct())
+        }
+        val exclude = LinkedHashSet<String>()
+        exclude.addAll(custom)
+        exclude.addAll(plan.disallowed)
+        exclude.add(self)
+        return TunPackages(exclude = exclude.toList())
+    }
+
+    /**
      * 与旧版示例开关（AppState.appBypass）的衔接：用户从未在本页保存过（未 configured）时
      * 沿用旧绕过名单，避免升级后行为突变；一旦显式保存（含选 OFF），以本存储为准。
      */
