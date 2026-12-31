@@ -135,16 +135,8 @@ class MainActivity : ComponentActivity() {
      * 只有免 Root 的 VPN 模式才调用 [VpnService.prepare] 并按需弹授权框。
      */
     private fun proceedVpnConnect() {
-        if (viewModel.state.value.runMode == RunMode.ROOT) {
-            connectNow()
-            return
-        }
-        val prepare = VpnService.prepare(this)
-        if (prepare != null) {
-            vpnConsentLauncher.launch(prepare)
-        } else {
-            connectNow()
-        }
+        // 免 Root 端口模式不建立系统 VPN，Root 模式也不占用系统 VPN，因此不再调用 VpnService.prepare。
+        connectNow()
     }
 
     private fun connectNow() {
