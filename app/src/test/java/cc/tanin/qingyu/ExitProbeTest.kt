@@ -146,8 +146,8 @@ class ExitProbeTest {
             "🇫🇮 芬兰-Helsinki",
             ExitProbe.formatLocation("FI", "Finland", "Helsinki", null),
         )
-        // 无国家只有城市
-        assertEquals("Tokyo", ExitProbe.formatLocation(null, null, "Tokyo", null))
+        // 无国家只有城市（城市名仍走中文映射）
+        assertEquals("东京", ExitProbe.formatLocation(null, null, "Tokyo", null))
         // 城市缺失用地区
         assertEquals(
             "🇺🇸 美国-California",
