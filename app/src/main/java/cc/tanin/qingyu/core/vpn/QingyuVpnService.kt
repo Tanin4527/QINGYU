@@ -442,16 +442,14 @@ class QingyuVpnService : VpnService() {
         }
 
         var pfd: ParcelFileDescriptor? = null
+        // 免 Root 端口模式不建立占位 TUN：占位接口不添加路由、不转发流量，
+        // 却占用系统 VPN 槽位，并会在其他 VPN 接管或系统撤销时触发 onRevoke，停掉本机代理内核。
+        // 免 Root 下内核也不读取这个 fd。establishPlaceholderTun 保留，便于以后若恢复占位时对照。
         if (runMode == RunMode.VPN) {
-            pfd = establishPlaceholderTun(state)
-            if (pfd != null) {
-                DiagLog.add(
-                    "VPN",
-                    "免 Root：VpnService TUN 占位接口已建立（172.19.0.1/30，不添加路由、不接管流量）；mihomo 以应用进程运行于 127.0.0.1:$runtimeHttpPort"
-                )
-            } else {
-                DiagLog.add("VPN", "VpnService TUN 占位接口建立失败；mihomo 仍会尝试以本机混合端口运行")
-            }
+            DiagLog.add(
+                "VPN",
+                "免 Root：端口模式，不建立系统 VPN 占位接口；mihomo 以应用进程监听本机代理端口 127.0.0.1:$runtimeHttpPort",
+            )
         }
 
         val ok = engine.start(state, pfd?.fd)

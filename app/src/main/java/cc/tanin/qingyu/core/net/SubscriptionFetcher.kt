@@ -29,7 +29,7 @@ object SubscriptionFetcher {
     const val UA_CLASH = "clash-verge/v1.7.7"
     const val UA_LOON = "Loon/3.5.5"
     /** 轻羽自身 UA（同步 Defaults.APP_VERSION = 0.3.38）。 */
-    const val UA_QINGYU = "QingYu/0.3.38 (Android)"
+    const val UA_QINGYU = "QingYu/0.4.0-beta1 (Android)"
 
     data class FetchedSub(
         val body: String,

@@ -231,6 +231,7 @@ fun QingyuNavHost(
                     onGoDns = { navController.navigate("dns") { launchSingleTop = true } },
                     onGoExtensions = { navController.navigate("extensions") { launchSingleTop = true } },
                     onGoLan = { navController.navigate("network_switches") { launchSingleTop = true } },
+                    onGoPerApp = { navController.navigate("per_app") { launchSingleTop = true } },
                 )
             }
             composable("policy") {
@@ -640,7 +641,7 @@ composable("ai_mcp") {
 }
 
 @Composable
-private fun QyBottomBar(currentRoute: String, order: List<String>, onSelect: (String) -> Unit) {
+internal fun QyBottomBar(currentRoute: String, order: List<String>, onSelect: (String) -> Unit) {
     val c = LocalQyColors.current
     val haptics = rememberQyHaptics()
     // v0.3.0：按用户自定义顺序排布（规范化：只保留已知路由、补齐缺失、设置固定最后）

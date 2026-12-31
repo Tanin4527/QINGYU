@@ -3,6 +3,13 @@
 package cc.tanin.qingyu.ui.components
 
 import androidx.compose.foundation.background
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.runtime.remember
+import androidx.compose.foundation.Image
+import android.net.Uri
+import android.graphics.BitmapFactory
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -13,6 +20,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -71,7 +79,7 @@ private val TagShape = RoundedCornerShape(6.dp)
 @Composable
 fun GlassGroup(
     modifier: Modifier = Modifier,
-    radius: Dp = 20.dp,
+    radius: Dp = 22.dp,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val c = LocalQyColors.current
@@ -97,7 +105,7 @@ fun Modifier.glassGroupItem(
     index: Int,
     count: Int,
     colors: QyColors,
-    radius: Dp = 20.dp,
+    radius: Dp = 22.dp,
 ): Modifier = this.drawBehind {
     val w = size.width
     val h = size.height
@@ -849,36 +857,68 @@ fun ConfirmDialog(
 }
 
 /**
- * THEME-138 液态玻璃背景层：读取全局动态令牌（背景双色渐变 + 模糊度令牌），
- * 在渐变上叠两团 accent / accent2 柔光。壁纸由外观工作室预览负责解码展示；
- * 全局接线（NavHost 根层铺此背景）不在本单白名单，见 PR「需要维护者跟进」。
+ * THEME-138 / GLASS：液态玻璃全局背景。读取动态令牌（渐变 / 壁纸 URI / 模糊度），
+ * 在壁纸或渐变上叠两团 accent 柔光；壁纸带半透明遮罩保证文字可读。
+ * NavHost 根层铺此背景，各页根容器须保持透明，不可再铺不透明 c.bg。
  */
 @Composable
 fun QyGlassBackdrop(modifier: Modifier = Modifier) {
     val c = LocalQyColors.current
-    Box(
-        modifier = modifier
-            .background(Brush.verticalGradient(listOf(c.bgStart, c.bgEnd)))
-            .drawBehind {
-                val blur = c.blurDp.dp.toPx().coerceAtLeast(1f)
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(c.accent.copy(alpha = 0.28f), Color.Transparent),
-                        center = Offset(size.width * 0.85f, size.height * 0.08f),
+    val context = LocalContext.current
+    // 外观页选中的壁纸 URI：全局背景真正展示它（以前只在外观预览卡里出现）。
+    val wallpaper = remember(c.wallpaperUri) {
+        val raw = c.wallpaperUri.trim()
+        if (raw.isEmpty()) null else runCatching {
+            context.contentResolver.openInputStream(Uri.parse(raw))?.use { BitmapFactory.decodeStream(it) }
+        }.getOrNull()?.asImageBitmap()
+    }
+    Box(modifier = modifier) {
+        if (wallpaper != null) {
+            Image(
+                bitmap = wallpaper,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+            // 半透明遮罩：保证深/浅色文字在壁纸上仍可读（对齐 v2 原型的玻璃底）。
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        if (c.isDark) Color(0xCC0A0C10) else Color(0xB3F2F3F7),
+                    ),
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Brush.verticalGradient(listOf(c.bgStart, c.bgEnd))),
+            )
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .drawBehind {
+                    val blur = c.blurDp.dp.toPx().coerceAtLeast(1f)
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(c.accent.copy(alpha = 0.28f), Color.Transparent),
+                            center = Offset(size.width * 0.85f, size.height * 0.08f),
+                            radius = size.width * 0.55f + blur * 4f,
+                        ),
                         radius = size.width * 0.55f + blur * 4f,
-                    ),
-                    radius = size.width * 0.55f + blur * 4f,
-                    center = Offset(size.width * 0.85f, size.height * 0.08f),
-                )
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(c.accent2.copy(alpha = 0.20f), Color.Transparent),
-                        center = Offset(size.width * 0.1f, size.height * 0.32f),
+                        center = Offset(size.width * 0.85f, size.height * 0.08f),
+                    )
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(c.accent2.copy(alpha = 0.20f), Color.Transparent),
+                            center = Offset(size.width * 0.1f, size.height * 0.32f),
+                            radius = size.width * 0.45f + blur * 4f,
+                        ),
                         radius = size.width * 0.45f + blur * 4f,
-                    ),
-                    radius = size.width * 0.45f + blur * 4f,
-                    center = Offset(size.width * 0.1f, size.height * 0.32f),
-                )
-            },
-    )
+                        center = Offset(size.width * 0.1f, size.height * 0.32f),
+                    )
+                },
+        )
+    }
 }
