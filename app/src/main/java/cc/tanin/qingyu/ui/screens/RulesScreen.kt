@@ -140,6 +140,14 @@ fun RulesScreen(
 
     // id → 名称查表，避免每行 RuleRow 重组时都遍历 nodes/groups
     val labels = remember(state.nodes, state.groups) { buildItemLabels(state) }
+    // RULES-142：远程规则集只显示真实数据（档案 rule-providers / 内核同步 / 用户手动添加）；
+    // 历史 example.com 演示条目即使残留在持久化状态里也不显示，计数与列表同源于此。
+    val visibleRuleSets = remember(state.ruleSets) {
+        state.ruleSets.filterNot {
+            it.id in setOf("rs_ai", "rs_cn", "rs_ad") &&
+                it.url.contains("example.com", ignoreCase = true)
+        }
+    }
     val q = remember(search) { search.trim().lowercase() }
     val visibleRules = remember(state.rules, filter, q) {
         state.rules.filter { r ->
@@ -392,24 +400,24 @@ fun RulesScreen(
                         .padding(bottom = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(text = "${state.ruleSets.size} 个规则集", color = c.text2, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    Text(text = "${visibleRuleSets.size} 个规则集", color = c.text2, fontSize = 13.sp, modifier = Modifier.weight(1f))
                     TopActionButton(text = "全部更新", onClick = { /* 由订阅更新入口处理网络刷新 */ })
                 }
             }
-            if (state.ruleSets.isEmpty()) {
+            if (visibleRuleSets.isEmpty()) {
                 item(key = "sets_empty", contentType = "header") {
-                    GlassGroup { EmptyState("暂无规则集，点右上角「+ 规则集」添加") }
+                    GlassGroup { EmptyState("暂无远程规则集：当前配置未声明 rule-providers，点右上角「+ 规则集」可手动添加") }
                 }
             } else {
                 itemsIndexed(
-                    items = state.ruleSets,
+                    items = visibleRuleSets,
                     key = { _, set -> "set_${set.id}" },
                     contentType = { _, _ -> "ruleset" },
                 ) { index, set ->
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .glassGroupItem(index, state.ruleSets.size, c),
+                            .glassGroupItem(index, visibleRuleSets.size, c),
                     ) {
                         RuleSetRow(
                             labels = labels,
@@ -423,7 +431,7 @@ fun RulesScreen(
             item(key = "sets_note", contentType = "footer") {
                 Column {
                     Spacer(Modifier.height(8.dp))
-                    InfoNote("远程规则集对应 mihomo 的 rule-providers（classical），每条启用规则集会生成一条 RULE-SET 规则。点规则集可启用 / 禁用 / 删除。")
+                    InfoNote("远程规则集来自当前配置档案的 rule-providers（名称 / 类型以档案为准，条目数与更新时间由内核同步）；无真实数据时显示空状态，不回落演示数据。点规则集可启用 / 禁用 / 删除。")
                 }
             }
         }
@@ -1054,7 +1062,8 @@ private fun RuleSetRow(
         when (set.action) {
             "reject" -> set.target.ifBlank { "REJECT" }
             "direct" -> "DIRECT"
-            else -> labels[set.target] ?: set.target.ifBlank { "-" }
+            // RULES-142：档案里没有 RULE-SET 引用该 provider 时如实显示「未引用」
+            else -> labels[set.target] ?: set.target.ifBlank { "未引用" }
         }
     }
     Row(
@@ -1082,14 +1091,20 @@ private fun RuleSetRow(
             }
             Spacer(Modifier.height(2.dp))
             Text(
-                text = "${set.count} 条 · 更新 ${set.updated.ifBlank { "—" }}",
+                // RULES-142：条目数只来自内核同步；未同步时如实显示「条目数未知」，
+                // updated 承载「类型 · behavior/format · 更新状态」真实信息。
+                text = if (set.count > 0) {
+                    "${set.count} 条 · ${set.updated.ifBlank { "更新时间未知" }}"
+                } else {
+                    "条目数未知 · ${set.updated.ifBlank { "未更新" }}"
+                },
                 color = if (set.on) c.text2 else c.text3,
                 fontSize = 12.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                text = set.url,
+                text = set.url.ifBlank { "内核已加载（档案未记录 URL）" },
                 color = c.text3,
                 fontSize = 11.sp,
                 maxLines = 1,

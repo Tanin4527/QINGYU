@@ -389,7 +389,10 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     private val qingyuApp = application as QingyuApp
     private val store = qingyuApp.configStore
 
-    private val _state = MutableStateFlow(AppState())
+    // RULES-142：远程规则集绝不以 Defaults 的 example.com 演示数据起步；
+    // 真实列表只来自当前配置档案的 rule-providers / 内核 /providers/rules，
+    // 拿不到时诚实为空（仪表盘计数与规则集列表同源于 state.ruleSets）。
+    private val _state = MutableStateFlow(AppState(ruleSets = emptyList()))
     val state: StateFlow<AppState> = _state.asStateFlow()
 
     /** 正在启动内核（等待 su 授权 / /version 校验）的过渡状态；不等于已连接。 */
@@ -426,6 +429,12 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     private companion object {
         /** TOAST-66：相同 Toast 文案去重节流窗口。 */
         const val TOAST_DEDUP_WINDOW_MS = 1_200L
+
+        /** RULES-142：来自配置档案 rule-providers 的规则集 id 前缀（区别于用户手动添加）。 */
+        const val PROFILE_RULE_SET_ID_PREFIX = "profile-rs:"
+
+        /** RULES-142：解析 rule-providers 时关心的直接子字段。 */
+        val RULE_PROVIDER_FIELDS = setOf("type", "behavior", "format", "url", "path", "interval")
     }
 
     private val _rootStatus = MutableStateFlow<RootManager.RootStatus?>(null)
@@ -531,7 +540,13 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 val activeId = loaded.customYamlProfileId.ifBlank {
                     if (loaded.useCustomYaml) legacy?.id ?: "" else ""
                 }
-                var next = loaded.copy(connected = running, engineReady = running, customYamlProfileId = activeId)
+                var next = loaded.copy(
+                    connected = running,
+                    engineReady = running,
+                    customYamlProfileId = activeId,
+                    // RULES-142：清掉历史版本持久化的 example.com 演示规则集，绝不回落演示数据
+                    ruleSets = withoutDemoRuleSets(loaded.ruleSets),
+                )
                 // v0.3.4：清掉历史版本写进节点列表的机场提示假节点（剩余流量 / 重置时间 / 官网 等）
                 val pruned = runCatching { pruneFakeSubNodes(next) }.getOrDefault(next)
                 if (pruned !== next) {
@@ -547,9 +562,11 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                     }.getOrDefault("")
                     if (yaml.isNotBlank()) {
                         val synced = runCatching { parseProfileUi(yaml, next) }.getOrNull()
-                        if (synced != null && (synced.groupCount > 0 || synced.ruleCount > 0)) {
+                        if (synced != null) {
+                            // RULES-142：即使档案没有 rule-providers 也要同步（ruleSets 诚实为空），
+                            // 不能因策略组/规则为空就保留旧列表或演示数据。
                             next = applySyncedProfileUi(next, synced)
-                            DiagLog.add("CONFIG", "启动同步：已从当前配置档案读取策略组 ${synced.groupCount} 个 · 规则 ${synced.ruleCount} 条到界面（筛选策略组已按节点列表 ${next.nodes.size} 个展开）")
+                            DiagLog.add("CONFIG", "启动同步：已从当前配置档案读取策略组 ${synced.groupCount} 个 · 规则 ${synced.ruleCount} 条 · 远程规则集 ${synced.ruleSets.size} 个到界面（筛选策略组已按节点列表 ${next.nodes.size} 个展开）")
                             saveRequests.trySend(next)
                         }
                     }
@@ -2522,7 +2539,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                     val wasActive = _state.value.customYamlProfileId == id
                     val res = ProfileManager.delete(qingyuApp, id).getOrThrow()
                     var next: ProfileMeta? = null
-                    var nextSynced: SyncedProfileUi? = null
+                    var nextSynced: ProfileUiResult? = null
                     if (wasActive) {
                         next = res.remaining.firstOrNull()
                         if (next != null) {
@@ -2562,6 +2579,8 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                                 groups = Defaults.groups,
                                 rules = Defaults.rules,
                                 groupSelections = Defaults.selections,
+                                // RULES-142：切回内置不回落 example.com 演示规则集，诚实为空
+                                ruleSets = emptyList(),
                             )
                         }
                         addLog("CONFIG", "已删除配置档案「$deletedName」，已切回内置配置")
@@ -2590,6 +2609,8 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 groups = Defaults.groups,
                 rules = Defaults.rules,
                 groupSelections = Defaults.selections,
+                // RULES-142：切回内置不回落 example.com 演示规则集，诚实为空
+                ruleSets = emptyList(),
             )
         }
         addLog("CONFIG", "已切回内置示例配置：界面恢复内置策略组 ${Defaults.groups.size} 个 · 规则 ${Defaults.rules.size} 条（已保存的配置档案保留，可随时再启用）")
@@ -2663,6 +2684,8 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                     groups = Defaults.groups,
                     rules = Defaults.rules,
                     groupSelections = Defaults.selections,
+                    // RULES-142：切回内置不回落 example.com 演示规则集，诚实为空
+                    ruleSets = emptyList(),
                 )
             }
             _profileRevision.value = _profileRevision.value + 1
@@ -2674,11 +2697,36 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     // ------------------------------------------------------------ 配置 → 界面同步（v0.3.1）
 
     /**
+     * RULES-142：档案 → 界面同步结果。[synced] 为 [ProfileUiSync] 的策略组 / 规则；
+     * [ruleSets] 为同一份档案 YAML 顶层 `rule-providers:` 解析出的真实远程规则集
+     * （档案没有该段时为空列表，诚实空状态，绝不回落演示数据）。
+     * 仪表盘计数与远程规则集列表同源于写入后的 `state.ruleSets`。
+     */
+    private data class ProfileUiResult(
+        val synced: SyncedProfileUi,
+        val ruleSets: List<RuleSetItem>,
+    ) {
+        val groups: List<ProxyGroup> get() = synced.groups
+        val rules: List<RuleItem> get() = synced.rules
+        val groupCount: Int get() = synced.groupCount
+        val ruleCount: Int get() = synced.ruleCount
+    }
+
+    /** RULES-142：历史演示规则集（Defaults 种子）的固定 id；与 example.com URL 同时命中才算演示数据。 */
+    private fun withoutDemoRuleSets(sets: List<RuleSetItem>): List<RuleSetItem> =
+        sets.filterNot {
+            it.id in setOf("rs_ai", "rs_cn", "rs_ad") && it.url.contains("example.com", ignoreCase = true)
+        }
+
+    /**
      * 把 [ProfileUiSync] 解析出的真实策略组 / 规则写入界面状态：
      * - 策略组 / 规则非空才替换（配置里确实没有对应段时保留界面现有内容，避免界面被清空）；
+     * - RULES-142：远程规则集以当前档案的 rule-providers 为准整体替换（含空列表），
+     *   计数与列表同源，不保留上一份档案 / 演示数据；
      * - 每个策略组默认选中第一个成员（已有且仍有效的选中项保留）。
      */
-    private fun applySyncedProfileUi(state: AppState, synced: SyncedProfileUi): AppState {
+    private fun applySyncedProfileUi(state: AppState, result: ProfileUiResult): AppState {
+        val synced = result.synced
         val groups = if (synced.groups.isNotEmpty()) synced.groups else state.groups
         val rules = if (synced.rules.isNotEmpty()) synced.rules else state.rules
         // CFG-26：保留不在当前档案里的组选中项，档案切回时恢复默认节点；当前组以有效选中优先。
@@ -2691,7 +2739,12 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             val pick = if (prev != null && g.items.contains(prev)) prev else g.items.firstOrNull().orEmpty()
             if (pick.isNotBlank()) selections[g.id] = pick
         }
-        return state.copy(groups = groups, rules = rules, groupSelections = selections)
+        return state.copy(
+            groups = groups,
+            rules = rules,
+            groupSelections = selections,
+            ruleSets = result.ruleSets,
+        )
     }
 
     /**
@@ -2710,16 +2763,322 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         yaml: String,
         state: AppState,
         profileName: String = state.customYamlName,
-    ): SyncedProfileUi {
+    ): ProfileUiResult {
         val effectiveYaml = runCatching {
             SubscriptionMerger.mergeForState(yaml, state, profileName).yaml
         }.getOrNull()?.takeIf { it.isNotBlank() } ?: yaml
         val synced = ProfileUiSync.parse(effectiveYaml)
-        if (synced.groups.isEmpty()) return synced
+        // RULES-142：远程规则集与策略组 / 规则取自同一份生效 YAML 的 rule-providers
+        val ruleSets = parseProfileRuleSets(effectiveYaml, synced.rules, state.ruleSets)
+        if (synced.groups.isEmpty()) return ProfileUiResult(synced, ruleSets)
         val expanded = runCatching {
             ProfileUiSync.expandGroupsWithNodes(synced.groups, state.nodes)
         }.getOrDefault(synced.groups)
-        return if (expanded === synced.groups) synced else synced.copy(groups = expanded)
+        val result = if (expanded === synced.groups) synced else synced.copy(groups = expanded)
+        return ProfileUiResult(result, ruleSets)
+    }
+
+    /**
+     * RULES-142：解析顶层 `rule-providers:`（块式与流式）为真实远程规则集列表。
+     * 名称 / 类型（type）/ behavior / format / url / path 以档案为准；策略目标取
+     * `RULE-SET,<name>,<target>` 规则的引用（无引用时 target 为空，界面如实显示「未引用」）。
+     * 条目数与更新时间不在档案里：同名档案规则集保留上次内核 /providers/rules 同步的
+     * 真实值，其余 count=0 +「未同步更新时间」，界面显示「条目数未知」，绝不编造。
+     * [RuleSetItem.updated] 承载「type · behavior/format · 更新状态」复合文案
+     * （模型无 type 字段，Models.kt 不在本单白名单内）。
+     */
+    private fun parseProfileRuleSets(
+        yaml: String,
+        rules: List<RuleItem>,
+        previous: List<RuleSetItem>,
+    ): List<RuleSetItem> {
+        val providers = extractRuleProviders(yaml)
+        if (providers.isEmpty()) return emptyList()
+        val targetByName = rules
+            .filter { it.matchType.equals("RULE-SET", ignoreCase = true) }
+            .associate { it.pattern.trim() to (it.action to it.target) }
+        val previousByName = previous
+            .filter { it.id.startsWith(PROFILE_RULE_SET_ID_PREFIX) }
+            .associateBy { it.name }
+        return providers.map { (name, fields) ->
+            val type = fields["type"]?.trim().orEmpty().ifBlank { "http" }
+            val behavior = fields["behavior"]?.trim().orEmpty()
+            val format = fields["format"]?.trim().orEmpty()
+            val kind = listOf(type, behavior.ifBlank { format })
+                .filter { it.isNotBlank() }.joinToString(" · ")
+            val prev = previousByName[name]
+            val (action, target) = targetByName[name] ?: ("proxy" to "")
+            RuleSetItem(
+                id = PROFILE_RULE_SET_ID_PREFIX + name,
+                name = name,
+                url = fields["url"]?.trim().orEmpty()
+                    .ifBlank { fields["path"]?.trim().orEmpty() },
+                action = action,
+                target = target,
+                count = prev?.count ?: 0,
+                updated = prev?.updated?.takeIf { it.isNotBlank() }
+                    ?: "$kind · 未同步更新时间",
+                on = true,
+            )
+        }
+    }
+
+    /**
+     * 抽取顶层 `rule-providers:` 的条目（name → 直接子字段）。支持：
+     * 块式（`name:` + 缩进子键）、条目流式（`name: {type: http, url: ...}`）、
+     * 顶层流式（`rule-providers: {name: {...}, ...}`，可跨行）。
+     * 解析失败 / 无该段返回空表（调用方诚实空状态）。
+     */
+    private fun extractRuleProviders(yaml: String): List<Pair<String, Map<String, String>>> {
+        val lines = yaml.replace("\r\n", "\n").replace('\r', '\n').split('\n')
+        var i = 0
+        while (i < lines.size) {
+            val raw = lines[i]
+            val indent = raw.length - raw.trimStart().length
+            val text = raw.trim()
+            if (indent != 0 || text.isBlank() || text.startsWith("#")) {
+                i++
+                continue
+            }
+            val kv = splitYamlKeyValue(text)
+            if (kv == null || unquoteYaml(kv.first) != "rule-providers") {
+                i++
+                continue
+            }
+            val rest = kv.second.trim()
+            if (rest.startsWith("{")) {
+                val buf = StringBuilder(rest)
+                var j = i + 1
+                while (yamlBracketBalance(buf.toString()) > 0 && j < lines.size) {
+                    val t = lines[j].trim()
+                    if (t.isNotEmpty()) buf.append(' ').append(t)
+                    j++
+                }
+                return parseFlowRuleProviders(buf.toString())
+            }
+            if (rest.isNotEmpty()) return emptyList()
+            // 块式：收集到下一个顶层键为止
+            val block = ArrayList<Pair<Int, String>>()
+            var j = i + 1
+            while (j < lines.size) {
+                val line = lines[j]
+                val ind = line.length - line.trimStart().length
+                val t = line.trim()
+                if (t.isBlank() || t.startsWith("#")) {
+                    j++
+                    continue
+                }
+                if (ind == 0) break
+                block.add(ind to t)
+                j++
+            }
+            return parseBlockRuleProviders(block)
+        }
+        return emptyList()
+    }
+
+    private fun parseBlockRuleProviders(
+        block: List<Pair<Int, String>>,
+    ): List<Pair<String, Map<String, String>>> {
+        if (block.isEmpty()) return emptyList()
+        val entryIndent = block.minOf { it.first }
+        val out = ArrayList<Pair<String, Map<String, String>>>()
+        var name: String? = null
+        var fields = LinkedHashMap<String, String>()
+        fun flush() {
+            val n = name?.trim().orEmpty()
+            if (n.isNotEmpty() && out.none { it.first == n }) out.add(n to fields.toMap())
+        }
+        for ((ind, text) in block) {
+            if (ind == entryIndent) {
+                val kv = splitYamlKeyValue(text) ?: continue
+                flush()
+                name = unquoteYaml(kv.first)
+                fields = LinkedHashMap()
+                val rest = kv.second.trim()
+                if (rest.startsWith("{")) {
+                    fields.putAll(parseFlowScalarMap(rest))
+                } else if (rest.isNotEmpty()) {
+                    // 条目是标量而非映射：不是合法 rule-provider，跳过该条目
+                    name = null
+                }
+            } else if (name != null) {
+                val kv = splitYamlKeyValue(text) ?: continue
+                val key = unquoteYaml(kv.first).lowercase()
+                val value = kv.second.trim()
+                if (key in RULE_PROVIDER_FIELDS && value.isNotEmpty() && !value.startsWith("{") && !value.startsWith("[")) {
+                    fields[key] = unquoteYaml(stripYamlComment(value))
+                }
+            }
+        }
+        flush()
+        return out
+    }
+
+    private fun parseFlowRuleProviders(
+        raw: String,
+    ): List<Pair<String, Map<String, String>>> {
+        val body = raw.trim().removePrefix("{").removeSuffix("}").trim()
+        if (body.isEmpty()) return emptyList()
+        val out = ArrayList<Pair<String, Map<String, String>>>()
+        for (part in splitYamlTopLevel(body)) {
+            val kv = splitYamlKeyValue(part.trim()) ?: continue
+            val name = unquoteYaml(kv.first).trim()
+            val value = kv.second.trim()
+            if (name.isEmpty() || !value.startsWith("{")) continue
+            if (out.none { it.first == name }) out.add(name to parseFlowScalarMap(value))
+        }
+        return out
+    }
+
+    /** 流式映射 `{type: http, url: "..."}` → 直接标量字段（只取规则集关心的键）。 */
+    private fun parseFlowScalarMap(raw: String): Map<String, String> {
+        val body = raw.trim().removePrefix("{").removeSuffix("}").trim()
+        if (body.isEmpty()) return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        for (part in splitYamlTopLevel(body)) {
+            val kv = splitYamlKeyValue(part.trim()) ?: continue
+            val key = unquoteYaml(kv.first).lowercase()
+            val value = kv.second.trim()
+            if (key in RULE_PROVIDER_FIELDS && value.isNotEmpty() && !value.startsWith("{") && !value.startsWith("[")) {
+                out[key] = unquoteYaml(value)
+            }
+        }
+        return out
+    }
+
+    /** 找第一个不在引号 / 括号内的 `:` 拆 key/value（URL 里的 `://` 在 value 侧，不受影响）。 */
+    private fun splitYamlKeyValue(text: String): Pair<String, String>? {
+        var quote: Char? = null
+        var depth = 0
+        var i = 0
+        while (i < text.length) {
+            val ch = text[i]
+            if (quote != null) {
+                if (quote == '"' && ch == '\\') {
+                    i += 2
+                    continue
+                }
+                if (ch == quote) quote = null
+                i++
+                continue
+            }
+            when (ch) {
+                '"', '\'' -> quote = ch
+                '[', '{', '(' -> depth++
+                ']', '}', ')' -> depth = (depth - 1).coerceAtLeast(0)
+                ':' -> if (depth == 0) {
+                    val k = text.substring(0, i).trim()
+                    if (k.isEmpty()) return null
+                    return k to text.substring(i + 1).trim()
+                }
+            }
+            i++
+        }
+        return null
+    }
+
+    /** 按顶层逗号切分（尊重引号与 `[] {}` 嵌套）。 */
+    private fun splitYamlTopLevel(text: String): List<String> {
+        val out = ArrayList<String>()
+        val sb = StringBuilder()
+        var depth = 0
+        var quote: Char? = null
+        var i = 0
+        while (i < text.length) {
+            val ch = text[i]
+            if (quote != null) {
+                sb.append(ch)
+                if (quote == '"' && ch == '\\' && i + 1 < text.length) {
+                    sb.append(text[i + 1])
+                    i += 2
+                    continue
+                }
+                if (ch == quote) quote = null
+                i++
+                continue
+            }
+            when (ch) {
+                '"', '\'' -> {
+                    quote = ch
+                    sb.append(ch)
+                }
+                '[', '{', '(' -> {
+                    depth++
+                    sb.append(ch)
+                }
+                ']', '}', ')' -> {
+                    depth = (depth - 1).coerceAtLeast(0)
+                    sb.append(ch)
+                }
+                ',' -> if (depth == 0) {
+                    out.add(sb.toString())
+                    sb.setLength(0)
+                } else {
+                    sb.append(ch)
+                }
+                else -> sb.append(ch)
+            }
+            i++
+        }
+        if (sb.isNotBlank()) out.add(sb.toString())
+        return out
+    }
+
+    private fun yamlBracketBalance(text: String): Int {
+        var depth = 0
+        var quote: Char? = null
+        var i = 0
+        while (i < text.length) {
+            val ch = text[i]
+            if (quote != null) {
+                if (quote == '"' && ch == '\\') {
+                    i += 2
+                    continue
+                }
+                if (ch == quote) quote = null
+                i++
+                continue
+            }
+            when (ch) {
+                '"', '\'' -> quote = ch
+                '[', '{' -> depth++
+                ']', '}' -> depth--
+            }
+            i++
+        }
+        return depth
+    }
+
+    /** 去掉行内注释（`#` 前有空白且不在引号内）。 */
+    private fun stripYamlComment(text: String): String {
+        var quote: Char? = null
+        var i = 0
+        while (i < text.length) {
+            val ch = text[i]
+            if (quote != null) {
+                if (quote == '"' && ch == '\\') i++
+                else if (ch == quote) quote = null
+            } else if (ch == '"' || ch == '\'') {
+                quote = ch
+            } else if (ch == '#' && i > 0 && text[i - 1].isWhitespace()) {
+                return text.substring(0, i).trim()
+            }
+            i++
+        }
+        return text.trim()
+    }
+
+    private fun unquoteYaml(raw: String): String {
+        val s = raw.trim()
+        if (s.length >= 2 && s.startsWith("\"") && s.endsWith("\"")) {
+            return s.substring(1, s.length - 1)
+                .replace("\\\"", "\"").replace("\\\\", "\\")
+        }
+        if (s.length >= 2 && s.startsWith("'") && s.endsWith("'")) {
+            return s.substring(1, s.length - 1).replace("''", "'")
+        }
+        return s
     }
 
     /**
@@ -2737,7 +3096,6 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         }.orEmpty()
         if (yaml.isBlank()) return
         val synced = runCatching { parseProfileUi(yaml, _state.value) }.getOrNull() ?: return
-        if (synced.groups.isEmpty() && synced.rules.isEmpty()) return
         val filteredGroups = synced.groups.count { it.filter.isNotBlank() }
         mutate { s -> applySyncedProfileUi(s, synced) }
         if (filteredGroups > 0) {
@@ -2768,11 +3126,16 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         liveSyncInFlight = true
         viewModelScope.launch {
             try {
-                val (res, leafAlive) = withContext(Dispatchers.IO) {
-                    api.fetchProxiesNow() to fetchLeafAlive()
+                val (res, leafAlive, kernelRuleProviders) = withContext(Dispatchers.IO) {
+                    // RULES-142：顺带读内核真实 rule-providers（条目数 / 更新时间），失败为 null 不动现有列表
+                    Triple(
+                        api.fetchProxiesNow(),
+                        fetchLeafAlive(),
+                        api.fetchRuleProviders().getOrNull()?.providers.orEmpty(),
+                    )
                 }
                 res.onSuccess { nowMap ->
-                    if (nowMap.isEmpty() && leafAlive.isEmpty()) return@onSuccess
+                    if (nowMap.isEmpty() && leafAlive.isEmpty() && kernelRuleProviders.isEmpty()) return@onSuccess
                     var changed = 0
                     var unavailableGroups = 0
                     var degradedNow = false
@@ -2854,7 +3217,48 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                                 degradedTransition = true
                             }
                         }
-                        if (changed == 0) s else s.copy(groupSelections = selections)
+                        // RULES-142：把内核真实 ruleCount / updatedAt 合并进规则集列表（按名称），
+                        // 内核有而界面没有的 provider 也补进来；抓取失败 / 为空时保持档案列表不动。
+                        val mergedRuleSets = if (kernelRuleProviders.isEmpty()) {
+                            withoutDemoRuleSets(s.ruleSets)
+                        } else {
+                            val byName = kernelRuleProviders.associateBy { it.name }
+                            val existing = withoutDemoRuleSets(s.ruleSets).map { set ->
+                                val kp = byName[set.name] ?: return@map set
+                                val stamp = kp.updatedAt.trim().replace('T', ' ').take(16)
+                                val kind = listOf(kp.vehicleType.trim(), kp.behavior.trim())
+                                    .filter { it.isNotBlank() }.joinToString(" · ")
+                                set.copy(
+                                    count = kp.ruleCount.coerceAtLeast(0),
+                                    updated = listOf(kind, stamp.ifBlank { "已加载" })
+                                        .filter { it.isNotBlank() }.joinToString(" · "),
+                                )
+                            }
+                            val known = existing.mapTo(HashSet()) { it.name }
+                            existing + kernelRuleProviders
+                                .filter { it.name.isNotBlank() && it.name !in known }
+                                .map { kp ->
+                                    val stamp = kp.updatedAt.trim().replace('T', ' ').take(16)
+                                    val kind = listOf(kp.vehicleType.trim(), kp.behavior.trim())
+                                        .filter { it.isNotBlank() }.joinToString(" · ")
+                                    RuleSetItem(
+                                        id = PROFILE_RULE_SET_ID_PREFIX + kp.name,
+                                        name = kp.name,
+                                        url = "",
+                                        action = "proxy",
+                                        target = "",
+                                        count = kp.ruleCount.coerceAtLeast(0),
+                                        updated = listOf(kind, stamp.ifBlank { "已加载" })
+                                            .filter { it.isNotBlank() }.joinToString(" · "),
+                                        on = true,
+                                    )
+                                }
+                        }
+                        if (changed == 0 && mergedRuleSets == s.ruleSets) {
+                            s
+                        } else {
+                            s.copy(groupSelections = selections, ruleSets = mergedRuleSets)
+                        }
                     }
                     if (degradedTransition) {
                         val aliveCount = leafAlive.values.count { it }
@@ -2879,7 +3283,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     private data class DeleteProfileOutcome(
         val result: ProfileManager.DeleteOutcome,
         val next: ProfileMeta?,
-        val synced: SyncedProfileUi?,
+        val synced: ProfileUiResult?,
         val wasActive: Boolean,
     )
 
