@@ -2,8 +2,10 @@ package cc.tanin.qingyu.ui.screens
 
 import android.content.pm.ApplicationInfo
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -16,7 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -26,6 +28,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -33,11 +36,11 @@ import androidx.compose.ui.unit.sp
 import cc.tanin.qingyu.core.vpn.PerAppProxyConfig
 import cc.tanin.qingyu.core.vpn.PerAppProxyMode
 import cc.tanin.qingyu.core.vpn.PerAppProxyStore
+import cc.tanin.qingyu.core.vpn.PerAppRoute
 import cc.tanin.qingyu.ui.components.GlassGroup
 import cc.tanin.qingyu.ui.components.InfoNote
 import cc.tanin.qingyu.ui.components.PillChip
 import cc.tanin.qingyu.ui.components.QyField
-import cc.tanin.qingyu.ui.components.QySwitch
 import cc.tanin.qingyu.ui.components.QyTopBar
 import cc.tanin.qingyu.ui.components.SectionHeader
 import cc.tanin.qingyu.ui.theme.LocalQyColors
@@ -53,8 +56,9 @@ private data class InstalledApp(
 private enum class AppFilter { ALL, USER, SYSTEM }
 
 /**
- * APP-128：分应用代理页。三态（关闭 / 绕过勾选 / 仅代理勾选）+ 已安装应用列表
- * （搜索、用户/系统应用筛选、勾选持久化到 [PerAppProxyStore]）。
+ * APP-128 + PERAPP-145：分应用代理页。右侧胶囊三态循环（代理 → 直连 → 绕过），
+ * 颜色区分（主题色 / 绿 / 橙）；已安装应用列表保留搜索、用户/系统筛选与批量设置，
+ * 三态持久化到 [PerAppProxyStore]，并与旧黑白名单数据兼容（见 store 的 routeFor 派生）。
  * 自身包名不出现在列表中：它永远被排除在 VPN 之外，防控制器/远控链路死锁。
  */
 @Composable
@@ -90,7 +94,7 @@ fun PerAppProxyScreen(onBack: () -> Unit) {
         PerAppProxyStore.save(context, next)
     }
 
-    val visible = remember(apps, query, filter, config.packages) {
+    val visible = remember(apps, query, filter, config) {
         val q = query.trim().lowercase()
         (apps ?: emptyList())
             .filter { app ->
@@ -101,9 +105,23 @@ fun PerAppProxyScreen(onBack: () -> Unit) {
                 }
             }
             .filter { q.isEmpty() || it.label.lowercase().contains(q) || it.packageName.lowercase().contains(q) }
-            // 已勾选置顶，方便核对名单。
-            .sortedWith(compareByDescending<InstalledApp> { it.packageName in config.packages }.thenBy { it.label.lowercase() })
+            // 非代理（直连/绕过）置顶，方便核对名单。
+            .sortedWith(
+                compareByDescending<InstalledApp> {
+                    PerAppProxyStore.routeFor(config, it.packageName) != PerAppRoute.PROXY
+                }.thenBy { it.label.lowercase() },
+            )
     }
+
+    // 顶部计数按已加载的真实应用列表统计当前生效三态，未加载完不编造数字。
+    val routeCounts = remember(apps, config) {
+        apps?.groupingBy { PerAppProxyStore.routeFor(config, it.packageName) }?.eachCount()
+    }
+    // 旧白名单模式下若没有任何应用生效为代理，连接时会回退并告警，页内先提示。
+    val proxyOnlyEmpty = config.mode == PerAppProxyMode.PROXY_ONLY &&
+        (config.packages + config.routes.keys).none {
+            PerAppProxyStore.routeFor(config, it) == PerAppRoute.PROXY
+        }
 
     LazyColumn(
         modifier = Modifier
@@ -114,38 +132,61 @@ fun PerAppProxyScreen(onBack: () -> Unit) {
     ) {
         item(key = "topbar") { QyTopBar(title = "分应用代理", onBack = onBack) }
         item(key = "mode") {
-            SectionHeader(title = "模式 · 已勾选 ${config.packages.size} 个应用")
+            SectionHeader(
+                title = if (routeCounts == null) {
+                    "胶囊三态 · 点按循环"
+                } else {
+                    "胶囊三态 · 代理 ${routeCounts[PerAppRoute.PROXY] ?: 0}" +
+                        " · 直连 ${routeCounts[PerAppRoute.DIRECT] ?: 0}" +
+                        " · 绕过 ${routeCounts[PerAppRoute.BYPASS] ?: 0}"
+                },
+            )
             GlassGroup {
                 Column(modifier = Modifier.padding(14.dp)) {
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        PillChip("关闭", config.mode == PerAppProxyMode.OFF) {
-                            update(config.copy(mode = PerAppProxyMode.OFF))
-                        }
-                        PillChip("绕过勾选（黑名单）", config.mode == PerAppProxyMode.BYPASS) {
-                            update(config.copy(mode = PerAppProxyMode.BYPASS))
-                        }
-                        PillChip("仅代理勾选（白名单）", config.mode == PerAppProxyMode.PROXY_ONLY) {
-                            update(config.copy(mode = PerAppProxyMode.PROXY_ONLY))
-                        }
-                    }
-                    Spacer(Modifier.height(8.dp))
                     Text(
-                        text = when (config.mode) {
-                            PerAppProxyMode.OFF -> "所有应用都走代理（轻羽自身除外）。"
-                            PerAppProxyMode.BYPASS -> "勾选的应用走直连，其余走代理。"
-                            PerAppProxyMode.PROXY_ONLY ->
-                                if (config.packages.isEmpty()) {
-                                    "尚未勾选任何应用：此状态无法生效，连接时会回退为全部走代理并在日志告警，请先勾选。"
-                                } else {
-                                    "只有勾选的应用走代理，其余直连。"
-                                }
-                        },
-                        color = if (config.mode == PerAppProxyMode.PROXY_ONLY && config.packages.isEmpty()) c.bad else c.text2,
+                        text = "点按右侧胶囊循环：代理（进隧道按规则走代理）→ 直连（不走代理、系统网络直连，仍留在名单内）→ 绕过（完全不进 VPN 隧道）。" +
+                            "现阶段直连与绕过均不进隧道，区别在名单语义；隧道内直连规则待维护者接入内核后区分。",
+                        color = c.text2,
                         fontSize = 12.5.sp,
                     )
+                    if (proxyOnlyEmpty) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = "当前为旧「仅代理勾选」名单且没有任何应用为代理：此状态无法生效，连接时会回退为全部走代理并在日志告警，请把需要的应用点为代理。",
+                            color = c.bad,
+                            fontSize = 12.5.sp,
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = "批量设置当前列表（${visible.size} 个，含搜索/筛选结果）：",
+                        color = c.text2,
+                        fontSize = 12.5.sp,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        PillChip("全部代理", false) {
+                            update(
+                                PerAppProxyStore.withRoute(
+                                    config, visible.map { it.packageName }, PerAppRoute.PROXY,
+                                ),
+                            )
+                        }
+                        PillChip("全部直连", false) {
+                            update(
+                                PerAppProxyStore.withRoute(
+                                    config, visible.map { it.packageName }, PerAppRoute.DIRECT,
+                                ),
+                            )
+                        }
+                        PillChip("全部绕过", false) {
+                            update(
+                                PerAppProxyStore.withRoute(
+                                    config, visible.map { it.packageName }, PerAppRoute.BYPASS,
+                                ),
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -172,6 +213,7 @@ fun PerAppProxyScreen(onBack: () -> Unit) {
             )
         }
         items(visible, key = { it.packageName }) { app ->
+            val route = PerAppProxyStore.routeFor(config, app.packageName)
             GlassGroup {
                 Row(
                     modifier = Modifier
@@ -195,23 +237,43 @@ fun PerAppProxyScreen(onBack: () -> Unit) {
                         )
                     }
                     Spacer(Modifier.width(8.dp))
-                    QySwitch(
-                        checked = app.packageName in config.packages,
-                        onCheckedChange = { checked ->
-                            val next = if (checked) {
-                                config.packages + app.packageName
-                            } else {
-                                config.packages - app.packageName
-                            }
-                            update(config.copy(packages = next))
-                        },
-                    )
+                    RouteCapsule(route = route) {
+                        update(PerAppProxyStore.cycled(config, app.packageName))
+                    }
                 }
             }
             Spacer(Modifier.height(8.dp))
         }
         item(key = "note") {
-            InfoNote("修改后重新连接生效。免 Root 模式经 VpnService 黑白名单应用；轻羽自身永远不进入 VPN，避免控制器与远控链路死锁。已卸载应用的包名会被自动忽略。")
+            InfoNote("修改后重新连接生效。免 Root 模式经 VpnService 黑白名单应用；轻羽自身永远不进入 VPN，避免控制器与远控链路死锁。已卸载应用的包名会被自动忽略。旧黑白名单已选不会丢失：黑名单勾选显示为绕过、白名单勾选显示为代理，点按胶囊即在此基础上调整。")
         }
+    }
+}
+
+/** PERAPP-145 三态胶囊：代理=主题色、直连=绿、绕过=橙，点按循环到下一态。 */
+@Composable
+private fun RouteCapsule(route: PerAppRoute, onClick: () -> Unit) {
+    val c = LocalQyColors.current
+    val (label, fg, bg) = when (route) {
+        PerAppRoute.PROXY -> Triple("代理", c.accent, c.accentSoft)
+        PerAppRoute.DIRECT -> Triple("直连", c.ok, c.okSoft)
+        PerAppRoute.BYPASS -> Triple("绕过", c.warn, c.warnSoft)
+    }
+    val shape = RoundedCornerShape(999.dp)
+    Box(
+        modifier = Modifier
+            .clip(shape)
+            .background(bg)
+            .border(0.5.dp, fg, shape)
+            .clickable { onClick() }
+            .padding(horizontal = 16.dp, vertical = 7.dp),
+    ) {
+        Text(
+            text = label,
+            color = fg,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+        )
     }
 }
