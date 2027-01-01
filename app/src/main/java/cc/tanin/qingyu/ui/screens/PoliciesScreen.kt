@@ -3,7 +3,6 @@ package cc.tanin.qingyu.ui.screens
 import androidx.compose.ui.graphics.Color
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -60,6 +59,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -691,8 +691,10 @@ private fun GroupCard(
 
     GlassGroup(
         modifier = Modifier
-            // UI-159：策略组展开/收起时卡片高度平滑过渡（与下方 AnimatedVisibility 同步）。
-            .animateContentSize(animationSpec = tween(280))
+            // UI-166：这里切勿再加外层尺寸动画（UI-159 曾加，已移除）。
+            // 卡片高度只由下方 AnimatedVisibility 的 expand/shrink 一套动画驱动；
+            // 外层再套一层尺寸动画会与内层脱节，LazyColumn item 测量高度跟不上，
+            // 收起时下方留 200~300dp 黑色断层、展开时被下一张卡片压盖重叠。
             .padding(bottom = 10.dp)
             .then(
                 if (highlighted) {
@@ -778,12 +780,25 @@ private fun GroupCard(
         }
 
         // POL-92B：展开区带 expandVertically / shrinkVertically 过渡，不再硬切。
+        // UI-166：手风琴唯一的尺寸动画源。expand/shrink 显式 clip = true，
+        // LazyColumn item 高度随动画逐帧同步，下方卡片跟着让位/回收，不留黑洞
+        // 也不重叠；modifier 与内层 Column 的 clipToBounds() 再兜一层绘制裁剪，
+        // 动画中间帧内容绝不画到卡片边界外。LazyColumn 两处 items 均已用
+        // "group_${group.id}" 稳定 key；辅助分组区为整段插入/移除、无尺寸
+        // 动画，本页无其他同类双重动画风险。
         AnimatedVisibility(
             visible = expanded,
-            enter = expandVertically(animationSpec = tween(280)) + fadeIn(animationSpec = tween(280)),
-            exit = shrinkVertically(animationSpec = tween(220)) + fadeOut(animationSpec = tween(180)),
+            modifier = Modifier.clipToBounds(),
+            enter = expandVertically(
+                animationSpec = tween(durationMillis = 280),
+                clip = true,
+            ) + fadeIn(animationSpec = tween(durationMillis = 280)),
+            exit = shrinkVertically(
+                animationSpec = tween(durationMillis = 220),
+                clip = true,
+            ) + fadeOut(animationSpec = tween(durationMillis = 180)),
         ) {
-          Column {
+          Column(modifier = Modifier.fillMaxWidth().clipToBounds()) {
             HorizontalDivider(thickness = 0.5.dp, color = c.line)
             Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
                 // 按手动 vs 自动策略展示清晰引导文案，避免自动组误导用户以为可点选
