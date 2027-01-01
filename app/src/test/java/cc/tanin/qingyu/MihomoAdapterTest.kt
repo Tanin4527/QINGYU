@@ -4,6 +4,7 @@ import cc.tanin.qingyu.core.adapter.CoreFeature
 import cc.tanin.qingyu.core.adapter.LossSeverity
 import cc.tanin.qingyu.core.adapter.RenderOptions
 import cc.tanin.qingyu.core.adapter.engine.MihomoAdapter
+import cc.tanin.qingyu.core.adapter.importer.ClashYamlImporter
 import cc.tanin.qingyu.core.model.ConfigMetadata
 import cc.tanin.qingyu.core.model.DnsEnhancedMode
 import cc.tanin.qingyu.core.model.DnsSpec
@@ -321,5 +322,204 @@ class MihomoAdapterTest {
         val result = adapter.validate(sampleConfig())
         assertTrue(result.issues.toString(), result.isValid)
         assertTrue(result.issues.toString(), result.warnings.isEmpty())
+    }
+
+    // ============================================================ ADPT-170 告警
+
+    @Test fun validateWarnsOnDegenerateAutoGroups() {
+        val config = QingyuConfig(
+            proxies = listOf(
+                ProxySpec.Shadowsocks(
+                    name = "HK-1", server = "hk1.example.com", port = 8388,
+                    cipher = "aes-128-gcm", password = "example-password",
+                ),
+            ),
+            proxyGroups = listOf(
+                ProxyGroupSpec(
+                    name = "INNER", type = ProxyGroupType.SELECT, proxies = listOf("HK-1"),
+                ),
+                // 成员为空的自动组。
+                ProxyGroupSpec(
+                    name = "AUTO-EMPTY", type = ProxyGroupType.URL_TEST,
+                    url = "https://www.example.com/generate_204",
+                ),
+                // 唯一成员是策略组的自动组。
+                ProxyGroupSpec(
+                    name = "AUTO-SINGLE-GROUP", type = ProxyGroupType.FALLBACK,
+                    proxies = listOf("INNER"),
+                    url = "https://www.example.com/generate_204",
+                ),
+                ProxyGroupSpec(
+                    name = "AUTO-LB", type = ProxyGroupType.LOAD_BALANCE,
+                    proxies = listOf("INNER"),
+                    url = "https://www.example.com/generate_204",
+                ),
+                // 健康自动组：两个真实节点 / use 动态成员 / 唯一真实节点，
+                // 以及 select 组，都不应报退化。
+                ProxyGroupSpec(
+                    name = "AUTO-OK", type = ProxyGroupType.URL_TEST,
+                    proxies = listOf("HK-1", "INNER"),
+                    url = "https://www.example.com/generate_204",
+                ),
+                ProxyGroupSpec(
+                    name = "AUTO-USE", type = ProxyGroupType.URL_TEST,
+                    use = listOf("sub-a"),
+                    url = "https://www.example.com/generate_204",
+                ),
+                ProxyGroupSpec(
+                    name = "AUTO-SINGLE-NODE", type = ProxyGroupType.URL_TEST,
+                    proxies = listOf("HK-1"),
+                    url = "https://www.example.com/generate_204",
+                ),
+            ),
+            proxyProviders = listOf(
+                ProxyProviderSpec(
+                    name = "sub-a", type = "http",
+                    url = "https://provider.example.com/sub.yaml",
+                ),
+            ),
+        )
+        val degeneratePaths = adapter.validate(config).warnings
+            .filter { it.code == "proxy-group.auto-degenerate" }
+            .map { it.path }
+        assertEquals(
+            listOf(
+                "proxy-groups[AUTO-EMPTY]",
+                "proxy-groups[AUTO-SINGLE-GROUP]",
+                "proxy-groups[AUTO-LB]",
+            ),
+            degeneratePaths,
+        )
+    }
+
+    @Test fun validateWarnsOnDanglingGroupFilter() {
+        val config = QingyuConfig(
+            proxies = listOf(
+                ProxySpec.Shadowsocks(
+                    name = "HK-1", server = "hk1.example.com", port = 8388,
+                    cipher = "aes-128-gcm", password = "example-password",
+                ),
+            ),
+            proxyGroups = listOf(
+                // 悬空 filter / exclude-filter：无 use、无 include-all*。
+                ProxyGroupSpec(
+                    name = "FILTER-ONLY", type = ProxyGroupType.SELECT,
+                    proxies = listOf("HK-1"), filter = "HK",
+                ),
+                ProxyGroupSpec(
+                    name = "EXCLUDE-ONLY", type = ProxyGroupType.SELECT,
+                    proxies = listOf("HK-1"), excludeFilter = "JP",
+                ),
+                // 有动态成员来源时 filter 有效，不应告警。
+                ProxyGroupSpec(
+                    name = "FILTER-USE", type = ProxyGroupType.SELECT,
+                    use = listOf("sub-a"), filter = "HK",
+                ),
+                ProxyGroupSpec(
+                    name = "FILTER-INCLUDE-ALL", type = ProxyGroupType.SELECT,
+                    includeAll = true, filter = "HK",
+                ),
+                ProxyGroupSpec(
+                    name = "FILTER-INCLUDE-PROXIES", type = ProxyGroupType.SELECT,
+                    filter = "HK",
+                    extensions = mapOf("include-all-proxies" to "true"),
+                ),
+            ),
+            proxyProviders = listOf(
+                ProxyProviderSpec(
+                    name = "sub-a", type = "http",
+                    url = "https://provider.example.com/sub.yaml",
+                ),
+            ),
+        )
+        val danglingPaths = adapter.validate(config).warnings
+            .filter { it.code == "proxy-group.dangling-filter" }
+            .map { it.path }
+        assertEquals(
+            listOf("proxy-groups[FILTER-ONLY]", "proxy-groups[EXCLUDE-ONLY]"),
+            danglingPaths,
+        )
+    }
+
+    @Test fun importerReportsIncludeAllVariantsInsteadOfIgnoringThem() {
+        val yaml = """
+            proxies:
+              - name: HK-1
+                type: ss
+                server: hk1.example.com
+                port: 8388
+                cipher: aes-128-gcm
+                password: example-password
+            proxy-groups:
+              - name: LOCAL
+                type: select
+                include-all-proxies: true
+                filter: HK
+              - name: REMOTE
+                type: select
+                include-all-providers: true
+              - name: OFF
+                type: select
+                proxies: [HK-1]
+                include-all-proxies: false
+            rules:
+              - MATCH,LOCAL
+        """.trimIndent()
+        val result = ClashYamlImporter().importConfig(yaml)
+        val config = result.config!!
+        val groups = config.proxyGroups.associateBy { it.name }
+        // IR 无独立字段：近似为 includeAll=true；false 不触发近似。
+        assertTrue(groups.getValue("LOCAL").includeAll)
+        assertTrue(groups.getValue("REMOTE").includeAll)
+        assertFalse(groups.getValue("OFF").includeAll)
+        // LossReport 逐项说明降级，而不是无声忽略 / 通用 field.ignored。
+        val variantLosses = result.lossReport.items
+            .filter { it.code == "proxy-group.include-all-variant" }
+        assertEquals(2, variantLosses.size)
+        assertTrue(variantLosses.all { it.severity == LossSeverity.APPROXIMATED })
+        assertTrue(
+            variantLosses.map { it.sourceItem }.toString(),
+            variantLosses.any { it.sourceItem.contains("include-all-proxies") },
+        )
+        assertTrue(
+            variantLosses.any { it.sourceItem.contains("include-all-providers") },
+        )
+        assertFalse(
+            result.lossReport.items.any {
+                it.code == "field.ignored" && it.sourceItem.contains("include-all")
+            },
+        )
+        // 近似后 filter 有动态成员来源，validate 不再报悬空 filter。
+        assertFalse(
+            adapter.validate(config).warnings
+                .any { it.code == "proxy-group.dangling-filter" },
+        )
+    }
+
+    @Test fun renderPreservesIncludeAllVariantExtensions() {
+        val config = QingyuConfig(
+            proxies = listOf(
+                ProxySpec.Shadowsocks(
+                    name = "HK-1", server = "hk1.example.com", port = 8388,
+                    cipher = "aes-128-gcm", password = "example-password",
+                ),
+            ),
+            proxyGroups = listOf(
+                ProxyGroupSpec(
+                    name = "LOCAL", type = ProxyGroupType.SELECT,
+                    filter = "HK",
+                    extensions = mapOf("include-all-proxies" to "true"),
+                ),
+            ),
+        )
+        val result = adapter.render(config)
+        assertTrue(result.validation.issues.toString(), result.isSuccess)
+        assertTrue(result.content!!.contains("include-all-proxies: true"))
+        assertFalse(
+            result.lossReport.items.any {
+                it.code == "extension.unsupported" &&
+                    it.sourceItem.contains("include-all-proxies")
+            },
+        )
     }
 }

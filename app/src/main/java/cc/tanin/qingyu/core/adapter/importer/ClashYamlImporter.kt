@@ -521,6 +521,20 @@ class ClashYamlImporter : ConfigImporter {
             }
             val ext = LinkedHashMap<String, String>()
             collectUnknown(m, GROUP_KEYS, "proxy-groups[$name]", ext, losses)
+            // ADPT-170：include-all-proxies / include-all-providers 在 IR
+            // 暂无独立字段，近似为 includeAll=true（成员范围可能变宽：
+            // 原本只纳入本地节点或只纳入 provider 节点），并逐项记入
+            // LossReport 说明降级，绝不无声忽略。
+            val includeAllVariants = listOf("include-all-proxies", "include-all-providers")
+                .filter { key -> m.bool(key) }
+            for (key in includeAllVariants) {
+                losses += LossItem(
+                    LossSeverity.APPROXIMATED, "proxy-group.include-all-variant",
+                    "proxy-groups[$name].$key",
+                    "IR 暂无 $key 独立字段，近似为 includeAll=true，成员范围可能变宽",
+                    fallback = "includeAll=true",
+                )
+            }
             ProxyGroupSpec(
                 name = name, type = type,
                 proxies = strList(m["proxies"]), use = strList(m["use"]),
@@ -528,7 +542,8 @@ class ClashYamlImporter : ConfigImporter {
                 tolerance = m.int("tolerance"), lazy = m.bool("lazy"),
                 filter = m.str("filter"), excludeFilter = m.str("exclude-filter"),
                 hidden = m.bool("hidden"), icon = m.str("icon"),
-                includeAll = m.bool("include-all"), strategy = m.str("strategy"),
+                includeAll = m.bool("include-all") || includeAllVariants.isNotEmpty(),
+                strategy = m.str("strategy"),
                 extensions = ext,
             )
         }
@@ -698,7 +713,8 @@ class ClashYamlImporter : ConfigImporter {
         )
         private val GROUP_KEYS = setOf(
             "name", "type", "proxies", "use", "url", "interval", "tolerance", "lazy",
-            "filter", "exclude-filter", "hidden", "icon", "include-all", "strategy",
+            "filter", "exclude-filter", "hidden", "icon", "include-all",
+            "include-all-proxies", "include-all-providers", "strategy",
         )
         private val PROVIDER_KEYS = setOf(
             "type", "url", "path", "interval", "health-check", "filter", "exclude-filter",

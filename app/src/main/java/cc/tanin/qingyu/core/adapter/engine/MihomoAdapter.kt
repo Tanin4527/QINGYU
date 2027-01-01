@@ -180,6 +180,7 @@ class MihomoAdapter : CoreAdapter {
             }
         }
 
+        val groupNames = config.proxyGroups.map { it.name }.toSet()
         for (group in config.proxyGroups) {
             val path = "proxy-groups[${group.name}]"
             if (group.name.isBlank()) {
@@ -190,8 +191,39 @@ class MihomoAdapter : CoreAdapter {
             if (!capabilities.supportsGroupType(group.type)) {
                 warn("proxy-group.type", "mihomo 不支持策略组类型 ${group.type}", path)
             }
-            if (group.proxies.isEmpty() && group.use.isEmpty() && !group.includeAll) {
+            // include-all* 既可由 IR 的 includeAll 表达，也可能以
+            // extensions 透传（include-all-proxies / include-all-providers）。
+            val hasIncludeAll = group.includeAll || INCLUDE_ALL_EXTENSION_KEYS.any { key ->
+                group.extensions[key]?.trim().equals("true", ignoreCase = true)
+            }
+            val hasDynamicMembers = group.use.isNotEmpty() || hasIncludeAll
+            if (group.proxies.isEmpty() && !hasDynamicMembers) {
                 warn("proxy-group.empty", "策略组没有成员节点也没有引用 proxy-provider", path)
+            }
+            // ADPT-170：自动策略组退化——url-test/fallback/load-balance
+            // 没有可自动选择的节点池（成员为空，或唯一成员还是策略组），
+            // 测速/故障转移/负载均衡都无从发挥，静默退化成直通。
+            if (group.type in AUTO_GROUP_TYPES && !hasDynamicMembers &&
+                (group.proxies.isEmpty() ||
+                    (group.proxies.size == 1 && group.proxies.single() in groupNames))
+            ) {
+                warn(
+                    "proxy-group.auto-degenerate",
+                    "自动策略组退化：成员为空或唯一成员是策略组，无法自动选节点",
+                    path,
+                )
+            }
+            // ADPT-170：悬空 filter——mihomo 的 filter/exclude-filter 只过滤
+            // use / include-all* 拉入的成员；两者皆无时 filter 被忽略，
+            // 组实际成员与配置意图不一致却不报错。
+            if ((group.filter.isNotBlank() || group.excludeFilter.isNotBlank()) &&
+                !hasDynamicMembers
+            ) {
+                warn(
+                    "proxy-group.dangling-filter",
+                    "策略组带 filter/exclude-filter 但既无 use 也无 include-all*，mihomo 会忽略该过滤条件",
+                    path,
+                )
             }
             if (group.type != ProxyGroupType.SELECT && group.type != ProxyGroupType.RELAY &&
                 group.url.isBlank()
@@ -608,6 +640,13 @@ class MihomoAdapter : CoreAdapter {
             if (group.tolerance > 0) groupLines += "    tolerance: ${group.tolerance}"
             if (group.lazy) groupLines += "    lazy: true"
             if (group.includeAll) groupLines += "    include-all: true"
+            // ADPT-170：include-all-proxies / include-all-providers 经
+            // extensions 透传时原样渲染，不静默丢弃（IR 暂无独立字段）。
+            val renderedIncludeVariants = INCLUDE_ALL_EXTENSION_KEYS.filter { key ->
+                key != "include-all" &&
+                    group.extensions[key]?.trim().equals("true", ignoreCase = true)
+            }
+            renderedIncludeVariants.forEach { key -> groupLines += "    $key: true" }
             if (group.strategy.isNotBlank()) groupLines += "    strategy: ${q(group.strategy)}"
             if (group.filter.isNotBlank()) groupLines += "    filter: ${q(group.filter)}"
             if (group.excludeFilter.isNotBlank()) {
@@ -621,7 +660,7 @@ class MihomoAdapter : CoreAdapter {
             extensionLosses(
                 "proxy-groups[${group.name}]",
                 group.extensions,
-                setOf("dialer-proxy"),
+                setOf("dialer-proxy") + renderedIncludeVariants,
             )
             renderedGroupNames += group.name
         }
@@ -1244,6 +1283,14 @@ class MihomoAdapter : CoreAdapter {
             "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL",
         )
         private val PROVIDER_TYPES = setOf("http", "file", "inline")
+        private val AUTO_GROUP_TYPES = setOf(
+            ProxyGroupType.URL_TEST,
+            ProxyGroupType.FALLBACK,
+            ProxyGroupType.LOAD_BALANCE,
+        )
+        private val INCLUDE_ALL_EXTENSION_KEYS = setOf(
+            "include-all", "include-all-proxies", "include-all-providers",
+        )
         private val PROXY_EXTENSION_KEYS = setOf("dialer-proxy", "interface-name", "ip-version")
         private val GENERAL_EXTENSION_KEYS = setOf(
             "find-process-mode", "global-client-fingerprint",
