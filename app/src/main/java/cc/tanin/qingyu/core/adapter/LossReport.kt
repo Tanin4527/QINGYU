@@ -72,12 +72,57 @@ data class LossReport(
     fun countBySeverity(): Map<LossSeverity, Int> =
         items.groupingBy { it.severity }.eachCount()
 
+    /** 按机器可读分类码计数（保持首次出现顺序），供导入界面按类型汇总。 */
+    fun countByCode(): Map<String, Int> {
+        val counts = LinkedHashMap<String, Int>()
+        for (item in items) counts[item.code] = (counts[item.code] ?: 0) + 1
+        return counts
+    }
+
+    /**
+     * 被跳过段的按类型计数：只统计 code 形如
+     * `plugin.skipped-section.<类型>` 的条目，键为类型段
+     * （如 `rewrite` / `script` / `mitm` / `header-rewrite`），
+     * 值是该类型被跳过的条目数。导入界面据此明确列出
+     * 「跳过了什么、各多少条」，而不是只给一个总数。
+     */
+    fun skippedSectionCounts(): Map<String, Int> {
+        val counts = LinkedHashMap<String, Int>()
+        for (item in items) {
+            if (!item.code.startsWith(SKIPPED_SECTION_PREFIX)) continue
+            val type = item.code.removePrefix(SKIPPED_SECTION_PREFIX)
+            if (type.isEmpty()) continue
+            counts[type] = (counts[type] ?: 0) + 1
+        }
+        return counts
+    }
+
+    /**
+     * 面向导入界面的一行一条汇总：同一 code 的条目合并计数，
+     * 附首条的原因。顺序为各 code 首次出现顺序。
+     */
+    fun summaryLines(): List<String> {
+        val firstByCode = LinkedHashMap<String, LossItem>()
+        for (item in items) firstByCode.putIfAbsent(item.code, item)
+        return countByCode().map { (code, count) ->
+            val first = firstByCode.getValue(code)
+            if (count == 1) {
+                "${first.sourceItem}：${first.reason}"
+            } else {
+                "${first.sourceItem} 等 $count 条（$code）：${first.reason}"
+            }
+        }
+    }
+
     operator fun plus(other: LossReport): LossReport =
         if (other.isEmpty) this else LossReport(items + other.items)
 
     operator fun plus(item: LossItem): LossReport = LossReport(items + item)
 
     companion object {
+        /** 被跳过段条目的 code 前缀，后接段类型（如 `rewrite`）。 */
+        const val SKIPPED_SECTION_PREFIX: String = "plugin.skipped-section."
+
         val EMPTY: LossReport = LossReport()
 
         fun of(vararg items: LossItem): LossReport = LossReport(items.toList())
