@@ -2,6 +2,7 @@ package cc.tanin.qingyu.ui.screens
 
 import androidx.compose.ui.graphics.Color
 
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -215,7 +216,7 @@ fun ExtensionsScreen(
             }
         }
         item(key = "scripts_note", contentType = "footer") {
-            InfoNote("脚本执行功能规划中：当前开关暂仅保存配置，不会运行任何脚本。")
+            InfoNote("当前不会运行任何脚本，开关仅保存配置。")
         }
 
         // -------------------------------------------------- 插件
@@ -249,7 +250,7 @@ fun ExtensionsScreen(
             }
         }
         item(key = "plugins_note", contentType = "footer") {
-            InfoNote("插件下载与规则合并功能规划中：当前开关暂仅保存配置。功能推出后，规则优先级为本地规则、插件规则、订阅规则。")
+            InfoNote("插件下载与规则合并尚未推出，开关仅保存配置；推出后规则优先级为本地、插件、订阅。")
         }
 
         // -------------------------------------------------- 深链
@@ -360,14 +361,14 @@ private fun ExtensionRow(
     title: String,
     lines: List<String>,
     checked: Boolean,
-    // UI-107：仅内置示例项显示「示例 / 规划中」徽标，用户自建项与插件不带
+    // UI-107：仅内置示例项显示「示例」徽标，用户自建项与插件不带
     isExample: Boolean = false,
     onToggle: () -> Unit,
     onDelete: () -> Unit,
     showDivider: Boolean,
 ) {
     val c = LocalQyColors.current
-    Column(modifier = Modifier.fillMaxWidth()) {
+    Column(modifier = Modifier.fillMaxWidth().animateContentSize()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -387,7 +388,7 @@ private fun ExtensionRow(
                     Spacer(Modifier.height(3.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (isExample) {
-                            Tag(text = "示例 / 规划中", kind = "warn")
+                            Tag(text = "示例", kind = "warn")
                             if (!checked) Spacer(Modifier.width(6.dp))
                         }
                         if (!checked) {

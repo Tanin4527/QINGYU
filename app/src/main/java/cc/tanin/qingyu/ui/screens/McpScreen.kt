@@ -8,6 +8,7 @@ import android.content.Context
 import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
@@ -329,13 +330,13 @@ private fun McpMainPage(
         GlassGroup {
             SettingsGroupRow(
                 title = "MCP 授权",
-                sub = if (cfg.enabled) "授权已开启 · 本机服务规划中 · 授权 Key ${if (cfg.authKey.isBlank()) "未生成" else "已生成"}" else "授权已关闭（默认）· 本机服务规划中",
+                sub = if (cfg.enabled) "授权已开启 · 授权 Key ${if (cfg.authKey.isBlank()) "未生成" else "已生成"}" else "授权已关闭（默认）",
                 trailing = { QySwitch(checked = cfg.enabled, onCheckedChange = { onSave(cfg.copy(enabled = it)) }) },
                 onClick = { onSave(cfg.copy(enabled = !cfg.enabled)) },
             )
             SettingsGroupRow(
                 title = "MCP 接入",
-                sub = "授权 Key · 本机服务规划中（端口 ${cfg.port}）· 云端中继 · 客户端接入示例",
+                sub = "授权 Key · 云端中继 · 客户端接入示例",
                 showChevron = true,
                 showDivider = false,
                 onClick = onOpenAccess,
@@ -381,7 +382,7 @@ private fun McpMainPage(
             onToggle = { sensitiveExpanded = !sensitiveExpanded },
         )
         AnimatedVisibility(visible = sensitiveExpanded, enter = expandVertically(), exit = shrinkVertically()) {
-            GlassGroup {
+            GlassGroup(modifier = Modifier.animateContentSize()) {
                 PermissionRow(
                     title = "抓包管理",
                     desc = "开关抓包，查看和导出正文，管理收藏和任务。删除任务会永久移除未收藏的数据。",
@@ -408,12 +409,12 @@ private fun McpMainPage(
         }
         McpCollapsibleHeader(
             title = "说明",
-            summary = "规划中功能 · 中继通道与本机服务说明",
+            summary = "中继通道与本机服务说明",
             expanded = notesExpanded,
             onToggle = { notesExpanded = !notesExpanded },
         )
         AnimatedVisibility(visible = notesExpanded, enter = expandVertically(), exit = shrinkVertically()) {
-            Column {
+            Column(modifier = Modifier.animateContentSize()) {
                 InfoNote("敏感权限为规划中功能：当前仅保存你的授权选择，暂不生效；相关功能推出后，将严格按这里的开关放行。")
                 InfoNote("本页负责授权 Key 与权限配置；云端中继沿用「AI / MCP 远程连接」的自建中继（无需 Tailscale）。本机 MCP 服务（端口 ${cfg.port}）即将推出，推出前不会在本机监听，届时将使用上方授权 Key 进行认证。")
             }
@@ -523,7 +524,7 @@ private fun McpKeyActionButton(text: String, enabled: Boolean, onClick: () -> Un
     Box(
         modifier = Modifier
             .clip(shape)
-            .background(c.surface)
+            .background(c.surface.copy(alpha = c.cardAlpha))
             .border(0.5.dp, c.line, shape)
             .padding(horizontal = 13.dp, vertical = 8.dp),
     ) {
@@ -671,12 +672,12 @@ private fun McpAccessPage(
                 showDivider = true,
             )
             SettingsGroupRow(
-                title = "本机接入地址（规划中）",
+                title = "本机接入地址",
                 sub = "$localUrl · 服务尚未推出，当前无法连接",
                 showDivider = false,
             )
         }
-        InfoNote("通过云端中继连接时，请保持轻羽开启，并使用授权 Key 认证。本机地址为规划中功能，服务推出前无法连接。")
+        InfoNote("通过云端中继连接时，请保持轻羽开启，并使用授权 Key 认证。")
 
         // ------------------------------------------------------------ 云端中继地址
         McpCollapsibleHeader(
@@ -686,7 +687,7 @@ private fun McpAccessPage(
             onToggle = { relayExpanded = !relayExpanded },
         )
         AnimatedVisibility(visible = relayExpanded, enter = expandVertically(), exit = shrinkVertically()) {
-            GlassGroup {
+            GlassGroup(modifier = Modifier.animateContentSize()) {
                 Column(modifier = Modifier.padding(14.dp)) {
                     if (cloudDisplay.isBlank()) {
                         Text(
@@ -726,7 +727,7 @@ private fun McpAccessPage(
             onToggle = { snippetExpanded = !snippetExpanded },
         )
         AnimatedVisibility(visible = snippetExpanded, enter = expandVertically(), exit = shrinkVertically()) {
-            Column {
+            Column(modifier = Modifier.animateContentSize()) {
                 GlassGroup {
                     Column(modifier = Modifier.padding(14.dp)) {
                         Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -747,7 +748,7 @@ private fun McpAccessPage(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
-                                .background(c.surface2)
+                                .background(c.surface2.copy(alpha = c.cardAlpha))
                                 .border(0.5.dp, c.line, RoundedCornerShape(12.dp))
                                 .padding(12.dp),
                         ) {

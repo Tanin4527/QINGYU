@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -80,10 +81,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private val YamlBadgeBlue = Color(0xFF5AC8FA) to Color(0xFF0A84FF)
-private val YamlBadgeGreen = Color(0xFF5BE584) to Color(0xFF16A34A)
-private val YamlBadgeTeal = Color(0xFF40E0D0) to Color(0xFF0EA5A4)
-private val YamlBadgeOrange = Color(0xFFFFB340) to Color(0xFFF97316)
+// UI-160：图标徽标渐变统一走 QyColors 动态令牌（accent2/accent、ok、warn），
+// 随深浅模式与自定义色盘变化，不再硬编码色值。
 
 /**
  * 「配置管理与导入」全屏页（v0.2.3，路由 `import_yaml`）：
@@ -229,7 +228,7 @@ fun ImportYamlScreen(
         // ------------------------------------------------------------ IMPORT-144 六格式 chips
         SectionHeader(title = "支持的导入格式")
         GlassGroup {
-            Column(modifier = Modifier.padding(14.dp)) {
+            Column(modifier = Modifier.animateContentSize().padding(14.dp)) {
                 ImportFormatChips(
                     selected = selectedFormat,
                     onSelect = { selectedFormat = if (selectedFormat == it) null else it },
@@ -256,8 +255,8 @@ fun ImportYamlScreen(
                     else -> "由「通用参数 / DNS / 节点 / 规则」界面实时生成"
                 },
                 icon = Icons.Rounded.Description,
-                iconStart = YamlBadgeBlue.first,
-                iconEnd = YamlBadgeBlue.second,
+                iconStart = c.accent2,
+                iconEnd = c.accent,
                 trailing = { StatusPill(text = if (active) "已启用" else "内置", active = active) },
             )
             SettingsGroupRow(
@@ -268,15 +267,15 @@ fun ImportYamlScreen(
                     "尚未生成配置文件"
                 },
                 icon = Icons.Rounded.CheckCircle,
-                iconStart = YamlBadgeTeal.first,
-                iconEnd = YamlBadgeTeal.second,
+                iconStart = c.accent2,
+                iconEnd = c.ok,
             )
             SettingsGroupRow(
                 title = "启用自定义配置作为基础配置",
                 sub = if (state.useCustomYaml) "已启用 · 重新连接后按导入配置运行" else "关闭 · 按界面状态生成内置配置（重新连接后生效）",
                 icon = Icons.Rounded.ToggleOn,
-                iconStart = YamlBadgeGreen.first,
-                iconEnd = YamlBadgeGreen.second,
+                iconStart = c.ok.copy(alpha = 0.7f),
+                iconEnd = c.ok,
                 showDivider = false,
                 trailing = { QySwitch(checked = state.useCustomYaml, onCheckedChange = onSetUseCustomYaml) },
             )
@@ -306,13 +305,13 @@ fun ImportYamlScreen(
                         sub = "${meta.sourceLabel} · ${meta.sizeLabel} · ${meta.lineCount} 行" +
                             if (meta.warningCount > 0) " · 提醒 ${meta.warningCount} 条" else "",
                         icon = Icons.Rounded.Description,
-                        iconStart = if (meta.sourceType == ProfileManager.SOURCE_LOON) YamlBadgeOrange.first else YamlBadgeBlue.first,
-                        iconEnd = if (meta.sourceType == ProfileManager.SOURCE_LOON) YamlBadgeOrange.second else YamlBadgeBlue.second,
+                        iconStart = if (meta.sourceType == ProfileManager.SOURCE_LOON) c.warn.copy(alpha = 0.7f) else c.accent2,
+                        iconEnd = if (meta.sourceType == ProfileManager.SOURCE_LOON) c.warn else c.accent,
                         onClick = { onActivateProfile(meta.id) },
                         showDivider = true,
                         trailing = { StatusPill(text = if (isActive) "已启用" else "启用", active = isActive) },
                     )
-                    Column(modifier = Modifier.padding(horizontal = 15.dp, vertical = 10.dp)) {
+                    Column(modifier = Modifier.animateContentSize().padding(horizontal = 15.dp, vertical = 10.dp)) {
                         Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
@@ -870,8 +869,8 @@ private fun ProfileFullEditor(
                 focusedBorderColor = c.accent,
                 unfocusedBorderColor = c.lineStrong,
                 cursorColor = c.accent,
-                focusedContainerColor = c.surface2,
-                unfocusedContainerColor = c.surface2,
+                focusedContainerColor = c.surface2.copy(alpha = c.cardAlpha),
+                unfocusedContainerColor = c.surface2.copy(alpha = c.cardAlpha),
             ),
         )
         if (feedback.isNotEmpty()) {
