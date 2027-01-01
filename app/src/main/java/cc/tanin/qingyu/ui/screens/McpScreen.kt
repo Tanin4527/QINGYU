@@ -261,8 +261,7 @@ private fun McpMainPage(
             daemonProbedAt = 0L
         }
     }
-    // 敏感权限与长说明默认折叠，首屏只突出连接状态与常用权限
-    var sensitiveExpanded by remember { mutableStateOf(false) }
+    // UI-178：敏感权限常驻展开；说明改为独立入口行，点按展开长说明
     var notesExpanded by remember { mutableStateOf(false) }
     val sensitiveOnCount = listOf(cfg.sensitiveCapture, cfg.sensitiveScript, cfg.sensitiveMitm).count { it }
     val appActive = state.remoteEnabled && RemoteRuntime.isConfigured(state)
@@ -375,14 +374,9 @@ private fun McpMainPage(
             InfoNote("MCP 授权总开关已关闭：上方功能权限当前不生效，开启总开关后生效。")
         }
 
-        McpCollapsibleHeader(
-            title = "敏感权限",
-            summary = "抓包 · 脚本 · MITM · 已开启 $sensitiveOnCount/3 项 · 规划中",
-            expanded = sensitiveExpanded,
-            onToggle = { sensitiveExpanded = !sensitiveExpanded },
-        )
-        AnimatedVisibility(visible = sensitiveExpanded, enter = expandVertically(), exit = shrinkVertically()) {
-            GlassGroup(modifier = Modifier.animateContentSize()) {
+        SectionHeader(title = "敏感权限")
+        InfoNote("抓包 · 脚本 · MITM · 已开启 $sensitiveOnCount/3 项 · 规划中，当前仅保存授权选择。")
+        GlassGroup {
                 PermissionRow(
                     title = "抓包管理",
                     desc = "开关抓包，查看和导出正文，管理收藏和任务。删除任务会永久移除未收藏的数据。",
@@ -403,16 +397,19 @@ private fun McpMainPage(
                     checked = cfg.sensitiveMitm,
                     onChange = { onSave(cfg.copy(sensitiveMitm = it)) },
                     planned = true,
-                    showDivider = false,
-                )
-            }
+                showDivider = false,
+            )
         }
-        McpCollapsibleHeader(
-            title = "说明",
-            summary = "中继通道与本机服务说明",
-            expanded = notesExpanded,
-            onToggle = { notesExpanded = !notesExpanded },
-        )
+        SectionHeader(title = "说明")
+        GlassGroup {
+            SettingsGroupRow(
+                title = "说明",
+                sub = "中继通道与本机服务说明",
+                showChevron = true,
+                showDivider = false,
+                onClick = { notesExpanded = !notesExpanded },
+            )
+        }
         AnimatedVisibility(visible = notesExpanded, enter = expandVertically(), exit = shrinkVertically()) {
             Column(modifier = Modifier.animateContentSize()) {
                 InfoNote("敏感权限为规划中功能：当前仅保存你的授权选择，暂不生效；相关功能推出后，将严格按这里的开关放行。")

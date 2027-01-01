@@ -30,6 +30,8 @@ import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.BrightnessAuto
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.DarkMode
@@ -315,16 +317,16 @@ fun AppearanceThemeScreen(
                     } else {
                         {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                SmallArrow("↑", { onMoveTab(route, -1) }, enabled = pos > 0)
+                                TabMoveButton(up = true, enabled = pos > 0) { onMoveTab(route, -1) }
                                 Spacer(Modifier.width(6.dp))
-                                SmallArrow("↓", { onMoveTab(route, 1) }, enabled = pos < reorderable.lastIndex)
+                                TabMoveButton(up = false, enabled = pos < reorderable.lastIndex) { onMoveTab(route, 1) }
                             }
                         }
                     },
                 )
             }
         }
-        InfoNote("底部 5 个 Tab（仪表盘 / 策略 / 规则 / 节点 / 设置）可按 ↑↓ 调整顺序；「设置」始终保留在最后，避免隐藏后无法再进入设置。")
+        InfoNote("底部 5 个 Tab（仪表盘 / 策略 / 规则 / 节点 / 设置）可点上下箭头调整顺序；「设置」始终保留在最后，避免隐藏后无法再进入设置。")
     }
 }
 
@@ -452,7 +454,7 @@ fun NetworkSwitchesScreen(
                 wifiAuthEnabled && wifiAuthUser.isNotBlank() && wifiAuthPass.isNotBlank() ->
                     "安全提示：局域网共享已开启且鉴权已设置，同 Wi-Fi 设备需输入账号密码才能使用本机代理（配置端口 $configuredPort）。密码只保存在本机配置里，不会写进日志；请勿与重要账号共用同一密码。修改后在仪表盘重新连接内核生效。"
                 else ->
-                    "⚠ 安全风险：局域网共享已开启但未开启鉴权（或账号密码未填齐），同一 Wi-Fi 下的任何设备都可直接使用本机代理（配置端口 $configuredPort），无需账号密码。在公共 / 合租 Wi-Fi 下尤其危险，建议开启上方「局域网代理鉴权」并设置密码，或关闭局域网共享。修改后在仪表盘重新连接内核生效。"
+                    "安全风险：局域网共享已开启但未开启鉴权（或账号密码未填齐），同一 Wi-Fi 下的任何设备都可直接使用本机代理（配置端口 $configuredPort），无需账号密码。在公共 / 合租 Wi-Fi 下尤其危险，建议开启上方「局域网代理鉴权」并设置密码，或关闭局域网共享。修改后在仪表盘重新连接内核生效。"
             },
         )
     }
@@ -796,6 +798,7 @@ fun SoftwareUpdateScreen(
                         else -> "检查更新"
                     },
                     onClick = onCheckUpdate,
+                    primary = false,
                     enabled = !busy,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -1258,7 +1261,7 @@ fun DataResetScreen(
             SettingsGroupRow(
                 title = "内核基础配置来源",
                 sub = if (state.useCustomYaml) {
-                    "自定义 Clash YAML：${state.customYamlName.ifBlank { "custom_config.yaml" }}"
+                    "配置管理与导入：自定义配置 ${state.customYamlName.ifBlank { "custom_config.yaml" }}"
                 } else "内置配置（按界面状态实时生成）",
                 icon = Icons.Rounded.Description,
                 iconStart = subBadgeTeal(c).first,
@@ -1351,6 +1354,28 @@ private fun DangerButton(
             fontSize = 15.sp,
             fontWeight = FontWeight.SemiBold,
             textAlign = TextAlign.Center,
+        )
+    }
+}
+
+/** UI-178：底部导航顺序调整改统一矢量图标 + 玻璃行内按钮，不再用文本箭头字形。 */
+@Composable
+private fun TabMoveButton(up: Boolean, enabled: Boolean, onClick: () -> Unit) {
+    val c = LocalQyColors.current
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(7.dp))
+            .background(if (enabled) c.surface2 else c.surface3.copy(alpha = 0.5f))
+            .border(0.5.dp, c.line, RoundedCornerShape(7.dp))
+            .clickable(enabled = enabled) { onClick() }
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = if (up) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+            contentDescription = if (up) "上移" else "下移",
+            tint = if (enabled) c.text2 else c.text3,
+            modifier = Modifier.size(16.dp),
         )
     }
 }

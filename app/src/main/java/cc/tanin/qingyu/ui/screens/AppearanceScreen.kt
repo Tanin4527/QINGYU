@@ -63,8 +63,6 @@ import cc.tanin.qingyu.ui.theme.LocalQyColors
 import cc.tanin.qingyu.ui.theme.QyAccentPalette
 import cc.tanin.qingyu.ui.theme.QyAppearance
 import cc.tanin.qingyu.ui.theme.QyAppearanceStore
-import cc.tanin.qingyu.ui.theme.contrastRatio
-import java.util.Locale
 import kotlin.math.roundToInt
 
 
@@ -168,6 +166,8 @@ fun AppearanceScreen(
     val context = LocalContext.current
     val haptics = rememberQyHaptics()
     var appearance by remember { mutableStateOf(QyAppearanceStore.load(context)) }
+    // UI-178：RGB 滑块默认收起，需要精细调色时再展开
+    var showRgb by remember { mutableStateOf(false) }
     fun update(next: QyAppearance) {
         appearance = next
         QyAppearanceStore.save(context, next)
@@ -254,24 +254,30 @@ fun AppearanceScreen(
                     }
                 }
                 Spacer(Modifier.height(12.dp))
-                Text(
-                    text = "自定义取色 · 当前 #${String.format(Locale.US, "%06X", c.accent.toArgb() and 0xFFFFFF)}" +
-                        " · 按钮文字对比度 ${String.format(Locale.US, "%.1f", contrastRatio(c.accent, c.onAccent))}:1",
-                    color = c.text2,
-                    fontSize = 12.5.sp,
-                )
-                RgbSlider("红", c.accent.red) { v ->
-                    update(appearance.copy(accentArgb = Color(v, c.accent.green, c.accent.blue).toArgb()))
+                Row(
+                    modifier = Modifier.fillMaxWidth().clickable { showRgb = !showRgb },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(text = "自己调颜色", color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        Text(text = "选一个喜欢的颜色，或展开慢慢调到顺眼为止", color = c.text2, fontSize = 12.sp)
+                    }
+                    Text(text = if (showRgb) "收起" else "展开", color = c.accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 }
-                RgbSlider("绿", c.accent.green) { v ->
-                    update(appearance.copy(accentArgb = Color(c.accent.red, v, c.accent.blue).toArgb()))
-                }
-                RgbSlider("蓝", c.accent.blue) { v ->
-                    update(appearance.copy(accentArgb = Color(c.accent.red, c.accent.green, v).toArgb()))
+                if (showRgb) {
+                    RgbSlider("红", c.accent.red) { v ->
+                        update(appearance.copy(accentArgb = Color(v, c.accent.green, c.accent.blue).toArgb()))
+                    }
+                    RgbSlider("绿", c.accent.green) { v ->
+                        update(appearance.copy(accentArgb = Color(c.accent.red, v, c.accent.blue).toArgb()))
+                    }
+                    RgbSlider("蓝", c.accent.blue) { v ->
+                        update(appearance.copy(accentArgb = Color(c.accent.red, c.accent.green, v).toArgb()))
+                    }
                 }
             }
         }
-        InfoNote("纯白或高亮主题色下，主按钮文字与开关图标自动切深黑 #111318，保证对比度 ≥ 4.5:1。")
+        InfoNote("颜色选得太亮时，按钮上的字会自动变深，保证看得清。")
 
         SectionHeader(title = "背景")
         GlassGroup {
@@ -333,26 +339,26 @@ fun AppearanceScreen(
         GlassGroup {
             Column(modifier = Modifier.padding(horizontal = 15.dp, vertical = 6.dp)) {
                 AppearanceSlider(
-                    label = "模糊度",
-                    valueText = "${appearance.blurDp.roundToInt()} dp",
+                    label = "背景模糊",
+                    valueText = when { appearance.blurDp < 12f -> "轻柔"; appearance.blurDp < 28f -> "适中"; else -> "浓郁" },
                     value = appearance.blurDp,
                     range = 0f..40f,
                 ) { update(appearance.copy(blurDp = it)) }
                 AppearanceSlider(
-                    label = "卡片不透明度",
-                    valueText = "${(appearance.cardAlpha * 100).roundToInt()}%",
+                    label = "卡片通透感",
+                    valueText = alphaWord(appearance.cardAlpha),
                     value = appearance.cardAlpha,
                     range = 0.2f..1f,
                 ) { update(appearance.copy(cardAlpha = it)) }
                 AppearanceSlider(
-                    label = "导航栏不透明度",
-                    valueText = "${(appearance.navAlpha * 100).roundToInt()}%",
+                    label = "底栏通透感",
+                    valueText = alphaWord(appearance.navAlpha),
                     value = appearance.navAlpha,
                     range = 0.05f..1f,
                 ) { update(appearance.copy(navAlpha = it)) }
             }
         }
-        InfoNote("卡片与导航栏不透明度即时作用于全局玻璃卡片与底部导航（默认导航栏 32%）；模糊度作用于背景柔光层。")
+        InfoNote("拖动后立刻生效：卡片和底部导航会变得更透或更实，背景柔光也会跟着变。")
 
         SectionHeader(title = "桌面图标")
         GlassGroup {
@@ -456,7 +462,7 @@ fun AppearanceScreen(
     }
 }
 
-/** 顶部实时预览：背景渐变/壁纸 + 玻璃卡片 + 主按钮 + 导航栏不透明度。 */
+/** 顶部实时预览：背景渐变/壁纸 + 玻璃卡片 + 主按钮 + 底部导航。 */
 @Composable
 private fun AppearancePreview(appearance: QyAppearance) {
     val c = LocalQyColors.current
@@ -555,7 +561,7 @@ private fun AppearancePreview(appearance: QyAppearance) {
                 .background(c.surface.copy(alpha = appearance.navAlpha)),
             contentAlignment = Alignment.Center,
         ) {
-            Text(text = "导航栏 ${((appearance.navAlpha) * 100).roundToInt()}%", color = c.text2, fontSize = 11.sp)
+            Text(text = "底部导航预览", color = c.text2, fontSize = 11.sp)
         }
     }
     Spacer(Modifier.height(16.dp))
@@ -586,7 +592,7 @@ private fun GradientSwatches(selectedArgb: Int, onPick: (Color) -> Unit) {
 private fun RgbSlider(label: String, value: Float, onChange: (Float) -> Unit) {
     AppearanceSlider(
         label = label,
-        valueText = "${(value * 255).roundToInt()}",
+        valueText = "${(value * 100).roundToInt()}%",
         value = value,
         range = 0f..1f,
         onChange = onChange,
@@ -640,4 +646,11 @@ private fun AppearanceSlider(
         Spacer(Modifier.width(8.dp))
         Text(text = valueText, color = c.text2, fontSize = 12.5.sp, modifier = Modifier.width(52.dp))
     }
+}
+
+/** UI-178：通透感用大白话分档，不再显示百分比数字。 */
+private fun alphaWord(alpha: Float): String = when {
+    alpha < 0.45f -> "更透"
+    alpha < 0.8f -> "适中"
+    else -> "更实"
 }

@@ -15,6 +15,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -22,6 +24,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.width
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -33,7 +39,6 @@ import cc.tanin.qingyu.ui.components.GlassGroup
 import cc.tanin.qingyu.ui.components.InfoNote
 import cc.tanin.qingyu.ui.components.PillChip
 import cc.tanin.qingyu.ui.components.QyButton
-import cc.tanin.qingyu.ui.components.QyField
 import cc.tanin.qingyu.ui.components.QySwitch
 import cc.tanin.qingyu.ui.components.QyTopBar
 import cc.tanin.qingyu.ui.components.SectionHeader
@@ -84,43 +89,51 @@ fun GeneralScreen(
         SectionHeader(title = "通用参数")
         GlassGroup {
             Column(modifier = Modifier.padding(14.dp)) {
-                QyField(
+                InlineField(
                     value = draft.bypassTun,
                     onValueChange = { draft = draft.copy(bypassTun = it) },
-                    label = "bypass-tun（绕过 TUN 的网段 / 域名）",
+                    label = "绕过代理",
                     placeholder = "10.0.0.0/8, 192.168.0.0/16",
                     singleLine = false,
                     minLines = 3,
                 )
-                Spacer(Modifier.height(10.dp))
-                QyField(
+                RowDivider()
+                InlineField(
                     value = draft.skipProxy,
                     onValueChange = { draft = draft.copy(skipProxy = it) },
-                    label = "skip-proxy",
+                    label = "不走代理",
                     placeholder = "192.168.0.0/16, localhost, *.local",
                     singleLine = false,
                     minLines = 2,
                 )
-                Spacer(Modifier.height(10.dp))
-                QyField(
+                RowDivider()
+                InlineField(
                     value = draft.includeTun,
                     onValueChange = { draft = draft.copy(includeTun = it) },
-                    label = "include-tun（强制进入 TUN 的 IPv4 CIDR）",
+                    label = "强制走代理",
                     placeholder = "可选",
                 )
-                Spacer(Modifier.height(10.dp))
-                QyField(
+                RowDivider()
+                InlineField(
                     value = draft.proxyTestUrl,
                     onValueChange = { draft = draft.copy(proxyTestUrl = it) },
-                    label = "proxy-test-url（节点测速地址）",
+                    label = "测速 URL（自定义）",
                 )
-                Spacer(Modifier.height(10.dp))
-                QyField(
+                RowDivider()
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(text = "统一延迟（unified-delay）", color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        Text(text = "用同一把尺子测所有节点，延迟数字更可比", color = c.text2, fontSize = 12.sp)
+                    }
+                    QySwitch(checked = draft.unifiedDelay, onCheckedChange = { draft = draft.copy(unifiedDelay = it) })
+                }
+                RowDivider()
+                InlineField(
                     value = draft.internetTestUrl,
                     onValueChange = { draft = draft.copy(internetTestUrl = it) },
-                    label = "internet-test-url（网络可用性检测）",
+                    label = "连通性检测",
                 )
-                Spacer(Modifier.height(10.dp))
+                RowDivider()
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     NumberField(
                         value = testTimeoutText,
@@ -143,7 +156,7 @@ fun GeneralScreen(
                         },
                     )
                 }
-                Spacer(Modifier.height(10.dp))
+                RowDivider()
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     NumberField(
                         value = wifiHttpPortText,
@@ -166,26 +179,26 @@ fun GeneralScreen(
                         },
                     )
                 }
-                Spacer(Modifier.height(10.dp))
-                QyField(
+                RowDivider()
+                InlineField(
                     value = draft.disableUdpPorts,
                     onValueChange = { draft = draft.copy(disableUdpPorts = it) },
-                    label = "disable-udp-ports（禁止 UDP 的端口，逗号分隔）",
+                    label = "禁止 UDP 端口",
                     placeholder = "443,80",
                 )
                 Spacer(Modifier.height(8.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(text = "disable-stun（禁止 STUN UDP）", color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                        Text(text = "减少 WebRTC IP 泄漏，写入 DST-PORT,3478,REJECT", color = c.text2, fontSize = 12.sp)
+                        Text(text = "阻止 STUN 泄漏", color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        Text(text = "减少网页通话暴露真实 IP 的机会", color = c.text2, fontSize = 12.sp)
                     }
                     QySwitch(checked = draft.disableStun, onCheckedChange = { draft = draft.copy(disableStun = it) })
                 }
-                Spacer(Modifier.height(10.dp))
-                QyField(
+                RowDivider()
+                InlineField(
                     value = draft.hijackDns,
                     onValueChange = { draft = draft.copy(hijackDns = it) },
-                    label = "hijack-dns（劫持的 UDP DNS 目标）",
+                    label = "DNS 接管目标",
                     placeholder = "*:53",
                 )
             }
@@ -195,7 +208,7 @@ fun GeneralScreen(
         GlassGroup {
             Column(modifier = Modifier.padding(14.dp)) {
                 PickerRow(
-                    label = "interface-mode（出站接口）",
+                    label = "出站接口",
                     options = GeneralInterfaceOptions,
                     keys = GeneralInterfaceKeys,
                     selected = draft.interfaceMode,
@@ -203,7 +216,7 @@ fun GeneralScreen(
                 )
                 Spacer(Modifier.height(12.dp))
                 PickerRow(
-                    label = "ip-mode（IP 栈）",
+                    label = "IP 协议栈",
                     options = GeneralIpOptions,
                     keys = Defaults.ipModes,
                     selected = draft.ipMode,
@@ -211,7 +224,7 @@ fun GeneralScreen(
                 )
                 Spacer(Modifier.height(12.dp))
                 PickerRow(
-                    label = "ipv6-vif（TUN 是否配置 IPv6 地址）",
+                    label = "IPv6 地址",
                     options = Defaults.ipv6Vifs,
                     keys = Defaults.ipv6Vifs,
                     selected = draft.ipv6Vif,
@@ -219,7 +232,7 @@ fun GeneralScreen(
                 )
                 Spacer(Modifier.height(12.dp))
                 PickerRow(
-                    label = "udp-fallback-mode（节点不支持 UDP 时）",
+                    label = "节点不支持 UDP 时",
                     options = UdpFallbackOptions,
                     keys = UdpFallbackKeys,
                     selected = draft.udpFallbackMode,
@@ -227,7 +240,7 @@ fun GeneralScreen(
                 )
                 Spacer(Modifier.height(12.dp))
                 PickerRow(
-                    label = "domain-reject-mode（域名拒绝阶段）",
+                    label = "域名拒绝方式",
                     options = DomainRejectOptions,
                     keys = DomainRejectOptions,
                     selected = draft.domainRejectMode,
@@ -235,7 +248,7 @@ fun GeneralScreen(
                 )
                 Spacer(Modifier.height(12.dp))
                 PickerRow(
-                    label = "dns-reject-mode（DNS 拒绝响应）",
+                    label = "DNS 拒绝回复",
                     options = DnsRejectOptions,
                     keys = DnsRejectOptions,
                     selected = draft.dnsRejectMode,
@@ -297,7 +310,7 @@ fun GeneralScreen(
                 }
                 Spacer(Modifier.height(12.dp))
                 PickerRow(
-                    label = "TLS Fingerprint（全局 client fingerprint，写入 global-client-fingerprint）",
+                    label = "TLS Fingerprint（全局指纹）", // 写入 global-client-fingerprint
                     options = TlsFingerprintOptions,
                     keys = TlsFingerprintKeys,
                     selected = draft.globalFingerprint,
@@ -310,21 +323,21 @@ fun GeneralScreen(
                     fontSize = 12.sp,
                 )
                 Spacer(Modifier.height(12.dp))
-                QyField(
+                InlineField(
                     value = draft.geoIpUrl,
                     onValueChange = { draft = draft.copy(geoIpUrl = it.trim()) },
                     label = "GeoIP 数据库 URL（留空使用内置数据库）",
                     placeholder = "https://…/GeoLite2-Country.mmdb",
                 )
                 Spacer(Modifier.height(10.dp))
-                QyField(
+                InlineField(
                     value = draft.asnUrl,
                     onValueChange = { draft = draft.copy(asnUrl = it.trim()) },
                     label = "ASN 数据库 URL（留空使用内置数据库）",
                     placeholder = "https://…/GeoLite2-ASN.mmdb",
                 )
                 Spacer(Modifier.height(10.dp))
-                QyField(
+                InlineField(
                     value = draft.resourceParserUrl,
                     onValueChange = { draft = draft.copy(resourceParserUrl = it.trim()) },
                     label = "资源解析器 URL（Sub-Store 兼容）",
@@ -332,7 +345,7 @@ fun GeneralScreen(
                 )
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    text = "GeoIP / ASN 数据库非空时，连接内核会自动注入 geox-url（mmdb / asn）；资源解析器仅保存 URL（当前版本不执行外部脚本）。",
+                    text = "填了数据库地址后，连接时会自动使用；资源解析器只保存地址，当前版本不会运行外部脚本。",
                     color = c.text3,
                     fontSize = 12.sp,
                 )
@@ -430,10 +443,11 @@ private fun NumberField(
     onValueChange: (String) -> Unit,
 ) {
     var wasFocused by remember { mutableStateOf(false) }
-    QyField(
+    InlineField(
         value = value,
         onValueChange = { onValueChange(it.filter { ch -> ch.isDigit() }.take(5)) },
         label = label,
+        labelWidth = 72,
         placeholder = fallback.toString(),
         modifier = modifier.onFocusChanged { focusState ->
             if (focusState.isFocused) {
@@ -445,4 +459,50 @@ private fun NumberField(
             }
         },
     )
+}
+
+/** UI-178：无方框内联行——左标题、右值/内联输入，行间细分隔线（替代 OutlinedTextField 长方形边框）。 */
+@Composable
+private fun RowDivider() {
+    val c = LocalQyColors.current
+    Spacer(Modifier.height(6.dp))
+    Box(modifier = Modifier.fillMaxWidth().height(0.5.dp).background(c.line))
+    Spacer(Modifier.height(6.dp))
+}
+
+@Composable
+private fun InlineField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    modifier: Modifier = Modifier,
+    singleLine: Boolean = true,
+    minLines: Int = 1,
+    placeholder: String = "",
+    labelWidth: Int = 118,
+) {
+    val c = LocalQyColors.current
+    Row(modifier = modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(text = label, color = c.text, fontSize = 13.5.sp, modifier = Modifier.width(labelWidth.dp))
+        TextField(
+            value = value,
+            onValueChange = onValueChange,
+            placeholder = if (placeholder.isNotEmpty()) {
+                { Text(text = placeholder, color = c.text3, fontSize = 13.sp, textAlign = TextAlign.End, modifier = Modifier.fillMaxWidth()) }
+            } else null,
+            modifier = Modifier.weight(1f),
+            singleLine = singleLine,
+            minLines = minLines,
+            textStyle = TextStyle(fontSize = 14.sp, color = c.text, textAlign = TextAlign.End),
+            colors = TextFieldDefaults.colors(
+                focusedContainerColor = Color.Transparent,
+                unfocusedContainerColor = Color.Transparent,
+                disabledContainerColor = Color.Transparent,
+                focusedIndicatorColor = Color.Transparent,
+                unfocusedIndicatorColor = Color.Transparent,
+                disabledIndicatorColor = Color.Transparent,
+                cursorColor = c.accent,
+            ),
+        )
+    }
 }
