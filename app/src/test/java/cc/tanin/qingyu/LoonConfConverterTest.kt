@@ -1057,12 +1057,13 @@ class LoonConfConverterTest {
         assertTrue(LoonConfConverter.sanityCheck(yaml).isEmpty())
 
         val groups = section(yaml, "proxy-groups")
-        // CONV-167：筛选省略订阅名 → 默认挂全部 enabled 订阅（自带订阅），不再是 DIRECT 占位假组
+        // CONV-167：本模板无 [Remote Proxy]，筛选省略订阅名也无 enabled 订阅可挂，
+        // 8 个手动组内联 filter + DIRECT 占位（合入订阅后由 SubscriptionMerger 补挂 use）
         for (filterName in listOf("香港节点", "台湾节点", "日本节点", "韩国节点", "新国节点", "美国节点", "游戏节点", "全球节点")) {
             assertFalse("不应有假筛选组 $filterName", groups.contains("- name: \"$filterName\""))
         }
-        assertEquals(0, occurrences(groups, "proxies: \\[\"DIRECT\"\\]"))
-        assertEquals(26, occurrences(groups, "use: \\[\"微斯人，吾谁与归\"\\]"))  // 8 手动 + 6 自动 + 6 故障转移 + 6 负载均衡
+        assertEquals(8, occurrences(groups, "proxies: \\[\"DIRECT\"\\]"))
+        assertEquals(0, occurrences(groups, "use:"))
         assertEquals(0, occurrences(groups, "type: url-test"))
         assertEquals(0, occurrences(groups, "type: fallback"))
         assertEquals(0, report.warnings.count { it.contains("个 ssid 场景组已降级为普通手动组") })
@@ -1245,7 +1246,9 @@ class LoonConfConverterTest {
 
         // [Proxy Group] 14 ssid + 48 组（含 6 url-test / 6 fallback 故障转移 + 1 兜底 / 6 load-balance）
         val groups = section(yaml, "proxy-groups")
-        assertEquals(8, occurrences(groups, "proxies: \\[\"DIRECT\"\\]"))
+        // CONV-167：筛选组内联 use 自带订阅，不再需要 DIRECT 占位
+        assertEquals(0, occurrences(groups, "proxies: \\[\"DIRECT\"\\]"))
+        assertEquals(26, occurrences(groups, "use: \\[\"微斯人，吾谁与归\"\\]"))  // 8 手动 + 6 时延优选 + 6 故障转移 + 6 负载均衡
         // POL-92A：同 advanced，14 个 ssid 组合并为一条汇总提醒 + 14 处注释标记
         assertEquals(1, report.warnings.count { it.contains("个 ssid 场景组已降级为普通手动组") })
         assertTrue(report.warnings.any { it.contains("14 个 ssid 场景组已降级为普通手动组") })

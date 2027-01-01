@@ -889,14 +889,16 @@ class SubscriptionMergerTest {
     fun ikelee20251108FilterOnlyTemplatesAreRecognizedAsShellAndMergeAllFilterGroups() {
         // 核心回归：2025-11-08 新模板 [Proxy] / [Remote Proxy] 为空（0 节点 0 provider），
         // 以前 isShellConfig=false → 不合并 + preflight 误判「当前配置没有可用节点」直接拦截。
+        // CONV-167：筛选内联进引用它的真实策略组，filterGroupCount = 带 use/filter 的真实组数
+        // （不再是 [Remote Filter] 的筛选条数）；合体时这些组逐个补挂订阅源。
         val cases = listOf(
-            Triple("ikelee-advanced.lcf", 8, 1),
-            Triple("ikelee-auto.lcf", 8, 1),
+            Triple("ikelee-advanced.lcf", 14, 1),   // 8 手动 + 6 自动
+            Triple("ikelee-auto.lcf", 14, 1),       // 8 手动 + 6 时延优选
             Triple("ikelee-beginner.lcf", 1, 1),
             Triple("ikelee-manual-select.lcf", 8, 1),
             Triple("ikelee-return-to-china.lcf", 2, 1),
-            Triple("ikelee-tvos.lcf", 8, 1),
-            Triple("ikelee-default-minimal.lcf", 8, 2),   // 模板自带 1 个 Remote Proxy + 合体新增 1 个
+            Triple("ikelee-tvos.lcf", 17, 1),       // 11 手动（含 AI/流媒体等引用全球筛选）+ 6 时延优选
+            Triple("ikelee-default-minimal.lcf", 26, 2),   // 8 手动 + 6 时延优选 + 6 故障转移 + 6 负载均衡；模板自带 1 个 Remote Proxy + 合体新增 1 个
         )
         val nodes = ikeleePoolNodes()
         for ((file, expectedGroups, expectedProviders) in cases) {
@@ -918,8 +920,8 @@ class SubscriptionMergerTest {
             assertTrue("$file providerAttached", merged.providerAttached)
             assertTrue("$file sanity", LoonConfConverter.sanityCheck(merged.yaml).isEmpty())
             assertEquals("$file providerCount", expectedProviders, RuntimeGuardrails.auditConfig(merged.yaml).providerCount)
-            // 合体后筛选组用 use: [qingyu-sub-kitty] 替换 DIRECT 占位，不再残留死组
-            assertEquals("$file use 挂载数", expectedGroups, Regex("use: \\[qingyu-sub-kitty\\]").findAll(merged.yaml).count())
+            // 合体后每个筛选组都挂上 qingyu-sub-kitty（无订阅占位组替换 DIRECT、自带订阅组追加），不再残留死组
+            assertEquals("$file use 挂载数", expectedGroups, Regex("use: \\[.*qingyu-sub-kitty.*\\]").findAll(merged.yaml).count())
         }
     }
 
