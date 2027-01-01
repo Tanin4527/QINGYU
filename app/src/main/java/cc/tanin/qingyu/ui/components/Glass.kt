@@ -37,6 +37,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Contrast
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -338,8 +341,9 @@ fun SegmentedToggle(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(13.dp))
-            .background(c.surface3)
+            .clip(PillShape)
+            .background(if (c.isDark) c.surface3.copy(alpha = 0.75f) else c.surface3.copy(alpha = 0.9f))
+            .border(0.5.dp, if (c.isDark) c.line else Color.Transparent, PillShape)
             .padding(3.dp),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
@@ -348,10 +352,15 @@ fun SegmentedToggle(
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(PillShape)
                     .background(if (active) c.surface else Color.Transparent)
+                    .border(
+                        width = if (active && !c.isDark) 0.5.dp else 0.dp,
+                        color = if (active && !c.isDark) c.line else Color.Transparent,
+                        shape = PillShape,
+                    )
                     .clickable { onSelect(index) }
-                    .padding(vertical = 10.dp, horizontal = 4.dp),
+                    .padding(vertical = 9.dp, horizontal = 4.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
@@ -525,22 +534,27 @@ fun QyTopBar(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (onBack != null) {
-            Row(
+            Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable { onBack() }
-                    .padding(vertical = 6.dp, horizontal = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(c.surface.copy(alpha = c.cardAlpha.coerceAtLeast(0.75f)))
+                    .border(0.5.dp, if (c.isDark) c.glassBorder else c.line, CircleShape)
+                    .clickable { onBack() },
+                contentAlignment = Alignment.Center,
             ) {
-                Text(text = "‹", color = c.accent, fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
-                Spacer(Modifier.width(2.dp))
-                Text(text = "返回", color = c.accent, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                    contentDescription = "返回",
+                    tint = c.text,
+                    modifier = Modifier.size(18.dp),
+                )
             }
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(10.dp))
             Text(
                 text = title,
                 color = c.text,
-                fontSize = 17.sp,
+                fontSize = 19.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -653,6 +667,35 @@ fun QyButton(
             fontSize = 15.sp,
             fontWeight = FontWeight.SemiBold,
             textAlign = TextAlign.Center,
+        )
+    }
+}
+
+/** 主 Tab 右上角圆形玻璃深浅色快捷切换钮（对齐 v2 原型 ◐）。 */
+@Composable
+fun QyThemeToggleButton(modifier: Modifier = Modifier) {
+    val c = LocalQyColors.current
+    val context = LocalContext.current
+    val haptics = rememberQyHaptics()
+    Box(
+        modifier = modifier
+            .size(36.dp)
+            .clip(CircleShape)
+            .background(c.surface.copy(alpha = c.cardAlpha.coerceAtLeast(0.75f)))
+            .border(0.5.dp, if (c.isDark) c.glassBorder else c.line, CircleShape)
+            .clickable {
+                haptics.tick()
+                val cur = cc.tanin.qingyu.ui.theme.QyAppearanceStore.load(context)
+                val nextMode = if (c.isDark) "light" else "dark"
+                cc.tanin.qingyu.ui.theme.QyAppearanceStore.save(context, cur.copy(mode = nextMode))
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Contrast,
+            contentDescription = if (c.isDark) "切换浅色模式" else "切换深色模式",
+            tint = c.text,
+            modifier = Modifier.size(18.dp),
         )
     }
 }
@@ -900,23 +943,25 @@ fun QyGlassBackdrop(modifier: Modifier = Modifier) {
                 .fillMaxSize()
                 .drawBehind {
                     val blur = c.blurDp.dp.toPx().coerceAtLeast(1f)
+                    val topAlpha = if (c.isDark) 0.15f else 0.10f
+                    val sideAlpha = if (c.isDark) 0.10f else 0.07f
                     drawCircle(
                         brush = Brush.radialGradient(
-                            colors = listOf(c.accent.copy(alpha = 0.28f), Color.Transparent),
-                            center = Offset(size.width * 0.85f, size.height * 0.08f),
-                            radius = size.width * 0.55f + blur * 4f,
+                            colors = listOf(c.accent.copy(alpha = topAlpha), Color.Transparent),
+                            center = Offset(size.width * 0.86f, size.height * 0.06f),
+                            radius = size.width * 0.55f + blur * 3f,
                         ),
-                        radius = size.width * 0.55f + blur * 4f,
-                        center = Offset(size.width * 0.85f, size.height * 0.08f),
+                        radius = size.width * 0.55f + blur * 3f,
+                        center = Offset(size.width * 0.86f, size.height * 0.06f),
                     )
                     drawCircle(
                         brush = Brush.radialGradient(
-                            colors = listOf(c.accent2.copy(alpha = 0.20f), Color.Transparent),
-                            center = Offset(size.width * 0.1f, size.height * 0.32f),
-                            radius = size.width * 0.45f + blur * 4f,
+                            colors = listOf(c.accent2.copy(alpha = sideAlpha), Color.Transparent),
+                            center = Offset(size.width * 0.10f, size.height * 0.30f),
+                            radius = size.width * 0.45f + blur * 3f,
                         ),
-                        radius = size.width * 0.45f + blur * 4f,
-                        center = Offset(size.width * 0.1f, size.height * 0.32f),
+                        radius = size.width * 0.45f + blur * 3f,
+                        center = Offset(size.width * 0.10f, size.height * 0.30f),
                     )
                 },
         )

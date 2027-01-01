@@ -514,6 +514,8 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
     private val preUnavailableSelections = mutableMapOf<String, String>()
 
     /** ALIVE-109：/proxies 周期同步防重入（上一轮未回来时不叠加请求）。 */
+    private val modeSwitchSeq = java.util.concurrent.atomic.AtomicLong(0L)
+    private val groupSelectSeq = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private var liveSyncInFlight = false
 
     /** 启动自动检查在每个进程里只跑一次（手动检查不受限制）。 */
@@ -1088,15 +1090,38 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setMode(mode: String) {
         if (mode !in setOf("rule", "global", "direct")) return
+        val prevMode = _state.value.mode
+        val seq = modeSwitchSeq.incrementAndGet()
         mutate { it.copy(mode = mode) }
         addLog("MODE", "分流模式 → ${Defaults.modeLabels[mode] ?: mode}")
-        showToast("已切换：${Defaults.modeLabels[mode] ?: mode}")
-        // 内核运行中：同步 PATCH /configs，使分流模式立即生效
-        val api = MihomoRuntime.activeApi() ?: return
+        val api = MihomoRuntime.activeApi()
+        if (api == null) {
+            showToast("已切换：${Defaults.modeLabels[mode] ?: mode}" + if (!_state.value.connected) "（连接后生效）" else "")
+            return
+        }
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) { api.updateMode(mode) }
-            res.onSuccess { addLog("MODE", "mihomo 控制器已切换 mode → $mode") }
-                .onFailure { e -> addLog("MODE", "mihomo 控制器切换模式失败：${e.message ?: "控制器无响应"}") }
+            if (modeSwitchSeq.get() != seq) return@launch
+            res.onSuccess {
+                addLog("MODE", "mihomo 控制器已切换 mode → $mode")
+                showToast("已切换：${Defaults.modeLabels[mode] ?: mode}")
+                if (mode == "global") {
+                    val mainExit = preferredMainExitGroup(_state.value.groups)
+                    val target = mainExit?.name?.takeIf { it.isNotBlank() }
+                        ?: currentExitNode(_state.value)?.name
+                    if (!target.isNullOrBlank()) {
+                        withContext(Dispatchers.IO) { api.selectProxy("GLOBAL", target) }
+                            .onSuccess { addLog("MODE", "全局模式已同步 GLOBAL → $target") }
+                            .onFailure { e -> addLog("MODE", "同步 GLOBAL 失败：${e.message ?: "无响应"}") }
+                    }
+                }
+            }.onFailure { e ->
+                if (modeSwitchSeq.get() == seq && _state.value.mode == mode) {
+                    mutate { it.copy(mode = prevMode) }
+                }
+                addLog("MODE", "mihomo 控制器切换模式失败：${e.message ?: "控制器无响应"}，已回滚")
+                showToast("切换模式失败，已回滚：${e.message ?: "控制器无响应"}")
+            }
         }
     }
 
@@ -1212,6 +1237,12 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             addLog("POLICY", "切换失败：未找到策略组「$groupId」")
             return
         }
+        if (cc.tanin.qingyu.core.policy.PolicyDisplay.isAutoGroupType(group.type)) {
+            val shortType = cc.tanin.qingyu.core.policy.PolicyDisplay.shortTypeLabel(group.type)
+            showToast("「${group.name}」为${shortType}组，由内核自动决定，不可手动切换")
+            addLog("POLICY", "忽略手动切换：${group.name} 为自动策略组（${group.type}）")
+            return
+        }
         if (itemId.isBlank() || itemId.equals(COMPATIBLE_EXIT, ignoreCase = true)) {
             showToast("切换失败：该组当前无可用节点，请先更新订阅或切换配置档案")
             addLog("POLICY", "切换失败：${group.name} 无可用节点（目标=$itemId）")
@@ -1247,12 +1278,21 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         val memberName = YamlExporter.groupItemLabel(_state.value, itemId)
+        val seq = (groupSelectSeq[group.id] ?: 0L) + 1L
+        groupSelectSeq[group.id] = seq
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) { api.selectProxy(group.name, memberName) }
+            if (groupSelectSeq[group.id] != seq) return@launch
             res.onSuccess {
                 // UI-105：成功提示等内核确认后再弹，失败时用户只看到失败原因。
                 showToast("${group.name} 已切至 $label")
                 addLog("POLICY", "mihomo 控制器已切换 ${group.name} → $memberName")
+                if (_state.value.mode == "global") {
+                    val mainExit = preferredMainExitGroup(_state.value.groups)
+                    if (mainExit != null && mainExit.id == group.id && !group.name.equals("GLOBAL", ignoreCase = true)) {
+                        withContext(Dispatchers.IO) { api.selectProxy("GLOBAL", group.name) }
+                    }
+                }
                 // v0.2.3：策略切换时关闭连接（Loon 高级配置 disconnect-on-policy-change）
                 if (_state.value.general.closeConnOnSwitch) {
                     api.closeAllConnections().onSuccess {
@@ -1264,7 +1304,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             }.onFailure { e ->
                 // VM-55：回滚到 prevSelection（无旧选择则移除该组选择键）；
                 // 若等待期间用户已改选其他成员，不覆盖更新的选择。
-                if (_state.value.groupSelections[group.id] == itemId) {
+                if (groupSelectSeq[group.id] == seq && _state.value.groupSelections[group.id] == itemId) {
                     mutate { s ->
                         s.copy(
                             groupSelections = if (prevSelection == null) {

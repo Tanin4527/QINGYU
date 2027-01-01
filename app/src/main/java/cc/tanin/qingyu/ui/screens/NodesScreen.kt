@@ -1080,11 +1080,20 @@ private fun SubCardHeader(
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(
                 modifier = Modifier
-                    .size(8.dp)
-                    .clip(CircleShape)
-                    .background(latencyDotColor(bestMs, estimated = !connected)),
-            )
-            Spacer(Modifier.width(9.dp))
+                    .size(width = 24.dp, height = 14.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(c.accentSoft)
+                    .border(0.5.dp, c.accent.copy(alpha = 0.4f), RoundedCornerShape(999.dp)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(latencyDotColor(bestMs, estimated = !connected)),
+                )
+            }
+            Spacer(Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
@@ -1147,14 +1156,22 @@ private fun SubCardHeader(
                 fontWeight = FontWeight.SemiBold,
             )
             Spacer(Modifier.width(6.dp))
-            Icon(
-                imageVector = Icons.Rounded.KeyboardArrowDown,
-                contentDescription = if (expanded) "收起订阅" else "展开订阅",
-                tint = if (expanded) c.accent else c.text3,
+            Box(
                 modifier = Modifier
-                    .size(20.dp)
-                    .rotate(chevronRotation),
-            )
+                    .size(24.dp)
+                    .clip(CircleShape)
+                    .background(c.surface3.copy(alpha = 0.72f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = if (expanded) "收起订阅" else "展开订阅",
+                    tint = if (expanded) c.accent else c.text2,
+                    modifier = Modifier
+                        .size(16.dp)
+                        .rotate(chevronRotation),
+                )
+            }
         }
         AnimatedVisibility(
             visible = expanded,

@@ -85,6 +85,7 @@ import cc.tanin.qingyu.ui.components.GlassGroup
 import cc.tanin.qingyu.ui.components.InfoNote
 import cc.tanin.qingyu.ui.components.ModePill
 import cc.tanin.qingyu.ui.components.NotificationPermissionBanner
+import cc.tanin.qingyu.ui.components.QyThemeToggleButton
 import cc.tanin.qingyu.ui.components.QyTopBar
 import cc.tanin.qingyu.ui.components.SectionHeader
 import cc.tanin.qingyu.ui.components.SettingsGroupRow
@@ -201,7 +202,7 @@ fun SettingsScreen(
     val scriptCounts = state.scripts.size to extensionEnabled.second
     val pluginArgCount = remember(state.plugins) { state.plugins.sumOf { it.argCount } }
     // UI-21：低频的「扩展与自动化」默认折叠，减少首屏平铺噪声
-    var extensionsExpanded by remember { mutableStateOf(false) }
+    var extensionsExpanded by remember { mutableStateOf(true) }
     val hasUpdateBadge = updateState is UpdateUiState.Available || updateState is UpdateUiState.ReadyToInstall
     // UI-107：Root 方案动态识别（仅 Root 模式探测；检测不到为 null）
     val rootFlavor = remember(context, state.runMode) {
@@ -231,7 +232,7 @@ fun SettingsScreen(
             .padding(horizontal = 16.dp)
             .padding(top = 8.dp, bottom = 24.dp),
     ) {
-        QyTopBar(title = "设置")
+        QyTopBar(title = "设置", actions = { QyThemeToggleButton() })
 
         // ------------------------------------------------------------ 顶部身份卡片
         SettingsHeroCard(
@@ -251,27 +252,18 @@ fun SettingsScreen(
             SettingsGroupRow(
                 title = "常用网络开关",
                 sub = "局域网共享 ${onOff(state.general.allowWifiAccess)} · IPv6 ${onOff(state.options["ipv6"] ?: false)} · 绕过私有地址 ${onOff(state.options["bypass_lan"] ?: false)}",
-                icon = Icons.Rounded.PowerSettingsNew,
-                iconStart = BadgeSlate.first,
-                iconEnd = BadgeSlate.second,
                 showChevron = true,
                 onClick = { onOpenRoute("network_switches") },
             )
             SettingsGroupRow(
                 title = "分应用代理",
                 sub = perAppProxySub,
-                icon = Icons.Rounded.Apps,
-                iconStart = BadgePurple.first,
-                iconEnd = BadgePurple.second,
                 showChevron = true,
                 onClick = { onOpenRoute("per_app") }, // NAV-133：直达新三态 PerAppProxyScreen
             )
             SettingsGroupRow(
                 title = "Wi-Fi 自动化",
                 sub = "$enabledSsids 条启用 / ${state.ssids.size} 条 Wi-Fi 规则",
-                icon = Icons.Rounded.Wifi,
-                iconStart = BadgeGreen.first,
-                iconEnd = BadgeGreen.second,
                 showChevron = true,
                 onClick = { onOpenRoute("wifi_auto") },
                 showDivider = false,
@@ -285,18 +277,12 @@ fun SettingsScreen(
                 title = "通用参数",
                 sub = "${Defaults.ipModeLabels[state.general.ipMode] ?: state.general.ipMode} · " +
                     "${Defaults.ifaceLabels[state.general.interfaceMode] ?: state.general.interfaceMode} · 测速 ${state.general.testTimeout}s",
-                icon = Icons.Rounded.Tune,
-                iconStart = BadgeIndigo.first,
-                iconEnd = BadgeIndigo.second,
                 showChevron = true,
                 onClick = { onOpenRoute("general") },
             )
             SettingsGroupRow(
                 title = "DNS 与 Host Map",
                 sub = "${if (state.dns.mode == "fake-ip") "Fake-IP" else "Redir-Host"} · $dohCount 个加密上游 · Host Map ${state.hostmap.size} 条",
-                icon = Icons.Rounded.Dns,
-                iconStart = BadgeTeal.first,
-                iconEnd = BadgeTeal.second,
                 showChevron = true,
                 onClick = { onOpenRoute("dns") },
             )
@@ -305,9 +291,6 @@ fun SettingsScreen(
                 sub = if (state.tailscale.enabled) {
                     "已启用 · 设备名 ${state.tailscale.hostname.ifBlank { "默认" }}"
                 } else "未启用 · 可选的组网出站",
-                icon = Icons.Rounded.SafetyCheck,
-                iconStart = BadgeTeal.first,
-                iconEnd = BadgeTeal.second,
                 showChevron = true,
                 onClick = { onOpenRoute("tailscale") },
                 showDivider = false,
@@ -324,9 +307,6 @@ fun SettingsScreen(
                     rootFlavorDisplay != null -> "Root · $rootFlavorDisplay · 直开 TUN"
                     else -> "Root · 直开 TUN"
                 },
-                icon = Icons.Rounded.Router,
-                iconStart = BadgeBlue.first,
-                iconEnd = BadgeBlue.second,
                 showChevron = true,
                 trailing = { ModePill(text = if (state.runMode == RunMode.ROOT) "Root" else "免 Root", isRoot = state.runMode == RunMode.ROOT) },
                 onClick = { onOpenRoute("root_mode") },
@@ -336,9 +316,6 @@ fun SettingsScreen(
                 sub = if (coreMeta != null) {
                     "当前：热更内核 ${coreMeta!!.versionLabel} · ${if (coreMeta!!.channel == CoreUpdater.CHANNEL_ALPHA) "Alpha" else "Stable"}"
                 } else "当前：内置内核 ${MihomoRuntime.BUNDLED_CORE_VERSION} · 检查并更新内核",
-                icon = Icons.Rounded.Memory,
-                iconStart = BadgeIndigo.first,
-                iconEnd = BadgeIndigo.second,
                 showChevron = true,
                 onClick = { onOpenRoute("core_manage") },
                 showDivider = false,
@@ -357,36 +334,24 @@ fun SettingsScreen(
                 SettingsGroupRow(
                     title = "Rewrite 复写",
                     sub = "${rewriteCounts.first} 条 · ${rewriteCounts.second} 条已勾选（规划中）",
-                    icon = Icons.Rounded.SwapHoriz,
-                    iconStart = BadgeBlue.first,
-                    iconEnd = BadgeBlue.second,
                     showChevron = true,
                     onClick = { onOpenRoute("extensions?section=rewrite") },
                 )
                 SettingsGroupRow(
                     title = "脚本管理",
                     sub = "${scriptCounts.first} 个 · ${scriptCounts.second} 个已勾选（规划中）",
-                    icon = Icons.Rounded.Code,
-                    iconStart = BadgeIndigo.first,
-                    iconEnd = BadgeIndigo.second,
                     showChevron = true,
                     onClick = { onOpenRoute("extensions?section=script") },
                 )
                 SettingsGroupRow(
                     title = "插件管理（.lpx）",
                     sub = "${state.plugins.size} 个 · $pluginArgCount 个参数",
-                    icon = Icons.Rounded.Extension,
-                    iconStart = BadgePink.first,
-                    iconEnd = BadgePink.second,
                     showChevron = true,
                     onClick = { onOpenRoute("extensions?section=plugin") },
                 )
                 SettingsGroupRow(
                     title = "快捷指令与深链",
                     sub = "qingyu://on · off · mode · import",
-                    icon = Icons.Rounded.Bolt,
-                    iconStart = BadgeOrange.first,
-                    iconEnd = BadgeOrange.second,
                     showChevron = true,
                     onClick = { onOpenRoute("extensions?section=deeplink") },
                     showDivider = false,
@@ -400,9 +365,6 @@ fun SettingsScreen(
             SettingsGroupRow(
                 title = "AI / MCP 远程连接",
                 sub = remoteSubtitle(state, remoteState),
-                icon = Icons.Rounded.Cloud,
-                iconStart = BadgeGreen.first,
-                iconEnd = BadgeGreen.second,
                 showChevron = true,
                 // MCP-68：已安装 ≠ 在线，守护存活状态在远程连接页探测显示，这里只标安装事实
                 trailing = if (state.remoteDaemonInstalled) {
@@ -416,18 +378,12 @@ fun SettingsScreen(
                 sub = if (state.mcp.enabled) {
                     "MCP 授权配置已开启 · 端口 ${state.mcp.port} · 授权 Key ${if (state.mcp.authKey.isBlank()) "未生成" else "已生成"}"
                 } else "MCP 授权未开启（默认）· 功能权限 / 敏感权限 / 授权 Key / 客户端接入示例",
-                icon = Icons.Rounded.SmartToy,
-                iconStart = BadgeCyan.first,
-                iconEnd = BadgeCyan.second,
                 showChevron = true,
                 onClick = { onOpenRoute("ai_mcp") },
             )
             SettingsGroupRow(
                 title = "诊断日志",
                 sub = "连接、测速与配置操作记录",
-                icon = Icons.Rounded.BugReport,
-                iconStart = BadgeSlate.first,
-                iconEnd = BadgeSlate.second,
                 showChevron = true,
                 trailing = { Text(text = "$logCount 条", color = c.text3, fontSize = 12.5.sp) },
                 onClick = { onOpenRoute("diag_log") },
@@ -441,9 +397,6 @@ fun SettingsScreen(
             SettingsGroupRow(
                 title = "软件更新",
                 sub = updateSubtitle(updateState),
-                icon = Icons.Rounded.CloudDownload,
-                iconStart = BadgeBlue.first,
-                iconEnd = BadgeBlue.second,
                 showChevron = true,
                 trailing = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -459,9 +412,6 @@ fun SettingsScreen(
             SettingsGroupRow(
                 title = "数据与重置",
                 sub = "重置示例配置（危险操作）",
-                icon = Icons.Rounded.DeleteSweep,
-                iconStart = BadgeRed.first,
-                iconEnd = BadgeRed.second,
                 showChevron = true,
                 onClick = { onOpenRoute("data_reset") },
                 showDivider = false,
@@ -560,7 +510,7 @@ private fun SettingsHeroCard(
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Image(
-                painter = painterResource(id = previews[state.appIcon] ?: R.drawable.ic_preview_dark),
+                painter = painterResource(id = if (state.appIcon == "dark" && !c.isDark) R.drawable.ic_preview_light else (previews[state.appIcon] ?: R.drawable.ic_preview_dark)),
                 contentDescription = "当前桌面图标",
                 modifier = Modifier
                     .size(58.dp)
@@ -601,7 +551,7 @@ private fun SettingsHeroCard(
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             HeroPill(
                 text = if (isRoot) "Root 模式" else "免 Root 模式",
-                accent = !isRoot,
+                accent = false,
             )
             // MCP-68：顶栏只报「应用远程」（remoteEnabled + 心跳），与守护存活、MCP 授权开关分开标主体
             HeroPill(

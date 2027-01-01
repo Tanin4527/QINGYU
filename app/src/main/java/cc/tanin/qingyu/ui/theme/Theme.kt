@@ -137,14 +137,14 @@ data class QyAppearance(
 ) {
     companion object {
         const val DEFAULT_BLUR_DP = 18f
-        const val DEFAULT_CARD_ALPHA = 0.60f
+        const val DEFAULT_CARD_ALPHA = 0.72f
         const val DEFAULT_NAV_ALPHA = 0.32f
     }
 }
 
 /** 背景预设：key -> (浅色双色, 深色双色)，双色渐变渲染。 */
 val QyBackgroundPresets: Map<String, Pair<Pair<Color, Color>, Pair<Color, Color>>> = linkedMapOf(
-    "mist" to ((Color(0xFFE8F1FF) to Color(0xFFF2F3F7)) to (Color(0xFF0B1B33) to Color(0xFF000000))),
+    "mist" to ((Color(0xFFF0F4FC) to Color(0xFFF4F5F9)) to (Color(0xFF0C101A) to Color(0xFF080A0F))),
     "mint" to ((Color(0xFFE2F7EE) to Color(0xFFF2F3F7)) to (Color(0xFF06231B) to Color(0xFF000000))),
     "sunset" to ((Color(0xFFFFE9D6) to Color(0xFFF7EEF7)) to (Color(0xFF2B1408) to Color(0xFF12060F))),
     "graphite" to ((Color(0xFFE9EBF0) to Color(0xFFF2F3F7)) to (Color(0xFF171A21) to Color(0xFF000000))),

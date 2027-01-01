@@ -52,6 +52,36 @@ object PolicyDisplay {
     fun isCoreBuiltinPolicy(name: String): Boolean =
         name.trim().uppercase(Locale.US) in CORE_BUILTIN
 
+    /** 是否为内核自动决定出口的策略组（不支持 PUT /proxies/{group} 手动切换）。 */
+    fun isAutoGroupType(type: String): Boolean =
+        type.trim().lowercase(Locale.US) in setOf("url-test", "fallback", "load-balance", "relay")
+
+    /** 是否允许用户在界面中手动点选成员。 */
+    fun isManualSelectable(type: String): Boolean = !isAutoGroupType(type)
+
+    /** 策略组简短中文类型标签（区分手动 vs 自动）。 */
+    fun shortTypeLabel(type: String): String = when (type.trim().lowercase(Locale.US)) {
+        "select" -> "手动"
+        "url-test" -> "自动优选"
+        "fallback" -> "故障转移"
+        "load-balance" -> "自动均衡"
+        "ssid" -> "按网络"
+        "relay" -> "链式"
+        else -> type
+    }
+
+    /** 判断成员键 [memberId] 与当前已选键 [selected] 是否指向同一成员（兼容 node.id 与 node.name）。 */
+    fun matchesSelection(memberId: String, selected: String?, labels: Map<String, String>): Boolean {
+        val sel = selected?.trim().orEmpty()
+        if (sel.isEmpty()) return false
+        if (memberId == sel) return true
+        val selName = labels[sel]?.trim()
+        if (!selName.isNullOrEmpty() && selName == memberId) return true
+        val memName = labels[memberId]?.trim()
+        if (!memName.isNullOrEmpty() && memName == sel) return true
+        return false
+    }
+
     /**
      * 是否是内部 provider 占位名：
      * - 形如 `qingyu-sub-*` 的合成占位名；

@@ -81,6 +81,7 @@ import cc.tanin.qingyu.ui.components.PolicyMemberPicker
 import cc.tanin.qingyu.ui.components.QyButton
 import cc.tanin.qingyu.ui.components.QyField
 import cc.tanin.qingyu.ui.components.QyPullRefreshBox
+import cc.tanin.qingyu.ui.components.QyThemeToggleButton
 import cc.tanin.qingyu.ui.components.QyTopBar
 import cc.tanin.qingyu.ui.components.Tag
 import cc.tanin.qingyu.ui.components.TopActionButton
@@ -267,6 +268,8 @@ fun PoliciesScreen(
             QyTopBar(
                 title = "策略",
                 actions = {
+                    QyThemeToggleButton()
+                    Spacer(Modifier.width(8.dp))
                     Box {
                         TopActionButton(text = "⋯", onClick = { menuOpen = true })
                         DropdownMenu(
@@ -384,6 +387,34 @@ fun PoliciesScreen(
                 })
                 Spacer(Modifier.width(8.dp))
                 TopActionButton(text = "+ 策略组", onClick = { showAdd = true }, primary = true)
+            }
+        }
+        if (state.mode == "direct" || state.mode == "global") {
+            item(key = "mode_banner", contentType = "header") {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 10.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(if (state.mode == "direct") c.warnSoft else c.accentSoft)
+                        .border(
+                            0.5.dp,
+                            if (state.mode == "direct") c.warn.copy(alpha = 0.35f) else c.accent.copy(alpha = 0.35f),
+                            RoundedCornerShape(14.dp),
+                        )
+                        .padding(horizontal = 13.dp, vertical = 9.dp),
+                ) {
+                    Text(
+                        text = if (state.mode == "direct") {
+                            "当前为「全局直连」模式，所有流量直连不经过策略组；切回「自动分流」后策略生效。"
+                        } else {
+                            "当前为「全局代理」模式，所有流量走主出口（已同步至内核 GLOBAL）。"
+                        },
+                        color = if (state.mode == "direct") c.warn else c.accent,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                    )
+                }
             }
         }
         if (state.groups.isEmpty()) {
@@ -600,8 +631,9 @@ private fun GroupCard(
 ) {
     val c = LocalQyColors.current
     val haptics = rememberQyHaptics()
-    val typeLabel = Defaults.groupTypeLabels[group.type] ?: group.type
-    val typeShort = typeLabel.substringBefore(" ·")
+    val isAuto = PolicyDisplay.isAutoGroupType(group.type)
+    val isLoadBalance = group.type.equals("load-balance", ignoreCase = true)
+    val typeShort = PolicyDisplay.shortTypeLabel(group.type)
     // v0.3.13：内部 provider 占位名（qingyu-sub-* / useProviders 命中）绝不裸展示；
     // 当前选中是嵌套策略组时穿透显示真实末端节点（如「香港节点 → 🇭🇰 Hong Kong 03」）。
     val allPlaceholder = remember(group) { PolicyDisplay.allMembersPlaceholder(group) }
@@ -662,8 +694,8 @@ private fun GroupCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                // UI-20：展开态头行 accent 底色，29 组里一眼定位当前展开组
-                .background(if (expanded) c.accentSoft else c.surface)
+                // 透明底透出液态玻璃卡片，展开态叠轻柔 accentSoft
+                .background(if (expanded) c.accentSoft else Color.Transparent)
                 .clickable {
                     haptics.tick()
                     onToggleExpand()
@@ -691,13 +723,17 @@ private fun GroupCard(
                         modifier = Modifier.weight(1f, fill = false),
                     )
                     Spacer(Modifier.width(6.dp))
-                    ModePill(text = typeShort, isRoot = group.type == "fallback")
+                    ModePill(text = typeShort, isRoot = isAuto)
                 }
                 Spacer(Modifier.height(3.dp))
                 // UI-89 摘要拆两行：第一行当前选中（含嵌套穿透链路，最多两行不截断），
                 // 第二行精简为成员数 + 状态，避免长链路把延迟挤出省略号。
                 Text(
-                    text = "当前：$summaryCurrent",
+                    text = when {
+                        isLoadBalance -> "自动均衡 · ${group.items.size} 个可用节点轮询/分流"
+                        isAuto -> "自动命中：$summaryCurrent"
+                        else -> "当前：$summaryCurrent"
+                    },
                     color = c.text2,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium,
@@ -739,11 +775,16 @@ private fun GroupCard(
           Column {
             HorizontalDivider(thickness = 0.5.dp, color = c.line)
             Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
-                // v0.3.13：按策略组 type 显示准确引导文案（url-test / fallback / load-balance / select）
+                // 按手动 vs 自动策略展示清晰引导文案，避免自动组误导用户以为可点选
                 Text(
-                    text = "${PolicyDisplay.groupHint(group.type)} · 已选「$selectedLabel」",
+                    text = when {
+                        isLoadBalance -> "自动策略（负载均衡）· 由内核按算法分发流量，不可手动切换"
+                        isAuto -> "自动策略（$typeShort）· 由内核自动择优（当前命中「$selectedLabel」），不可手动切换"
+                        else -> "手动策略 · 点选下方节点或策略组立即切换（已选「$selectedLabel」）"
+                    },
                     color = c.text3,
                     fontSize = 12.sp,
+                    lineHeight = 16.sp,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -799,15 +840,18 @@ private fun GroupCard(
                                 ((nestedMember != null && leafNode != null && !leafNode.builtin) ||
                                     (node != null && !node.builtin)),
                             estimated = latencyEstimated,
-                            selected = memberId == selected,
-                            enabled = !placeholder,
+                            selected = !isLoadBalance && PolicyDisplay.matchesSelection(memberId, selected, labels),
+                            readOnlyAuto = isAuto,
+                            enabled = !placeholder && !isAuto,
                             trailingOpen = nestedMember?.let { { onOpenGroup(memberId) } },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(bottom = 6.dp),
                             onClick = {
-                                haptics.confirm()
-                                onSelectItem(group.id, memberId)
+                                if (!isAuto) {
+                                    haptics.confirm()
+                                    onSelectItem(group.id, memberId)
+                                }
                             },
                         )
                     }
@@ -900,6 +944,7 @@ private fun MemberChip(
     showUntested: Boolean = false,
     estimated: Boolean = false,
     selected: Boolean,
+    readOnlyAuto: Boolean = false,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     trailingOpen: (() -> Unit)? = null,
@@ -910,19 +955,36 @@ private fun MemberChip(
     Row(
         modifier = modifier
             .clip(shape)
-            .background(if (selected) c.accentSoft else c.surface2)
-            .border(0.5.dp, if (selected) c.accent else c.line, shape)
-            // 整行可点选（含徽标区）；嵌套「›」为内层 clickable，优先于整行
+            .background(
+                when {
+                    selected && readOnlyAuto -> c.okSoft
+                    selected -> c.accentSoft
+                    else -> c.surface2.copy(alpha = if (c.isDark) 0.55f else 0.72f)
+                }
+            )
+            .border(
+                0.5.dp,
+                when {
+                    selected && readOnlyAuto -> c.ok.copy(alpha = 0.5f)
+                    selected -> c.accent
+                    else -> c.line
+                },
+                shape,
+            )
             .then(if (enabled) Modifier.clickable { onClick() } else Modifier)
-            .padding(horizontal = 10.dp, vertical = 8.dp),
+            .padding(horizontal = 11.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                // UI-20：选中成员带 ✓，展开态里选中状态不只靠颜色区分
-                text = if (selected) "✓ $label" else label,
+                text = when {
+                    selected && readOnlyAuto -> "● $label"
+                    selected -> "✓ $label"
+                    else -> label
+                },
                 color = when {
-                    !enabled -> c.text3
+                    !enabled && !readOnlyAuto -> c.text3
+                    selected && readOnlyAuto -> c.ok
                     selected -> c.accent
                     else -> c.text
                 },
@@ -1236,4 +1298,12 @@ private fun AddGroupDialog(onDismiss: () -> Unit, onConfirm: (String, String) ->
             }
         },
     )
+}
+
+private fun groupHint(type: String): String = when (type.lowercase()) {
+    "load-balance" -> "内核按算法自动分流 · 不支持手动点选"
+    "url-test", "fallback" -> "内核按测速自动择优 · 绿点为当前命中（只读）"
+    "ssid" -> "按当前 Wi-Fi / 蜂窝网络自动切换"
+    "relay" -> "按顺序链式转发流量 · 不支持手动点选"
+    else -> "点击下方任一节点即可手动切换"
 }

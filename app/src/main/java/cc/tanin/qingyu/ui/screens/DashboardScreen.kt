@@ -107,6 +107,7 @@ import cc.tanin.qingyu.ui.components.EmptyState
 import cc.tanin.qingyu.ui.components.GlassGroup
 import cc.tanin.qingyu.ui.components.GlassRow
 import cc.tanin.qingyu.ui.components.ModePill
+import cc.tanin.qingyu.ui.components.QyThemeToggleButton
 import cc.tanin.qingyu.ui.components.SegmentedToggle
 import cc.tanin.qingyu.ui.components.SectionHeader
 import cc.tanin.qingyu.ui.components.StatusPill
@@ -337,6 +338,7 @@ fun DashboardScreen(
                     )
                 }
             }
+            QyThemeToggleButton()
         }
 
         val ms = exitNode?.ms ?: 0
@@ -494,8 +496,14 @@ fun DashboardScreen(
             ProtoEntryRow(
                 title = "分应用代理",
                 sub = perAppSummary,
-                showDivider = false,
+                showDivider = true,
                 onClick = onGoPerApp,
+            )
+            ProtoEntryRow(
+                title = "扩展与自动化",
+                sub = "Rewrite · 脚本 · 插件 · 快捷指令与深链",
+                showDivider = false,
+                onClick = onGoExtensions,
             )
         }
 
@@ -605,7 +613,7 @@ private fun ProtoEntryRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .clickable { onClick() }
-                .padding(horizontal = 16.dp, vertical = 14.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(modifier = Modifier.weight(1f)) {
@@ -1280,68 +1288,59 @@ private fun LoonStatCard(
     onClick: () -> Unit,
 ) {
     val c = LocalQyColors.current
+    val tint = if (iconTint != Color.Unspecified) iconTint else c.accent
+    val badgeShape = RoundedCornerShape(10.dp)
     Column(
         modifier = modifier
-            .height(108.dp)
+            .height(94.dp)
             .clip(BentoShape)
             .background(c.surface.copy(alpha = c.cardAlpha))
-            .border(Dp.Hairline, c.glassBorder, BentoShape)
+            .border(Dp.Hairline, if (c.isDark) c.glassBorder else c.line, BentoShape)
             .clickable { onClick() }
-            .padding(horizontal = 13.dp, vertical = 12.dp),
+            .padding(horizontal = 13.dp, vertical = 11.dp),
     ) {
-        Text(text = title, color = c.text2, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        Text(text = title, color = c.text, fontSize = 14.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
         Spacer(Modifier.height(2.dp))
         Text(
             text = count.toString(),
-            color = c.text,
-            style = TabularStyle.copy(fontSize = 25.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.4).sp),
+            color = c.text2,
+            style = TabularStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
             maxLines = 1,
         )
         Spacer(Modifier.weight(1f))
         Row(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.Bottom,
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
                 modifier = Modifier
-                    .size(24.dp)
+                    .size(22.dp)
                     .clip(CircleShape)
                     .background(c.surface3),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(text = "›", color = c.text2, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                Text(text = "›", color = c.text2, fontSize = 14.sp, fontWeight = FontWeight.Bold)
             }
             Spacer(Modifier.weight(1f))
             Box(
-                modifier = Modifier.size(40.dp),
+                modifier = Modifier
+                    .size(30.dp)
+                    .shadow(
+                        elevation = 6.dp,
+                        shape = badgeShape,
+                        ambientColor = tint.copy(alpha = 0.45f),
+                        spotColor = tint.copy(alpha = 0.45f),
+                    )
+                    .clip(badgeShape)
+                    .background(Brush.linearGradient(listOf(tint, tint.copy(alpha = 0.78f)))),
                 contentAlignment = Alignment.Center,
             ) {
-                Box(
-                    Modifier
-                        .size(40.dp)
-                        .clip(CircleShape)
-                        .background(c.accent.copy(alpha = 0.14f)),
+                Icon(
+                    imageVector = icon,
+                    contentDescription = title,
+                    tint = Color.White,
+                    modifier = Modifier.size(16.dp),
                 )
-                Box(
-                    modifier = Modifier
-                        .size(31.dp)
-                        .shadow(
-                            elevation = 10.dp,
-                            shape = CircleShape,
-                            ambientColor = c.accent.copy(alpha = 0.55f),
-                            spotColor = c.accent.copy(alpha = 0.55f),
-                        )
-                        .clip(CircleShape)
-                        .background(Brush.linearGradient(listOf(c.accent, c.accent2))),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = title,
-                        tint = Color.White,
-                        modifier = Modifier.size(17.dp),
-                    )
-                }
             }
         }
     }

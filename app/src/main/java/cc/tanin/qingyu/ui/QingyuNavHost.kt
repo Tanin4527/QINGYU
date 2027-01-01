@@ -14,9 +14,18 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Layers
-import androidx.compose.material.icons.filled.Settings
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.ui.Alignment
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -92,9 +101,9 @@ private data class BottomTab(val route: String, val label: String, val icon: Ima
 private val topLevelRoutes = setOf("home", "policy", "settings")
 
 private val bottomTabs = listOf(
-    BottomTab("home", "仪表盘", Icons.Filled.Home),
-    BottomTab("policy", "策略", Icons.Filled.Layers),
-    BottomTab("settings", "设置", Icons.Filled.Settings),
+    BottomTab("home", "仪表盘", Icons.Outlined.Home),
+    BottomTab("policy", "策略", Icons.Outlined.Tune),
+    BottomTab("settings", "设置", Icons.Outlined.Settings),
 )
 
 /**
@@ -656,52 +665,55 @@ internal fun QyBottomBar(currentRoute: String, order: List<String>, onSelect: (S
     // NAV-143：悬浮胶囊底栏（对齐 v2 原型）——四周留边距、大圆角、磨砂半透明 + 玻璃描边，
     // 不再全宽贴边。仍放在 Scaffold bottomBar 槽位里，Scaffold 会把胶囊高度（含上下边距）
     // 计入 innerPadding，各页列表末项不会被遮挡；二级页不显示底栏、返回路径不变。
-    val capsuleShape = RoundedCornerShape(28.dp)
+    val capsuleShape = RoundedCornerShape(999.dp)
+    val itemPillShape = RoundedCornerShape(999.dp)
     Box(
         modifier = Modifier
             .navigationBarsPadding()
-            .padding(horizontal = 20.dp, vertical = 6.dp)
-            .shadow(elevation = 12.dp, shape = capsuleShape, clip = false)
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp)
+            .height(60.dp)
+            .shadow(elevation = 10.dp, shape = capsuleShape, clip = false)
             .clip(capsuleShape)
-            .border(width = 1.dp, color = c.glassBorder, shape = capsuleShape),
+            .background(c.surface.copy(alpha = c.navAlpha.coerceIn(0.68f, 0.96f)))
+            .border(width = 0.8.dp, color = if (c.isDark) c.glassBorder else c.lineStrong, shape = capsuleShape)
+            .padding(4.dp),
     ) {
-    NavigationBar(
-        modifier = Modifier.height(68.dp),
-        containerColor = c.surface.copy(alpha = c.navAlpha.coerceIn(0.45f, 0.96f)),
-        tonalElevation = 0.dp,
-        windowInsets = WindowInsets(0, 0, 0, 0),
-    ) {
-        ordered.forEach { tab ->
-            val selected = currentRoute == tab.route
-            NavigationBarItem(
-                selected = selected,
-                onClick = {
-                    if (!selected) haptics.tick()
-                    onSelect(tab.route)
-                },
-                icon = {
+        Row(
+            modifier = Modifier.fillMaxSize(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            ordered.forEach { tab ->
+                val selected = currentRoute == tab.route
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .clip(itemPillShape)
+                        .background(if (selected) c.accentSoft else Color.Transparent)
+                        .clickable {
+                            if (!selected) haptics.tick()
+                            onSelect(tab.route)
+                        },
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
                     Icon(
                         imageVector = tab.icon,
                         contentDescription = tab.label,
-                        modifier = Modifier.size(22.dp),
+                        tint = if (selected) c.accent else c.text2,
+                        modifier = Modifier.size(21.dp),
                     )
-                },
-                label = {
+                    Spacer(Modifier.height(2.dp))
                     Text(
                         text = tab.label,
+                        color = if (selected) c.accent else c.text2,
                         fontSize = 10.5.sp,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        maxLines = 1,
                     )
-                },
-                colors = NavigationBarItemDefaults.colors(
-                    selectedIconColor = c.accent,
-                    selectedTextColor = c.accent,
-                    indicatorColor = c.accentSoft,
-                    unselectedIconColor = c.text3,
-                    unselectedTextColor = c.text3,
-                ),
-            )
+                }
+            }
         }
-    }
     }
 }

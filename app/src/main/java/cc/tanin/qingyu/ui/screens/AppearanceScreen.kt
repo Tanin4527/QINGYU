@@ -525,9 +525,21 @@ private fun AppearanceSlider(
             thumb = {
                 Box(
                     modifier = Modifier
-                        .size(20.dp)
+                        .size(18.dp)
                         .background(c.accent, CircleShape)
                         .border(2.dp, c.surface, CircleShape),
+                )
+            },
+            track = { sliderState ->
+                SliderDefaults.Track(
+                    sliderState = sliderState,
+                    drawStopIndicator = null,
+                    thumbTrackGapSize = 0.dp,
+                    modifier = Modifier.height(5.dp),
+                    colors = SliderDefaults.colors(
+                        activeTrackColor = c.accent,
+                        inactiveTrackColor = c.surface3,
+                    ),
                 )
             },
             colors = SliderDefaults.colors(
