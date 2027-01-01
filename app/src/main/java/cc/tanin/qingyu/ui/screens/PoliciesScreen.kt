@@ -649,7 +649,6 @@ private fun GroupCard(
     val resolved = remember(group, groupsById, groupSelections, labels) {
         PolicyDisplay.resolveEffectiveTarget(group, groupsById, groupSelections, labels)
     }
-    val selectedLabel = PolicyDisplay.memberLabel(selected, group, labels)
     val selectedMs = nodesByKey[selected]?.ms
     val nestedSelected = groupsById[selected]?.takeIf { it.id != group.id && it.name != group.name }
     val effectiveMs = resolved.leafId?.let { nodesByKey[it]?.ms }
@@ -801,12 +800,13 @@ private fun GroupCard(
           Column(modifier = Modifier.fillMaxWidth().clipToBounds()) {
             HorizontalDivider(thickness = 0.5.dp, color = c.line)
             Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
-                // 按手动 vs 自动策略展示清晰引导文案，避免自动组误导用户以为可点选
+                // 按手动 vs 自动策略展示清晰引导文案，避免自动组误导用户以为可点选。
+                // UI-171：当前命中/已选只在顶部摘要与成员卡各说一遍，这里不再括号重复。
                 Text(
                     text = when {
-                        isLoadBalance -> "自动策略（负载均衡）· 由内核按算法分发流量，不可手动切换"
-                        isAuto -> "自动策略（$typeShort）· 由内核自动择优（当前命中「$selectedLabel」），不可手动切换"
-                        else -> "手动策略 · 点选下方节点或策略组立即切换（已选「$selectedLabel」）"
+                        isLoadBalance -> "自动策略 · 由内核按算法分发流量，不可手动切换"
+                        isAuto -> "自动策略 · 由内核自动择优，不可手动切换"
+                        else -> "手动策略 · 点选下方节点或策略组立即切换"
                     },
                     color = c.text3,
                     fontSize = 12.sp,
@@ -868,43 +868,31 @@ private fun GroupCard(
                             estimated = latencyEstimated,
                             selected = !isLoadBalance && PolicyDisplay.matchesSelection(memberId, selected, labels),
                             readOnlyAuto = isAuto,
-                            enabled = !placeholder && !isAuto,
+                            // UI-171：自动组不可点选切换，但点嵌套成员卡（或右侧「›」）
+                            // 仍跳往目标组，替代原先重复落点的粉字跳转行。
+                            enabled = !placeholder && (!isAuto || nestedMember != null),
                             trailingOpen = nestedMember?.let { { onOpenGroup(memberId) } },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(bottom = 6.dp),
                             onClick = {
-                                if (!isAuto) {
-                                    haptics.confirm()
-                                    onSelectItem(group.id, memberId)
+                                when {
+                                    !isAuto -> {
+                                        haptics.confirm()
+                                        onSelectItem(group.id, memberId)
+                                    }
+                                    nestedMember != null -> {
+                                        haptics.tick()
+                                        onOpenGroup(memberId)
+                                    }
                                 }
                             },
                         )
                     }
                 }
 
-                // v0.3.13：嵌套策略组轻量跳转——展开目标组并滚到对应卡片
-                if (nestedSelected != null) {
-                    Text(
-                        // UI-89：嵌套摘要带穿透落点 + 延迟（估算标「估」），两行完整展示不截断
-                        text = "嵌套策略组 · 落点「${resolved.leafId?.let { labels[it]?.takeIf { n -> n.isNotBlank() } ?: it } ?: resolved.display}」" +
-                            (effectiveMs?.takeIf { it > 0 }?.let { " · ${latencyText(it, latencyEstimated)}" } ?: "") +
-                            " · 展开「${nestedSelected.name.ifBlank { selectedLabel }}」›",
-                        color = c.accent,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable {
-                                haptics.tick()
-                                onOpenGroup(nestedSelected.id)
-                            }
-                            .padding(horizontal = 6.dp, vertical = 5.dp),
-                    )
-                }
-
+                // UI-171：原「嵌套策略组 · 落点…」粉字跳转行与顶部摘要、成员卡
+                // 重复同一落点，已删除；跳往嵌套组改由成员卡点击 / 右侧「›」承担。
                 Spacer(Modifier.height(4.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     TopActionButton(text = "编辑策略组", onClick = onEdit)
