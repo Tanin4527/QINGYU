@@ -8,8 +8,11 @@ import java.util.Locale
  * 轻羽 · 明文 HTTP 重写引擎（RW-154）
  *
  * 位于 mihomo 之前的本地 HTTP 处理层（RES-152 推荐架构的请求侧）：
- * 只处理明文 HTTP 请求头（绝对 URI 形式），不解密 HTTPS——`https://`
- * 请求一律原样透传，等 MITM 层落地后由它把解密后的请求交给本引擎。
+ * 明文 HTTP 请求头（绝对 URI 形式）直接处理；`https://` 只处理
+ * 白名单解密主机（[MitmDecryptedHosts]）——即 MITM 层已解密并把
+ * 请求交给本引擎的那些主机，非白名单 HTTPS 一律原样透传。
+ * MITM-156 起另支持 USER-AGENT / URL-REGEX 分流规则
+ * （[HttpLayerRule]）与 reject 家族策略的本地伪造应答。
  *
  * 支持的动作（规则来源见 [RewriteRuleParser]，Surge / Loon / QX 三家）：
  * - URL 302 / 307 重定向（模板支持 `$1`..`$9` / `${1}` 捕获组引用）；
@@ -73,6 +76,32 @@ enum class RejectKind(val status: Int, val contentType: String) {
 
     /** `reject-array`：200 + `[]`。 */
     ARRAY(200, "application/json"),
+
+    /** `reject-video` / REJECT-VIDEO：200 + 空视频体。 */
+    VIDEO(200, "video/mp4"),
+    ;
+
+    companion object {
+        /**
+         * 策略名 / 动作名 -> 本地伪造应答形态（MITM-156）：
+         * `REJECT`、`REJECT-200` / `reject-200`、`REJECT-TINYGIF` /
+         * `reject-tinygif`、`REJECT-IMG` / `reject-img`、
+         * `REJECT-DICT`、`REJECT-ARRAY`、`REJECT-VIDEO`，及各自的
+         * `-NO-DROP` 变体（本地应答无 drop 升级，语义相同）。
+         * `REJECT-DROP` 是丢弃而非应答、未知策略一律返回 null，
+         * 调用方按普通策略决策 / 边界提示处理，不伪造应答。
+         */
+        fun fromPolicy(policy: String): RejectKind? =
+            when (policy.trim().uppercase().removeSuffix("-NO-DROP")) {
+                "REJECT" -> NOT_FOUND
+                "REJECT-200" -> OK_EMPTY
+                "REJECT-TINYGIF", "REJECT-IMG" -> TINY_GIF
+                "REJECT-DICT" -> DICT
+                "REJECT-ARRAY" -> ARRAY
+                "REJECT-VIDEO" -> VIDEO
+                else -> null
+            }
+    }
 }
 
 /** 请求头键值式操作。 */
@@ -126,6 +155,137 @@ data class CompiledRewriteRule(
     val enabled: Boolean = true,
 )
 
+/** HTTP 处理层分流规则类型（mihomo 内核不支持，MITM-156）。 */
+enum class HttpLayerRuleType(val id: String) {
+    /** 按请求头 User-Agent 通配符匹配（`*` / `?`，大小写不敏感、全串匹配）。 */
+    USER_AGENT("USER-AGENT"),
+
+    /** 按完整 URL 正则匹配（contains，大小写不敏感，与 RouteTester 一致）。 */
+    URL_REGEX("URL-REGEX"),
+    ;
+
+    companion object {
+        fun fromId(id: String): HttpLayerRuleType? =
+            entries.firstOrNull { it.id.equals(id.trim(), ignoreCase = true) }
+    }
+}
+
+/**
+ * 一条 USER-AGENT / URL-REGEX 分流规则。[policy] 为命中策略：
+ * reject 家族（见 [RejectKind.fromPolicy]）直接本地伪造应答，
+ * 其余（DIRECT / 策略组名 / REJECT-DROP 等）以
+ * [RewriteOutcome.PolicyDecision] 交回调用方选路。
+ * 正则在构造时预编译；URL-REGEX 正则非法时 [isValid] 为 false、
+ * 永不命中（不抛异常），转换侧据此仍提示边界。
+ */
+data class HttpLayerRule(
+    val type: HttpLayerRuleType,
+    val pattern: String,
+    val policy: String,
+    val enabled: Boolean = true,
+) {
+    private val compiled: Regex? = when (type) {
+        HttpLayerRuleType.USER_AGENT -> wildcardToRegex(pattern)
+        HttpLayerRuleType.URL_REGEX ->
+            runCatching { Regex(pattern, RegexOption.IGNORE_CASE) }.getOrNull()
+    }
+
+    val isValid: Boolean get() = pattern.isNotBlank() && compiled != null
+
+    fun matches(request: HttpRequestHead): Boolean {
+        if (!enabled || !isValid) return false
+        val regex = compiled ?: return false
+        return when (type) {
+            HttpLayerRuleType.USER_AGENT -> {
+                val ua = request.header("User-Agent")?.takeIf { it.isNotEmpty() }
+                    ?: return false
+                regex.matches(ua)
+            }
+            HttpLayerRuleType.URL_REGEX -> regex.containsMatchIn(request.url)
+        }
+    }
+
+    companion object {
+        /**
+         * 从 `USER-AGENT,*Twitter*,Proxy` / `URL-REGEX,^https://ads\.example\.com,REJECT`
+         * 形态解析：首段为类型、末段为策略、中间段拼回 payload
+         * （URL-REGEX 正则本身可含逗号）。类型未知 / 缺段返回 null。
+         */
+        fun fromRuleLine(line: String): HttpLayerRule? {
+            val parts = line.split(',')
+            if (parts.size < 3) return null
+            val type = HttpLayerRuleType.fromId(parts.first()) ?: return null
+            val policy = parts.last().trim()
+            val pattern = parts.subList(1, parts.size - 1).joinToString(",").trim()
+            if (pattern.isEmpty() || policy.isEmpty()) return null
+            return HttpLayerRule(type, pattern, policy)
+        }
+
+        private fun wildcardToRegex(pattern: String): Regex {
+            val sb = StringBuilder()
+            for (ch in pattern) {
+                when (ch) {
+                    '*' -> sb.append(".*")
+                    '?' -> sb.append('.')
+                    else -> sb.append(Regex.escape(ch.toString()))
+                }
+            }
+            return Regex("^$sb$", RegexOption.IGNORE_CASE)
+        }
+    }
+}
+
+/**
+ * HTTPS 白名单解密主机（MITM hostname 形态，MITM-156）：
+ * 精确主机 `api.example.com`、子域通配 `*.example.com`
+ * （只匹配子域，不含裸域本身）、`*` 全部；`-` 前缀为排除项，
+ * 排除优先于包含。大小写不敏感，忽略端口与尾随点。
+ * 只有命中白名单的 HTTPS 请求才进 HTTP 处理层——前提是 MITM
+ * 层已完成解密；非白名单 HTTPS 看不到 UA / 完整 URL，不处理。
+ */
+data class MitmDecryptedHosts(val patterns: List<String> = emptyList()) {
+
+    fun matches(host: String?): Boolean {
+        val normalized = normalize(host) ?: return false
+        var included = false
+        for (raw in patterns) {
+            val pattern = raw.trim().lowercase()
+            if (pattern.isEmpty()) continue
+            if (pattern.startsWith("-")) {
+                if (matchesPattern(pattern.drop(1), normalized)) return false
+            } else if (matchesPattern(pattern, normalized)) {
+                included = true
+            }
+        }
+        return included
+    }
+
+    private fun matchesPattern(pattern: String, host: String): Boolean = when {
+        pattern == "*" -> true
+        pattern.startsWith("*.") -> {
+            val suffix = pattern.drop(1) // ".example.com"
+            host.length > suffix.length && host.endsWith(suffix)
+        }
+        else -> host == pattern.removeSuffix(".")
+    }
+
+    private fun normalize(host: String?): String? {
+        val value = host?.trim()?.lowercase()?.removeSuffix(".") ?: return null
+        if (value.isEmpty()) return null
+        // 去掉端口（IPv6 字面量不做白名单匹配对象，原样保留）。
+        val colon = value.lastIndexOf(':')
+        return if (colon > 0 && value.substring(colon + 1).all { it.isDigit() }) {
+            value.substring(0, colon)
+        } else {
+            value
+        }
+    }
+
+    companion object {
+        val NONE: MitmDecryptedHosts = MitmDecryptedHosts()
+    }
+}
+
 /** 引擎处理结果。 */
 sealed interface RewriteOutcome {
 
@@ -135,8 +295,26 @@ sealed interface RewriteOutcome {
      */
     data class PassThrough(val request: HttpRequestHead) : RewriteOutcome
 
-    /** 请求已被改写（URL 和 / 或请求头），按 [request] 转发上游。 */
-    data class Forward(val request: HttpRequestHead) : RewriteOutcome
+    /**
+     * 请求已被改写（URL 和 / 或请求头），按 [request] 转发上游；
+     * [policy] 为同时命中的 USER-AGENT / URL-REGEX 非 reject 策略
+     * （无命中为 null），调用方据此选路。
+     */
+    data class Forward(
+        val request: HttpRequestHead,
+        val policy: String? = null,
+    ) : RewriteOutcome
+
+    /**
+     * USER-AGENT / URL-REGEX 命中非 reject 策略（DIRECT / 策略组 /
+     * REJECT-DROP 等）：请求未改写，调用方按 [policy] 选路；
+     * [rule] 为命中的那条规则（首条命中即定）。
+     */
+    data class PolicyDecision(
+        val policy: String,
+        val request: HttpRequestHead,
+        val rule: HttpLayerRule,
+    ) : RewriteOutcome
 
     /** 本地应答（重定向 / reject），不出网，直接回给客户端。 */
     class LocalResponse(
@@ -155,19 +333,39 @@ sealed interface RewriteOutcome {
 /**
  * 明文 HTTP 重写引擎。线程安全：规则表不可变，[process] 无共享状态。
  *
- * @param rules 已编译规则（顺序即执行顺序）
+ * @param rules 已编译重写规则（顺序即执行顺序）
+ * @param httpLayerRules USER-AGENT / URL-REGEX 分流规则（首条命中即定）
+ * @param decryptedHosts HTTPS 白名单解密主机；非白名单 HTTPS 透传
  * @param enabled 总开关，**默认关闭**；关闭时流量路径与现状完全一致
  */
 class RewriteEngine(
     val rules: List<CompiledRewriteRule> = emptyList(),
     val enabled: Boolean = false,
+    val httpLayerRules: List<HttpLayerRule> = emptyList(),
+    val decryptedHosts: MitmDecryptedHosts = MitmDecryptedHosts.NONE,
 ) {
 
     fun process(request: HttpRequestHead): RewriteOutcome {
-        if (!enabled || rules.isEmpty()) return RewriteOutcome.PassThrough(request)
-        // 仅明文 HTTP：https 需先经 MITM 解密，不在本层处理范围。
-        if (!request.url.startsWith("http://", ignoreCase = true)) {
+        if (!enabled || (rules.isEmpty() && httpLayerRules.isEmpty())) {
             return RewriteOutcome.PassThrough(request)
+        }
+        // 明文 HTTP 直接生效；HTTPS 仅限白名单解密主机（MITM-156），
+        // 其余 scheme / 非白名单 HTTPS 原样透传。
+        val isHttp = request.url.startsWith("http://", ignoreCase = true)
+        val isHttps = request.url.startsWith("https://", ignoreCase = true)
+        if (!isHttp && !(isHttps && decryptedHosts.matches(hostOf(request)))) {
+            return RewriteOutcome.PassThrough(request)
+        }
+
+        // 分流规则先行：reject 家族本地伪造应答短路；非 reject 策略
+        // 记为决策后继续跑重写规则（重写 reject 仍可短路）。
+        var decision: HttpLayerRule? = null
+        for (rule in httpLayerRules) {
+            if (!rule.matches(request)) continue
+            val kind = RejectKind.fromPolicy(rule.policy)
+            if (kind != null) return rejectResponse(kind)
+            decision = rule
+            break
         }
 
         var current = request
@@ -212,16 +410,17 @@ class RewriteEngine(
                 }
             }
         }
-        return if (modified) {
-            RewriteOutcome.Forward(current)
-        } else {
-            RewriteOutcome.PassThrough(request)
+        return when {
+            modified -> RewriteOutcome.Forward(current, decision?.policy)
+            decision != null ->
+                RewriteOutcome.PolicyDecision(decision.policy, request, decision)
+            else -> RewriteOutcome.PassThrough(request)
         }
     }
 
     private fun rejectResponse(kind: RejectKind): RewriteOutcome.LocalResponse {
         val body = when (kind) {
-            RejectKind.NOT_FOUND, RejectKind.OK_EMPTY -> ByteArray(0)
+            RejectKind.NOT_FOUND, RejectKind.OK_EMPTY, RejectKind.VIDEO -> ByteArray(0)
             RejectKind.TINY_GIF -> TINY_GIF_BYTES.copyOf()
             RejectKind.DICT -> "{}".toByteArray(Charsets.UTF_8)
             RejectKind.ARRAY -> "[]".toByteArray(Charsets.UTF_8)
@@ -236,6 +435,11 @@ class RewriteEngine(
             body = body,
         )
     }
+
+    /** 请求主机：优先 URL 解析，回退 Host 头（白名单判定用）。 */
+    private fun hostOf(request: HttpRequestHead): String? =
+        runCatching { URI(request.url).host }.getOrNull()
+            ?: request.header("Host")
 
     private fun redirectResponse(status: Int, location: String): RewriteOutcome.LocalResponse {
         // Location 里不允许 CRLF（防响应头注入）；模板已由解析器校验 scheme。
@@ -492,5 +696,6 @@ object RewriteBenchmark {
         is RewriteOutcome.PassThrough -> 1L
         is RewriteOutcome.Forward -> 2L + outcome.request.headers.size
         is RewriteOutcome.LocalResponse -> 3L + outcome.status
+        is RewriteOutcome.PolicyDecision -> 4L + outcome.policy.length
     }
 }

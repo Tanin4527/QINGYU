@@ -3,6 +3,7 @@ package cc.tanin.qingyu.core.adapter.engine
 import cc.tanin.qingyu.core.adapter.CoreAdapter
 import cc.tanin.qingyu.core.adapter.CoreCapabilities
 import cc.tanin.qingyu.core.adapter.CoreFeature
+import cc.tanin.qingyu.core.adapter.HttpLayerSupport
 import cc.tanin.qingyu.core.adapter.LossItem
 import cc.tanin.qingyu.core.adapter.LossReport
 import cc.tanin.qingyu.core.adapter.LossSeverity
@@ -231,13 +232,25 @@ class MihomoAdapter : CoreAdapter {
                 error("rule.type", "规则类型为空", "rules")
                 continue
             }
-            if (!capabilities.supportsRuleType(rule.type)) {
+            if (HttpLayerSupport.isHttpLayerRuleType(rule.type)) {
+                // MITM-156：USER-AGENT / URL-REGEX 由 HTTP 处理层执行，
+                // 不写入 mihomo rules，也不再报丢弃；仅 payload 非法时提示边界。
+                if (!HttpLayerSupport.isValidRulePayload(rule.type, rule.payload)) {
+                    warn(
+                        "rule.payload",
+                        "${rule.type} payload 为空或正则非法，HTTP 处理层无法执行，渲染时将丢弃",
+                        path,
+                    )
+                }
+            } else if (!capabilities.supportsRuleType(rule.type)) {
                 warn("rule.type", "mihomo 不支持规则类型 ${rule.type}，渲染时将丢弃", path)
             }
             if (rule.policy.isBlank()) {
                 error("rule.policy", "规则未指定策略", path)
             }
-            if (!rule.type.equals("MATCH", ignoreCase = true) && rule.payload.isBlank()) {
+            if (!rule.type.equals("MATCH", ignoreCase = true) &&
+                !HttpLayerSupport.isHttpLayerRuleType(rule.type) && rule.payload.isBlank()
+            ) {
                 warn("rule.payload", "规则 payload 为空", path)
             }
         }
@@ -654,9 +667,47 @@ class MihomoAdapter : CoreAdapter {
 
         // ---- rules ----
         val ruleLines = mutableListOf<String>()
+        // MITM-156：HTTP 处理层条目以注释保留在渲染结果里（供接线层
+        // 解析回 HttpLayerRule），不写成 mihomo 规则行——内核不支持
+        // USER-AGENT / URL-REGEX，写进去只会刷 unsupported 警告。
+        val httpLayerComments = mutableListOf<String>()
         val knownPolicies = renderedProxyNames + renderedGroupNames + BUILTIN_POLICIES
         for (rule in config.rules) {
             val type = CoreCapabilities.normalizeRuleType(rule.type)
+            val policyKnown = rule.policy in knownPolicies ||
+                HttpLayerSupport.isLocalRejectPolicy(rule.policy)
+            if (HttpLayerSupport.isHttpLayerRuleType(type)) {
+                if (!HttpLayerSupport.isValidRulePayload(type, rule.payload)) {
+                    loss(
+                        LossSeverity.DROPPED,
+                        "rule.payload",
+                        "$type -> ${rule.policy}",
+                        "$type payload 为空或正则非法，HTTP 处理层无法执行",
+                    )
+                    continue
+                }
+                if (rule.policy.isBlank() || !policyKnown) {
+                    loss(
+                        LossSeverity.DROPPED,
+                        "rule.policy",
+                        "$type -> ${rule.policy}",
+                        "规则策略未渲染（不存在或已被丢弃），HTTP 处理层无从选路",
+                    )
+                    continue
+                }
+                val preserved = (listOf(type, rule.payload, rule.policy) + rule.options)
+                    .joinToString(",")
+                httpLayerComments += "# qingyu-http-layer: ${comment(preserved)}"
+                loss(
+                    LossSeverity.INFO,
+                    LossReport.HTTP_LAYER_RULE_CODE,
+                    "$type -> ${rule.policy}",
+                    "$type 规则不写入 mihomo rules，${HttpLayerSupport.BOUNDARY_NOTE}",
+                    "渲染结果注释中保留原文供 HTTP 处理层接线",
+                )
+                extensionLosses("rules[$type]", rule.extensions, emptySet())
+                continue
+            }
             if (!capabilities.supportsRuleType(type)) {
                 loss(
                     LossSeverity.DROPPED,
@@ -666,7 +717,7 @@ class MihomoAdapter : CoreAdapter {
                 )
                 continue
             }
-            if (rule.policy.isNotBlank() && rule.policy !in knownPolicies) {
+            if (rule.policy.isNotBlank() && !policyKnown) {
                 loss(
                     LossSeverity.DROPPED,
                     "rule.policy",
@@ -675,10 +726,31 @@ class MihomoAdapter : CoreAdapter {
                 )
                 continue
             }
-            val rendered = if (type == "MATCH") {
-                (listOf(type, rule.policy) + rule.options).joinToString(",")
+            // reject 家族策略（REJECT-TINYGIF / REJECT-200 / REJECT-DICT 等）：
+            // HTTP 处理层可本地伪造应答；mihomo 侧折叠为 REJECT 兜底，
+            // 不再整条丢弃。REJECT 本身是内置策略，无需说明。
+            val foldedPolicy = if (HttpLayerSupport.isLocalRejectPolicy(rule.policy) &&
+                !rule.policy.equals("REJECT", ignoreCase = true)
+            ) {
+                val preserved = (listOf(type, rule.payload, rule.policy) + rule.options)
+                    .joinToString(",")
+                httpLayerComments += "# qingyu-http-layer: ${comment(preserved)}"
+                loss(
+                    LossSeverity.APPROXIMATED,
+                    LossReport.HTTP_LAYER_POLICY_CODE,
+                    "$type -> ${rule.policy}",
+                    "${rule.policy} 伪造应答${HttpLayerSupport.BOUNDARY_NOTE}；" +
+                        "mihomo 侧折叠为 REJECT 兜底（非白名单 HTTPS 只有拒绝、无伪造体）",
+                    "渲染结果注释中保留原文供 HTTP 处理层接线",
+                )
+                "REJECT"
             } else {
-                (listOf(type, rule.payload, rule.policy) + rule.options).joinToString(",")
+                rule.policy
+            }
+            val rendered = if (type == "MATCH") {
+                (listOf(type, foldedPolicy) + rule.options).joinToString(",")
+            } else {
+                (listOf(type, rule.payload, foldedPolicy) + rule.options).joinToString(",")
             }
             ruleLines += "  - ${q(rendered)}"
             extensionLosses("rules[$type]", rule.extensions, emptySet())
@@ -686,6 +758,10 @@ class MihomoAdapter : CoreAdapter {
         if (ruleLines.isNotEmpty()) {
             out += "rules:"
             out += ruleLines
+        }
+        if (httpLayerComments.isNotEmpty()) {
+            out += "# HTTP 处理层条目（MITM-156）：${HttpLayerSupport.BOUNDARY_NOTE}"
+            out += httpLayerComments
         }
 
         extensionLosses("config", config.extensions, emptySet())

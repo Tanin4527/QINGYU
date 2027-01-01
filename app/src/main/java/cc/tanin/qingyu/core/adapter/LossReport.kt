@@ -79,6 +79,10 @@ data class LossReport(
         return counts
     }
 
+    /** HTTP 处理层已接管的条目（MITM-156）：INFO 说明边界，不是跳过。 */
+    fun httpLayerItems(): List<LossItem> =
+        items.filter { it.code == HTTP_LAYER_RULE_CODE || it.code == HTTP_LAYER_POLICY_CODE }
+
     /**
      * 被跳过段的按类型计数：只统计 code 形如
      * `plugin.skipped-section.<类型>` 的条目，键为类型段
@@ -122,6 +126,12 @@ data class LossReport(
     companion object {
         /** 被跳过段条目的 code 前缀，后接段类型（如 `rewrite`）。 */
         const val SKIPPED_SECTION_PREFIX: String = "plugin.skipped-section."
+
+        /** USER-AGENT / URL-REGEX 已由 HTTP 处理层接管（INFO，非跳过）。 */
+        const val HTTP_LAYER_RULE_CODE: String = "rule.http-layer"
+
+        /** reject 家族策略已由 HTTP 处理层伪造应答（APPROXIMATED 边界说明）。 */
+        const val HTTP_LAYER_POLICY_CODE: String = "rule.reject-policy"
 
         val EMPTY: LossReport = LossReport()
 
@@ -169,5 +179,51 @@ object LossRedactor {
         out = uuid.replace(out, MASK)
         out = longSecret.replace(out, MASK)
         return if (out.length > MAX_LENGTH) out.take(MAX_LENGTH) + "…" else out
+    }
+}
+
+
+/**
+ * HTTP 处理层支持面（MITM-156）：mihomo 内核本身不支持 USER-AGENT /
+ * URL-REGEX 规则类型，也没有 reject-tinygif / reject-200 等伪造应答
+ * 策略；这些条目改由轻羽 HTTP 处理层（明文 HTTP 直接生效，HTTPS
+ * 仅限白名单解密主机）执行，转换器因此不再把它们报为跳过 / 丢弃。
+ * 不支持的边界仍需提示：非白名单 HTTPS 看不到 UA / 完整 URL，
+ * 不命中；正则非法、策略未知时仍记 DROPPED。
+ */
+object HttpLayerSupport {
+    /** 由 HTTP 处理层匹配的规则类型（不写入 mihomo `rules:`）。 */
+    val ruleTypes: Set<String> = setOf("USER-AGENT", "URL-REGEX")
+
+    /**
+     * 可本地伪造应答的 reject 家族策略（含 -NO-DROP 变体与
+     * reject-tinygif / reject-200 的大写形态）。REJECT-DROP 是丢弃
+     * 而非应答，不在此列（mihomo 本身支持）。
+     */
+    val localRejectPolicies: Set<String> = setOf(
+        "REJECT", "REJECT-NO-DROP",
+        "REJECT-200", "REJECT-200-NO-DROP",
+        "REJECT-TINYGIF", "REJECT-TINYGIF-NO-DROP",
+        "REJECT-IMG", "REJECT-IMG-NO-DROP",
+        "REJECT-VIDEO", "REJECT-VIDEO-NO-DROP",
+        "REJECT-DICT", "REJECT-DICT-NO-DROP",
+        "REJECT-ARRAY", "REJECT-ARRAY-NO-DROP",
+    )
+
+    /** HTTP 层生效边界的一句话说明，供 LossReport / 注释复用。 */
+    const val BOUNDARY_NOTE: String =
+        "由 HTTP 处理层执行：明文 HTTP 直接生效，HTTPS 仅限白名单解密主机，非白名单 HTTPS 不命中"
+
+    fun isHttpLayerRuleType(type: String): Boolean =
+        type.trim().uppercase() in ruleTypes
+
+    fun isLocalRejectPolicy(policy: String): Boolean =
+        policy.trim().uppercase() in localRejectPolicies
+
+    /** URL-REGEX 的 payload 是否为可编译正则（USER-AGENT 是通配符，恒合法）。 */
+    fun isValidRulePayload(type: String, payload: String): Boolean {
+        if (payload.isBlank()) return false
+        if (!type.trim().equals("URL-REGEX", ignoreCase = true)) return true
+        return runCatching { Regex(payload) }.isSuccess
     }
 }
