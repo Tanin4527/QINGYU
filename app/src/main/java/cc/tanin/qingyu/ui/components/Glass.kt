@@ -2,6 +2,9 @@
 
 package cc.tanin.qingyu.ui.components
 
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.layout.ContentScale
@@ -43,6 +46,7 @@ import androidx.compose.material.icons.rounded.Contrast
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -68,16 +72,108 @@ import androidx.compose.ui.unit.sp
 import cc.tanin.qingyu.ui.theme.LocalQyColors
 import cc.tanin.qingyu.ui.theme.QyColors
 import cc.tanin.qingyu.ui.theme.onAccentFor
+import dev.chrisbanes.haze.HazeInputScale
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.HazeStyle
+import dev.chrisbanes.haze.HazeTint
+import dev.chrisbanes.haze.hazeEffect
 
 private val PillShape = RoundedCornerShape(999.dp)
 private val TagShape = RoundedCornerShape(6.dp)
 
 /**
- * iOS 27 Liquid Glass 卡片容器（零阴影版）：20–24dp 圆角 + 0.5dp 发丝细边 + 单层裁切。
+ * UI-157 真毛玻璃底座：全局唯一的 [HazeState]，由 QingyuNavHost 根层创建并通过本
+ * CompositionLocal 下发；根层 QyGlassBackdrop 以 hazeSource 注册为模糊源，卡片 / 列表行 /
+ * 底栏以 hazeEffect 采样它。未提供（预览 / 独立组合）或用户把模糊度调到 0 时为 null /
+ * 不启用，容器自动回落到原有的半透明底 + 发丝边框，不崩溃、不遮挡触控。
+ */
+val LocalHazeState = staticCompositionLocalOf<HazeState?> { null }
+
+/** 当前是否真正启用 Haze 模糊：有根层状态且外观「模糊度」大于 0。 */
+@Composable
+fun qyHazeActive(colors: QyColors): Boolean =
+    LocalHazeState.current != null && colors.blurDp > 0.5f
+
+/**
+ * 由动态令牌生成 Haze 样式：模糊半径直接联动外观「模糊度」[QyColors.blurDp]（0–40dp），
+ * tint 用 surface 色按容器不透明度缩放，保证文字对比度；低版本（Android 11 及以下，
+ * 无原生 RenderEffect 模糊）走 Haze 的 fallback scrim，fallbackTint 抬到至少 88% 不透明，
+ * 回落为近实色半透明底 + 调用方描边，安全不崩。Android 12+ 走原生模糊。
+ */
+fun qyHazeStyle(colors: QyColors, surfaceAlpha: Float): HazeStyle {
+    val alpha = surfaceAlpha.coerceIn(0.05f, 1f)
+    return HazeStyle(
+        backgroundColor = colors.surface,
+        tints = listOf(HazeTint(colors.surface.copy(alpha = alpha * 0.35f))),
+        blurRadius = colors.blurDp.coerceIn(1f, 40f).dp,
+        noiseFactor = 0.05f,
+        fallbackTint = HazeTint(colors.surface.copy(alpha = alpha.coerceAtLeast(0.88f))),
+    )
+}
+
+/**
+ * 给玻璃容器接真实 hazeEffect；未启用时原样返回（回落半透明底）。
+ * 调用方须先 clip 到容器形状，否则模糊层是直角矩形、会溢出圆角。
+ * inputScale=Auto 让大面积卡片用降采样输入做模糊，控制滚动时的 GPU 成本；
+ * 该修饰符只绘制背景、不消费指针事件，不遮挡触控 / 滚动手势。
+ */
+@Composable
+fun Modifier.qyHazeGlass(colors: QyColors, surfaceAlpha: Float): Modifier {
+    val state = LocalHazeState.current
+    if (state == null || colors.blurDp <= 0.5f) return this
+    return this.hazeEffect(state = state, style = qyHazeStyle(colors, surfaceAlpha)) {
+        inputScale = HazeInputScale.Auto
+    }
+}
+
+/**
+ * 折叠 / 展开与状态切换容器的尺寸过渡辅助：220ms 缓动，避免内容增减时高度跳变。
+ * 只作用于普通容器（GlassGroup 等）；LazyColumn 行不要用，以免与列表滚动定位打架。
+ */
+fun Modifier.qyAnimateContentSize(): Modifier =
+    this.animateContentSize(
+        animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+    )
+
+/**
+ * 液态玻璃光影：顶部柔和光晕 + 顶部内高光细线（颜色取动态令牌 glassHi，无写死蓝 / 黑 / 白）。
+ * 须放在 background 之后、border 之前绘制；只画不拦截触控。
+ */
+fun Modifier.qyGlassHighlight(colors: QyColors, radius: Dp): Modifier = this.drawBehind {
+    val w = size.width
+    val h = size.height
+    if (w <= 0f || h <= 0f) return@drawBehind
+    val r = radius.toPx().coerceAtMost(minOf(w, h) / 2f)
+    val sheenAlpha = (colors.glassHi.alpha * if (colors.isDark) 1.6f else 0.25f)
+        .coerceIn(0f, 0.35f)
+    // 顶部光晕：上亮下透，营造玻璃受光面。
+    drawRoundRect(
+        brush = Brush.verticalGradient(
+            colors = listOf(colors.glassHi.copy(alpha = sheenAlpha), Color.Transparent),
+            startY = 0f,
+            endY = h * 0.5f,
+        ),
+        cornerRadius = CornerRadius(r, r),
+    )
+    // 顶部内高光：避开圆角弧段的一条细亮线。
+    val inset = r * 0.55f
+    if (w > inset * 2f) {
+        drawLine(
+            color = colors.glassHi.copy(alpha = colors.glassHi.alpha * 0.8f),
+            start = Offset(inset, 1.dp.toPx() / 2f),
+            end = Offset(w - inset, 1.dp.toPx() / 2f),
+            strokeWidth = 1.dp.toPx(),
+        )
+    }
+}
+
+/**
+ * iOS 27 Liquid Glass 卡片容器：20–24dp 圆角 + 0.5dp 发丝细边 + 真毛玻璃。
  *
- * 性能说明：去掉了每张卡片各占一个图层的 `shadow()`（RenderNode 阴影 + GPU 模糊）和额外的
- * `drawBehind` 顶部高光，只保留「单次 clip + background + border」三件套，列表滚动时不再为
- * 每个分组单独建阴影层，视觉仍是干净的 Liquid Glass 细边卡片。
+ * UI-157：clip 后接 hazeEffect 采样根层 QyGlassBackdrop（模糊半径联动 c.blurDp），
+ * 再叠一层按 cardAlpha 缩放的半透明 surface 与顶部内高光；未启用 Haze（无根层状态 /
+ * 模糊度为 0 / 低版本回落）时保持原有半透明底 + 描边。展开 / 收起带 animateContentSize
+ * 过渡。仍不使用 shadow()，避免每张卡片单独建阴影层。
  */
 @Composable
 fun GlassGroup(
@@ -87,11 +183,16 @@ fun GlassGroup(
 ) {
     val c = LocalQyColors.current
     val shape = RoundedCornerShape(radius)
+    val hazeActive = qyHazeActive(c)
     Column(
         modifier = modifier
             .fillMaxWidth()
+            .qyAnimateContentSize()
             .clip(shape)
-            .background(c.surface.copy(alpha = c.cardAlpha))
+            .qyHazeGlass(c, c.cardAlpha)
+            // 启用模糊时底色再压一档，让被模糊的背景透出来；回落时用足 cardAlpha 保可读性。
+            .background(c.surface.copy(alpha = if (hazeActive) c.cardAlpha * 0.6f else c.cardAlpha))
+            .qyGlassHighlight(c, radius)
             .border(0.5.dp, c.glassBorder, shape),
         content = content,
     )
@@ -101,96 +202,140 @@ fun GlassGroup(
  * LazyColumn 列表项专用的「零阴影玻璃分组」修饰符。
  *
  * 与 [GlassGroup] 视觉一致（20dp 圆角、0.5dp 发丝边框、0.5dp 行间分隔线），但每一行都是独立的
- * Lazy 项：只有首行/末行画圆角与外沿边框，中间行只画左右细边，不再为整组叠加 clip / shadow
- * 图层；长列表（节点 / 规则 / 日志）滚动时逐行回收、不重复组合。
+ * Lazy 项：只有首行/末行画圆角与外沿边框，中间行只画左右细边。UI-157 起每行同样接
+ * hazeEffect（inputScale=Auto 降采样控制成本）并按整组轮廓裁切；长列表（节点 / 规则 /
+ * 日志）滚动时逐行回收、不重复组合。
  */
+@Composable
 fun Modifier.glassGroupItem(
     index: Int,
     count: Int,
     colors: QyColors,
     radius: Dp = 22.dp,
-): Modifier = this.drawBehind {
-    val w = size.width
-    val h = size.height
-    if (w <= 0f || h <= 0f) return@drawBehind
-    val first = index <= 0
-    val last = index >= count - 1
-    val r = radius.toPx().coerceAtMost(minOf(w, h) / 2f)
-    val stroke = 0.5.dp.toPx()
-    val half = stroke / 2f
-    val inset = half
+): Modifier {
+    val firstRow = index <= 0
+    val lastRow = index >= count - 1
+    // 先按整组轮廓裁切本行（首 / 末行圆角），模糊层才不会溢出圆角；
+    // 裁切同时让行内点击水波纹收在玻璃轮廓内，不影响触控与滚动手势本身。
+    val rowShape = RoundedCornerShape(
+        topStart = if (firstRow) radius else 0.dp,
+        topEnd = if (firstRow) radius else 0.dp,
+        bottomEnd = if (lastRow) radius else 0.dp,
+        bottomStart = if (lastRow) radius else 0.dp,
+    )
+    val hazeActive = qyHazeActive(colors)
+    return this
+        .clip(rowShape)
+        .qyHazeGlass(colors, colors.cardAlpha)
+        .drawBehind {
+        val w = size.width
+        val h = size.height
+        if (w <= 0f || h <= 0f) return@drawBehind
+        val first = index <= 0
+        val last = index >= count - 1
+        val r = radius.toPx().coerceAtMost(minOf(w, h) / 2f)
+        val stroke = 0.5.dp.toPx()
+        val half = stroke / 2f
+        val inset = half
 
-    // 1) 背景：首行 / 末行带圆角，中间行直角延续
-    val bg = Path().apply {
-        addRoundRect(
-            RoundRect(
-                left = 0f,
-                top = 0f,
-                right = w,
-                bottom = h,
-                topLeftCornerRadius = CornerRadius(if (first) r else 0f),
-                topRightCornerRadius = CornerRadius(if (first) r else 0f),
-                bottomRightCornerRadius = CornerRadius(if (last) r else 0f),
-                bottomLeftCornerRadius = CornerRadius(if (last) r else 0f),
-            ),
+        // 1) 背景：首行 / 末行带圆角，中间行直角延续
+        val bg = Path().apply {
+            addRoundRect(
+                RoundRect(
+                    left = 0f,
+                    top = 0f,
+                    right = w,
+                    bottom = h,
+                    topLeftCornerRadius = CornerRadius(if (first) r else 0f),
+                    topRightCornerRadius = CornerRadius(if (first) r else 0f),
+                    bottomRightCornerRadius = CornerRadius(if (last) r else 0f),
+                    bottomLeftCornerRadius = CornerRadius(if (last) r else 0f),
+                ),
+            )
+        }
+        // 启用模糊时底色压一档让模糊背景透出；回落（无 Haze / 模糊度 0 / 低版本）用足不透明度。
+        drawPath(
+            bg,
+            colors.surface.copy(alpha = if (hazeActive) colors.cardAlpha * 0.6f else colors.cardAlpha),
         )
-    }
-    drawPath(bg, colors.surface.copy(alpha = colors.cardAlpha))
-
-    // 2) 外沿 0.5dp 边框（只画整组外轮廓，不画行与行之间的接缝）
-    val ir = (r - inset).coerceAtLeast(0f)
-    val l = inset
-    val t = inset
-    val rr = w - inset
-    val b = h - inset
-    val borderPath = Path().apply {
-        when {
-            first && last -> {
-                addRoundRect(
-                    RoundRect(
-                        left = l, top = t, right = rr, bottom = b,
-                        topLeftCornerRadius = CornerRadius(ir),
-                        topRightCornerRadius = CornerRadius(ir),
-                        bottomRightCornerRadius = CornerRadius(ir),
-                        bottomLeftCornerRadius = CornerRadius(ir),
-                    ),
+        // 首行顶部光晕 + 内高光，与 GlassGroup 的液态玻璃光影一致。
+        if (first) {
+            val sheenAlpha = (colors.glassHi.alpha * if (colors.isDark) 1.6f else 0.25f)
+                .coerceIn(0f, 0.35f)
+            drawPath(
+                path = bg,
+                brush = Brush.verticalGradient(
+                    colors = listOf(colors.glassHi.copy(alpha = sheenAlpha), Color.Transparent),
+                    startY = 0f,
+                    endY = h * 0.6f,
+                ),
+            )
+            val highlightInset = r * 0.55f
+            if (w > highlightInset * 2f) {
+                drawLine(
+                    color = colors.glassHi.copy(alpha = colors.glassHi.alpha * 0.8f),
+                    start = Offset(highlightInset, 1.dp.toPx() / 2f),
+                    end = Offset(w - highlightInset, 1.dp.toPx() / 2f),
+                    strokeWidth = 1.dp.toPx(),
                 )
             }
-            first -> {
-                moveTo(l, h)
-                lineTo(l, t + ir)
-                arcTo(Rect(l, t, l + 2 * ir, t + 2 * ir), 180f, 90f, false)
-                lineTo(rr - ir, t)
-                arcTo(Rect(rr - 2 * ir, t, rr, t + 2 * ir), 270f, 90f, false)
-                lineTo(rr, h)
-            }
-            last -> {
-                moveTo(l, 0f)
-                lineTo(l, b - ir)
-                arcTo(Rect(l, b - 2 * ir, l + 2 * ir, b), 180f, -90f, false)
-                lineTo(rr - ir, b)
-                arcTo(Rect(rr - 2 * ir, b - 2 * ir, rr, b), 90f, -90f, false)
-                lineTo(rr, 0f)
-            }
-            else -> {
-                moveTo(l, 0f)
-                lineTo(l, h)
-                moveTo(rr, 0f)
-                lineTo(rr, h)
+        }
+
+        // 2) 外沿 0.5dp 边框（只画整组外轮廓，不画行与行之间的接缝）
+        val ir = (r - inset).coerceAtLeast(0f)
+        val l = inset
+        val t = inset
+        val rr = w - inset
+        val b = h - inset
+        val borderPath = Path().apply {
+            when {
+                first && last -> {
+                    addRoundRect(
+                        RoundRect(
+                            left = l, top = t, right = rr, bottom = b,
+                            topLeftCornerRadius = CornerRadius(ir),
+                            topRightCornerRadius = CornerRadius(ir),
+                            bottomRightCornerRadius = CornerRadius(ir),
+                            bottomLeftCornerRadius = CornerRadius(ir),
+                        ),
+                    )
+                }
+                first -> {
+                    moveTo(l, h)
+                    lineTo(l, t + ir)
+                    arcTo(Rect(l, t, l + 2 * ir, t + 2 * ir), 180f, 90f, false)
+                    lineTo(rr - ir, t)
+                    arcTo(Rect(rr - 2 * ir, t, rr, t + 2 * ir), 270f, 90f, false)
+                    lineTo(rr, h)
+                }
+                last -> {
+                    moveTo(l, 0f)
+                    lineTo(l, b - ir)
+                    arcTo(Rect(l, b - 2 * ir, l + 2 * ir, b), 180f, -90f, false)
+                    lineTo(rr - ir, b)
+                    arcTo(Rect(rr - 2 * ir, b - 2 * ir, rr, b), 90f, -90f, false)
+                    lineTo(rr, 0f)
+                }
+                else -> {
+                    moveTo(l, 0f)
+                    lineTo(l, h)
+                    moveTo(rr, 0f)
+                    lineTo(rr, h)
+                }
             }
         }
-    }
-    drawPath(borderPath, colors.glassBorder, style = Stroke(width = stroke))
+        drawPath(borderPath, colors.glassBorder, style = Stroke(width = stroke))
 
-    // 3) 行间 0.5dp 发丝分隔线（最后一行不画）
-    if (!last) {
-        drawLine(
-            color = colors.line,
-            start = Offset(0f, h - half),
-            end = Offset(w, h - half),
-            strokeWidth = stroke,
-        )
-    }
+        // 3) 行间 0.5dp 发丝分隔线（最后一行不画）
+        if (!last) {
+            drawLine(
+                color = colors.line,
+                start = Offset(0f, h - half),
+                end = Offset(w, h - half),
+                strokeWidth = stroke,
+            )
+        }
+        }
 }
 
 /** 分组行：标题 + 副标题 + 右侧槽位；默认底部 0.5dp 发丝线。 */
@@ -902,7 +1047,8 @@ fun ConfirmDialog(
 /**
  * THEME-138 / GLASS：液态玻璃全局背景。读取动态令牌（渐变 / 壁纸 URI / 模糊度），
  * 在壁纸或渐变上叠两团 accent 柔光；壁纸带半透明遮罩保证文字可读。
- * NavHost 根层铺此背景，各页根容器须保持透明，不可再铺不透明 c.bg。
+ * NavHost 根层铺此背景，并以 hazeSource 注册为 UI-157 真毛玻璃的模糊源；
+ * 各页根容器须保持透明，不可再铺不透明 c.bg。
  */
 @Composable
 fun QyGlassBackdrop(modifier: Modifier = Modifier) {

@@ -33,6 +33,7 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -87,9 +88,17 @@ import cc.tanin.qingyu.ui.screens.SoftwareUpdateScreen
 import cc.tanin.qingyu.ui.screens.UriImportScreen
 import cc.tanin.qingyu.ui.screens.WifiAutoScreen
 import cc.tanin.qingyu.ui.screens.YamlPreviewScreen
+import cc.tanin.qingyu.ui.components.LocalHazeState
 import cc.tanin.qingyu.ui.components.QyGlassBackdrop
+import cc.tanin.qingyu.ui.components.qyGlassHighlight
+import cc.tanin.qingyu.ui.components.qyHazeActive
+import cc.tanin.qingyu.ui.components.qyHazeStyle
 import cc.tanin.qingyu.ui.components.rememberQyHaptics
 import cc.tanin.qingyu.ui.theme.LocalQyColors
+import dev.chrisbanes.haze.HazeInputScale
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.hazeEffect
+import dev.chrisbanes.haze.hazeSource
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -174,8 +183,13 @@ fun QingyuNavHost(
 
     // THEME-138 接线：根层铺全局液态玻璃背景（双色渐变 + 柔光），Scaffold 透明让背景透出；
     // 各屏自身的不透明底色保持不变（最小改动）。
+    // UI-157：根层创建全局 HazeState 并经 LocalHazeState 下发，QyGlassBackdrop 注册为
+    // hazeSource（模糊源），各页 GlassGroup / glassGroupItem 与底部导航以 hazeEffect 采样；
+    // 模糊半径联动外观「模糊度」c.blurDp，低版本由 Haze 自动回落半透明 scrim。
+    val hazeState = remember { HazeState() }
+    CompositionLocalProvider(LocalHazeState provides hazeState) {
     Box(modifier = Modifier.fillMaxSize()) {
-        QyGlassBackdrop(modifier = Modifier.fillMaxSize())
+        QyGlassBackdrop(modifier = Modifier.fillMaxSize().hazeSource(state = hazeState))
         Scaffold(
             containerColor = Color.Transparent,
             bottomBar = {
@@ -648,6 +662,7 @@ composable("ai_mcp") {
         }
         }
     }
+    }
 }
 
 @Composable
@@ -667,6 +682,16 @@ internal fun QyBottomBar(currentRoute: String, order: List<String>, onSelect: (S
     // 计入 innerPadding，各页列表末项不会被遮挡；二级页不显示底栏、返回路径不变。
     val capsuleShape = RoundedCornerShape(999.dp)
     val itemPillShape = RoundedCornerShape(999.dp)
+    // UI-157：底栏接真毛玻璃采样根层背景；启用模糊时不透明度下限放宽到 0.45，
+    // 让外观「导航栏不透明度」真正生效（默认 0.32 会被可读性下限托到 0.45）；
+    // 回落（无 Haze / 模糊度 0 / 低版本 scrim）保持原 0.68 下限保文字可读。
+    val hazeState = LocalHazeState.current
+    val hazeActive = qyHazeActive(c)
+    val navAlpha = if (hazeActive) {
+        c.navAlpha.coerceIn(0.45f, 0.96f)
+    } else {
+        c.navAlpha.coerceIn(0.68f, 0.96f)
+    }
     Box(
         modifier = Modifier
             .navigationBarsPadding()
@@ -675,7 +700,17 @@ internal fun QyBottomBar(currentRoute: String, order: List<String>, onSelect: (S
             .height(60.dp)
             .shadow(elevation = 10.dp, shape = capsuleShape, clip = false)
             .clip(capsuleShape)
-            .background(c.surface.copy(alpha = c.navAlpha.coerceIn(0.68f, 0.96f)))
+            .then(
+                if (hazeState != null && c.blurDp > 0.5f) {
+                    Modifier.hazeEffect(state = hazeState, style = qyHazeStyle(c, navAlpha)) {
+                        inputScale = HazeInputScale.Auto
+                    }
+                } else {
+                    Modifier
+                },
+            )
+            .background(c.surface.copy(alpha = if (hazeActive) navAlpha * 0.6f else navAlpha))
+            .qyGlassHighlight(c, 30.dp)
             .border(width = 0.8.dp, color = if (c.isDark) c.glassBorder else c.lineStrong, shape = capsuleShape)
             .padding(4.dp),
     ) {
