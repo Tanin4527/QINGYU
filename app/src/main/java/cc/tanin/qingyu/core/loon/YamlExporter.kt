@@ -274,6 +274,27 @@ object YamlExporter {
             if (n.password.isNotEmpty()) out.add("    password: ${yamlStr(n.password)}")
             if (n.plugin.isNotBlank()) out.addAll(ssPluginLines(n))
         }
+        if (type == "ssr") {
+            out.add("    cipher: ${yamlStr(n.cipher.ifBlank { "aes-256-cfb" })}")
+            out.add("    password: ${yamlStr(n.password)}")
+            out.add("    protocol: ${yamlStr(n.ssrProtocol.ifBlank { "origin" })}")
+            if (n.ssrProtocolParam.isNotBlank()) out.add("    protocol-param: ${yamlStr(n.ssrProtocolParam)}")
+            out.add("    obfs: ${yamlStr(n.ssrObfs.ifBlank { "plain" })}")
+            if (n.ssrObfsParam.isNotBlank()) out.add("    obfs-param: ${yamlStr(n.ssrObfsParam)}")
+        }
+        if (type == "wireguard") {
+            if (n.wgPrivateKey.isNotBlank()) out.add("    private-key: ${yamlStr(n.wgPrivateKey)}")
+            if (n.wgPublicKey.isNotBlank()) out.add("    public-key: ${yamlStr(n.wgPublicKey)}")
+            if (n.wgPreSharedKey.isNotBlank()) out.add("    pre-shared-key: ${yamlStr(n.wgPreSharedKey)}")
+            if (n.wgIp.isNotBlank()) out.add("    ip: ${yamlStr(n.wgIp)}")
+            if (n.wgIpv6.isNotBlank()) out.add("    ipv6: ${yamlStr(n.wgIpv6)}")
+            if (n.wgReserved.isNotBlank()) {
+                val nums = Regex("\\d+").findAll(n.wgReserved).mapNotNull { it.value.toIntOrNull() }.toList()
+                if (nums.size == 3) out.add("    reserved: [${nums.joinToString(", ")}]")
+            }
+            if (n.wgMtu > 0) out.add("    mtu: ${n.wgMtu}")
+            out.add("    udp: true")
+        }
         if (type == "tuic") {
             if (n.uuid.isNotEmpty()) out.add("    uuid: ${yamlStr(n.uuid)}")
             if (n.password.isNotEmpty()) out.add("    password: ${yamlStr(n.password)}")
@@ -310,6 +331,14 @@ object YamlExporter {
             if (n.obfsPassword.isNotBlank()) {
                 out.add("    obfs: salamander")
                 out.add("    obfs-password: ${yamlStr(n.obfsPassword)}")
+            }
+            if (n.bandwidthUp.isNotBlank()) {
+                val upVal = if (n.bandwidthUp.all { it.isDigit() }) "${n.bandwidthUp} Mbps" else n.bandwidthUp
+                out.add("    up: ${yamlStr(upVal)}")
+            }
+            if (n.bandwidthDown.isNotBlank()) {
+                val downVal = if (n.bandwidthDown.all { it.isDigit() }) "${n.bandwidthDown} Mbps" else n.bandwidthDown
+                out.add("    down: ${yamlStr(downVal)}")
             }
         }
         if (type == "anytls" && n.password.isNotEmpty()) {

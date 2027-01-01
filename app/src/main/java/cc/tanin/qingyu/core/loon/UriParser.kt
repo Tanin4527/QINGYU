@@ -61,6 +61,19 @@ object UriParser {
         val tuicDisableSni: Boolean = false,
         /** XHTTP 传输模式（分享链接 `mode` / `xhttp-mode`）；path/host 复用 wsPath/wsHost。 */
         val xhttpMode: String = "",
+        val bandwidthUp: String = "",
+        val bandwidthDown: String = "",
+        val ssrProtocol: String = "",
+        val ssrProtocolParam: String = "",
+        val ssrObfs: String = "",
+        val ssrObfsParam: String = "",
+        val wgPrivateKey: String = "",
+        val wgPublicKey: String = "",
+        val wgPreSharedKey: String = "",
+        val wgIp: String = "",
+        val wgIpv6: String = "",
+        val wgMtu: Int = 0,
+        val wgReserved: String = "",
         /** 原始查询串（不含 `?` 与 `#name`），便于上层调试 / 后续字段落地。 */
         val rawQuery: String = "",
     )
@@ -125,6 +138,8 @@ object UriParser {
                 "vless", "trojan" -> parseStandard(raw, m.value.length, scheme)
                 "tuic" -> parseTuic(raw, m.value.length)
                 "socks5", "socks", "http", "https" -> parseProxy(raw, m.value.length, scheme)
+                "anytls" -> parseAnyTls(raw, m.value.length)
+                "wireguard", "wg" -> parseWireGuard(raw, m.value.length)
                 else -> ParseResult(false, error = "暂不支持 $scheme:// 格式", raw = raw)
             }
         } catch (t: Throwable) {
@@ -207,6 +222,8 @@ object UriParser {
             pinSHA256 = q["pinSHA256"] ?: q["pin"] ?: q["tls-cert-sha256"] ?: "",
             password = safeDecode(userInfo),
             obfsPassword = q["obfs-password"] ?: "",
+            bandwidthUp = q["up"] ?: q["upmbps"] ?: "",
+            bandwidthDown = q["down"] ?: q["downmbps"] ?: "",
             tls = true,
             skipCert = skipCertFromQuery(q),
             rawQuery = qpart,
@@ -396,14 +413,17 @@ object UriParser {
         val colon = userInfo.indexOf(':')
         val username = safeDecode(if (colon >= 0) userInfo.substring(0, colon) else userInfo)
         val password = if (colon >= 0) safeDecode(userInfo.substring(colon + 1)) else ""
+        val q = parseQuery(parts.query)
         val name = parts.name.ifBlank { "${hp.first}:${hp.second}" }
         val node = ParsedUriNode(
             name = name,
             code = guessCode(name),
             proto = if (scheme == "socks5" || scheme == "socks") "SOCKS5" else "HTTP",
             host = "${hp.first}:${hp.second}",
+            sni = queryValue(q, "sni", "peer"),
             password = password,
-            tls = scheme == "https",
+            tls = scheme == "https" || truthyQueryValue(q, "tls"),
+            skipCert = skipCertFromQuery(q),
             username = username,
             rawQuery = parts.query,
         )
@@ -435,7 +455,9 @@ object UriParser {
         }
         val host = fields.dropLast(5).joinToString(":").trim()
         val port = fields[fields.size - 5].toIntOrNull()
+        val ssrProto = fields[fields.size - 4].trim()
         val method = fields[fields.size - 3].trim()
+        val ssrObfs = fields[fields.size - 2].trim()
         val password = decodeBase64(fields.last())
             ?: return ParseResult(false, error = "ssr 密码不是有效的 Base64", raw = raw)
         if (!isUsableHost(host) || port == null || method.isEmpty()) {
@@ -453,9 +475,79 @@ object UriParser {
             host = "$host:$port",
             password = password,
             cipher = method,
+            ssrProtocol = ssrProto,
+            ssrProtocolParam = queryValue(q, "protoparam").takeIf { it.isNotBlank() }?.let { decodeBase64(it).orEmpty() }.orEmpty(),
+            ssrObfs = ssrObfs,
+            ssrObfsParam = queryValue(q, "obfsparam").takeIf { it.isNotBlank() }?.let { decodeBase64(it).orEmpty() }.orEmpty(),
             // UI 路 SSR 导出字段待适配器 M1 补齐（mihomo v1.19.36 本身支持 SSR）；补齐前明确标记不支持，避免上层写出半残 YAML。
             unsupportedReason = "SSR 暂不支持导出为 mihomo 节点",
             rawQuery = qpart,
+        )
+        return ParseResult(true, node = node, raw = raw)
+    }
+
+    // ------------------------------------------------------------ anytls
+
+    private fun parseAnyTls(raw: String, schemeLen: Int): ParseResult {
+        val parts = splitNameAndQuery(raw.substring(schemeLen))
+        val body = parts.body.trimEnd('/')
+        val at = body.lastIndexOf('@')
+        if (at < 0) return ParseResult(false, error = "anytls 缺少 @ 分隔符", raw = raw)
+        val password = safeDecode(body.substring(0, at))
+        val hp = splitHostPortWithDefault(body.substring(at + 1), 443)
+        if (!isUsableHost(hp.first) || password.isEmpty()) {
+            return ParseResult(false, error = "anytls 缺少服务器或密码", raw = raw)
+        }
+        val q = parseQuery(parts.query)
+        val name = parts.name.ifBlank { "${hp.first}:${hp.second}" }
+        val node = ParsedUriNode(
+            name = name,
+            code = guessCode(name),
+            proto = "AnyTLS",
+            host = "${hp.first}:${hp.second}",
+            sni = queryValue(q, "sni", "peer"),
+            alpn = queryValue(q, "alpn"),
+            password = password,
+            tls = true,
+            skipCert = skipCertFromQuery(q),
+            tlsProfile = queryValue(q, "fp").ifBlank { "default" },
+            rawQuery = parts.query,
+        )
+        return ParseResult(true, node = node, raw = raw)
+    }
+
+    // ------------------------------------------------------------ wireguard
+
+    private fun parseWireGuard(raw: String, schemeLen: Int): ParseResult {
+        val parts = splitNameAndQuery(raw.substring(schemeLen))
+        val body = parts.body.trimEnd('/')
+        val at = body.lastIndexOf('@')
+        if (at < 0) return ParseResult(false, error = "wireguard 缺少 @ 分隔符", raw = raw)
+        val privateKey = safeDecode(body.substring(0, at))
+        val hp = splitHostPortWithDefault(body.substring(at + 1), 51820)
+        val q = parseQuery(parts.query)
+        val publicKey = queryValue(q, "publickey", "public-key", "pbk")
+        if (!isUsableHost(hp.first) || privateKey.isBlank() || publicKey.isBlank()) {
+            return ParseResult(false, error = "wireguard 缺少服务器、私钥或公钥", raw = raw)
+        }
+        val addresses = queryValue(q, "address", "ip").split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        val ip = addresses.firstOrNull { ':' !in it }.orEmpty()
+        val ipv6 = addresses.firstOrNull { ':' in it }.orEmpty()
+        val name = parts.name.ifBlank { "${hp.first}:${hp.second}" }
+        val node = ParsedUriNode(
+            name = name,
+            code = guessCode(name),
+            proto = "WireGuard",
+            host = "${hp.first}:${hp.second}",
+            wgPrivateKey = privateKey,
+            wgPublicKey = publicKey,
+            wgPreSharedKey = queryValue(q, "presharedkey", "pre-shared-key", "psk"),
+            wgIp = ip,
+            wgIpv6 = ipv6,
+            wgMtu = queryValue(q, "mtu").toIntOrNull() ?: 0,
+            wgReserved = queryValue(q, "reserved"),
+            udp = true,
+            rawQuery = parts.query,
         )
         return ParseResult(true, node = node, raw = raw)
     }
@@ -565,6 +657,19 @@ object UriParser {
         tuicReduceRtt = p.tuicReduceRtt,
         tuicDisableSni = p.tuicDisableSni,
         xhttpMode = p.xhttpMode,
+        bandwidthUp = p.bandwidthUp,
+        bandwidthDown = p.bandwidthDown,
+        ssrProtocol = p.ssrProtocol,
+        ssrProtocolParam = p.ssrProtocolParam,
+        ssrObfs = p.ssrObfs,
+        ssrObfsParam = p.ssrObfsParam,
+        wgPrivateKey = p.wgPrivateKey,
+        wgPublicKey = p.wgPublicKey,
+        wgPreSharedKey = p.wgPreSharedKey,
+        wgIp = p.wgIp,
+        wgIpv6 = p.wgIpv6,
+        wgMtu = p.wgMtu,
+        wgReserved = p.wgReserved,
     )
 
     fun decodeBase64(input: String): String? {

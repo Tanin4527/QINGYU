@@ -1115,7 +1115,18 @@ object UniversalResourceParser {
             host = "$server:$port", username = username, password = password,
             tls = tls.enabled, sni = tls.serverName, skipCert = tls.skipCertVerify,
         )
-        is ProxySpec.WireGuard, is ProxySpec.BuiltIn, is ProxySpec.Unknown -> null
+        is ProxySpec.AnyTls -> UriParser.ParsedUriNode(
+            name = name, code = UriParser.guessCode(name), proto = "AnyTLS",
+            host = "$server:$port", password = password,
+            tls = tls.enabled, sni = tls.serverName, alpn = tls.alpn.joinToString(","),
+            skipCert = tls.skipCertVerify, udp = udp,
+        )
+        is ProxySpec.ShadowsocksR -> UriParser.ParsedUriNode(
+            name = name, code = UriParser.guessCode(name), proto = "ShadowsocksR",
+            host = "$server:$port", cipher = cipher, password = password, udp = udp,
+        )
+        is ProxySpec.WireGuard, is ProxySpec.Hysteria, is ProxySpec.Snell,
+        is ProxySpec.BuiltIn, is ProxySpec.Unknown -> null
     }
 
     // ------------------------------------------------------------ Quantumult X 节点行

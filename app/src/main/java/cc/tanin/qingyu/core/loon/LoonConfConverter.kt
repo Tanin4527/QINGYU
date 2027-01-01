@@ -133,6 +133,7 @@ object LoonConfConverter {
         addDnsList(general["doh-server"])
         addDnsList(general["doq-server"])
         addDnsList(general["doh3-server"])
+        addDnsList(general["encrypted-dns-server"])
 
         val fakeIpFilter = LinkedHashSet<String>()
         general["real-ip"]?.let { raw ->
@@ -149,6 +150,17 @@ object LoonConfConverter {
         }
 
         var ipv6: Boolean? = null
+        general["ipv6"]?.let { v ->
+            parseBool(v)?.let { ipv6 = it }
+        }
+        val logLevelMapped = when (general["loglevel"]?.trim()?.lowercase(Locale.US)) {
+            "verbose", "debug" -> "debug"
+            "warning", "warn" -> "warning"
+            "error" -> "error"
+            "off", "silent" -> "silent"
+            "notify", "info" -> "info"
+            else -> "info"
+        }
         general["ipv6-vif"]?.let { v ->
             when (v.trim().lowercase(Locale.US)) {
                 "off" -> ipv6 = false
@@ -248,7 +260,7 @@ object LoonConfConverter {
             warn("[General] 以下行为参数在 mihomo 中无直接对应，已忽略：${ignoredBehavior.joinToString(", ")}")
         }
         val knownGeneral = setOf(
-            "skip-proxy", "bypass-tun", "include-tun", "dns-server", "doh-server", "doq-server", "doh3-server",
+            "skip-proxy", "bypass-tun", "include-tun", "dns-server", "doh-server", "doq-server", "doh3-server", "encrypted-dns-server", "ipv6", "loglevel",
             "hijack-dns", "ip-mode", "ipv6-vif", "allow-wifi-access", "wifi-access-http-port",
             "wifi-access-socks5-port", "wifi-access-socket5-port", "mitm-on-wifi-access", "proxy-test-url",
             "internet-test-url", "test-timeout", "resource-parser", "ssid-trigger", "real-ip", "interface-mode",
@@ -352,7 +364,7 @@ object LoonConfConverter {
                 warn("[Proxy] 节点名「$name」重复，已跳过后一条")
                 continue
             }
-            val block = convertProxy(name, clean.substring(eq + 1), warnings)
+            val block = convertProxy(name, clean.substring(eq + 1), warnings, sections)
             if (block != null) proxyBlocks.add(block) else proxyNames.remove(name)
         }
 
@@ -375,8 +387,13 @@ object LoonConfConverter {
             }
             val mode = tokens[0].value.trim().lowercase(Locale.US)
             val parsed = parseAssignments(tokens.drop(1), FILTER_PARAM_KEYS)
-            val providers = parsed.positionals.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-            val key = parsed.paramMap["filterkey"]?.trim().orEmpty()
+            var providers = parsed.positionals.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+            var key = parsed.paramMap["filterkey"]?.trim().orEmpty()
+            if (key.isBlank() && (mode == "namekeyword" || mode == "nameregex") && providers.size >= 2 && providers[0] in providerNames) {
+                val kw = providers.drop(1)
+                providers = listOf(providers[0])
+                key = if (mode == "namekeyword") kw.joinToString("|") else kw.first()
+            }
             if (parseBool(parsed.paramMap["enabled"]) == false) {
                 warn("[Remote Filter] 筛选「$name」标记 enabled=false，已跳过")
                 continue
@@ -410,7 +427,8 @@ object LoonConfConverter {
                         unusable = true
                         regex = ""
                     } else {
-                        regex = "(?i)" + escapeRegexLiteral(fd.key.trim())
+                        val kws = fd.key.split('|').map { escapeRegexLiteral(it.trim()) }.filter { it.isNotEmpty() }
+                        regex = if (kws.size <= 1) "(?i)" + escapeRegexLiteral(fd.key.trim()) else "(?i)(" + kws.joinToString("|") + ")"
                     }
                 }
                 "nameregex" -> {
@@ -477,7 +495,7 @@ object LoonConfConverter {
                 continue
             }
             val typeRaw = tokens[0].value.trim().lowercase(Locale.US)
-            if (typeRaw == "ssid") {
+            if (typeRaw == "ssid" || typeRaw == "subnet") {
                 val members = ArrayList<String>()
                 val params = LinkedHashMap<String, String>()
                 for (tok in tokens.drop(1)) {
@@ -485,9 +503,9 @@ object LoonConfConverter {
                     if (m != null) {
                         val k = unquote(m.groupValues[1].trim()).lowercase(Locale.US)
                         val v = unquote(m.groupValues[2].trim())
-                        if (k in setOf("img-url", "img-bg-color", "hidden", "tag", "policy-select-name", "policy-regex-filter")) continue
+                        if (k in setOf("img-url", "img-bg-color", "hidden", "tag", "policy-select-name")) continue
                         params[k] = v
-                        if (v.isNotBlank()) members.add(v)
+                        if (k != "policy-regex-filter" && v.isNotBlank()) members.add(v)
                     } else if (tok.value.isNotBlank()) {
                         members.add(tok.value.trim())
                     }
@@ -554,6 +572,7 @@ object LoonConfConverter {
             val tolerance: Int,
             val strategy: String,
             val fromSsid: Boolean,
+            val includeAll: Boolean = false,
         )
         val groupBuilds = ArrayList<GroupBuild>()
         var anyMaxTimeout = false
@@ -564,6 +583,10 @@ object LoonConfConverter {
                 "fallback" -> "fallback"
                 "load-balance" -> "load-balance"
                 "ssid" -> "select"
+                "smart" -> {
+                    warn("[Proxy Group] 策略组「${rg.name}」为 smart 类型，mihomo 无对应类型，已近似映射为 url-test")
+                    "url-test"
+                }
                 else -> {
                     warn("[Proxy Group] 策略组「${rg.name}」的类型「${rg.type}」无法识别，已回落为 select")
                     "select"
@@ -594,10 +617,31 @@ object LoonConfConverter {
                     else -> warn("[Proxy Group] 策略组「${rg.name}」引用了不存在的节点 / 订阅 / 筛选「$member」，已忽略")
                 }
             }
+            val includeAll = parseBool(rg.params["include-all-proxies"]) == true
+            val policyPath = rg.params["policy-path"]?.trim().orEmpty()
+            if (policyPath.startsWith("http://", true) || policyPath.startsWith("https://", true)) {
+                val provName = "${rg.name}_sub"
+                if (providerNames.add(provName)) {
+                    val provInterval = (rg.params["update-interval"]?.toIntOrNull() ?: 86400).coerceAtLeast(60)
+                    val provIdx = providerBlocks.size + 1
+                    val pSb = StringBuilder()
+                    pSb.appendLine("  ${yq(provName)}:")
+                    pSb.appendLine("    type: http")
+                    pSb.appendLine("    url: ${yq(policyPath)}")
+                    pSb.appendLine("    path: ./providers/${slug(provName)}_$provIdx.yaml")
+                    pSb.appendLine("    interval: $provInterval")
+                    pSb.appendLine("    health-check:")
+                    pSb.appendLine("      enable: true")
+                    pSb.appendLine("      url: ${yq(defaultTestUrl)}")
+                    pSb.appendLine("      interval: 600")
+                    providerBlocks.add(pSb.toString().trimEnd('\n'))
+                }
+                if (provName !in use) use.add(provName)
+            }
             var filter = rg.params["policy-regex-filter"]?.trim().orEmpty()
             if (filter.isNotBlank()) {
                 filter = convertNameRegex(filter)
-                if (use.isEmpty()) {
+                if (use.isEmpty() && !includeAll) {
                     warn("[Proxy Group] 策略组「${rg.name}」设置了 policy-regex-filter，但未引用任何订阅（use），filter 不生效，已忽略")
                     filter = ""
                 }
@@ -624,7 +668,7 @@ object LoonConfConverter {
                 }
             }
             groupBuilds.add(
-                GroupBuild(rg.name, type, proxies, use, filter, url, interval, tolerance, strategy, rg.type == "ssid"),
+                GroupBuild(rg.name, type, proxies, use, filter, url, interval, tolerance, strategy, rg.type == "ssid", includeAll),
             )
         }
         if (anyMaxTimeout) {
@@ -662,10 +706,10 @@ object LoonConfConverter {
         for (g in groupBuilds) {
             val proxies = g.proxies.distinct()
             val use = g.use.distinct()
-            if (proxies.isEmpty() && use.isEmpty()) {
+            if (proxies.isEmpty() && use.isEmpty() && !g.includeAll) {
                 warn("[Proxy Group] 策略组「${g.name}」没有任何可用成员，已回落为仅含 DIRECT")
             }
-            val finalProxies = if (proxies.isEmpty() && use.isEmpty()) listOf("DIRECT") else proxies
+            val finalProxies = if (proxies.isEmpty() && use.isEmpty() && !g.includeAll) listOf("DIRECT") else proxies
             val sb = StringBuilder()
             if (g.fromSsid) {
                 // POL-92A：明确标记 ssid 降级来源；仅注释，不改组名/成员，规则引用不破。
@@ -679,7 +723,10 @@ object LoonConfConverter {
             if (use.isNotEmpty()) {
                 sb.appendLine("    use: [${use.joinToString(", ") { yq(it) }}]")
             }
-            if (g.filter.isNotBlank() && use.isNotEmpty()) {
+            if (g.includeAll) {
+                sb.appendLine("    include-all: true")
+            }
+            if (g.filter.isNotBlank() && (use.isNotEmpty() || g.includeAll)) {
                 sb.appendLine("    filter: ${ysq(g.filter)}")
             }
             when (g.type) {
@@ -978,6 +1025,33 @@ object LoonConfConverter {
                 "IP-CIDR", "IP-CIDR6", "GEOIP", "IP-ASN" -> {
                     localRules.add("$type,$payload,$target$suffix")
                 }
+                "SRC-IP", "SRC-IP-CIDR" -> {
+                    val cidr = if (payload.contains('/')) payload else if (payload.contains(':')) "$payload/128" else "$payload/32"
+                    localRules.add("SRC-IP-CIDR,$cidr,$target$suffix")
+                }
+                "RULE-SET", "DOMAIN-SET" -> {
+                    if (payload.startsWith("http://", true) || payload.startsWith("https://", true)) {
+                        val behavior = if (type == "DOMAIN-SET") "domain" else "classical"
+                        val rpIdx = ruleProviderBlocks.size + 1
+                        var tag = deriveRuleTag(payload, rpIdx)
+                        if (!ruleProviderNames.add(tag)) {
+                            tag = "${tag}_$rpIdx"
+                            ruleProviderNames.add(tag)
+                        }
+                        val rpSb = StringBuilder()
+                        rpSb.appendLine("  ${yq(tag)}:")
+                        rpSb.appendLine("    type: http")
+                        rpSb.appendLine("    behavior: $behavior")
+                        rpSb.appendLine("    format: text")
+                        rpSb.appendLine("    url: ${yq(payload)}")
+                        rpSb.appendLine("    path: ./ruleset/${slug(tag)}_$rpIdx.yaml")
+                        rpSb.appendLine("    interval: 86400")
+                        ruleProviderBlocks.add(rpSb.toString().trimEnd('\n'))
+                        localRules.add("RULE-SET,$tag,$target")
+                    } else {
+                        localRules.add("RULE-SET,$payload,$target")
+                    }
+                }
                 "PROTOCOL" -> {
                     when (payload.uppercase(Locale.US)) {
                         "TCP" -> localRules.add("NETWORK,TCP,$target")
@@ -1018,7 +1092,7 @@ object LoonConfConverter {
             "general", "proxy", "proxygroup", "rule", "remoteproxy", "remoterule", "host", "remotefilter",
         )
         for ((sec, lines) in sections) {
-            if (sec in handled) continue
+            if (sec in handled || sec.startsWith("wireguard")) continue
             val contentLines = lines.map { stripInlineComment(it).trim() }.filter { it.isNotEmpty() && !isCommentLine(it) }
             if (contentLines.isEmpty()) continue
             when (sec) {
@@ -1298,6 +1372,7 @@ object LoonConfConverter {
         name: String,
         rest: String,
         warnings: MutableSet<String>,
+        allSections: Map<String, List<String>> = emptyMap(),
     ): String? {
         fun warn(msg: String) { warnings.add(msg) }
         val tokens = splitCsv(rest)
@@ -1320,6 +1395,10 @@ object LoonConfConverter {
 
         // 非位置参数协议
         if (proto == "wireguard" || proto == "wg") {
+            val secName = g("section-name")
+            if (secName.isNotBlank()) {
+                return convertSurgeWireGuardSection(name, secName, allSections, warnings)
+            }
             return convertWireGuard(name, pos, p, warnings)
         }
         if (proto == "mieru" || proto == "tailscale" || proto == "custom") {
@@ -1438,8 +1517,8 @@ object LoonConfConverter {
                 out.add("    type: http")
                 out.add("    server: ${yq(server)}")
                 out.add("    port: $port")
-                val user = pos.getOrNull(2)?.trim().orEmpty()
-                val pass = pos.getOrNull(3).orEmpty()
+                val user = pos.getOrNull(2)?.trim().orEmpty().ifBlank { g("username") }
+                val pass = pos.getOrNull(3).orEmpty().ifBlank { g("password") }
                 if (user.isNotBlank()) out.add("    username: ${yq(user)}")
                 if (pass.isNotBlank()) out.add("    password: ${yq(pass)}")
                 val useTls = proto == "https" || gb("over-tls") == true || gb("tls") == true
@@ -1449,15 +1528,15 @@ object LoonConfConverter {
                 }
             }
 
-            "socks5" -> {
+            "socks5", "socks5-tls" -> {
                 out.add("    type: socks5")
                 out.add("    server: ${yq(server)}")
                 out.add("    port: $port")
-                val user = pos.getOrNull(2)?.trim().orEmpty()
-                val pass = pos.getOrNull(3).orEmpty()
+                val user = pos.getOrNull(2)?.trim().orEmpty().ifBlank { g("username") }
+                val pass = pos.getOrNull(3).orEmpty().ifBlank { g("password") }
                 if (user.isNotBlank()) out.add("    username: ${yq(user)}")
                 if (pass.isNotBlank()) out.add("    password: ${yq(pass)}")
-                if (gb("over-tls") == true || gb("tls") == true) {
+                if (proto == "socks5-tls" || gb("over-tls") == true || gb("tls") == true) {
                     out.add("    tls: true")
                     addTlsTail("sni", g("sni", "tls-name", "servername").ifBlank { server })
                 } else {
@@ -1469,11 +1548,8 @@ object LoonConfConverter {
             "vmess" -> {
                 val (cipher, uuid) = when {
                     pos.size >= 4 -> (pos[2].trim().ifBlank { "auto" }) to pos[3].trim()
-                    pos.size == 3 -> "auto" to pos[2].trim()
-                    else -> {
-                        warn("[Proxy] VMess 节点「$name」缺少 UUID，已跳过")
-                        return null
-                    }
+                    pos.size == 3 -> g("encrypt-method", "cipher", "method").ifBlank { "auto" } to pos[2].trim()
+                    else -> g("encrypt-method", "cipher", "method").ifBlank { "auto" } to g("username", "uuid")
                 }
                 if (uuid.isBlank()) {
                     warn("[Proxy] VMess 节点「$name」缺少 UUID，已跳过")
@@ -1499,7 +1575,7 @@ object LoonConfConverter {
                     if (realityKey.isNotBlank()) {
                         out.add("    reality-opts:")
                         out.add("      public-key: ${yq(realityKey)}")
-                        val sid = g("short-id")
+                        val sid = g("short-id", "reality-short-id")
                         if (sid.isNotBlank()) out.add("      short-id: ${yq(sid)}")
                         addFingerprint(forceChrome = true)
                     } else {
@@ -1540,10 +1616,10 @@ object LoonConfConverter {
                 if (gb("udp") == false) out.add("    udp: false")
                 if (gb("fast-open") == true) out.add("    tfo: true")
                 addAlpn()
-                if (realityKey.isNotBlank() || g("short-id").isNotBlank()) {
+                if (realityKey.isNotBlank() || g("short-id", "reality-short-id").isNotBlank()) {
                     out.add("    reality-opts:")
                     out.add("      public-key: ${yq(realityKey)}")
-                    val sid = g("short-id")
+                    val sid = g("short-id", "reality-short-id")
                     if (sid.isNotBlank()) out.add("      short-id: ${yq(sid)}")
                     addFingerprint(forceChrome = true)
                 } else {
@@ -1553,7 +1629,7 @@ object LoonConfConverter {
             }
 
             "trojan" -> {
-                val password = pos.getOrNull(2).orEmpty()
+                val password = pos.getOrNull(2)?.trim().orEmpty().ifBlank { g("password") }
                 if (password.isBlank()) {
                     warn("[Proxy] Trojan 节点「$name」缺少密码，已跳过")
                     return null
@@ -1569,10 +1645,10 @@ object LoonConfConverter {
                 if (gb("udp") == false) out.add("    udp: false")
                 if (gb("fast-open") == true) out.add("    tfo: true")
                 addAlpn()
-                if (realityKey.isNotBlank() || g("short-id").isNotBlank()) {
+                if (realityKey.isNotBlank() || g("short-id", "reality-short-id").isNotBlank()) {
                     out.add("    reality-opts:")
                     out.add("      public-key: ${yq(realityKey)}")
-                    val sid = g("short-id")
+                    val sid = g("short-id", "reality-short-id")
                     if (sid.isNotBlank()) out.add("      short-id: ${yq(sid)}")
                     addFingerprint(forceChrome = true)
                 } else {
@@ -1605,7 +1681,7 @@ object LoonConfConverter {
                 }
                 val obfsPassword = g("obfs-password")
                 if (obfsPassword.isNotBlank()) out.add("    obfs-password: ${yq(obfsPassword)}")
-                val ports = g("server-ports", "mport", "ports")
+                val ports = g("server-ports", "mport", "ports", "port-hopping").replace(':', '-')
                 if (ports.isNotBlank()) out.add("    ports: ${yq(ports)}")
                 g("hop-interval").let { if (it.isNotBlank()) out.add("    hop-interval: ${yq(it)}") }
                 val sni = g("sni", "tls-name", "servername")
@@ -1630,7 +1706,10 @@ object LoonConfConverter {
                 val sni = g("sni", "tls-name", "servername")
                 if (sni.isNotBlank()) out.add("    sni: ${yq(sni)}")
                 if (gb("skip-cert-verify") == true) out.add("    skip-cert-verify: true")
-                val salamander = g("salamander-password")
+                val hy2Ports = g("server-ports", "mport", "ports", "port-hopping").replace(':', '-')
+                if (hy2Ports.isNotBlank()) out.add("    ports: ${yq(hy2Ports)}")
+                g("hop-interval").let { if (it.isNotBlank()) out.add("    hop-interval: ${yq(it)}") }
+                val salamander = g("salamander-password", "salsa20")
                 val obfsIn = g("obfs")
                 if (salamander.isNotBlank() || obfsIn.equals("salamander", true)) {
                     out.add("    obfs: salamander")
@@ -1652,8 +1731,31 @@ object LoonConfConverter {
                 if (gb("udp") == false) out.add("    udp: false")
             }
 
+            "tuic", "tuic-v5" -> {
+                val uuid = pos.getOrNull(2)?.trim().orEmpty().ifBlank { g("uuid") }
+                val password = pos.getOrNull(3).orEmpty().ifBlank { g("password") }
+                val token = g("token")
+                if (uuid.isBlank() && token.isBlank()) {
+                    warn("[Proxy] TUIC 节点「$name」缺少 uuid / token，已跳过")
+                    return null
+                }
+                out.add("    type: tuic")
+                out.add("    server: ${yq(server)}")
+                out.add("    port: $port")
+                if (uuid.isNotBlank()) out.add("    uuid: ${yq(uuid)}")
+                if (password.isNotBlank()) out.add("    password: ${yq(password)}")
+                if (token.isNotBlank() && uuid.isBlank()) out.add("    token: ${yq(token)}")
+                val sni = g("sni", "tls-name", "servername")
+                if (sni.isNotBlank()) out.add("    sni: ${yq(sni)}")
+                if (gb("skip-cert-verify") == true) out.add("    skip-cert-verify: true")
+                addAlpn()
+                g("congestion-controller").let { if (it.isNotBlank()) out.add("    congestion-controller: ${yq(it)}") }
+                g("udp-relay-mode").let { if (it.isNotBlank()) out.add("    udp-relay-mode: ${yq(it)}") }
+                if (gb("fast-open") == true || gb("tfo") == true) out.add("    tfo: true")
+            }
+
             "anytls" -> {
-                val password = pos.getOrNull(2).orEmpty()
+                val password = pos.getOrNull(2)?.trim().orEmpty().ifBlank { g("password") }
                 if (password.isBlank()) {
                     warn("[Proxy] AnyTLS 节点「$name」缺少密码，已跳过")
                     return null
@@ -1667,7 +1769,7 @@ object LoonConfConverter {
                 if (gb("skip-cert-verify") == true) out.add("    skip-cert-verify: true")
                 if (gb("udp") == false) out.add("    udp: false")
                 addAlpn()
-                if (g("public-key", "reality-public-key").isNotBlank() || g("short-id").isNotBlank()) {
+                if (g("public-key", "reality-public-key").isNotBlank() || g("short-id", "reality-short-id").isNotBlank()) {
                     warn("[Proxy] AnyTLS 节点「$name」的 reality 参数已忽略：mihomo 不支持 AnyTLS+Reality（请改用 VLESS/VMess/Trojan 或 ECH）")
                 }
                 addFingerprint()
@@ -1738,6 +1840,64 @@ object LoonConfConverter {
         for (k in p.keys) {
             if (k !in PROXY_PARAM_KEYS) warn("[Proxy] 节点「$name」含未知参数「$k」，已忽略")
         }
+        return out.joinToString("\n")
+    }
+
+    private fun convertSurgeWireGuardSection(
+        name: String,
+        sectionName: String,
+        allSections: Map<String, List<String>>,
+        warnings: MutableSet<String>,
+    ): String? {
+        val key = canonicalSection("wireguard $sectionName")
+        val lines = allSections[key] ?: allSections.entries.firstOrNull { it.key.equals(key, true) }?.value
+        if (lines.isNullOrEmpty()) {
+            warnings.add("[Proxy] WireGuard 节点「$name」引用的 [WireGuard $sectionName] 段不存在，已跳过")
+            return null
+        }
+        val kv = LinkedHashMap<String, String>()
+        for (raw in lines) {
+            val clean = stripInlineComment(raw).trim()
+            if (clean.isEmpty() || isCommentLine(clean)) continue
+            val eq = clean.indexOf('=')
+            if (eq <= 0) continue
+            kv[clean.substring(0, eq).trim().lowercase(Locale.US)] = unquote(clean.substring(eq + 1).trim())
+        }
+        val privKey = kv["private-key"].orEmpty()
+        val selfIp = kv["self-ip"].orEmpty()
+        val selfIpv6 = kv["self-ip-v6"].orEmpty()
+        val mtu = kv["mtu"]?.toIntOrNull()
+        val peerRaw = kv["peer"].orEmpty().trim().removePrefix("(").removeSuffix(")")
+        val peerKv = LinkedHashMap<String, String>()
+        for (tok in splitCsv(peerRaw)) {
+            val eq = tok.raw.indexOf('=')
+            if (eq <= 0) continue
+            peerKv[tok.raw.substring(0, eq).trim().lowercase(Locale.US)] = unquote(tok.raw.substring(eq + 1).trim())
+        }
+        val pubKey = peerKv["public-key"].orEmpty()
+        val psk = peerKv["preshared-key"].orEmpty()
+        val endpoint = peerKv["endpoint"].orEmpty()
+        val (server, port) = parseHostPort(endpoint)
+        if (server.isBlank() || port == null || privKey.isBlank() || pubKey.isBlank()) {
+            warnings.add("[Proxy] WireGuard 节点「$name」([WireGuard $sectionName]) 缺少 endpoint / private-key / public-key，已跳过")
+            return null
+        }
+        val out = ArrayList<String>()
+        out.add("  - name: ${yq(name)}")
+        out.add("    type: wireguard")
+        out.add("    server: ${yq(server)}")
+        out.add("    port: $port")
+        if (selfIp.isNotBlank()) out.add("    ip: ${yq(selfIp)}")
+        if (selfIpv6.isNotBlank()) out.add("    ipv6: ${yq(selfIpv6)}")
+        out.add("    private-key: ${yq(privKey)}")
+        out.add("    public-key: ${yq(pubKey)}")
+        if (psk.isNotBlank()) out.add("    pre-shared-key: ${yq(psk)}")
+        peerKv["reserved"]?.trim()?.takeIf { it.isNotBlank() }?.let { r ->
+            val nums = Regex("\\d+").findAll(r).mapNotNull { it.value.toIntOrNull() }.toList()
+            if (nums.size == 3) out.add("    reserved: [${nums.joinToString(", ")}]")
+        }
+        if (mtu != null && mtu > 0) out.add("    mtu: $mtu")
+        out.add("    udp: true")
         return out.joinToString("\n")
     }
 
@@ -1820,10 +1980,13 @@ object LoonConfConverter {
         proto: String,
         warnings: MutableSet<String>,
     ): Boolean {
-        val transport = p["transport"]?.trim()?.lowercase(Locale.US).orEmpty()
+        val transport = p["transport"]?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotBlank() }
+            ?: if (parseBool(p["ws"]) == true) "ws" else ""
         if (transport.isBlank() || transport == "tcp") return true
-        val host = p["host"]?.trim().orEmpty()
-        val path = p["path"]?.trim().orEmpty()
+        val wsHdrHost = p["ws-headers"]?.split(';', ',')?.map { it.trim() }
+            ?.firstOrNull { it.startsWith("host:", ignoreCase = true) }?.substringAfter(':')?.trim().orEmpty()
+        val host = p["host"]?.trim().orEmpty().ifBlank { wsHdrHost }
+        val path = (p["path"] ?: p["ws-path"])?.trim().orEmpty()
         when (transport) {
             "ws" -> {
                 out.add("    network: ws")
@@ -2356,12 +2519,15 @@ object LoonConfConverter {
         "max-stream-count", "reuse", "mtu", "keepalive", "peers", "interface-ip", "interface-ipv6",
         "private-key", "dns", "dnsv6", "traffic-pattern", "script-path", "vmess-aead", "flexible-sni",
         "password", "auth", "username", "encrypt-method", "cipher", "method", "block-quic",
+        "salsa20", "port-hopping", "uuid", "token", "congestion-controller", "udp-relay-mode",
+        "section-name", "reality-short-id", "ws", "ws-path", "ws-headers", "udp-relay",
     )
 
     private val GROUP_PARAM_KEYS = setOf(
         "url", "interval", "tolerance", "max-timeout", "algorithm", "default", "cellular",
         "img-url", "img-bg-color", "hidden", "tag", "policy-regex-filter", "policy-select-name",
         "udp", "timeout", "expected-status", "disable-udp", "interface-name",
+        "policy-path", "update-interval", "include-all-proxies", "include-other-group", "no-alert",
     )
 
     private val FILTER_PARAM_KEYS = setOf("filterkey", "policy-regex-filter", "enabled")
