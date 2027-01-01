@@ -9,8 +9,11 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -45,59 +48,63 @@ internal fun LocalProxyPortBlock(
         modifier = Modifier
             .fillMaxWidth()
             .clip(shape)
-            .background(if (c.isDark) c.surface2.copy(alpha = 0.55f) else c.surface2.copy(alpha = 0.68f))
-            .border(Dp.Hairline, c.glassBorder, shape)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
+            .background(if (c.isDark) c.surface2.copy(alpha = 0.55f) else c.surface2.copy(alpha = 0.78f))
+            .border(Dp.Hairline, if (c.isDark) c.glassBorder else c.line, shape)
+            .padding(horizontal = 13.dp, vertical = 9.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 text = "本机代理端口",
                 color = c.text2,
-                fontSize = 13.sp,
+                fontSize = 12.5.sp,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.weight(1f),
             )
             Text(
-                text = if (connected) "复制" else "复制",
+                text = "复制",
                 color = c.accent,
-                fontSize = 12.5.sp,
+                fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier
                     .clip(RoundedCornerShape(999.dp))
                     .clickable { clipboard.setText(AnnotatedString(snapshot.copyText)) }
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                    .padding(horizontal = 8.dp, vertical = 2.dp),
             )
         }
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(4.dp))
         snapshot.addresses.forEach { addr ->
             Row(
-                modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                modifier = Modifier.fillMaxWidth().padding(vertical = 1.5.dp),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
                     text = (if (addr.lan) "局域网 · " else "") + addr.kindLabel,
                     color = c.text3,
-                    fontSize = 12.sp,
-                    modifier = Modifier.width(108.dp),
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.widthIn(min = 60.dp),
                 )
                 Text(
                     text = addr.text,
                     color = c.text,
-                    fontSize = 15.sp,
+                    fontSize = 13.5.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
         Spacer(Modifier.height(4.dp))
         Text(
-            text = if (connected) {
-                "把需要代理的应用或 Wi-Fi 手动代理指向以上地址。点这里看设置方法"
-            } else {
-                "启动后内核会监听以上端口。点这里看如何设置 Wi-Fi 代理"
-            },
+            text = if (connected) "如何设置 Wi-Fi / 应用代理 ›" else "启动后监听以上端口 · 查看设置方法 ›",
             color = c.accent,
             fontSize = 11.5.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.clickable { onGuide() },
         )
     }
@@ -127,15 +134,21 @@ internal fun PortModeGuideContent(
     Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp)
+                .padding(horizontal = 20.dp, vertical = 24.dp)
+                .heightIn(max = 620.dp)
                 .clip(shape)
                 .background(c.surface)
-                .border(Dp.Hairline, c.glassBorder, shape)
-                .padding(18.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                .border(Dp.Hairline, if (c.isDark) c.glassBorder else c.line, shape)
+                .padding(18.dp),
         ) {
-            Text("免 Root：使用本机代理端口", color = c.text, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            Text("免 Root：使用本机代理端口", color = c.text, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(10.dp))
+            Column(
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
             Text(
                 "免 Root 模式只在本机提供代理端口，不会接管系统全部流量。需要走代理的连接，要由 Wi-Fi 代理或应用自己的代理设置指向这个端口。",
                 color = c.text2,
@@ -179,6 +192,10 @@ internal fun PortModeGuideContent(
                     )
                 }
             }
+            }
+            Spacer(Modifier.height(10.dp))
+            HorizontalDivider(thickness = 0.5.dp, color = c.line)
+            Spacer(Modifier.height(8.dp))
             Text(
                 text = "知道了",
                 color = c.accent,
@@ -188,7 +205,7 @@ internal fun PortModeGuideContent(
                     .align(Alignment.End)
                     .clip(RoundedCornerShape(999.dp))
                     .clickable { onDismiss() }
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
             )
         }
 }

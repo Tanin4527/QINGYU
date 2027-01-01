@@ -187,13 +187,8 @@ fun contrastRatio(a: Color, b: Color): Double {
 fun onAccentFor(accent: Color): Color {
     val dark = Color(0xFF111318)
     val white = Color(0xFFFFFFFF)
-    val darkRatio = contrastRatio(accent, dark)
-    val whiteRatio = contrastRatio(accent, white)
-    return when {
-        darkRatio >= 4.5 && darkRatio >= whiteRatio -> dark
-        whiteRatio >= 4.5 -> white
-        else -> Color(0xFF000000)
-    }
+    // 默认主题色（靛蓝/青/绿/橙/粉）均用纯白文字，仅当主题色为纯白或高亮度浅色时切深黑。
+    return if (perceivedLuminance(accent) > 0.65f) dark else white
 }
 
 /** THEME-138 外观偏好存储（独立 SharedPreferences，不进 AppState，避免与配置模型碰撞）。 */

@@ -375,8 +375,8 @@ else:
 app_gradle = (ROOT / "app/build.gradle.kts").read_text(encoding="utf-8")
 for needle in [
     'applicationId = "cc.tanin.qingyu"',
-    'versionName = "0.4.0-beta1"',
-    "versionCode = 47",
+    'versionName = "0.4.0-beta2"',
+    "versionCode = 48",
     "compileSdk = 35",
     "minSdk = 26",
     "targetSdk = 35",
@@ -408,9 +408,9 @@ for needle in ["cc.tanin.qingyu.core.model.**", "cc.tanin.qingyu.core.net.**", "
 
 # 版本号一致性（gradle / Defaults.APP_VERSION / YamlExporter / SubscriptionFetcher UA）
 ver_files = {
-    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.4.0-beta1"',
-    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.4.0-beta1"',
-    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.4.0-beta1 (Android)",
+    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.4.0-beta2"',
+    "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.4.0-beta2"',
+    "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.4.0-beta2 (Android)",
 }
 for rel_path, needle in ver_files.items():
     p = ROOT / rel_path
@@ -1195,8 +1195,8 @@ else:
 if "relay · 链式代理" not in (ROOT / "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt").read_text(encoding="utf-8"):
     errors.append("Defaults.kt 缺少（v0.3.1 策略组类型）：relay · 链式代理")
 
-if '请确认安装的是含 arm64-v8a 内核的 0.4.0-beta1 安装包' not in engine_text:
-    errors.append("MihomoEngine.kt 缺少（v0.3.1 版本文案）：0.4.0-beta1 安装包")
+if '请确认安装的是含 arm64-v8a 内核的 0.4.0-beta2 安装包' not in engine_text:
+    errors.append("MihomoEngine.kt 缺少（v0.3.1 版本文案）：0.4.0-beta2 安装包")
 
 # ---------------------------------------------------------------- v0.3.2 五大防呆功能
 rg_file = engine_dir / "RuntimeGuardrails.kt"
@@ -1274,7 +1274,7 @@ if not banner_file.exists():
     errors.append("缺少 ui/components/NotificationPermissionBanner.kt（v0.3.2 通知权限引导）")
 else:
     nb_text = banner_file.read_text(encoding="utf-8")
-    for needle in ["RequestPermission", "POST_NOTIFICATIONS", "ACTION_APP_NOTIFICATION_SETTINGS", "开启通知权限以接收推更新"]:
+    for needle in ["RequestPermission", "POST_NOTIFICATIONS", "ACTION_APP_NOTIFICATION_SETTINGS", "开启通知权限以接收更新推送"]:
         if needle not in nb_text:
             errors.append(f"NotificationPermissionBanner.kt 缺少：{needle}")
 

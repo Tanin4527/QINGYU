@@ -247,7 +247,7 @@ fun PerAppProxyScreen(onBack: () -> Unit) {
             Spacer(Modifier.height(8.dp))
         }
         item(key = "note") {
-            InfoNote("修改后重新连接生效。免 Root 模式经 VpnService 黑白名单应用；轻羽自身永远不进入 VPN，避免控制器与远控链路死锁。已卸载应用的包名会被自动忽略。旧黑白名单已选不会丢失：黑名单勾选显示为绕过、白名单勾选显示为代理，点按胶囊即在此基础上调整。")
+            InfoNote("修改后重新连接生效。Root 模式通过 TUN 生效（轻羽自身始终排除，避免控制链路死锁）；免 Root 模式仅提供本机代理端口，由各应用或 Wi-Fi 手动代理决定是否走轻羽。已卸载应用会自动忽略，旧黑白名单选择不会丢失。")
         }
     }
 }

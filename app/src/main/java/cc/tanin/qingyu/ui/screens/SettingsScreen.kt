@@ -320,7 +320,7 @@ fun SettingsScreen(
             SettingsGroupRow(
                 title = "运行模式",
                 sub = when {
-                    state.runMode != RunMode.ROOT -> "免 Root · VpnService"
+                    state.runMode != RunMode.ROOT -> "免 Root · 本机代理端口"
                     rootFlavorDisplay != null -> "Root · $rootFlavorDisplay · 直开 TUN"
                     else -> "Root · 直开 TUN"
                 },

@@ -368,7 +368,7 @@ fun NetworkSwitchesScreen(
             if (state.runMode == RunMode.ROOT) {
                 "当前运行模式：Root（直开 TUN）。切换运行模式请到设置页的「运行模式」。"
             } else {
-                "当前运行模式：免 Root（VpnService）。切换运行模式请到设置页的「运行模式」。"
+                "当前运行模式：免 Root（本机代理端口）。切换运行模式请到设置页的「运行模式」。"
             },
         )
         InfoNote(

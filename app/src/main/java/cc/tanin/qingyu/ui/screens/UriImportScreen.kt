@@ -397,9 +397,10 @@ private fun UriFormatChips(selected: String?, onSelect: (String) -> Unit) {
                         Text(
                             text = format,
                             color = if (isSelected) c.onAccent else c.text,
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
+                            softWrap = false,
                         )
                     }
                 }
