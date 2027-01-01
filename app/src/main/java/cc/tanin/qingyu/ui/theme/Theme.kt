@@ -16,7 +16,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import kotlin.math.max
@@ -249,6 +255,55 @@ fun QyColors.withAppearance(a: QyAppearance): QyColors {
         bgEnd = end,
         wallpaperUri = a.wallpaperUri,
     )
+}
+
+/**
+ * UI-172 暗色径向背景 dither：Compose 的 Brush 渐变不带抖动，暗色大面积线性 + 径向
+ * 渐变在 8-bit 面板上会出现明显色阶断层（banding）。这里改走原生 Paint 并开启
+ * [android.graphics.Paint.isDither]，把双色线性底与两团 accent 径向柔光一并抖动绘制；
+ * 浅色同样受益。只绘制、不拦截触控，供 QyGlassBackdrop 无壁纸分支使用。
+ */
+fun Modifier.qyDitheredBackdrop(colors: QyColors): Modifier = this.drawBehind {
+    val w = size.width
+    val h = size.height
+    if (w <= 0f || h <= 0f) return@drawBehind
+    val blur = colors.blurDp.dp.toPx().coerceAtLeast(1f)
+    drawIntoCanvas { canvas ->
+        val native = canvas.nativeCanvas
+        val basePaint = android.graphics.Paint().apply {
+            isDither = true
+            shader = android.graphics.LinearGradient(
+                0f, 0f, 0f, h,
+                colors.bgStart.toArgb(), colors.bgEnd.toArgb(),
+                android.graphics.Shader.TileMode.CLAMP,
+            )
+        }
+        native.drawRect(0f, 0f, w, h, basePaint)
+        fun glow(color: Color, alpha: Float, cx: Float, cy: Float, radius: Float) {
+            val paint = android.graphics.Paint().apply {
+                isDither = true
+                shader = android.graphics.RadialGradient(
+                    cx, cy, radius,
+                    color.copy(alpha = alpha).toArgb(),
+                    Color.Transparent.toArgb(),
+                    android.graphics.Shader.TileMode.CLAMP,
+                )
+            }
+            native.drawCircle(cx, cy, radius, paint)
+        }
+        glow(
+            color = colors.accent,
+            alpha = if (colors.isDark) 0.15f else 0.10f,
+            cx = w * 0.86f, cy = h * 0.06f,
+            radius = w * 0.55f + blur * 3f,
+        )
+        glow(
+            color = colors.accent2,
+            alpha = if (colors.isDark) 0.10f else 0.07f,
+            cx = w * 0.10f, cy = h * 0.30f,
+            radius = w * 0.45f + blur * 3f,
+        )
+    }
 }
 
 val LocalQyColors = staticCompositionLocalOf { LightQyColors }
