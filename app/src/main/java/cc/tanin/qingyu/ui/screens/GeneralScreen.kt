@@ -284,6 +284,21 @@ fun GeneralScreen(
                 Spacer(Modifier.height(12.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
+                        Text(text = "统一延迟（unified-delay）", color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = "开启后，节点延迟测试会扣除握手等固定开销，各节点延迟更可比；保存后写入运行时配置，重新连接生效。",
+                            color = c.text2,
+                            fontSize = 12.sp,
+                        )
+                    }
+                    QySwitch(
+                        checked = draft.unifiedDelay,
+                        onCheckedChange = { draft = draft.copy(unifiedDelay = it) },
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(text = "不作为默认路由", color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                         Text(
                             text = if (draft.tunAutoRoute) {

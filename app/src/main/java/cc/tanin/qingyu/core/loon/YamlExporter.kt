@@ -485,6 +485,8 @@ object YamlExporter {
         val globalFp = globalFingerprintValue(state.general.globalFingerprint)
         if (globalFp.isNotEmpty()) push("global-client-fingerprint: $globalFp")
         push("ipv6: $ipv6")
+        // FIX-180：统一延迟顶级键，与 GeneralScreen 开关一致（默认 true）
+        push("unified-delay: ${state.general.unifiedDelay}")
         push(
             "# 局域网共享：" + if (state.general.allowWifiAccess)
                 "已开启（HTTP ${state.general.wifiHttpPort} / SOCKS5 ${state.general.wifiSocks5Port}）"
