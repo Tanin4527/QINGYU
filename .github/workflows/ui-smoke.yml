@@ -1,0 +1,159 @@
+name: UI Smoke (API 35 emulator)
+
+# QA-179：零电脑云端自动验收底座。
+# 手动触发：Actions 页面 Run workflow，或 `gh workflow run ui-smoke.yml --ref beta/v0.4.0-preview`。
+# 只读权限、不签名、不发布，只产出截图与掉帧报告作为 artifact；真机验收仍以 S20 报告为准。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ui-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    name: API 35 emulator smoke (assembleDebug + screencap + gfxinfo framestats)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # GitHub 托管 runner 需要打开 KVM（/dev/kvm 0666）才能在超时内跑完 API 35 模拟器
+      - name: Enable KVM
+        run: |
+          ls -l /dev/kvm || true
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android SDK packages (API 35)
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+
+      - name: Set up Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Static sanity check
+        run: python3 tools/sanity_check.py
+
+      # 冒烟只验证应用壳与界面，不下载 mihomo 内核二进制（arm64 二进制的真机行为由 S20 验收）
+      - name: Build debug APK
+        run: gradle :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Boot API 35 emulator, capture screenshots and gfxinfo
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: |
+            set -euo pipefail
+            mkdir -p artifacts/screens
+            APK=app/build/outputs/apk/debug/app-debug.apk
+            test -f "$APK"
+            adb wait-for-device
+
+            adb install -r "$APK"
+            adb shell pm list packages | grep -q 'package:cc.tanin.qingyu'
+
+            # 启动主界面并等首帧稳定
+            adb shell am start -W -n cc.tanin.qingyu/.MainActivity
+            sleep 5
+            adb shell dumpsys gfxinfo cc.tanin.qingyu reset > /dev/null || true
+
+            shot() {
+              local name="$1"
+              adb shell screencap -p "/sdcard/${name}.png"
+              adb pull "/sdcard/${name}.png" "artifacts/screens/${name}.png" > /dev/null
+            }
+
+            # 通过 uiautomator 文本定位点按，找不到返回 1（由调用方决定跳过，不让冒烟假失败）
+            tap_text() {
+              local label="$1"
+              adb shell uiautomator dump /sdcard/ui-dump.xml > /dev/null 2>&1 || return 1
+              adb pull /sdcard/ui-dump.xml artifacts/ui-dump.xml > /dev/null 2>&1 || return 1
+              local xy
+              xy="$(python3 - "$label" artifacts/ui-dump.xml <<'PY'
+            import re
+            import sys
+            import xml.etree.ElementTree as ET
+
+            label, path = sys.argv[1], sys.argv[2]
+            try:
+                root = ET.parse(path).getroot()
+            except Exception:
+                sys.exit(1)
+            for node in root.iter("node"):
+                if node.get("text") == label or node.get("content-desc") == label:
+                    m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds") or "")
+                    if m:
+                        x1, y1, x2, y2 = map(int, m.groups())
+                        print((x1 + x2) // 2, (y1 + y2) // 2)
+                        sys.exit(0)
+            sys.exit(1)
+            PY
+            )" || return 1
+              local x y
+              x="${xy%% *}"
+              y="${xy##* }"
+              adb shell input tap "$x" "$y"
+              sleep 2
+              return 0
+            }
+
+            # 01 仪表盘（首页）
+            shot 01-dashboard
+
+            # 02 策略
+            tap_text "策略" || echo "::warning::未找到「策略」入口，截图可能停留在首页"
+            shot 02-policy
+
+            # 03 设置
+            tap_text "设置" || echo "::warning::未找到「设置」入口"
+            shot 03-settings
+
+            # 04 节点 / 05 规则：回到仪表盘后从统计卡子页进入（NODES-140 后不在底栏）
+            tap_text "仪表盘" || true
+            tap_text "节点" && shot 04-nodes || echo "::warning::未找到「节点」入口，跳过 04-nodes"
+            adb shell input keyevent KEYCODE_BACK
+            sleep 1
+            tap_text "仪表盘" || true
+            tap_text "规则" && shot 05-rules || echo "::warning::未找到「规则」入口，跳过 05-rules"
+
+            # 掉帧报告（framestats 原始行 + 汇总）与末尾日志
+            adb shell dumpsys gfxinfo cc.tanin.qingyu framestats > artifacts/gfxinfo-framestats.txt || true
+            adb shell dumpsys gfxinfo cc.tanin.qingyu > artifacts/gfxinfo-summary.txt || true
+            adb logcat -d -t 300 > artifacts/logcat-tail.txt || true
+
+            test -s artifacts/screens/01-dashboard.png
+            ls -lh artifacts artifacts/screens
+
+      - name: Upload UI smoke artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-smoke-artifacts
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 14
