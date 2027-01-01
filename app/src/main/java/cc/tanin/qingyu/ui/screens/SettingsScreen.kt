@@ -1,11 +1,6 @@
 package cc.tanin.qingyu.ui.screens
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -36,7 +31,6 @@ import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Extension
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Router
@@ -51,14 +45,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -148,7 +139,8 @@ internal fun effectiveExtensionEnabledCounts(state: AppState, examplesDefaulted:
  * - 顶部轻羽品牌卡 [SettingsHeroCard]：当前图标缩略图 + 轻羽 + 版本胶囊 + mihomo 版本 + 运行模式 / 应用远程状态胶囊，
  *   点一下直达「外观」子页（appearance_theme）；
  * - UI-21 减法重组：原「核心与网络」拆为 常用连接 / 网络与 DNS / 内核与 Root，
- *   加 扩展与自动化（低频，默认折叠）/ 远程与诊断 / 关于与更新；
+ *   加 扩展与自动化 / 远程与诊断 / 关于与更新；
+ * - UI-163：「扩展与自动化」改为普通分组标题且始终展开（原折叠头标题+长摘要+收起按钮挤一行截断、与下方卡片重叠）；
  * - NODES-140：移除与品牌卡重复的「外观与体验」分组（原桌面图标 app_icon / 外观主题两行），
  *   外观入口只保留顶部品牌卡一处；app_icon 子页路由本身保留，设置首页不再有桌面图标入口；
  * - 主界面不再塞内联开关，所有开关与表单都进各自独立子页（网络开关、外观主题、软件更新、数据与重置等）。
@@ -192,8 +184,6 @@ fun SettingsScreen(
     val rewriteCounts = state.rewrites.size to extensionEnabled.first
     val scriptCounts = state.scripts.size to extensionEnabled.second
     val pluginArgCount = remember(state.plugins) { state.plugins.sumOf { it.argCount } }
-    // UI-21：低频的「扩展与自动化」默认折叠，减少首屏平铺噪声
-    var extensionsExpanded by remember { mutableStateOf(true) }
     val hasUpdateBadge = updateState is UpdateUiState.Available || updateState is UpdateUiState.ReadyToInstall
     // UI-107：Root 方案动态识别（仅 Root 模式探测；检测不到为 null）
     val rootFlavor = remember(context, state.runMode) {
@@ -313,51 +303,43 @@ fun SettingsScreen(
             )
         }
 
-        // ------------------------------------------------------------ ④ 扩展与自动化（低频，默认折叠）
-        CollapsibleSectionHeader(
-            title = "扩展与自动化",
-            summary = "Rewrite ${rewriteCounts.second} 条已勾选 · 脚本 ${scriptCounts.second} 个已勾选 · 插件 · 快捷指令与深链",
-            expanded = extensionsExpanded,
-            onToggle = { extensionsExpanded = !extensionsExpanded },
-        )
-        AnimatedVisibility(visible = extensionsExpanded, enter = expandVertically(), exit = shrinkVertically()) {
-            // UI-158：展开/收起时容器尺寸平滑过渡，避免下方分组跳位
-            Column(modifier = Modifier.animateContentSize()) {
-            GlassGroup {
-                SettingsGroupRow(
-                    title = "Rewrite 复写",
-                    sub = "${rewriteCounts.first} 条 · ${rewriteCounts.second} 条已勾选",
-                    showChevron = true,
-                    onClick = { onOpenRoute("extensions?section=rewrite") },
-                )
-                SettingsGroupRow(
-                    title = "脚本管理",
-                    sub = "${scriptCounts.first} 个 · ${scriptCounts.second} 个已勾选",
-                    showChevron = true,
-                    onClick = { onOpenRoute("extensions?section=script") },
-                )
-                SettingsGroupRow(
-                    title = "插件管理（.lpx）",
-                    sub = "${state.plugins.size} 个 · $pluginArgCount 个参数",
-                    showChevron = true,
-                    onClick = { onOpenRoute("extensions?section=plugin") },
-                )
-                SettingsGroupRow(
-                    title = "快捷指令与深链",
-                    sub = "qingyu://on · off · mode · import",
-                    showChevron = true,
-                    onClick = { onOpenRoute("extensions?section=deeplink") },
-                    showDivider = false,
-                )
-            }
-            }
+        // ------------------------------------------------------------ ④ 扩展与自动化（UI-163：普通分组标题，始终展开）
+        SectionHeader(title = "扩展与自动化")
+        GlassGroup {
+            SettingsGroupRow(
+                title = "Rewrite 复写",
+                sub = "${rewriteCounts.first} 条 · ${rewriteCounts.second} 条已勾选",
+                showChevron = true,
+                onClick = { onOpenRoute("extensions?section=rewrite") },
+            )
+            SettingsGroupRow(
+                title = "脚本管理",
+                sub = "${scriptCounts.first} 个 · ${scriptCounts.second} 个已勾选",
+                showChevron = true,
+                onClick = { onOpenRoute("extensions?section=script") },
+            )
+            SettingsGroupRow(
+                title = "插件管理（.lpx）",
+                sub = "${state.plugins.size} 个 · $pluginArgCount 个参数",
+                showChevron = true,
+                onClick = { onOpenRoute("extensions?section=plugin") },
+            )
+            SettingsGroupRow(
+                title = "快捷指令与深链",
+                sub = "qingyu://on · off · mode · import",
+                showChevron = true,
+                onClick = { onOpenRoute("extensions?section=deeplink") },
+                showDivider = false,
+            )
         }
 
         // ------------------------------------------------------------ ⑤ 远程与诊断
         SectionHeader(title = "远程与诊断")
         GlassGroup {
+            // UI-163：原「AI / MCP 远程连接」与「AI / MCP」相邻重名像重复入口；
+            // 改为按用途命名：中继远程控制 vs 本机 MCP 调试服务。
             SettingsGroupRow(
-                title = "AI / MCP 远程连接",
+                title = "远程控制（中继）",
                 sub = remoteSubtitle(state, remoteState),
                 showChevron = true,
                 // MCP-68：已安装 ≠ 在线，守护存活状态在远程连接页探测显示，这里只标安装事实
@@ -367,7 +349,7 @@ fun SettingsScreen(
                 onClick = { onOpenRoute("remote_control") },
             )
             SettingsGroupRow(
-                title = "AI / MCP",
+                title = "MCP 调试服务",
                 // enabled 只是 MCP 授权配置开关，与顶栏「应用远程」是两回事，副标题标明主体防同屏矛盾。
                 sub = if (state.mcp.enabled) {
                     "MCP 授权配置已开启 · 端口 ${state.mcp.port} · 授权 Key ${if (state.mcp.authKey.isBlank()) "未生成" else "已生成"}"
@@ -417,58 +399,6 @@ fun SettingsScreen(
 
 }
 
-
-/**
- * UI-21：可折叠分组头（低频分组默认收起，点按展开/收起）。
- * 与 [SectionHeader] 同高同字号，右侧显示摘要与展开指示，减少同屏平铺噪声。
- */
-@Composable
-private fun CollapsibleSectionHeader(
-    title: String,
-    summary: String,
-    expanded: Boolean,
-    onToggle: () -> Unit,
-) {
-    val c = LocalQyColors.current
-    val chevronRotation by animateFloatAsState(
-        targetValue = if (expanded) 180f else 0f,
-        animationSpec = tween(durationMillis = 200),
-        label = "sectionChevron",
-    )
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .clickable { onToggle() }
-            .padding(start = 4.dp, end = 4.dp, top = 6.dp, bottom = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(text = title, color = c.text2, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-        Spacer(Modifier.width(8.dp))
-        Text(
-            text = summary,
-            color = c.text3,
-            fontSize = 12.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
-        Text(
-            text = if (expanded) "收起" else "展开",
-            color = c.accent,
-            fontSize = 12.5.sp,
-            fontWeight = FontWeight.SemiBold,
-        )
-        Icon(
-            imageVector = Icons.Rounded.KeyboardArrowDown,
-            contentDescription = if (expanded) "收起" else "展开",
-            tint = c.accent,
-            modifier = Modifier
-                .size(20.dp)
-                .rotate(chevronRotation),
-        )
-    }
-}
 
 @Composable
 private fun SettingsHeroCard(
