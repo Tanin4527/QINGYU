@@ -222,6 +222,8 @@ class LoonConfConverterTest {
         assertTrue(proxyBlock.contains("\"DIRECT\""))
         assertFalse(proxyBlock.contains("img-url"))
         assertFalse(yaml.contains("img-url"))
+        // CONV-168：img-url 映射为 icon，img-bg-color 未映射只报键名不报值
+        assertTrue(proxyBlock.contains("icon: \"network.system\""))
         assertFalse(yaml.contains("#1E90FF"))
         assertTrue(groups.contains("# ssid 降级标记：原 Loon ssid 场景组"))
         assertTrue(groups.contains("- name: \"SSIDGroup\""))
@@ -307,6 +309,7 @@ class LoonConfConverterTest {
         assertTrue(w.contains("降级为 https://"))
         assertTrue(w.contains("PROTOCOL,HTTP"))
         assertTrue(w.contains("max-timeout"))
+        assertTrue(w.contains("img-bg-color"))
         assertTrue(w.contains("wifi-access-socket5-port"))
         assertTrue(w.contains("ssid:LOON WIFI"))
         assertTrue(w.contains("[MITM] 已忽略 ca-p12"))
@@ -1508,6 +1511,55 @@ class LoonConfConverterTest {
                 }
             }
         }
+    }
+
+    @Test
+    fun groupParamsFidelityIconHiddenIncludeAllProxiesWarningsAndStunOrder() {
+        // CONV-168：img-url→icon、hidden=true→hidden、include-all-proxies 原生映射；
+        // 未映射/未知组参数与 FINAL 附加选项均告警；disable-stun REJECT 排在远程规则集之前。
+        val conf = """
+            [General]
+            disable-stun = true
+            [Proxy]
+            A = Shadowsocks, a.example.com, 443, aes-128-gcm, "example-pass"
+            [Proxy Group]
+            PROXY = select, A, DIRECT, img-url=https://example.com/icon.png, hidden=true, img-bg-color=#112233, no-alert=true, custom-flag=1
+            All = select, include-all-proxies=true, policy-regex-filter=^A, unknown-early=1
+            Early = select, A, mystery-param=1
+            Scene = ssid, default=PROXY, cellular=DIRECT, img-url=https://example.com/ssid.png, hidden=true, tag=scene
+            [Remote Rule]
+            https://example.com/rules/ads.list,policy=REJECT,tag=Ads,enabled=true
+            [Rule]
+            DOMAIN-SUFFIX,example.com,PROXY
+            FINAL,PROXY,dns-failed
+        """.trimIndent()
+        val res = LoonConfConverter.convert(conf)
+        val yaml = res.yaml
+        val groups = section(yaml, "proxy-groups")
+        val proxyBlock = groups.substringAfter("- name: \"PROXY\"").substringBefore("- name: \"All\"")
+        assertTrue(proxyBlock.contains("icon: \"https://example.com/icon.png\""))
+        assertTrue(proxyBlock.contains("hidden: true"))
+        assertFalse(yaml.contains("img-url"))
+        assertFalse(yaml.contains("#112233"))
+        val allBlock = groups.substringAfter("- name: \"All\"").substringBefore("- name: \"Early\"")
+        assertTrue(allBlock.contains("include-all-proxies: true"))
+        assertFalse(yaml.contains("include-all: true"))
+        val sceneBlock = groups.substringAfter("- name: \"Scene\"")
+        assertTrue(sceneBlock.contains("icon: \"https://example.com/ssid.png\""))
+        assertTrue(sceneBlock.contains("hidden: true"))
+        val w = res.report.warnings.joinToString("\n")
+        // 未映射键（img-bg-color/no-alert/tag）与未知键（custom-flag/unknown-early/mystery-param）均告警
+        for (key in listOf("img-bg-color", "no-alert", "tag", "custom-flag", "unknown-early", "mystery-param")) {
+            assertTrue("缺少组参数告警：$key", w.contains(key))
+        }
+        assertTrue(w.contains("FINAL") && w.contains("dns-failed"))
+        // disable-stun 系统规则在远程规则集之前、MATCH 仍兜底
+        val rules = section(yaml, "rules")
+        val stunIdx = rules.indexOf("AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT")
+        val ruleSetIdx = rules.indexOf("RULE-SET,Ads,REJECT")
+        assertTrue(stunIdx >= 0 && ruleSetIdx >= 0 && stunIdx < ruleSetIdx)
+        assertTrue(rules.trimEnd().endsWith("  - \"MATCH,PROXY\""))
+        assertTrue(LoonConfConverter.sanityCheck(yaml).isEmpty())
     }
 
 }
