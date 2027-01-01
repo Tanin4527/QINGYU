@@ -431,7 +431,10 @@ object ExitProbe {
         city: String?,
         region: String?,
     ): String {
+        // UI-162：上游只给英文国家名、没给代码时，按常见英文名反查代码补国旗；
+        // 反查不到就诚实回落英文名，不编造国旗。
         val code = normalizeCountryCode(countryCode)
+            ?: countryName?.trim()?.lowercase(Locale.US)?.let { COUNTRY_CODES_BY_NAME_EN[it] }
         val country = code?.let { COUNTRY_NAMES_ZH[it] }
             ?: countryName?.trim()?.takeIf { it.isNotEmpty() }
             ?: code
@@ -455,7 +458,8 @@ object ExitProbe {
 
     private fun localizePlace(raw: String?): String? {
         val value = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        return PLACE_NAMES_ZH[value.lowercase(Locale.US)] ?: value
+        val key = value.lowercase(Locale.US).replace(Regex("\\s+"), " ")
+        return PLACE_NAMES_ZH[key] ?: value
     }
 
     // ------------------------------------------------------------------ IP 校验
@@ -592,5 +596,66 @@ object ExitProbe {
         "jakarta" to "雅加达", "kuala lumpur" to "吉隆坡", "manila" to "马尼拉",
         "ho chi minh city" to "胡志明市", "hanoi" to "河内", "dubai" to "迪拜",
         "moscow" to "莫斯科", "sao paulo" to "圣保罗", "auckland" to "奥克兰",
+        // UI-162 补充常见出口城市（未收录仍原样显示上游名称）。
+        "new york city" to "纽约", "fremont" to "弗里蒙特", "santa clara" to "圣克拉拉",
+        "san diego" to "圣地亚哥", "sacramento" to "萨克拉门托", "portland" to "波特兰",
+        "houston" to "休斯顿", "austin" to "奥斯汀", "las vegas" to "拉斯维加斯",
+        "washington" to "华盛顿", "boston" to "波士顿", "philadelphia" to "费城",
+        "columbus" to "哥伦布", "kansas city" to "堪萨斯城", "salt lake city" to "盐湖城",
+        "minneapolis" to "明尼阿波利斯", "detroit" to "底特律", "nashville" to "纳什维尔",
+        "charlotte" to "夏洛特", "orlando" to "奥兰多", "tampa" to "坦帕",
+        "pittsburgh" to "匹兹堡", "cincinnati" to "辛辛那提", "cleveland" to "克利夫兰",
+        "st. louis" to "圣路易斯", "baltimore" to "巴尔的摩", "richmond" to "里士满",
+        "buffalo" to "布法罗", "honolulu" to "檀香山", "anchorage" to "安克雷奇",
+        "kyoto" to "京都", "fukuoka" to "福冈", "sapporo" to "札幌",
+        "incheon" to "仁川", "daejeon" to "大田", "taoyuan" to "桃园", "tainan" to "台南",
+        "macau" to "澳门", "macao" to "澳门", "zhuhai" to "珠海", "xiamen" to "厦门",
+        "berlin" to "柏林", "munich" to "慕尼黑", "hamburg" to "汉堡", "vienna" to "维也纳",
+        "prague" to "布拉格", "warsaw" to "华沙", "budapest" to "布达佩斯",
+        "bucharest" to "布加勒斯特", "sofia" to "索非亚", "zagreb" to "萨格勒布",
+        "bratislava" to "布拉迪斯拉发", "vilnius" to "维尔纽斯", "riga" to "里加",
+        "tallinn" to "塔林", "reykjavik" to "雷克雅未克", "luxembourg" to "卢森堡",
+        "brussels" to "布鲁塞尔", "dublin" to "都柏林", "lisbon" to "里斯本",
+        "athens" to "雅典", "rome" to "罗马", "barcelona" to "巴塞罗那",
+        "valencia" to "瓦伦西亚", "marseille" to "马赛", "lyon" to "里昂",
+        "geneva" to "日内瓦", "oslo" to "奥斯陆", "copenhagen" to "哥本哈根",
+        "gothenburg" to "哥德堡", "perth" to "珀斯", "brisbane" to "布里斯班",
+        "adelaide" to "阿德莱德", "wellington" to "惠灵顿", "christchurch" to "基督城",
+        "calgary" to "卡尔加里", "ottawa" to "渥太华", "edmonton" to "埃德蒙顿",
+        "mexico city" to "墨西哥城", "buenos aires" to "布宜诺斯艾利斯",
+        "johannesburg" to "约翰内斯堡", "cape town" to "开普敦", "cairo" to "开罗",
+        "tel aviv" to "特拉维夫", "kyiv" to "基辅", "kiev" to "基辅",
+        "chennai" to "金奈", "hyderabad" to "海得拉巴", "pune" to "浦那",
+        "kolkata" to "加尔各答", "ahmedabad" to "艾哈迈达巴德", "surat" to "苏拉特",
+        "istanbul" to "伊斯坦布尔", "ankara" to "安卡拉", "riyadh" to "利雅得",
+        "jeddah" to "吉达", "doha" to "多哈", "kuwait city" to "科威特城",
+        "muscat" to "马斯喀特", "karachi" to "卡拉奇", "lahore" to "拉合尔",
+        "dhaka" to "达卡", "colombo" to "科伦坡", "kathmandu" to "加德满都",
+        "yangon" to "仰光", "phnom penh" to "金边", "vientiane" to "万象",
+        "surabaya" to "泗水", "bandung" to "万隆", "medan" to "棉兰",
+        "cebu city" to "宿务", "davao city" to "达沃", "penang" to "槟城",
+        "johor bahru" to "新山", "chiang mai" to "清迈", "pattaya" to "芭堤雅",
+        "da nang" to "岘港", "can tho" to "芹苴",
+    )
+
+    /** 常见英文国家名 → ISO 代码（键为小写）；仅用于上游缺代码时补国旗与中文名。 */
+    private val COUNTRY_CODES_BY_NAME_EN: Map<String, String> = mapOf(
+        "china" to "CN", "hong kong" to "HK", "taiwan" to "TW", "macau" to "MO",
+        "macao" to "MO", "united states" to "US", "united states of america" to "US",
+        "usa" to "US", "japan" to "JP", "south korea" to "KR", "korea" to "KR",
+        "singapore" to "SG", "united kingdom" to "GB", "great britain" to "GB",
+        "germany" to "DE", "france" to "FR", "netherlands" to "NL", "australia" to "AU",
+        "canada" to "CA", "india" to "IN", "russia" to "RU", "brazil" to "BR",
+        "italy" to "IT", "spain" to "ES", "switzerland" to "CH", "sweden" to "SE",
+        "norway" to "NO", "finland" to "FI", "denmark" to "DK", "poland" to "PL",
+        "turkey" to "TR", "united arab emirates" to "AE", "saudi arabia" to "SA",
+        "thailand" to "TH", "vietnam" to "VN", "malaysia" to "MY", "indonesia" to "ID",
+        "philippines" to "PH", "new zealand" to "NZ", "mexico" to "MX",
+        "argentina" to "AR", "south africa" to "ZA", "egypt" to "EG", "israel" to "IL",
+        "ukraine" to "UA", "czechia" to "CZ", "czech republic" to "CZ", "austria" to "AT",
+        "belgium" to "BE", "ireland" to "IE", "portugal" to "PT", "greece" to "GR",
+        "hungary" to "HU", "romania" to "RO", "bulgaria" to "BG", "croatia" to "HR",
+        "slovakia" to "SK", "lithuania" to "LT", "latvia" to "LV", "estonia" to "EE",
+        "iceland" to "IS", "luxembourg" to "LU",
     )
 }

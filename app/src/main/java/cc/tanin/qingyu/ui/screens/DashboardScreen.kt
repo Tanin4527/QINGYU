@@ -104,6 +104,7 @@ import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.Defaults
 import cc.tanin.qingyu.core.model.ProxyGroup
 import cc.tanin.qingyu.core.model.RunMode
+import cc.tanin.qingyu.core.net.ExitProbe
 import cc.tanin.qingyu.core.root.RootManager
 import cc.tanin.qingyu.core.vpn.PerAppProxyMode
 import cc.tanin.qingyu.core.vpn.PerAppProxyStore
@@ -941,11 +942,6 @@ private fun HeroCard(
                             fg = c.ok,
                         )
                     }
-                    HeroMetaChip(
-                        text = "端口 ${MihomoRuntime.API_PORT}",
-                        bg = c.surface3.copy(alpha = 0.72f),
-                        fg = c.text2,
-                    )
                 }
             }
             Spacer(Modifier.width(12.dp))
@@ -1012,12 +1008,33 @@ private fun HeroCard(
                 runtimeMixedPort = MihomoRuntime.MIXED_PORT,
             )
             var showPortGuide by rememberSaveable { mutableStateOf(false) }
-            Spacer(Modifier.height(12.dp))
-            LocalProxyPortBlock(
-                snapshot = proxySnap,
-                connected = connected,
-                onGuide = { showPortGuide = true },
-            )
+            Spacer(Modifier.height(10.dp))
+            // UI-162：本机代理端口不再占 Hero 大块，收成一行入口，详情点开弹窗看。
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(c.surface3.copy(alpha = 0.45f))
+                    .clickable { showPortGuide = true }
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "本机代理端口",
+                    color = c.text2,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = proxySnap.primary.text,
+                    color = c.text3,
+                    style = TabularStyle.copy(fontSize = 12.sp),
+                    maxLines = 1,
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(text = "›", color = c.text3, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            }
             if (showPortGuide) {
                 PortModeGuideDialog(
                     snapshot = proxySnap,
@@ -1155,11 +1172,16 @@ private fun HeroCard(
                     exitUnavailable -> "请切换节点或检查订阅"
                     probeFailed -> "未确认代理出口"
                     probe != null -> {
-                        val loc = listOf(probe.country, probe.region, probe.city)
-                            .filter { it.isNotBlank() }
-                            .distinct()
-                            .joinToString("-")
-                        loc.ifBlank { if (connected) exitLabel else "本地直连" }
+                        // UI-162：国旗 + 中文国家-城市（如 🇺🇸 美国-洛杉矶），
+                        // 未收录城市诚实回落上游名称，不编造。
+                        val loc = ExitProbe.formatLocation(
+                            probe.countryCode, probe.country, probe.city, probe.region,
+                        )
+                        if (loc == ExitProbe.UNAVAILABLE_LABEL) {
+                            if (connected) exitLabel else "本地直连"
+                        } else {
+                            loc
+                        }
                     }
                     connected -> exitLabel
                     else -> "本地直连"
@@ -1496,10 +1518,9 @@ private fun PublicIpDetailDialog(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        val location = listOf(p.country, p.region, p.city)
-                            .filter { it.isNotBlank() }
-                            .distinct()
-                            .joinToString(" · ")
+                        val location = ExitProbe.formatLocation(
+                            p.countryCode, p.country, p.city, p.region,
+                        ).takeIf { it != ExitProbe.UNAVAILABLE_LABEL }.orEmpty()
                         if (location.isNotBlank()) {
                             Spacer(Modifier.height(3.dp))
                             Text(text = location, color = c.text2, fontSize = 13.sp)
@@ -1816,20 +1837,22 @@ private fun probeSummary(p: ExitProbeInfo): String = buildString {
     appendLine("公网 IP 详情")
     appendLine("IPv4：${p.ipv4}")
     p.ipv6?.takeIf { it.isNotBlank() }?.let { appendLine("IPv6：$it") }
-    val loc = listOf(p.country, p.region, p.city).filter { it.isNotBlank() }.distinct().joinToString(" · ")
-    if (loc.isNotBlank()) appendLine("位置：$loc")
+    val loc = ExitProbe.formatLocation(p.countryCode, p.country, p.city, p.region)
+    if (loc != ExitProbe.UNAVAILABLE_LABEL) appendLine("位置：$loc")
     if (p.isp.isNotBlank()) appendLine("ISP：${p.isp}")
     if (p.asn.isNotBlank()) appendLine("ASN：${p.asn}")
     if (p.org.isNotBlank()) appendLine("组织：${p.org}")
     p.purityScore?.let { appendLine("纯净度：$it / 100 · ${purityLabel(it)}") }
 }.trimEnd()
 
-/** 公网出口探测结果（HERO-139 本文件内自包含；IP-137 的 ExitProbe 合入后可再切换）。 */
+/** 公网出口探测结果（HERO-139）；地区文案统一走 ExitProbe.formatLocation（UI-162）。 */
 private data class ExitProbeInfo(
     /** true = 经本机代理探测的代理出口；false = 直连出口。两者绝不混显。 */
     val viaProxy: Boolean,
     val ipv4: String,
     val ipv6: String?,
+    /** ISO 国家代码（上游 country_code），供国旗 + 中文短名格式化；缺失为空串。 */
+    val countryCode: String = "",
     val country: String,
     val region: String,
     val city: String,
@@ -1895,6 +1918,7 @@ private suspend fun probeExitInfo(viaProxy: Boolean): ExitProbeInfo? = withConte
                     viaProxy = viaProxy,
                     ipv4 = ip,
                     ipv6 = null,
+                    countryCode = who.optString("country_code"),
                     country = who.optString("country"),
                     region = who.optString("region"),
                     city = who.optString("city"),
@@ -1918,6 +1942,7 @@ private suspend fun probeExitInfo(viaProxy: Boolean): ExitProbeInfo? = withConte
                     viaProxy = viaProxy,
                     ipv4 = ip,
                     ipv6 = null,
+                    countryCode = api.optString("country_code"),
                     country = api.optString("country_name"),
                     region = api.optString("region"),
                     city = api.optString("city"),
