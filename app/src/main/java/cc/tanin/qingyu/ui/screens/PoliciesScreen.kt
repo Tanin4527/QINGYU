@@ -3,9 +3,12 @@ package cc.tanin.qingyu.ui.screens
 import androidx.compose.ui.graphics.Color
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -21,8 +24,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -251,6 +257,8 @@ fun PoliciesScreen(
         if (highlightedId == id) highlightedId = null
     }
 
+    // UI-159：根容器保持全透明透出 QyGlassBackdrop 光晕，不铺实色底；
+    // imePadding 让列表随软键盘收缩，搜索框聚焦与底部内容不被键盘遮挡。
     QyPullRefreshBox(
         isRefreshing = isRefreshing,
         onRefresh = onTestAll,
@@ -260,7 +268,8 @@ fun PoliciesScreen(
     ) {
       LazyColumn(
         modifier = Modifier
-            .fillMaxSize(),
+            .fillMaxSize()
+            .imePadding(),
         state = listState,
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
       ) {
@@ -355,8 +364,8 @@ fun PoliciesScreen(
                         focusedLabelColor = c.accent,
                         unfocusedLabelColor = c.text2,
                         cursorColor = c.accent,
-                        focusedContainerColor = c.surface2,
-                        unfocusedContainerColor = c.surface2,
+                        focusedContainerColor = c.surface.copy(alpha = c.cardAlpha),
+                        unfocusedContainerColor = c.surface.copy(alpha = c.cardAlpha),
                         focusedLeadingIconColor = c.accent,
                         unfocusedLeadingIconColor = c.text2,
                     ),
@@ -682,6 +691,8 @@ private fun GroupCard(
 
     GlassGroup(
         modifier = Modifier
+            // UI-159：策略组展开/收起时卡片高度平滑过渡（与下方 AnimatedVisibility 同步）。
+            .animateContentSize(animationSpec = tween(280))
             .padding(bottom = 10.dp)
             .then(
                 if (highlighted) {
@@ -769,8 +780,8 @@ private fun GroupCard(
         // POL-92B：展开区带 expandVertically / shrinkVertically 过渡，不再硬切。
         AnimatedVisibility(
             visible = expanded,
-            enter = expandVertically(),
-            exit = shrinkVertically(),
+            enter = expandVertically(animationSpec = tween(280)) + fadeIn(animationSpec = tween(280)),
+            exit = shrinkVertically(animationSpec = tween(220)) + fadeOut(animationSpec = tween(180)),
         ) {
           Column {
             HorizontalDivider(thickness = 0.5.dp, color = c.line)
@@ -1047,12 +1058,18 @@ private fun GroupEditScreen(
 
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Transparent)
+                // UI-159：编辑页多输入框，imePadding 避让软键盘（Dialog 已设
+                // decorFitsSystemWindows=false 收到 IME insets，与 PolicyPicker 同口径；
+                // statusBars/navigationBarsPadding 补回系统栏避让）。
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = 16.dp)
                 .padding(top = 8.dp),
         ) {
