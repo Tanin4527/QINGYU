@@ -148,6 +148,7 @@ sealed interface ProxySpec {
         val udp: Boolean = true,
         val plugin: String = "",
         val pluginOpts: String = "",
+        val tfo: Boolean = false,
         override val extensions: Map<String, String> = emptyMap(),
     ) : ProxySpec {
         override val type: String get() = "shadowsocks"
@@ -163,6 +164,7 @@ sealed interface ProxySpec {
         val udp: Boolean = true,
         val tls: TlsSpec = TlsSpec(),
         val transport: TransportSpec = TransportSpec(),
+        val tfo: Boolean = false,
         override val extensions: Map<String, String> = emptyMap(),
     ) : ProxySpec {
         override val type: String get() = "vmess"
@@ -177,6 +179,7 @@ sealed interface ProxySpec {
         val udp: Boolean = true,
         val tls: TlsSpec = TlsSpec(),
         val transport: TransportSpec = TransportSpec(),
+        val tfo: Boolean = false,
         override val extensions: Map<String, String> = emptyMap(),
     ) : ProxySpec {
         override val type: String get() = "vless"
@@ -190,6 +193,7 @@ sealed interface ProxySpec {
         val udp: Boolean = true,
         val tls: TlsSpec = TlsSpec(enabled = true),
         val transport: TransportSpec = TransportSpec(),
+        val tfo: Boolean = false,
         override val extensions: Map<String, String> = emptyMap(),
     ) : ProxySpec {
         override val type: String get() = "trojan"
@@ -207,6 +211,7 @@ sealed interface ProxySpec {
         val bandwidthUp: String = "",
         val bandwidthDown: String = "",
         val tls: TlsSpec = TlsSpec(enabled = true),
+        val tfo: Boolean = false,
         override val extensions: Map<String, String> = emptyMap(),
     ) : ProxySpec {
         override val type: String get() = "hysteria2"
@@ -221,6 +226,7 @@ sealed interface ProxySpec {
         val congestionControl: String = "",
         val udpRelayMode: String = "",
         val tls: TlsSpec = TlsSpec(enabled = true),
+        val tfo: Boolean = false,
         override val extensions: Map<String, String> = emptyMap(),
     ) : ProxySpec {
         override val type: String get() = "tuic"
@@ -234,6 +240,7 @@ sealed interface ProxySpec {
         val password: String = "",
         val udp: Boolean = true,
         val tls: TlsSpec = TlsSpec(),
+        val tfo: Boolean = false,
         override val extensions: Map<String, String> = emptyMap(),
     ) : ProxySpec {
         override val type: String get() = "socks5"
@@ -246,6 +253,7 @@ sealed interface ProxySpec {
         val username: String = "",
         val password: String = "",
         val tls: TlsSpec = TlsSpec(),
+        val tfo: Boolean = false,
         override val extensions: Map<String, String> = emptyMap(),
     ) : ProxySpec {
         override val type: String get() = "http"
@@ -262,9 +270,73 @@ sealed interface ProxySpec {
         val ipv6: String = "",
         val mtu: Int = 0,
         val udp: Boolean = true,
+        val reserved: List<Int> = emptyList(),
+        val tfo: Boolean = false,
         override val extensions: Map<String, String> = emptyMap(),
     ) : ProxySpec {
         override val type: String get() = "wireguard"
+    }
+
+    data class AnyTls(
+        override val name: String,
+        val server: String,
+        val port: Int,
+        val password: String = "",
+        val udp: Boolean = true,
+        val tfo: Boolean = false,
+        val tls: TlsSpec = TlsSpec(enabled = true),
+        override val extensions: Map<String, String> = emptyMap(),
+    ) : ProxySpec {
+        override val type: String get() = "anytls"
+    }
+
+    data class ShadowsocksR(
+        override val name: String,
+        val server: String,
+        val port: Int,
+        val cipher: String = "",
+        val password: String = "",
+        val protocol: String = "",
+        val protocolParam: String = "",
+        val obfs: String = "",
+        val obfsParam: String = "",
+        val udp: Boolean = true,
+        val tfo: Boolean = false,
+        override val extensions: Map<String, String> = emptyMap(),
+    ) : ProxySpec {
+        override val type: String get() = "ssr"
+    }
+
+    data class Hysteria(
+        override val name: String,
+        val server: String,
+        val port: Int,
+        val authStr: String = "",
+        val bandwidthUp: String = "",
+        val bandwidthDown: String = "",
+        val obfs: String = "",
+        val protocol: String = "",
+        val udp: Boolean = true,
+        val tfo: Boolean = false,
+        val tls: TlsSpec = TlsSpec(enabled = true),
+        override val extensions: Map<String, String> = emptyMap(),
+    ) : ProxySpec {
+        override val type: String get() = "hysteria"
+    }
+
+    data class Snell(
+        override val name: String,
+        val server: String,
+        val port: Int,
+        val psk: String = "",
+        val version: Int = 4,
+        val obfs: String = "",
+        val obfsHost: String = "",
+        val udp: Boolean = true,
+        val tfo: Boolean = false,
+        override val extensions: Map<String, String> = emptyMap(),
+    ) : ProxySpec {
+        override val type: String get() = "snell"
     }
 
     /** 内置策略节点，如 DIRECT / REJECT。 */
@@ -302,6 +374,8 @@ data class ProxyGroupSpec(
     val excludeFilter: String = "",
     val hidden: Boolean = false,
     val icon: String = "",
+    val includeAll: Boolean = false,
+    val strategy: String = "",
     val extensions: Map<String, String> = emptyMap(),
 )
 

@@ -131,6 +131,18 @@ data class NodeItem(
     val tuicDisableSni: Boolean = false,
     /** XHTTP 传输模式（auto / stream-one / stream-up / packet-up）；path/host 复用 wsPath/wsHost。 */
     val xhttpMode: String = "",
+    // ---- SSR / WireGuard URI 导出补全字段 ----
+    val ssrProtocol: String = "",
+    val ssrProtocolParam: String = "",
+    val ssrObfs: String = "",
+    val ssrObfsParam: String = "",
+    val wgPrivateKey: String = "",
+    val wgPublicKey: String = "",
+    val wgPreSharedKey: String = "",
+    val wgIp: String = "",
+    val wgIpv6: String = "",
+    val wgMtu: Int = 0,
+    val wgReserved: String = "",
 )
 
 @Immutable

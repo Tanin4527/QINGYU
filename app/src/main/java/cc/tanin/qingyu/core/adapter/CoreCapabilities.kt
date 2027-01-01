@@ -78,6 +78,9 @@ data class CoreCapabilities(
                 "hy2" -> "hysteria2"
                 "socks" -> "socks5"
                 "wg" -> "wireguard"
+                "shadowsocksr" -> "ssr"
+                "tuic-v5" -> "tuic"
+                "opensnell" -> "snell"
                 else -> p
             }
 

@@ -385,6 +385,22 @@ object FormatSniffer {
             surgeScore += 4
             surgeHits += "%APPEND%"
         }
+        if (distinctSections.any { it.startsWith("wireguard") }) {
+            surgeScore += 6
+            surgeHits += "[WireGuard ...]"
+        }
+        if (Regex("(?im)^\\s*encrypted-dns-server\\s*=").containsMatchIn(text)) {
+            surgeScore += 4
+            surgeHits += "encrypted-dns-server"
+        }
+        if (Regex("(?im)\\btuic-v5\\b|\\bsocks5-tls\\b|\\bport-hopping\\s*=").containsMatchIn(text)) {
+            surgeScore += 4
+            surgeHits += "Surge 协议参数"
+        }
+        if (Regex("(?im)\\bpolicy-path\\s*=|\\binclude-all-proxies\\s*=|\\binclude-other-group\\s*=").containsMatchIn(text)) {
+            surgeScore += 4
+            surgeHits += "Surge 策略组参数"
+        }
 
         var currentSection = ""
         val generalKeys = LinkedHashSet<String>()
