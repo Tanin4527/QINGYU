@@ -1,11 +1,13 @@
 package cc.tanin.qingyu.core.adapter.importer
 
 import cc.tanin.qingyu.core.adapter.ConfigImporter
+import cc.tanin.qingyu.core.adapter.FormatSniffer
 import cc.tanin.qingyu.core.adapter.ImportOptions
 import cc.tanin.qingyu.core.adapter.ImportResult
 import cc.tanin.qingyu.core.adapter.LossItem
 import cc.tanin.qingyu.core.adapter.LossReport
 import cc.tanin.qingyu.core.adapter.LossSeverity
+import cc.tanin.qingyu.core.adapter.SourceFormat
 import cc.tanin.qingyu.core.adapter.ValidationIssue
 import cc.tanin.qingyu.core.adapter.ValidationResult
 import cc.tanin.qingyu.core.adapter.ValidationSeverity
@@ -29,12 +31,17 @@ import java.util.Locale
  */
 class LoonImporter(
     private val clashImporter: ClashYamlImporter = ClashYamlImporter(),
+    private val pluginImporter: PluginModuleImporter = PluginModuleImporter(),
 ) : ConfigImporter {
 
     override val sourceFormat: String = "loon"
 
     override fun canImport(input: String, hint: String): Boolean {
         if (input.isBlank()) return false
+        // Loon 插件（.plugin / .lpx）不是完整 .conf，交给插件导入器。
+        if (FormatSniffer.sniff(input, hint).format == SourceFormat.LOON_PLUGIN) {
+            return true
+        }
         val h = hint.lowercase(Locale.US)
         if (h.contains("loon") || h.endsWith(".conf")) {
             return LoonConfConverter.isLoonConf(input) || h.contains("loon")
@@ -49,6 +56,14 @@ class LoonImporter(
                 validation = ValidationResult.error("config.empty", "输入为空，无法导入"),
                 sourceFormat = sourceFormat,
             )
+        }
+        // 插件只有 [Rule] / [Rewrite] / [Script] / [MITM] 等扩展段，
+        // 不能按完整 .conf 转换（会凭空补 MATCH 等），转交插件导入器，
+        // 其 LossReport 按类型列出被跳过的段。
+        if (FormatSniffer.sniff(input, options.sourceName).format ==
+            SourceFormat.LOON_PLUGIN
+        ) {
+            return pluginImporter.importConfig(input, options)
         }
         if (!LoonConfConverter.isLoonConf(input)) {
             return ImportResult(

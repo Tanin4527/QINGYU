@@ -35,6 +35,12 @@ enum class SourceFormat(val id: String) {
     /** Surge INI 配置（与 Loon 语法高度重叠，靠 Surge 专有键 / 段加权区分）。 */
     SURGE_INI("surge"),
 
+    /** Loon 插件（.plugin / .lpx：#!name 元数据 + [Rule] / [Rewrite] / [Script] / [MITM] 等段，无完整配置段）。 */
+    LOON_PLUGIN("loon-plugin"),
+
+    /** Surge 模块（.sgmodule：#!name 元数据 + [Rule] / [URL Rewrite] / [Map Local] / [Script] / [MITM] 等段）。 */
+    SURGE_MODULE("surge-module"),
+
     /** Quantumult X 节点行或其 [server_local] 等段。 */
     QUANTUMULT_X("quantumult-x"),
 
@@ -221,6 +227,10 @@ object FormatSniffer {
             }
             val loon = sections.filter { it in LOON_SECTIONS }
             if (loon.isNotEmpty()) {
+                // 插件 / 模块先于完整配置判定：只有 [Rule] / [Rewrite] /
+                // [Script] / [MITM] 等扩展段、没有 [Proxy] 等完整配置段时，
+                // 它是 Loon 插件或 Surge 模块，不是完整 .conf。
+                classifyPluginOrModule(text, sections, hint)?.let { return it }
                 return classifyIni(text, lines, sections)
             }
         }
@@ -341,6 +351,83 @@ object FormatSniffer {
         }
         val port = portText.toIntOrNull() ?: return false
         return port in 1..65535 && hostPort.substringBefore(':').isNotBlank()
+    }
+
+    /** 插件 / 模块可含的扩展段（归一化名）；[General] 仅在有 #! 元数据或扩展名提示时允许。 */
+    private val PLUGIN_MODULE_SECTIONS = setOf(
+        "rule", "host", "rewrite", "script", "mitm", "argument",
+        "urlrewrite", "headerrewrite", "bodyrewrite", "maplocal", "dns",
+    )
+
+    /** 完整配置段：出现任一即不是插件 / 模块（[Plugin] 在 .conf 里是插件订阅列表段）。 */
+    private val FULL_CONF_SECTIONS = setOf(
+        "proxy", "proxygroup", "remoteproxy", "remotefilter", "remoterule",
+        "proxychain", "plugin", "remotescript", "remoterewrite", "ssid",
+    )
+
+    /** Surge 模块专有段（归一化名）。 */
+    private val SURGE_MODULE_SECTIONS = setOf(
+        "urlrewrite", "headerrewrite", "bodyrewrite", "maplocal",
+    )
+
+    /** 插件 / 模块头部元数据：`#!name=…` / `#!desc=…` 等。 */
+    private val PLUGIN_METADATA = Regex("""(?im)^\s*#!\s*(name|desc|author|category|arguments|homepage|icon)\s*=""")
+
+    /**
+     * Loon 插件 / Surge 模块判定（CONV-153）：段集合全部落在扩展段内、
+     * 无完整配置段，且带 `#!` 元数据、扩展名提示（.plugin / .lpx /
+     * .sgmodule），或至少两个扩展段，才判为插件 / 模块；单个 [Rule]
+     * 之类的裸片段保持既有 Loon / Surge 判定，避免把 .conf 片段抢判。
+     * 两家区分：Surge 专有段（[URL Rewrite] / [Header Rewrite] /
+     * [Body Rewrite] / [Map Local]）、`#!category` / `#!arguments`、
+     * `{{{参数}}}` 占位判 Surge 模块；[Rewrite] / [Argument] 判 Loon
+     * 插件；其余（只有 [Rule] / [MITM] / [Script] 等共用段）由扩展名
+     * 提示决定，无提示时按 Loon 插件（与既有向后兼容口径一致）。
+     * 不是插件 / 模块时返回 null，交回 [classifyIni]。
+     */
+    private fun classifyPluginOrModule(
+        text: String,
+        sections: List<String>,
+        hint: String,
+    ): SniffResult? {
+        val distinct = sections.toSet()
+        if (distinct.any { it in FULL_CONF_SECTIONS }) return null
+        val lowerHint = hint.lowercase(Locale.US)
+        val hintKind = when {
+            lowerHint.endsWith(".sgmodule") -> SourceFormat.SURGE_MODULE
+            lowerHint.endsWith(".plugin") || lowerHint.endsWith(".lpx") ->
+                SourceFormat.LOON_PLUGIN
+            else -> null
+        }
+        val hasMetadata = PLUGIN_METADATA.containsMatchIn(text)
+        val allowed = if (hasMetadata || hintKind != null) {
+            PLUGIN_MODULE_SECTIONS + "general"
+        } else {
+            PLUGIN_MODULE_SECTIONS
+        }
+        if (distinct.any { it !in allowed }) return null
+        if (distinct.none { it in PLUGIN_MODULE_SECTIONS }) return null
+        val extensionSections = distinct.count { it in PLUGIN_MODULE_SECTIONS }
+        if (!hasMetadata && hintKind == null && extensionSections < 2) return null
+
+        val surgeMarkers = distinct.any { it in SURGE_MODULE_SECTIONS } ||
+            Regex("""(?im)^\s*#!\s*(category|arguments)\s*=""").containsMatchIn(text) ||
+            "{{{" in text
+        val loonMarkers = "rewrite" in distinct || "argument" in distinct
+        val format = when {
+            surgeMarkers && !loonMarkers -> SourceFormat.SURGE_MODULE
+            loonMarkers && !surgeMarkers -> SourceFormat.LOON_PLUGIN
+            hintKind != null -> hintKind
+            surgeMarkers -> SourceFormat.SURGE_MODULE
+            else -> SourceFormat.LOON_PLUGIN
+        }
+        val label = if (format == SourceFormat.SURGE_MODULE) "Surge 模块" else "Loon 插件"
+        val basis = when {
+            hasMetadata -> "含 #! 元数据与扩展段 ${distinct.joinToString(", ") { "[$it]" }}"
+            hintKind != null -> "扩展名提示与扩展段 ${distinct.joinToString(", ") { "[$it]" }}"
+            else -> "只有扩展段 ${distinct.joinToString(", ") { "[$it]" }}，无完整配置段"
+        }
+        return SniffResult(format, reason = "$label：$basis")
     }
 
     /**
