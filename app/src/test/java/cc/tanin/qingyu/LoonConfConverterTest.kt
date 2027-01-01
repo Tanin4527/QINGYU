@@ -205,25 +205,20 @@ class LoonConfConverterTest {
         assertFalse(providers.contains("\"DisabledSub\":"))
 
         val groups = section(yaml, "proxy-groups")
-        assertTrue(groups.contains("- name: \"Selected\""))
+        // CONV-167：筛选不再生成独立 select 假组；未被策略组/规则引用的筛选不出现在 proxy-groups
+        for (filterName in listOf("Selected", "Hulu", "HK", "RegexSub", "NoAds", "NoProxy")) {
+            assertFalse("不应有假筛选组 $filterName", groups.contains("- name: \"$filterName\""))
+        }
         assertTrue(groups.contains("use: [\"Subs\"]"))
-        // NodeSelect：无 filter 行；NameKeyword / NameRegex 带 filter
-        val selectedBlock = groups.substringAfter("- name: \"Selected\"").substringBefore("- name:")
-        assertFalse(selectedBlock.contains("filter:"))
-        assertTrue(groups.contains("filter: '(?i)Hulu'"))
-        assertTrue(groups.contains("filter: '(?i)^.*HK$'"))              // glob *HK → 正则
-        assertTrue(groups.contains("filter: '(?i)(SG|香港)'"))            // 正则原样保留
-        assertTrue(groups.contains("filter: '^(?!.*过期)'"))              // 负向先行保留
-        assertTrue(groups.contains("- name: \"NoProxy\""))
-        val noProxyBlock = groups.substringAfter("- name: \"NoProxy\"").substringBefore("- name:")
-        // CFG-23：无可用订阅时保留 filter 意图，同时补 proxies: ["DIRECT"] 占位防零成员组
-        assertTrue(noProxyBlock.contains("filter: '(?i)JP'"))
-        assertTrue(noProxyBlock.contains("proxies: [\"DIRECT\"]"))
 
         // 策略组
         val proxyBlock = groups.substringAfter("- name: \"PROXY\"").substringBefore("- name: \"Auto\"")
         assertTrue(proxyBlock.contains("use: [\"Subs\"]"))
-        assertTrue(proxyBlock.contains("\"HK\""))
+        // CONV-167：HK/RegexSub/Hulu 三个筛选内联为多正则并联，筛选名不进 proxies
+        assertTrue(proxyBlock.contains("filter: '(?:(?i)^.*HK$)|(?:(?i)(SG|香港))|(?:(?i)Hulu)'"))
+        assertFalse(proxyBlock.contains("\"HK\""))
+        assertFalse(proxyBlock.contains("\"RegexSub\""))
+        assertFalse(proxyBlock.contains("\"Hulu\""))
         assertTrue(proxyBlock.contains("\"DIRECT\""))
         assertFalse(proxyBlock.contains("img-url"))
         assertFalse(yaml.contains("img-url"))
@@ -379,9 +374,9 @@ class LoonConfConverterTest {
 
     @Test
     fun remoteFilterWithoutSubscriptionKeepsFilterIntentForNineGroups() {
-        // CFG-23：无订阅 URL 导入 iKeLee.lcf 模板时，9 个地区/全球筛选组引用的订阅不存在。
-        // 必须同时保留 filter: 意图并补 proxies: ["DIRECT"] 占位——只有 filter: 是零成员组，
-        // mihomo 校验报 "use or proxies missing"；合入订阅时自动补挂 use: [provider]。
+        // CFG-23 + CONV-167：无订阅时筛选不生成假组；引用筛选的策略组内联保留 filter: 意图
+        // 并补 proxies: ["DIRECT"] 占位——只有 filter: 是零成员组，mihomo 校验报
+        // "use or proxies missing"；合入订阅时自动补挂 use: [provider]。
         val conf = """
             [Proxy]
             A = Shadowsocks, a.example.com, 443, aes-128-gcm, "example-pass"
@@ -404,17 +399,15 @@ class LoonConfConverterTest {
         assertEquals(9, res.report.convertedFilters)
         assertEquals(0, res.report.convertedProviders)
         val groups = section(res.yaml, "proxy-groups")
-        for (key in listOf("香港", "台湾", "日本", "韩国", "新加坡", "美国", "德国", "游戏")) {
-            assertTrue("应保留 filter: (?i)$key", groups.contains("filter: '(?i)$key'"))
+        // CONV-167：9 个筛选均不生成假组，只有「策略」一个真实策略组
+        for (filterName in listOf("香港节点", "台湾节点", "日本节点", "韩国节点", "新国节点", "美国节点", "德国节点", "游戏节点", "全球节点")) {
+            assertFalse("不应有假筛选组 $filterName", groups.contains("- name: \"$filterName\""))
         }
-        // NodeSelect 全球组保留全选 filter 意图 + DIRECT 占位
-        val globalBlock = groups.substringAfter("- name: \"全球节点\"").substringBefore("- name:")
-        assertTrue(globalBlock.contains("filter: '.*'"))
-        assertTrue(globalBlock.contains("proxies: [\"DIRECT\"]"))
-        // 9 个筛选组（策略组之前）每组都同时含 filter: 与 proxies: ["DIRECT"]
-        val filterPart = groups.substringBefore("- name: \"策略\"")
-        assertEquals(9, Regex("proxies: \\[\"DIRECT\"\\]").findAll(filterPart).count())
-        assertEquals(9, Regex("filter:").findAll(filterPart).count())
+        // 「策略」内联香港筛选：filter 意图 + DIRECT 占位，筛选名不进 proxies
+        val strategyBlock = groups.substringAfter("- name: \"策略\"")
+        assertTrue(strategyBlock.contains("filter: '(?i)香港'"))
+        assertTrue(strategyBlock.contains("proxies: [\"DIRECT\"]"))
+        assertFalse(strategyBlock.contains("\"香港节点\""))
         assertTrue(res.report.warnings.any { it.contains("保留 filter") })
         assertTrue(LoonConfConverter.sanityCheck(res.yaml).isEmpty())
     }
@@ -508,11 +501,10 @@ class LoonConfConverterTest {
         assertTrue(proxies.contains("network: ws"))
 
         val groups = section(yaml, "proxy-groups")
-        assertTrue(groups.contains("- name: \"Netflix\""))
-        assertTrue(groups.contains("- name: \"Hulu\""))
-        assertTrue(groups.contains("use: [\"Subs\", \"Subs2\"]"))
-        assertTrue(groups.contains("filter: '(?i)Hulu'"))
-        assertTrue(groups.contains("filter: '(?i)^.*HK$'"))
+        // CONV-167：Netflix/Hulu/HK 筛选未被策略组引用，不生成假筛选组
+        for (filterName in listOf("Netflix", "Hulu", "HK")) {
+            assertFalse("不应有假筛选组 $filterName", groups.contains("- name: \"$filterName\""))
+        }
         val proxyBlock = groups.substringAfter("- name: \"PROXY\"").substringBefore("- name: \"Auto\"")
         assertTrue(proxyBlock.contains("\"Auto\""))
         assertTrue(proxyBlock.contains("use: [\"Subs\"]"))
@@ -854,18 +846,16 @@ class LoonConfConverterTest {
         assertTrue(yaml.contains("- \"10.0.0.0/8\""))
         assertTrue(yaml.contains("- \"255.255.255.255/32\""))
 
-        // [Remote Filter] 8 个 NameRegex 筛选组：正则原样保留 + DIRECT 占位
+        // CONV-167：8 个 NameRegex 筛选不生成假组，内联进引用它的手动/自动组（无订阅 → filter + DIRECT 占位）
         val groups = section(yaml, "proxy-groups")
-        val filterPart = groups.substringBefore("- name: \"香港手动场景\"")
-        assertEquals(8, occurrences(filterPart, "- name: \""))
-        assertEquals(8, occurrences(filterPart, "filter: '"))
-        assertEquals(8, occurrences(filterPart, "proxies: \\[\"DIRECT\"\\]"))
-        assertTrue(filterPart.contains("- name: \"香港节点\""))
-        assertTrue(filterPart.contains("- name: \"全球节点\""))
-        assertTrue(filterPart.contains("(?=.*((?i)🇭🇰|香港|(\\b(HK|HKG|Hong)(\\d+)?\\b)))"))
+        for (filterName in listOf("香港节点", "台湾节点", "日本节点", "韩国节点", "新国节点", "美国节点", "游戏节点", "全球节点")) {
+            assertFalse("不应有假筛选组 $filterName", groups.contains("- name: \"$filterName\""))
+        }
+        assertEquals(14, occurrences(groups, "proxies: \\[\"DIRECT\"\\]"))  // 8 手动 + 6 自动组内联占位
+        assertTrue(groups.contains("(?=.*((?i)🇭🇰|香港|(\\b(HK|HKG|Hong)(\\d+)?\\b)))"))
         // 负向先行（排除 游戏 / 流量 / 到期）必须原样保留给 mihomo(regexp2)
-        assertTrue(filterPart.contains("(?!.*((?i)回国|校园|游戏|🎮|(\\b(GAME)\\b)))"))
-        assertTrue(filterPart.contains("(?!.*((?i)群|邀请|返利|循环|官网|客服|"))
+        assertTrue(groups.contains("(?!.*((?i)回国|校园|游戏|🎮|(\\b(GAME)\\b)))"))
+        assertTrue(groups.contains("(?!.*((?i)群|邀请|返利|循环|官网|客服|"))
 
         // [Proxy Group] 14 个 ssid 场景组 → select + 区域策略 + DIRECT；8 个手动 select；6 个 url-test；1 个 fallback
         assertTrue(groups.contains("- name: \"香港手动场景\"\n    type: select\n    proxies: [\"香港手动策略\", \"DIRECT\"]"))
@@ -877,12 +867,15 @@ class LoonConfConverterTest {
         assertTrue(report.warnings.any { it.contains("14 个 ssid 场景组已降级为普通手动组") })
         assertEquals(0, occurrences(report.warnings.joinToString("\n"), "为 ssid 类型"))
         assertEquals(14, occurrences(groups, "# ssid 降级标记"))
-        assertTrue(
-            groups.contains(
-                "- name: \"香港自动策略\"\n    type: url-test\n    proxies: [\"香港节点\"]\n" +
-                    "    url: \"http://www.gstatic.com/generate_204\"\n    interval: 60\n    tolerance: 50",
-            ),
-        )
+        // CONV-167：url-test 自动组直接带 filter + DIRECT 占位，不再单成员指向 select 假组
+        val hkAutoBlock = groups.substringAfter("- name: \"香港自动策略\"").substringBefore("- name:")
+        assertTrue(hkAutoBlock.contains("type: url-test"))
+        assertTrue(hkAutoBlock.contains("proxies: [\"DIRECT\"]"))
+        assertTrue(hkAutoBlock.contains("filter: '^(?=.*((?i)🇭🇰|香港|"))
+        assertFalse(hkAutoBlock.contains("\"香港节点\""))
+        assertTrue(hkAutoBlock.contains("url: \"http://www.gstatic.com/generate_204\""))
+        assertTrue(hkAutoBlock.contains("interval: 60"))
+        assertTrue(hkAutoBlock.contains("tolerance: 50"))
         val fallbackBlock = groups.substringAfter("- name: \"兜底后备策略\"").substringBefore("\n\n")
         assertTrue(fallbackBlock.contains("type: fallback"))
         assertTrue(
@@ -942,16 +935,19 @@ class LoonConfConverterTest {
         assertTrue(LoonConfConverter.sanityCheck(yaml).isEmpty())
 
         val groups = section(yaml, "proxy-groups")
-        assertEquals(8, occurrences(groups, "proxies: \\[\"DIRECT\"\\]"))
+        // CONV-167：无假筛选组；8 手动 + 6 自动组内联筛选（filter + DIRECT 占位）
+        assertFalse(groups.contains("- name: \"香港节点\""))
+        assertEquals(14, occurrences(groups, "proxies: \\[\"DIRECT\"\\]"))
         assertEquals(6, occurrences(groups, "type: url-test"))
         assertEquals(1, occurrences(groups, "type: fallback"))
-        assertTrue(groups.contains("- name: \"香港手动策略\"\n    type: select\n    proxies: [\"香港节点\"]"))
-        assertTrue(
-            groups.contains(
-                "- name: \"香港时延优选\"\n    type: url-test\n    proxies: [\"香港节点\"]\n" +
-                    "    url: \"http://www.gstatic.com/generate_204\"\n    interval: 60\n    tolerance: 50",
-            ),
-        )
+        val hkManualBlock = groups.substringAfter("- name: \"香港手动策略\"").substringBefore("- name:")
+        assertTrue(hkManualBlock.contains("type: select"))
+        assertTrue(hkManualBlock.contains("filter: '^(?=.*((?i)🇭🇰|香港|"))
+        assertFalse(hkManualBlock.contains("\"香港节点\""))
+        val hkAutoBlock = groups.substringAfter("- name: \"香港时延优选\"").substringBefore("- name:")
+        assertTrue(hkAutoBlock.contains("type: url-test"))
+        assertTrue(hkAutoBlock.contains("filter: '^(?=.*((?i)🇭🇰|香港|"))
+        assertFalse(hkAutoBlock.contains("\"香港节点\""))
         val fb = groups.substringAfter("- name: \"兜底后备策略\"").substringBefore("\n\n")
         assertTrue(fb.contains("type: fallback"))
         assertTrue(fb.contains("proxies: [\"香港时延优选\", \"台湾时延优选\", \"日本时延优选\", \"韩国时延优选\", \"新国时延优选\", \"美国时延优选\"]"))
@@ -988,9 +984,13 @@ class LoonConfConverterTest {
         assertTrue(LoonConfConverter.sanityCheck(yaml).isEmpty())
 
         val groups = section(yaml, "proxy-groups")
-        assertTrue(groups.contains("- name: \"全球节点\"\n    type: select\n    filter: '^(?=.*(.))(?!.*((?i)群|邀请|"))
-        assertTrue(groups.contains("proxies: [\"DIRECT\"]"))
-        assertTrue(groups.contains("- name: \"全球手动策略\"\n    type: select\n    proxies: [\"全球节点\"]"))
+        // CONV-167：全球筛选内联进全球手动策略，不生成假组
+        assertFalse(groups.contains("- name: \"全球节点\""))
+        val globalManualBlock = groups.substringAfter("- name: \"全球手动策略\"")
+        assertTrue(globalManualBlock.contains("type: select"))
+        assertTrue(globalManualBlock.contains("filter: '^(?=.*(.))(?!.*((?i)群|邀请|"))
+        assertTrue(globalManualBlock.contains("proxies: [\"DIRECT\"]"))
+        assertFalse(globalManualBlock.contains("\"全球节点\""))
 
         val rps = section(yaml, "rule-providers")
         assertTrue(rps.contains("\"TikTok\":"))
@@ -1057,13 +1057,26 @@ class LoonConfConverterTest {
         assertTrue(LoonConfConverter.sanityCheck(yaml).isEmpty())
 
         val groups = section(yaml, "proxy-groups")
-        assertEquals(8, occurrences(groups, "proxies: \\[\"DIRECT\"\\]"))
+        // CONV-167：筛选省略订阅名 → 默认挂全部 enabled 订阅（自带订阅），不再是 DIRECT 占位假组
+        for (filterName in listOf("香港节点", "台湾节点", "日本节点", "韩国节点", "新国节点", "美国节点", "游戏节点", "全球节点")) {
+            assertFalse("不应有假筛选组 $filterName", groups.contains("- name: \"$filterName\""))
+        }
+        assertEquals(0, occurrences(groups, "proxies: \\[\"DIRECT\"\\]"))
+        assertEquals(26, occurrences(groups, "use: \\[\"微斯人，吾谁与归\"\\]"))  // 8 手动 + 6 自动 + 6 故障转移 + 6 负载均衡
         assertEquals(0, occurrences(groups, "type: url-test"))
         assertEquals(0, occurrences(groups, "type: fallback"))
         assertEquals(0, report.warnings.count { it.contains("个 ssid 场景组已降级为普通手动组") })
         assertEquals(0, occurrences(groups, "# ssid 降级标记"))
-        assertTrue(groups.contains("- name: \"香港手动策略\"\n    type: select\n    proxies: [\"香港节点\"]"))
-        assertTrue(groups.contains("- name: \"全球手动策略\"\n    type: select\n    proxies: [\"全球节点\"]"))
+        // CONV-167：手动组内联筛选 filter，不指向假筛选组
+        assertFalse(groups.contains("- name: \"香港节点\""))
+        assertFalse(groups.contains("- name: \"全球节点\""))
+        val hkManualBlock = groups.substringAfter("- name: \"香港手动策略\"").substringBefore("- name:")
+        assertTrue(hkManualBlock.contains("type: select"))
+        assertTrue(hkManualBlock.contains("filter: '^(?=.*((?i)🇭🇰|香港|"))
+        assertFalse(hkManualBlock.contains("\"香港节点\""))
+        val globalManualBlock = groups.substringAfter("- name: \"全球手动策略\"")
+        assertTrue(globalManualBlock.contains("filter: '^(?=.*(.))(?!.*((?i)群|邀请|"))
+        assertFalse(globalManualBlock.contains("\"全球节点\""))
 
         val rules = section(yaml, "rules")
         assertTrue(rules.contains("  - \"RULE-SET,TikTok,全球手动策略\""))
@@ -1095,16 +1108,19 @@ class LoonConfConverterTest {
         assertTrue(dns.contains("- \"https://dns.google/dns-query\""))
 
         val groups = section(yaml, "proxy-groups")
-        val homeFilter = groups.substringAfter("- name: \"回国节点\"").substringBefore("- name: \"其他节点\"")
-        assertTrue(homeFilter.contains("filter: '"))
-        assertTrue(homeFilter.contains("🇨🇳|回国|中国|上海|广州|北京"))
-        assertTrue(homeFilter.contains("\\b(CN|China)(\\d+)?\\b"))
-        assertTrue(homeFilter.contains("proxies: [\"DIRECT\"]"))
-        val otherFilter = groups.substringAfter("- name: \"其他节点\"").substringBefore("- name: \"回国手动策略\"")
-        assertTrue(otherFilter.contains("(?!.*((?i)🇨🇳|回国|中国|上海|广州|北京"))
-        assertTrue(otherFilter.contains("proxies: [\"DIRECT\"]"))
-        assertTrue(groups.contains("- name: \"回国手动策略\"\n    type: select\n    proxies: [\"回国节点\"]"))
-        assertTrue(groups.contains("- name: \"其他手动策略\"\n    type: select\n    proxies: [\"其他节点\"]"))
+        // CONV-167：回国/其他筛选内联进手动组，不生成假组
+        assertFalse(groups.contains("- name: \"回国节点\""))
+        assertFalse(groups.contains("- name: \"其他节点\""))
+        val homeBlock = groups.substringAfter("- name: \"回国手动策略\"").substringBefore("- name: \"其他手动策略\"")
+        assertTrue(homeBlock.contains("filter: '"))
+        assertTrue(homeBlock.contains("🇨🇳|回国|中国|上海|广州|北京"))
+        assertTrue(homeBlock.contains("\\b(CN|China)(\\d+)?\\b"))
+        assertTrue(homeBlock.contains("proxies: [\"DIRECT\"]"))
+        assertFalse(homeBlock.contains("\"回国节点\""))
+        val otherBlock = groups.substringAfter("- name: \"其他手动策略\"")
+        assertTrue(otherBlock.contains("(?!.*((?i)🇨🇳|回国|中国|上海|广州|北京"))
+        assertTrue(otherBlock.contains("proxies: [\"DIRECT\"]"))
+        assertFalse(otherBlock.contains("\"其他节点\""))
 
         val rps = section(yaml, "rule-providers")
         for (tag in listOf("爱奇艺视频", "优酷视频", "腾讯视频", "哔哩哔哩", "网易云音乐", "喜马拉雅", "LAN", "CN REGION")) {
@@ -1137,16 +1153,17 @@ class LoonConfConverterTest {
         assertTrue(LoonConfConverter.sanityCheck(yaml).isEmpty())
 
         val groups = section(yaml, "proxy-groups")
-        assertEquals(30, occurrences(groups, "- name: "))
-        assertEquals(23, occurrences(groups, "type: select"))   // 8 筛选组 + 15 选择组
+        // CONV-167：8 个筛选不再占组数，只剩 22 个真实策略组
+        assertEquals(22, occurrences(groups, "- name: "))
+        assertEquals(15, occurrences(groups, "type: select"))
         assertEquals(6, occurrences(groups, "type: url-test"))
         assertEquals(1, occurrences(groups, "type: fallback"))
-        assertTrue(
-            groups.contains(
-                "- name: \"香港时延优选\"\n    type: url-test\n    proxies: [\"香港节点\"]\n" +
-                    "    url: \"http://www.gstatic.com/generate_204\"\n    interval: 60\n    tolerance: 20",
-            ),
-        )
+        assertFalse(groups.contains("- name: \"香港节点\""))
+        val hkAutoBlock = groups.substringAfter("- name: \"香港时延优选\"").substringBefore("- name:")
+        assertTrue(hkAutoBlock.contains("type: url-test"))
+        assertTrue(hkAutoBlock.contains("filter: '^(?=.*((?i)🇭🇰|香港|"))
+        assertTrue(hkAutoBlock.contains("tolerance: 20"))
+        assertFalse(hkAutoBlock.contains("\"香港节点\""))
         assertTrue(
             groups.contains(
                 "- name: \"YouTube\"\n    type: select\n" +
@@ -1239,12 +1256,12 @@ class LoonConfConverterTest {
         assertTrue(groups.contains("- name: \"代理链测速\"\n    type: select\n    proxies: [\"WARP\"]"))
         assertTrue(w.contains("策略组「代理链测速」引用了不存在的节点 / 订阅 / 筛选「美国代理链」"))
         assertTrue(groups.contains("- name: \"香港手动场景\"\n    type: select\n    proxies: [\"香港手动策略\", \"DIRECT\"]"))
-        assertTrue(
-            groups.contains(
-                "- name: \"香港负载均衡\"\n    type: load-balance\n    proxies: [\"香港节点\"]\n" +
-                    "    url: \"http://www.gstatic.com/generate_204\"\n    interval: 60\n    strategy: consistent-hashing",
-            ),
-        )
+        val hkLbBlock = groups.substringAfter("- name: \"香港负载均衡\"").substringBefore("- name:")
+        assertTrue(hkLbBlock.contains("type: load-balance"))
+        assertTrue(hkLbBlock.contains("use: [\"微斯人，吾谁与归\"]"))
+        assertTrue(hkLbBlock.contains("filter: '^(?=.*((?i)🇭🇰|香港|"))
+        assertTrue(hkLbBlock.contains("strategy: consistent-hashing"))
+        assertFalse(hkLbBlock.contains("\"香港节点\""))
         val fb = groups.substringAfter("- name: \"兜底后备策略\"").substringBefore("\n\n")
         assertTrue(fb.contains("type: fallback"))
         assertTrue(fb.contains("proxies: [\"香港自动场景\", \"台湾自动场景\", \"日本自动场景\", \"美国自动场景\", \"韩国自动场景\", \"新国自动场景\"]"))
@@ -1382,6 +1399,112 @@ class LoonConfConverterTest {
         val cipher = proxies.substringAfter("\"CipherSS\"")
         assertTrue(cipher.contains("cipher: \"aes-192-gcm\""))
         assertTrue(LoonConfConverter.sanityCheck(res.yaml).isEmpty())
+    }
+
+    @Test
+    fun remoteFilterInlinesIntoAutoGroupAndOmittedProviderDefaultsToAllEnabled() {
+        // CONV-167：省略订阅名 = 作用于全部 enabled [Remote Proxy]；自动组引用筛选时内联
+        // use + filter 并保留原类型；多筛选正则并联；NodeSelect 不加 filter；
+        // 仅被规则直接引用的筛选才兜底保留 select 组并告警。
+        val conf = """
+            [Remote Proxy]
+            SubsA = https://a.example.com/clash.yaml
+            SubsB = https://b.example.com/clash.yaml
+            DisabledSub = https://off.example.com/clash.yaml, enabled=false
+            [Remote Filter]
+            HKFilter = NameKeyword, FilterKey = HK
+            JPFilter = NameKeyword, SubsA, FilterKey = JP
+            AllNodes = NodeSelect
+            RuleOnly = NameKeyword, FilterKey = SG
+            [Proxy Group]
+            Auto = url-test, HKFilter, JPFilter, interval=300
+            Manual = select, AllNodes
+            [Rule]
+            DOMAIN-SUFFIX,example.com,RuleOnly
+            FINAL,Auto
+        """.trimIndent()
+        val res = LoonConfConverter.convert(conf)
+        assertEquals(4, res.report.convertedFilters)
+        assertEquals(2, res.report.convertedProviders)
+        assertTrue(LoonConfConverter.sanityCheck(res.yaml).isEmpty())
+        val groups = section(res.yaml, "proxy-groups")
+
+        // Auto：保留 url-test，use 挂全部 enabled 订阅，多筛选正则 (?:re1)|(?:re2) 并联
+        val autoBlock = groups.substringAfter("- name: \"Auto\"").substringBefore("- name:")
+        assertTrue(autoBlock.contains("type: url-test"))
+        assertTrue(autoBlock.contains("use: [\"SubsA\", \"SubsB\"]"))
+        assertTrue(autoBlock.contains("filter: '(?:(?i)HK)|(?:(?i)JP)'"))
+        assertFalse(autoBlock.contains("proxies:"))
+        assertFalse(autoBlock.contains("\"HKFilter\""))
+        assertFalse(autoBlock.contains("\"JPFilter\""))
+
+        // Manual：NodeSelect 省略订阅名 → use 全部 enabled 订阅且不加 filter
+        val manualBlock = groups.substringAfter("- name: \"Manual\"").substringBefore("- name:")
+        assertTrue(manualBlock.contains("type: select"))
+        assertTrue(manualBlock.contains("use: [\"SubsA\", \"SubsB\"]"))
+        assertFalse(manualBlock.contains("filter:"))
+        assertFalse(groups.contains("- name: \"HKFilter\""))
+        assertFalse(groups.contains("- name: \"JPFilter\""))
+        assertFalse(groups.contains("- name: \"AllNodes\""))
+        assertFalse(groups.contains("DisabledSub"))
+
+        // RuleOnly 被规则直接引用 → 兜底保留 select 组 + 告警，规则指向不变
+        val ruleOnlyBlock = groups.substringAfter("- name: \"RuleOnly\"").substringBefore("- name:")
+        assertTrue(ruleOnlyBlock.contains("type: select"))
+        assertTrue(ruleOnlyBlock.contains("use: [\"SubsA\", \"SubsB\"]"))
+        assertTrue(ruleOnlyBlock.contains("filter: '(?i)SG'"))
+        assertTrue(res.report.warnings.any { it.contains("筛选「RuleOnly」被规则直接引用") })
+        assertFalse(res.report.warnings.any { it.contains("暂无可用订阅") })
+        val rules = section(res.yaml, "rules")
+        assertTrue(rules.contains("\"DOMAIN-SUFFIX,example.com,RuleOnly\""))
+        assertTrue(rules.trimEnd().endsWith("\"MATCH,Auto\""))
+    }
+
+    @Test
+    fun ikeleeEightTemplatesHaveNoFakeFilterGroupsOrAutoGroupNesting() {
+        // CONV-167 验收：8 份 ikelee 模板转换后无假 select 筛选组，
+        // url-test/fallback/load-balance 自动组不再单成员指向 select 假组。
+        val fixtures = listOf(
+            "ikelee-advanced.lcf", "ikelee-auto.lcf", "ikelee-beginner.lcf", "ikelee-debug.lcf",
+            "ikelee-default-minimal.lcf", "ikelee-manual-select.lcf", "ikelee-return-to-china.lcf",
+            "ikelee-tvos.lcf",
+        )
+        for (name in fixtures) {
+            val raw = fixture(name)
+            // 从夹具 [Remote Filter] 段提取筛选名
+            val filterNames = ArrayList<String>()
+            var inFilter = false
+            for (line in raw.lineSequence()) {
+                val t = line.trim()
+                if (t.startsWith("[") && t.endsWith("]")) {
+                    inFilter = t.equals("[Remote Filter]", ignoreCase = true)
+                    continue
+                }
+                if (inFilter && t.isNotEmpty() && !t.startsWith("#") && t.contains('=')) {
+                    filterNames.add(t.substringBefore('=').trim())
+                }
+            }
+            val res = LoonConfConverter.convert(raw, name)
+            assertTrue("$name sanity", LoonConfConverter.sanityCheck(res.yaml).isEmpty())
+            val groups = section(res.yaml, "proxy-groups")
+            val groupNames = Regex("- name: \"([^\"]+)\"").findAll(groups).map { it.groupValues[1] }.toList()
+            for (filterName in filterNames) {
+                assertFalse("$name 不应有假筛选组 $filterName", filterName in groupNames)
+            }
+            // 自动组块内不得出现指向筛选名的 proxies 成员
+            val blocks = groups.split("\n  - name: ").drop(1)
+            for (block in blocks) {
+                val isAuto = block.contains("type: url-test") || block.contains("type: fallback") ||
+                    block.contains("type: load-balance")
+                if (!isAuto) continue
+                for (filterName in filterNames) {
+                    assertFalse(
+                        "$name 自动组不应指向筛选组 $filterName",
+                        block.contains("proxies: [\"$filterName\"]"),
+                    )
+                }
+            }
+        }
     }
 
 }
