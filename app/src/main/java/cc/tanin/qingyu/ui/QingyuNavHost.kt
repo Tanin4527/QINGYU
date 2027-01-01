@@ -8,6 +8,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -659,19 +660,15 @@ internal fun QyBottomBar(currentRoute: String, order: List<String>, onSelect: (S
     Box(
         modifier = Modifier
             .navigationBarsPadding()
-            .padding(horizontal = 20.dp, vertical = 10.dp)
+            .padding(horizontal = 20.dp, vertical = 6.dp)
             .shadow(elevation = 12.dp, shape = capsuleShape, clip = false)
             .clip(capsuleShape)
             .border(width = 1.dp, color = c.glassBorder, shape = capsuleShape),
     ) {
     NavigationBar(
-        // 磨砂：tabBg 本身已是半透明色，再压一层 alpha 让页面内容在胶囊下若隐若现
-        //（无系统级背景模糊，靠半透明 + 玻璃描边营造磨砂感）。
-        // 选中态指示底色用 accentSoft（随主题色的粉底），见下方 NavigationBarItem colors。
-        containerColor = c.tabBg.copy(alpha = 0.88f),
+        modifier = Modifier.height(68.dp),
+        containerColor = c.surface.copy(alpha = c.navAlpha.coerceIn(0.45f, 0.96f)),
         tonalElevation = 0.dp,
-        // 胶囊自身的边距已由外层 Box 处理，NavigationBar 不再叠加系统栏 insets，
-        // 避免胶囊被顶高、圆角内出现额外留白。
         windowInsets = WindowInsets(0, 0, 0, 0),
     ) {
         ordered.forEach { tab ->

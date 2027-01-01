@@ -252,7 +252,7 @@ object UpdateManager {
         return main.split('.').map { part -> part.trim().toIntOrNull() ?: 0 }
     }
 
-    /** 远端 tag 是否比当前版本新：v0.1.2 > 0.1.1，v0.2.0 > 0.1.9，位数不同时缺位按 0 处理。 */
+    /** 远端 tag 是否比当前版本新：v0.1.2 > 0.1.1，v0.2.0 > 0.1.9，v0.4.0 > 0.4.0-beta1，位数不同时缺位按 0 处理。 */
     fun isNewerVersion(remoteTag: String, currentVersion: String): Boolean {
         val remote = parseVersion(remoteTag)
         val current = parseVersion(currentVersion)
@@ -262,7 +262,34 @@ object UpdateManager {
             val c = current.getOrElse(i) { 0 }
             if (r != c) return r > c
         }
-        return false
+        // 数字版本相同：alpha < beta < rc < 正式版，忽略 + 后的构建信息。
+        if (remoteTag.isBlank() || currentVersion.isBlank()) return false
+        val remotePre = prereleaseTokens(remoteTag)
+        val currentPre = prereleaseTokens(currentVersion)
+        if (remotePre.isEmpty() || currentPre.isEmpty()) {
+            return remotePre.isEmpty() && currentPre.isNotEmpty()
+        }
+        for (i in 0 until minOf(remotePre.size, currentPre.size)) {
+            val r = remotePre[i]
+            val c = currentPre[i]
+            if (r == c) continue
+            val rn = r.all { it in '0'..'9' }
+            val cn = c.all { it in '0'..'9' }
+            val cmp = when {
+                rn && cn -> r.toBigInteger().compareTo(c.toBigInteger())
+                rn -> -1
+                cn -> 1
+                else -> r.compareTo(c)
+            }
+            if (cmp != 0) return cmp > 0
+        }
+        return remotePre.size > currentPre.size
+    }
+
+    private fun prereleaseTokens(raw: String): List<String> {
+        val version = raw.trim().substringBefore('+')
+        val suffix = version.substringAfter('-', "").lowercase(java.util.Locale.ROOT)
+        return Regex("[0-9]+|[^0-9.\\-]+").findAll(suffix).map { it.value }.toList()
     }
 
     /** 统一成带 `v` 的版本标签，用于界面显示（`0.1.2` → `v0.1.2`）。 */
