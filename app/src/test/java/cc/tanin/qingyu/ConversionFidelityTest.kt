@@ -243,10 +243,16 @@ class ConversionFidelityTest {
         assertFalse("default=Proxy" in groupNames)
         val auto = cfg.proxyGroups.first { it.name == "Auto" }
         assertEquals(ProxyGroupType.URL_TEST, auto.type)
-        assertEquals("^(HK|JP)", auto.filter)
+        // 显式成员原样保留；server-tag-regex 不再写成组 filter（mihomo 对
+        // 显式 proxies 会忽略 filter，CONV-169）。
+        assertEquals(listOf("HK-SS", "JP-VMess"), auto.proxies)
+        assertEquals("", auto.filter)
         val hkNodes = cfg.proxyGroups.first { it.name == "HK-Nodes" }
+        // resource-tag-regex 只匹配 provider 写入 use；server-tag-regex
+        // 单独在导入期过滤本地节点写入 proxies，两者不共用 filter。
         assertEquals(listOf("MainSub"), hkNodes.use)
-        assertEquals("HK", hkNodes.filter)
+        assertEquals(listOf("HK-SS", "HK-SS-WS"), hkNodes.proxies)
+        assertEquals("", hkNodes.filter)
         val netPol = cfg.proxyGroups.first { it.name == "NetPolicy" }
         assertEquals(listOf("Proxy", "DIRECT"), netPol.proxies)
 
@@ -264,6 +270,45 @@ class ConversionFidelityTest {
         assertFalse(yaml.contains("tls: \"true\""))
         assertTrue(result.lossReport.items.any { it.code == "qx.private-section" })
         assertTrue(result.lossReport.items.any { it.code == "rule.type-unsupported" })
+    }
+
+    @Test
+    fun quantumultXServerTagRegexFiltersLocalNodesAndResourceTagRegexMatchesProviders() {
+        // CONV-169：无显式成员时 server-tag-regex 在导入期过滤本地节点，
+        // US-01 不得误入组；resource-tag-regex 单独匹配 provider 写入 use。
+        val conf = """
+            [policy]
+            static=Proxy, Auto, ResGroup, direct
+            url-latency-benchmark=Auto, server-tag-regex=^(HK|JP), check-interval=300, tolerance=50
+            static=ResGroup, resource-tag-regex=^MainSub, server-tag-regex=^HK
+
+            [server_remote]
+            https://sub.example.com/qx, tag=MainSub, update-interval=86400, enabled=true
+            https://sub.example.com/qx2, tag=OtherSub, update-interval=86400, enabled=true
+
+            [server_local]
+            shadowsocks=hk.example.com:8388, method=aes-256-gcm, password=dummy-ss-pass, tag=HK-01
+            shadowsocks=jp.example.com:8388, method=aes-256-gcm, password=dummy-ss-pass, tag=JP-01
+            shadowsocks=us.example.com:8388, method=aes-256-gcm, password=dummy-ss-pass, tag=US-01
+
+            [filter_local]
+            FINAL,Proxy
+        """.trimIndent()
+
+        val result = QuantumultXImporter().importConfig(conf, ImportOptions(sourceName = "qx.conf"))
+        assertTrue(result.validation.issues.toString(), result.isSuccess)
+        val cfg = result.config!!
+
+        val auto = cfg.proxyGroups.first { it.name == "Auto" }
+        assertEquals(listOf("HK-01", "JP-01"), auto.proxies)
+        assertFalse("US-01" in auto.proxies)
+        assertEquals("", auto.filter)
+        assertTrue(auto.use.isEmpty())
+
+        val resGroup = cfg.proxyGroups.first { it.name == "ResGroup" }
+        assertEquals(listOf("MainSub"), resGroup.use)
+        assertEquals(listOf("HK-01"), resGroup.proxies)
+        assertEquals("", resGroup.filter)
     }
 
     @Test

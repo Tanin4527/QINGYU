@@ -460,7 +460,12 @@ class QuantumultXImporter : ConfigImporter {
                 )
                 continue
             }
-            val filterRegex = params["server-tag-regex"].orEmpty()
+            // server-tag-regex 与 resource-tag-regex 语义拆分（CONV-169）：
+            // 前者只在导入期过滤本地节点 tag 并把命中名写入 proxies——mihomo
+            // 对显式 proxies 会忽略组 filter，不能把 server-tag-regex 写成
+            // filter 等运行时过滤；后者只匹配 proxyProviders 写入 use，
+            // 不与前者共用同一个 filter 去过滤 provider。
+            val serverTagRegex = params["server-tag-regex"].orEmpty()
             val resourceRegex = params["resource-tag-regex"].orEmpty()
             val matchedUses = if (resourceRegex.isNotBlank()) {
                 val re = runCatching { Regex(resourceRegex, RegexOption.IGNORE_CASE) }.getOrNull()
@@ -468,16 +473,37 @@ class QuantumultXImporter : ConfigImporter {
             } else {
                 emptyList()
             }
+            val serverTagPattern = if (serverTagRegex.isNotBlank()) {
+                runCatching { Regex(serverTagRegex, RegexOption.IGNORE_CASE) }.getOrNull().also { re ->
+                    if (re == null) {
+                        losses += LossItem(
+                            LossSeverity.APPROXIMATED, "proxy-group.server-tag-regex",
+                            groupName,
+                            "server-tag-regex $serverTagRegex 不是合法正则，已忽略该过滤",
+                        )
+                    }
+                }
+            } else {
+                null
+            }
             val needsTestUrl = type == ProxyGroupType.URL_TEST || type == ProxyGroupType.LOAD_BALANCE || type == ProxyGroupType.FALLBACK
             val resolvedMembers = members.distinct().ifEmpty {
-                if (matchedUses.isNotEmpty()) emptyList() else proxies.map { it.name }
+                when {
+                    // 无显式成员且 server-tag-regex 有效：导入期过滤本地节点，
+                    // 命中名直接写入 proxies（US 等未命中节点不入组）。
+                    serverTagPattern != null ->
+                        proxies.map { it.name }.filter { serverTagPattern.containsMatchIn(it) }
+                    matchedUses.isNotEmpty() -> emptyList()
+                    else -> proxies.map { it.name }
+                }
             }
             groups += ProxyGroupSpec(
                 name = groupName,
                 type = type,
                 proxies = resolvedMembers,
                 use = matchedUses,
-                filter = filterRegex,
+                // server/resource-tag-regex 已在导入期拆分处理，不写组 filter。
+                filter = "",
                 url = params["check-url"] ?: params["test-url"] ?: params["url"]
                     ?: if (needsTestUrl) DEFAULT_TEST_URL else "",
                 intervalSeconds = params["check-interval"]?.toIntOrNull()
