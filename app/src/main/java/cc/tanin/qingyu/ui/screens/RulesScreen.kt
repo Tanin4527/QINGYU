@@ -2,11 +2,14 @@ package cc.tanin.qingyu.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
@@ -35,7 +38,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -71,8 +76,8 @@ import cc.tanin.qingyu.core.model.Defaults
 import cc.tanin.qingyu.core.model.RuleItem
 import cc.tanin.qingyu.core.model.RuleSetItem
 import cc.tanin.qingyu.core.model.SubRule
+import cc.tanin.qingyu.core.policy.PolicyDisplay
 import cc.tanin.qingyu.ui.buildItemLabels
-import cc.tanin.qingyu.ui.components.AvailablePoliciesSheet
 import cc.tanin.qingyu.ui.components.ConfirmDialog
 import cc.tanin.qingyu.ui.components.EmptyState
 import cc.tanin.qingyu.ui.components.GlassGroup
@@ -87,6 +92,7 @@ import cc.tanin.qingyu.ui.components.SegmentedToggle
 import cc.tanin.qingyu.ui.components.Tag
 import cc.tanin.qingyu.ui.components.TopActionButton
 import cc.tanin.qingyu.ui.components.glassGroupItem
+import cc.tanin.qingyu.ui.components.qySoftPressable
 import cc.tanin.qingyu.ui.components.rememberQyHaptics
 import cc.tanin.qingyu.ui.theme.LocalQyColors
 import kotlinx.coroutines.delay
@@ -107,7 +113,7 @@ private val RouteProtoOptions = listOf("auto", "HTTP", "HTTPS", "TCP", "QUIC", "
  * - 每行只有 标题 + 类型/域名摘要 + 彩色策略胶囊（DIRECT 绿 / REJECT* 红 / 代理蓝）；停用行淡化并显示「已停用」；
  * - 短按 → 规则编辑页（类型 / 内容 / 可用策略 / 启用 / 删除）；
  * - 长按 → 玻璃菜单（启用/禁用 · 上移 · 下移 · 编辑 · 删除）；
- * - 顶栏 ⋯ 菜单：排序模式（仅排序时显示 ↑↓ 把手）/ 添加规则 / 添加规则集；
+ * - 顶栏 MoreHoriz 图标菜单：排序模式（仅排序时显示 ↑↓ 把手）/ 添加规则 / 添加规则集；
  * - 顶部固定 `Final` 兜底策略卡（点开选择可用策略）。
  */
 @Composable
@@ -189,11 +195,27 @@ fun RulesScreen(
                     )
                     Spacer(Modifier.width(8.dp))
                     Box {
-                        TopActionButton(text = "⋯", onClick = { menuOpen = true })
+                        // UI-176：纯字符省略号换矢量图标；不透底 + qySoftPressable 去亮白水波纹。
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(c.surface.copy(alpha = 1f))
+                                .border(0.5.dp, c.line, RoundedCornerShape(999.dp))
+                                .qySoftPressable { menuOpen = true }
+                                .padding(horizontal = 12.dp, vertical = 7.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.MoreHoriz,
+                                contentDescription = "更多操作",
+                                tint = c.accent,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
                         DropdownMenu(
                             expanded = menuOpen,
                             onDismissRequest = { menuOpen = false },
-                            containerColor = c.surface,
+                            containerColor = c.surface.copy(alpha = 1f),
                         ) {
                             DropdownMenuItem(
                                 text = { Text(text = if (sortMode) "排序模式 · 开（显示 ↑↓）" else "排序模式", color = c.text, fontSize = 14.sp) },
@@ -252,7 +274,7 @@ fun RulesScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable { pickerForFinal = true }
+                                .qySoftPressable { pickerForFinal = true }
                                 .padding(horizontal = 15.dp, vertical = 13.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -337,6 +359,7 @@ fun RulesScreen(
                 ) { index, rule ->
                     Box(
                         modifier = Modifier
+                            .animateItem()
                             .fillMaxWidth()
                             .glassGroupItem(index, visibleRules.size, c),
                     ) {
@@ -365,7 +388,7 @@ fun RulesScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable { showTester = !showTester },
+                                    .qySoftPressable { showTester = !showTester },
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
@@ -380,8 +403,8 @@ fun RulesScreen(
                             }
                             AnimatedVisibility(
                                 visible = showTester,
-                                enter = expandVertically(),
-                                exit = shrinkVertically(),
+                                enter = expandVertically(animationSpec = tween(280)) + fadeIn(animationSpec = tween(280)),
+                                exit = shrinkVertically(animationSpec = tween(220)) + fadeOut(animationSpec = tween(180)),
                             ) {
                                 Column {
                                     Spacer(Modifier.height(8.dp))
@@ -418,6 +441,7 @@ fun RulesScreen(
                 ) { index, set ->
                     Box(
                         modifier = Modifier
+                            .animateItem()
                             .fillMaxWidth()
                             .glassGroupItem(index, visibleRuleSets.size, c),
                     ) {
@@ -480,7 +504,7 @@ fun RulesScreen(
     }
 
     if (pickerForFinal) {
-        AvailablePoliciesSheet(
+        RulesAvailablePoliciesSheet(
             state = state,
             title = "Final · 可用策略",
             currentAction = finalRule?.action ?: "proxy",
@@ -512,7 +536,7 @@ fun RulesScreen(
         val c2 = LocalQyColors.current
         AlertDialog(
             onDismissRequest = { setMenuFor = null },
-            containerColor = c2.surface,
+            containerColor = c2.surface.copy(alpha = 1f),
             titleContentColor = c2.text,
             title = { Text(text = set.name, fontSize = 17.sp, fontWeight = FontWeight.Bold) },
             text = {
@@ -571,7 +595,7 @@ private fun MenuActionRow(text: String, danger: Boolean = false, onClick: () -> 
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
-            .clickable { onClick() }
+            .qySoftPressable { onClick() }
             .padding(vertical = 11.dp, horizontal = 6.dp),
     )
 }
@@ -821,7 +845,7 @@ private fun RouteTesterBox(state: AppState) {
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
-            .clickable { showAdv = !showAdv }
+            .qySoftPressable { showAdv = !showAdv }
             .padding(vertical = 6.dp, horizontal = 2.dp),
     ) {
         Text(
@@ -835,8 +859,8 @@ private fun RouteTesterBox(state: AppState) {
     }
     AnimatedVisibility(
         visible = showAdv,
-        enter = expandVertically(),
-        exit = shrinkVertically(),
+        enter = expandVertically(animationSpec = tween(280)) + fadeIn(animationSpec = tween(280)),
+        exit = shrinkVertically(animationSpec = tween(220)) + fadeOut(animationSpec = tween(180)),
     ) {
         Column {
             Spacer(Modifier.height(4.dp))
@@ -941,6 +965,8 @@ private fun RuleRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .combinedClickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
                     onClick = onClick,
                     onLongClick = {
                         haptics.warn()
@@ -989,7 +1015,7 @@ private fun RuleRow(
         DropdownMenu(
             expanded = menu,
             onDismissRequest = { menu = false },
-            containerColor = c.surface,
+            containerColor = c.surface.copy(alpha = 1f),
         ) {
             DropdownMenuItem(
                 text = { Text(text = if (rule.on) "禁用" else "启用", color = c.text, fontSize = 14.sp) },
@@ -1042,7 +1068,7 @@ fun SmallArrow(text: String, onClick: () -> Unit, enabled: Boolean = true) {
             .clip(RoundedCornerShape(7.dp))
             .background(if (enabled) c.surface2 else c.surface3.copy(alpha = 0.5f))
             .border(0.5.dp, c.line, RoundedCornerShape(7.dp))
-            .clickable(enabled = enabled) { onClick() }
+            .qySoftPressable(enabled = enabled) { onClick() }
             .padding(horizontal = 8.dp, vertical = 3.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -1071,7 +1097,12 @@ private fun RuleSetRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .combinedClickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick,
+                onLongClick = onLongClick,
+            )
             .padding(horizontal = 14.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1187,7 +1218,9 @@ private fun RuleEditorDialog(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Transparent)
+                // UI-176：规则编辑弹窗改不透底底座（alpha=1），背后规则列表
+                // （28.0.0.1/8、规则集、+ 规则等）不再透过来叠成鬼影。
+                .background(c.bg.copy(alpha = 1f))
                 .statusBarsPadding()
                 .navigationBarsPadding()
                 .imePadding()
@@ -1293,7 +1326,7 @@ private fun RuleEditorDialog(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { pickerOpen = true }
+                            .qySoftPressable { pickerOpen = true }
                             .padding(horizontal = 15.dp, vertical = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -1363,7 +1396,7 @@ private fun RuleEditorDialog(
         }
 
         if (pickerOpen) {
-            AvailablePoliciesSheet(
+            RulesAvailablePoliciesSheet(
                 state = state,
                 title = "可用策略",
                 currentAction = draft.action,
@@ -1396,7 +1429,7 @@ private fun AddRuleSetDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = c.surface,
+        containerColor = c.surface.copy(alpha = 1f),
         titleContentColor = c.text,
         title = { Text(text = "新增远程规则集", fontSize = 17.sp, fontWeight = FontWeight.Bold) },
         text = {
@@ -1460,4 +1493,444 @@ private fun AddRuleSetDialog(
             }
         },
     )
+}
+
+/** UI-176：规则页策略浮层的一条可选策略（当前项置顶与分区列表共用）。 */
+private data class RulesPolicyEntry(
+    val title: String,
+    val sub: String,
+    val action: String,
+    val target: String,
+)
+
+/**
+ * UI-176：规则页专用的 AvailablePoliciesSheet（Final · 可用策略 / 规则编辑选策略）。
+ *
+ * 通用组件在独立 Dialog 窗口里用透明底 + 半透明玻璃组，背后规则列表
+ * （28.0.0.1/8、规则集 TikTok、「+ 规则」）会透过来叠成鬼影；本单
+ * filesTouched 只含本文件，故在此实现同等功能的浮层：
+ * - 根容器 alpha=1 不透底底座，分区卡同样 alpha=1，彻底杜绝透底；
+ * - 打开即在顶部置顶「当前选中项 ✓」，且当前项在其所属分区内也排第一，
+ *   不必翻完所有策略组；
+ * - 分区 / 更多兼容策略展开收起用 expandVertically+fadeIn /
+ *   shrinkVertically+fadeOut，分区项带 animateItem() 平滑位移；
+ * - 行点击用 qySoftPressable（indication=null），无亮白水波纹。
+ * 选中回调语义与通用组件一致：DIRECT→("direct","direct")，
+ * REJECT*→("reject",名称)，策略组/节点→("proxy",id)。
+ */
+@Composable
+private fun RulesAvailablePoliciesSheet(
+    state: AppState,
+    title: String,
+    currentAction: String,
+    currentTarget: String,
+    onDismiss: () -> Unit,
+    onPick: (action: String, target: String) -> Unit,
+) {
+    val c = LocalQyColors.current
+    var query by remember { mutableStateOf("") }
+    val nodes = remember(state.nodes) { state.nodes.filter { !it.builtin && it.source != "builtin" } }
+    val groups = state.groups
+    val curUpper = currentTarget.trim().uppercase()
+
+    fun isCurrent(action: String, target: String): Boolean = when {
+        action == "direct" -> currentAction == "direct"
+        action == "reject" -> currentAction == "reject" && curUpper == target.uppercase()
+        else -> currentAction == "proxy" && currentTarget == target
+    }
+
+    // 当前选中项：打开浮层第一眼置顶展示（解析不到时不伪造）。
+    val currentEntry = remember(state, currentAction, currentTarget) {
+        when {
+            currentAction == "direct" ->
+                RulesPolicyEntry("DIRECT", "直接连接", "direct", "direct")
+            currentAction == "reject" && curUpper.isNotBlank() ->
+                RulesPolicyEntry(curUpper, Defaults.rejectDesc[curUpper] ?: "拦截", "reject", curUpper)
+            currentAction == "proxy" -> {
+                val g = groups.firstOrNull { it.id == currentTarget }
+                val n = nodes.firstOrNull { it.id == currentTarget }
+                when {
+                    g != null -> RulesPolicyEntry(
+                        g.name,
+                        "策略组 · ${Defaults.groupTypeLabels[g.type] ?: g.type} · ${g.items.size} 个成员",
+                        "proxy", g.id,
+                    )
+                    n != null -> RulesPolicyEntry(n.name, "节点 · ${n.proto} · ${n.host}", "proxy", n.id)
+                    currentTarget.isNotBlank() ->
+                        RulesPolicyEntry(currentTarget, "当前目标策略", "proxy", currentTarget)
+                    else -> null
+                }
+            }
+            else -> null
+        }
+    }
+    val initialSection = remember(currentAction, currentTarget, groups, nodes) {
+        when {
+            currentAction == "proxy" && groups.any { it.id == currentTarget } -> "groups"
+            currentAction == "proxy" && nodes.any { it.id == currentTarget } -> "nodes"
+            else -> "builtin"
+        }
+    }
+    var expanded by remember(initialSection) { mutableStateOf(setOf(initialSection)) }
+    var showMoreBuiltin by remember(currentTarget) {
+        mutableStateOf(
+            Defaults.builtinPolicies.any { (name, _) ->
+                name == curUpper && !PolicyDisplay.isCoreBuiltinPolicy(name)
+            },
+        )
+    }
+    val q = query.trim().lowercase()
+    val searching = q.isNotEmpty()
+    // 当前项在所属分区内排第一（sortedByDescending 为稳定排序，其余顺序不变）。
+    val filteredGroups = remember(groups, q, currentAction, currentTarget) {
+        groups.filter {
+            !searching || it.name.lowercase().contains(q) ||
+                (Defaults.groupTypeLabels[it.type] ?: it.type).lowercase().contains(q)
+        }.sortedByDescending { isCurrent("proxy", it.id) }
+    }
+    val filteredNodes = remember(nodes, q, currentAction, currentTarget) {
+        nodes.filter {
+            !searching || it.name.lowercase().contains(q) ||
+                it.proto.lowercase().contains(q) || it.host.lowercase().contains(q)
+        }.sortedByDescending { isCurrent("proxy", it.id) }
+    }
+    val matchedBuiltins = remember(q, currentAction, currentTarget) {
+        Defaults.builtinPolicies.filter { (name, desc) ->
+            !searching || name.lowercase().contains(q) || desc.lowercase().contains(q)
+        }.sortedByDescending { (name, _) ->
+            if (name == "DIRECT") isCurrent("direct", "direct") else isCurrent("reject", name)
+        }
+    }
+    val coreBuiltins = matchedBuiltins.filter { PolicyDisplay.isCoreBuiltinPolicy(it.first) }
+    val extraBuiltins = matchedBuiltins.filterNot { PolicyDisplay.isCoreBuiltinPolicy(it.first) }
+
+    fun toggle(section: String) {
+        expanded = if (section in expanded) expanded - section else expanded + section
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                // UI-176：不透底玻璃底座，背后内容一律不透过来。
+                .background(c.bg.copy(alpha = 1f))
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = 16.dp)
+                .padding(top = 8.dp, bottom = 16.dp),
+        ) {
+            QyTopBar(title = title, onBack = onDismiss)
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                label = { Text(text = "搜索可用策略", fontSize = 12.sp) },
+                placeholder = { Text(text = "搜索策略组 / 节点 / 内置策略", color = c.text2, fontSize = 13.sp) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.Search,
+                        contentDescription = "搜索",
+                        tint = c.text2,
+                        modifier = Modifier.size(20.dp),
+                    )
+                },
+                singleLine = true,
+                textStyle = TextStyle(fontSize = 14.sp, color = c.text),
+                shape = RoundedCornerShape(12.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = c.text,
+                    unfocusedTextColor = c.text,
+                    focusedPlaceholderColor = c.text2,
+                    unfocusedPlaceholderColor = c.text2,
+                    focusedBorderColor = c.accent,
+                    unfocusedBorderColor = c.lineStrong,
+                    focusedLabelColor = c.accent,
+                    unfocusedLabelColor = c.text2,
+                    cursorColor = c.accent,
+                    focusedContainerColor = c.surface.copy(alpha = 1f),
+                    unfocusedContainerColor = c.surface.copy(alpha = 1f),
+                ),
+                modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+            )
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                // 当前选中项置顶：打开第一眼可见，不必翻完所有策略组。
+                if (!searching && currentEntry != null) {
+                    item(key = "current_pinned") {
+                        Column(
+                            modifier = Modifier
+                                .animateItem()
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(22.dp))
+                                .background(c.surface.copy(alpha = 1f))
+                                .border(0.5.dp, c.accent.copy(alpha = 0.55f), RoundedCornerShape(22.dp)),
+                        ) {
+                            Text(
+                                text = "当前选中项",
+                                color = c.text2,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(start = 16.dp, top = 12.dp),
+                            )
+                            RulesPolicyRow(
+                                title = currentEntry.title,
+                                sub = currentEntry.sub,
+                                selected = true,
+                                showDivider = false,
+                                onClick = { onPick(currentEntry.action, currentEntry.target) },
+                            )
+                        }
+                    }
+                }
+                if (searching && filteredGroups.isEmpty() && filteredNodes.isEmpty() && matchedBuiltins.isEmpty()) {
+                    item(key = "search_empty") {
+                        Column(
+                            modifier = Modifier
+                                .animateItem()
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(22.dp))
+                                .background(c.surface.copy(alpha = 1f))
+                                .border(0.5.dp, c.glassBorder, RoundedCornerShape(22.dp)),
+                        ) {
+                            EmptyState("没有匹配「$query」的策略组 / 节点 / 内置策略")
+                        }
+                    }
+                }
+                if (!searching || filteredGroups.isNotEmpty()) {
+                    item(key = "sec_groups") {
+                        RulesPolicySection(
+                            title = "策略组 (${filteredGroups.size})",
+                            expanded = searching || "groups" in expanded,
+                            modifier = Modifier.animateItem(),
+                            onToggle = { if (!searching) toggle("groups") },
+                        ) {
+                            if (filteredGroups.isEmpty()) {
+                                EmptyState("暂无策略组")
+                            } else {
+                                filteredGroups.forEachIndexed { idx, g ->
+                                    RulesPolicyRow(
+                                        title = g.name,
+                                        sub = "${Defaults.groupTypeLabels[g.type] ?: g.type} · ${g.items.size} 个成员",
+                                        selected = isCurrent("proxy", g.id),
+                                        showDivider = idx < filteredGroups.lastIndex,
+                                        onClick = { onPick("proxy", g.id) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!searching || filteredNodes.isNotEmpty()) {
+                    item(key = "sec_nodes") {
+                        RulesPolicySection(
+                            title = "节点 (${filteredNodes.size})",
+                            expanded = searching || "nodes" in expanded,
+                            modifier = Modifier.animateItem(),
+                            onToggle = { if (!searching) toggle("nodes") },
+                        ) {
+                            if (filteredNodes.isEmpty()) {
+                                EmptyState("暂无节点，可在节点页导入订阅 / URI")
+                            } else {
+                                filteredNodes.forEachIndexed { idx, n ->
+                                    RulesPolicyRow(
+                                        title = n.name,
+                                        sub = "${n.proto} · ${n.host}",
+                                        selected = isCurrent("proxy", n.id),
+                                        showDivider = idx < filteredNodes.lastIndex,
+                                        onClick = { onPick("proxy", n.id) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!searching || matchedBuiltins.isNotEmpty()) {
+                    item(key = "sec_builtin") {
+                        RulesPolicySection(
+                            title = "内置策略 (${if (searching) matchedBuiltins.size else Defaults.builtinPolicies.size})",
+                            note = "REJECT 类型的策略只有在 HTTP 或者解密后的 HTTPS 中有效，其他情况下除了 REJECT-DROP 之外直接断开连接",
+                            expanded = searching || "builtin" in expanded,
+                            modifier = Modifier.animateItem(),
+                            onToggle = { if (!searching) toggle("builtin") },
+                        ) {
+                            if (searching) {
+                                matchedBuiltins.forEachIndexed { idx, (name, desc) ->
+                                    RulesBuiltinRow(name, desc, ::isCurrent, idx < matchedBuiltins.lastIndex, onPick)
+                                }
+                            } else {
+                                coreBuiltins.forEach { (name, desc) ->
+                                    RulesBuiltinRow(name, desc, ::isCurrent, true, onPick)
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .qySoftPressable { showMoreBuiltin = !showMoreBuiltin }
+                                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = "更多兼容策略（${extraBuiltins.size}）",
+                                        color = c.text,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    AccordionChevron(expanded = showMoreBuiltin)
+                                }
+                                AnimatedVisibility(
+                                    visible = showMoreBuiltin,
+                                    enter = expandVertically(animationSpec = tween(280)) + fadeIn(animationSpec = tween(280)),
+                                    exit = shrinkVertically(animationSpec = tween(220)) + fadeOut(animationSpec = tween(180)),
+                                ) {
+                                    Column {
+                                        extraBuiltins.forEachIndexed { idx, (name, desc) ->
+                                            RulesBuiltinRow(
+                                                name,
+                                                if (idx == 0) "${PolicyDisplay.COMPAT_BUILTIN_NOTE} · $desc" else desc,
+                                                ::isCurrent,
+                                                idx < extraBuiltins.lastIndex,
+                                                onPick,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** UI-176：内置策略行（DIRECT / REJECT*），选中判定与通用组件一致。 */
+@Composable
+private fun RulesBuiltinRow(
+    name: String,
+    desc: String,
+    isCurrent: (String, String) -> Boolean,
+    showDivider: Boolean,
+    onPick: (action: String, target: String) -> Unit,
+) {
+    RulesPolicyRow(
+        title = name,
+        sub = desc,
+        selected = if (name == "DIRECT") isCurrent("direct", "direct") else isCurrent("reject", name),
+        showDivider = showDivider,
+        onClick = {
+            if (name == "DIRECT") onPick("direct", "direct") else onPick("reject", name)
+        },
+    )
+}
+
+/** UI-176：不透底分区卡 + 平滑展开收起（expand/shrink + fade）。 */
+@Composable
+private fun RulesPolicySection(
+    title: String,
+    expanded: Boolean,
+    modifier: Modifier = Modifier,
+    note: String = "",
+    onToggle: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val c = LocalQyColors.current
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(22.dp))
+            .background(c.surface.copy(alpha = 1f))
+            .border(0.5.dp, c.glassBorder, RoundedCornerShape(22.dp)),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .qySoftPressable { onToggle() }
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(text = title, color = c.text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                if (note.isNotBlank()) {
+                    Spacer(Modifier.height(3.dp))
+                    Text(text = note, color = c.text2, fontSize = 11.5.sp)
+                }
+            }
+            AccordionChevron(expanded = expanded)
+        }
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically(animationSpec = tween(280)) + fadeIn(animationSpec = tween(280)),
+            exit = shrinkVertically(animationSpec = tween(220)) + fadeOut(animationSpec = tween(180)),
+        ) {
+            Column { content() }
+        }
+    }
+}
+
+/** UI-176：策略行，当前项带「当前 ✓」与矢量勾选图标，无亮白水波纹。 */
+@Composable
+private fun RulesPolicyRow(
+    title: String,
+    sub: String,
+    selected: Boolean,
+    showDivider: Boolean,
+    onClick: () -> Unit,
+) {
+    val c = LocalQyColors.current
+    Column {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(if (selected) c.accentSoft else Color.Transparent)
+                .qySoftPressable { onClick() }
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    color = if (selected) c.accent else c.text,
+                    fontSize = 14.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (sub.isNotBlank()) {
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = sub,
+                        color = c.text2,
+                        fontSize = 12.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (selected) {
+                Spacer(Modifier.width(8.dp))
+                Text(text = "当前", color = c.accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Icon(
+                    imageVector = Icons.Rounded.Check,
+                    contentDescription = "当前选中",
+                    tint = c.accent,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+        if (showDivider) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp)
+                    .height(0.5.dp)
+                    .background(c.line),
+            )
+        }
+    }
 }
