@@ -60,6 +60,8 @@ android {
 
     defaultConfig {
         applicationId = "cc.tanin.qingyu"
+        // preview/ui1-coexist：共存测试包（cc.tanin.qingyu.beta），仅供 Beta 预览，不并入 main
+        applicationIdSuffix = ".beta"
         minSdk = 26
         targetSdk = 35
         versionCode = 50
