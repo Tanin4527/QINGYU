@@ -375,23 +375,24 @@ private fun ExtensionRow(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = title,
-                        color = if (checked) c.text else c.text3,
-                        fontSize = 14.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
-                    if (isExample) {
-                        Spacer(Modifier.width(6.dp))
-                        Tag(text = "示例 / 规划中", kind = "warn")
-                    }
-                    if (!checked) {
-                        Spacer(Modifier.width(6.dp))
-                        Tag(text = "停用", kind = "muted")
+                Text(
+                    text = title,
+                    color = if (checked) c.text else c.text3,
+                    fontSize = 14.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (isExample || !checked) {
+                    Spacer(Modifier.height(3.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (isExample) {
+                            Tag(text = "示例 / 规划中", kind = "warn")
+                            if (!checked) Spacer(Modifier.width(6.dp))
+                        }
+                        if (!checked) {
+                            Tag(text = "停用", kind = "muted")
+                        }
                     }
                 }
                 lines.forEach { line ->

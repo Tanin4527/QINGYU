@@ -93,7 +93,7 @@ fun NotificationPermissionBanner(
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "开启通知权限以接收推更新",
+                    text = "开启通知权限以接收更新推送",
                     color = c.text,
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.SemiBold,

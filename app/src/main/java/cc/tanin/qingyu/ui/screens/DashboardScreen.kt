@@ -304,10 +304,11 @@ fun DashboardScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                val logoRes = when (state.appIcon) {
-                    "light" -> R.drawable.ic_preview_light
-                    "glass" -> R.drawable.ic_preview_glass
-                    "gold" -> R.drawable.ic_preview_gold
+                val logoRes = when {
+                    state.appIcon == "light" -> R.drawable.ic_preview_light
+                    state.appIcon == "glass" -> R.drawable.ic_preview_glass
+                    state.appIcon == "gold" -> R.drawable.ic_preview_gold
+                    !c.isDark -> R.drawable.ic_preview_light
                     else -> R.drawable.ic_preview_dark
                 }
                 Image(
@@ -933,10 +934,22 @@ private fun HeroCard(
                     )
                     .clip(CircleShape)
                     .background(
-                        brush = if (connected) Brush.linearGradient(listOf(c.accent, c.accent2)) else SolidColor(c.surface3.copy(alpha = 0.85f)),
+                        brush = when {
+                            connected -> Brush.linearGradient(listOf(c.accent, c.accent2))
+                            transitioning -> SolidColor(c.accentSoft)
+                            else -> SolidColor(c.surface3.copy(alpha = 0.85f))
+                        },
                         shape = CircleShape,
                     )
-                    .border(Dp.Hairline, if (connected) Color.Transparent else c.glassBorder, CircleShape)
+                    .border(
+                        width = if (transitioning && !connected) 1.dp else Dp.Hairline,
+                        color = when {
+                            connected -> Color.Transparent
+                            transitioning -> c.accent.copy(alpha = 0.65f)
+                            else -> c.glassBorder
+                        },
+                        shape = CircleShape,
+                    )
                     .clickable(enabled = !transitioning) {
                         haptics.confirm()
                         pendingToggle = true
@@ -948,6 +961,7 @@ private fun HeroCard(
                     CircularProgressIndicator(
                         modifier = Modifier.size(24.dp),
                         color = if (connected) Color.White else c.accent,
+                        trackColor = if (connected) Color.White.copy(alpha = 0.25f) else c.accent.copy(alpha = 0.22f),
                         strokeWidth = 3.dp,
                     )
                 } else {
@@ -1214,27 +1228,29 @@ private fun SpeedTile(
 ) {
     val c = LocalQyColors.current
     val shape = RoundedCornerShape(14.dp)
-    val bg = if (c.isDark) c.surface2.copy(alpha = 0.55f) else c.surface2.copy(alpha = 0.68f)
+    val bg = if (c.isDark) c.surface2.copy(alpha = 0.55f) else c.surface2.copy(alpha = 0.78f)
     Row(
         modifier = modifier
             .clip(shape)
             .background(bg)
-            .border(Dp.Hairline, c.glassBorder, shape)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .border(Dp.Hairline, if (c.isDark) c.glassBorder else c.line, shape)
+            .padding(horizontal = 10.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             text = label,
             color = c.text3,
-            fontSize = 11.5.sp,
+            fontSize = 11.sp,
             maxLines = 1,
+            softWrap = false,
         )
         Spacer(Modifier.weight(1f))
         Text(
             text = value,
             color = c.text,
-            style = TabularStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.Bold),
+            style = TabularStyle.copy(fontSize = 12.5.sp, fontWeight = FontWeight.Bold),
             maxLines = 1,
+            softWrap = false,
         )
     }
 }

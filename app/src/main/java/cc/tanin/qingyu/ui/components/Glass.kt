@@ -611,7 +611,7 @@ fun QySwitch(checked: Boolean, onCheckedChange: (Boolean) -> Unit, enabled: Bool
         colors = SwitchDefaults.colors(
             checkedThumbColor = c.onAccent,
             checkedTrackColor = if (enabled) c.accent else c.text3,
-            uncheckedThumbColor = c.onAccent,
+            uncheckedThumbColor = if (c.isDark) Color(0xFFE5E7EB) else Color.White,
             uncheckedTrackColor = c.surface3,
             uncheckedBorderColor = c.lineStrong,
         ),

@@ -524,9 +524,9 @@ fun ConnectionsScreen(
                             onClick = { togglePaused() },
                             trailing = {
                                 Text(
-                                    text = if (recording) "暂停" else "继续",
-                                    color = c.accent,
-                                    fontSize = 13.sp,
+                                    text = if (recording) "记录中" else "已暂停",
+                                    color = if (recording) c.ok else c.warn,
+                                    fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
                                 )
                             },
@@ -684,13 +684,19 @@ fun ConnectionsScreen(
                         )
                         Spacer(Modifier.height(3.dp))
                         Text(
-                            text = "累计 ↓ ${formatConnBytes(conn.download)} · ↑ ${formatConnBytes(conn.upload)}" +
-                                " · 实时 ↓ ${formatConnBytes(rate?.downloadPerSec ?: 0)}/s · ↑ ${formatConnBytes(rate?.uploadPerSec ?: 0)}/s" +
-                                " · 链路 ${conn.chains.joinToString(" ← ").ifBlank { "-" }}",
+                            text = "累计 ↓ ${formatConnBytes(conn.download)} · ↑ ${formatConnBytes(conn.upload)}  |  实时 ↓ ${formatConnBytes(rate?.downloadPerSec ?: 0)}/s · ↑ ${formatConnBytes(rate?.uploadPerSec ?: 0)}/s",
                             color = c.text3,
-                            fontSize = 11.5.sp,
+                            fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
-                            maxLines = 2,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "链路 ${conn.chains.joinToString(" ← ").ifBlank { "-" }}",
+                            color = c.text3,
+                            fontSize = 11.sp,
+                            maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }

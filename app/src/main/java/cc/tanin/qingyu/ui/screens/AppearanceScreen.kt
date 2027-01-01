@@ -416,16 +416,22 @@ private fun AppearancePreview(appearance: QyAppearance) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .size(120.dp)
-                    .blur(appearance.blurDp.dp)
-                    .background(c.accent.copy(alpha = 0.35f), CircleShape),
+                    .size(150.dp)
+                    .background(
+                        Brush.radialGradient(
+                            colors = listOf(c.accent.copy(alpha = 0.28f), Color.Transparent),
+                        ),
+                    ),
             )
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
-                    .size(100.dp)
-                    .blur(appearance.blurDp.dp)
-                    .background(c.accent2.copy(alpha = 0.30f), CircleShape),
+                    .size(130.dp)
+                    .background(
+                        Brush.radialGradient(
+                            colors = listOf(c.accent2.copy(alpha = 0.24f), Color.Transparent),
+                        ),
+                    ),
             )
         }
         Column(modifier = Modifier.padding(16.dp)) {

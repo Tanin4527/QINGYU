@@ -35,7 +35,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
@@ -610,24 +613,31 @@ fun NodesScreen(
                 title = "所有节点",
                 onBack = onBack,
                 actions = {
-                    TopActionButton(
-                        text = "↻",
+                    NodeCircleIconButton(
+                        icon = Icons.Rounded.Refresh,
+                        contentDescription = "刷新订阅",
                         onClick = {
                             haptics.confirm()
                             onRefreshSubs()
                         },
                     )
-                    Spacer(Modifier.width(6.dp))
-                    TopActionButton(
-                        text = "≡",
+                    Spacer(Modifier.width(8.dp))
+                    NodeCircleIconButton(
+                        icon = Icons.Rounded.Tune,
+                        contentDescription = "筛选与排列",
+                        primary = toolsExpanded || arrangeMode,
                         onClick = {
                             haptics.tick()
                             toolsExpanded = !toolsExpanded
                         },
-                        primary = toolsExpanded || arrangeMode,
                     )
-                    Spacer(Modifier.width(6.dp))
-                    TopActionButton(text = "+", onClick = { showAddSheet = true }, primary = true)
+                    Spacer(Modifier.width(8.dp))
+                    NodeCircleIconButton(
+                        icon = Icons.Rounded.Add,
+                        contentDescription = "添加节点或订阅",
+                        primary = true,
+                        onClick = { showAddSheet = true },
+                    )
                 },
             )
         }
@@ -1002,6 +1012,32 @@ private fun QuickTile(title: String, value: String, modifier: Modifier = Modifie
  * 展开态显示完整信息。更新 / 删除按钮点击不触发折叠（子级 clickable 先消费）。
  */
 @Composable
+private fun NodeCircleIconButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    contentDescription: String,
+    primary: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val c = LocalQyColors.current
+    Box(
+        modifier = Modifier
+            .size(36.dp)
+            .clip(CircleShape)
+            .background(if (primary) c.accent else c.surface.copy(alpha = c.cardAlpha.coerceAtLeast(0.72f)))
+            .border(0.5.dp, if (primary) Color.Transparent else c.glassBorder, CircleShape)
+            .clickable { onClick() },
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = if (primary) c.onAccent else c.text,
+            modifier = Modifier.size(19.dp),
+        )
+    }
+}
+
+@Composable
 private fun SubCardHeader(
     sub: SubItem,
     totalNodeCount: Int,
@@ -1103,32 +1139,20 @@ private fun SubCardHeader(
                     }
                 }
             }
-            if (arrangeMode) {
-                ArrangeArrow(text = "↑", enabled = canMoveUp, onClick = onMoveUp)
-                Spacer(Modifier.width(4.dp))
-                ArrangeArrow(text = "↓", enabled = canMoveDown, onClick = onMoveDown)
-            } else {
-                TopActionButton(text = "更新", onClick = onUpdate)
-            }
-            // UI-88：危险删除与更新 / 展开拉开间距（≥16dp），删除仍走二次确认弹窗，防误触。
-            Spacer(Modifier.width(16.dp))
+            Spacer(Modifier.width(8.dp))
             Text(
-                text = "✕",
-                color = c.bad,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable { onDelete() }
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                text = "$totalNodeCount",
+                color = c.text2,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold,
             )
-            Spacer(Modifier.width(12.dp))
+            Spacer(Modifier.width(6.dp))
             Icon(
                 imageVector = Icons.Rounded.KeyboardArrowDown,
                 contentDescription = if (expanded) "收起订阅" else "展开订阅",
                 tint = if (expanded) c.accent else c.text3,
                 modifier = Modifier
-                    .size(22.dp)
+                    .size(20.dp)
                     .rotate(chevronRotation),
             )
         }
@@ -1163,29 +1187,63 @@ private fun SubCardHeader(
             }
             }
         }
-        Spacer(Modifier.height(4.dp))
-        Text(
-            // UI-98：折叠态摘要精简为「N 节点 · 已用 X/Y GB」（流量未知如实写未知），
-            // 不再塞自动更新/已测/最快延迟一长串被 maxLines=1 硬截断；允许换行完整显示。
-            text = if (!expanded) {
-                val trafficPart = if (sub.totalGb > 0) {
-                    "${"%.2f".format(sub.usedGb)} GB / ${"%.2f".format(sub.totalGb)} GB"
+        Spacer(Modifier.height(6.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = if (!expanded) {
+                    val trafficPart = if (sub.totalGb > 0) {
+                        "${"%.2f".format(sub.usedGb)} / ${"%.0f".format(sub.totalGb)} GB"
+                    } else {
+                        "流量未知"
+                    }
+                    if (sub.expire.isNotBlank() && sub.totalGb > 0) "${sub.expire} · $trafficPart" else trafficPart
                 } else {
-                    "$totalNodeCount 个节点 · 流量未知"
-                }
-                if (sub.expire.isNotBlank() && sub.totalGb > 0) "${sub.expire}  $trafficPart" else trafficPart
+                    "自动更新 · ${sub.interval}" +
+                        (if (searchActive) " · 匹配 $matchCount" else "") +
+                        (if (connected) " · 已测 $testedCount" else "") +
+                        " · " + bestLatencyLabel(bestMs, connected)
+                },
+                color = c.text3,
+                fontSize = 11.5.sp,
+                lineHeight = 15.sp,
+                softWrap = true,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(8.dp))
+            if (arrangeMode) {
+                ArrangeArrow(text = "↑", enabled = canMoveUp, onClick = onMoveUp)
+                Spacer(Modifier.width(4.dp))
+                ArrangeArrow(text = "↓", enabled = canMoveDown, onClick = onMoveDown)
             } else {
-                "自动更新 · ${sub.interval} · $totalNodeCount 个节点" +
-                    (if (searchActive) "（匹配 $matchCount 个）" else "") +
-                    (if (connected) " · 已测 $testedCount" else "") +
-                    " · " + bestLatencyLabel(bestMs, connected)
-            },
-            color = c.text3,
-            fontSize = 11.5.sp,
-            // UI-105：摘要副文允许换行完整显示，不用 maxLines=1 硬截断。
-            lineHeight = 15.sp,
-            softWrap = true,
-        )
+                Text(
+                    text = "更新",
+                    color = c.accent,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(c.accentSoft)
+                        .clickable { onUpdate() }
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                )
+            }
+            // UI-88：危险删除与更新拉开间距，删除走二次确认弹窗防误触。
+            Spacer(Modifier.width(12.dp))
+            Text(
+                text = "✕",
+                color = c.bad,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { onDelete() }
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+            )
+        }
     }
 }
 
