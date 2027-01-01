@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -45,6 +46,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cc.tanin.qingyu.R
@@ -52,7 +54,6 @@ import cc.tanin.qingyu.ui.components.GlassGroup
 import cc.tanin.qingyu.ui.components.GlassRow
 import cc.tanin.qingyu.ui.components.InfoNote
 import cc.tanin.qingyu.ui.components.PillChip
-import cc.tanin.qingyu.ui.components.QyButton
 import cc.tanin.qingyu.ui.components.QySwitch
 import cc.tanin.qingyu.ui.components.QyTopBar
 import cc.tanin.qingyu.ui.components.SectionHeader
@@ -65,6 +66,68 @@ import cc.tanin.qingyu.ui.theme.QyAppearanceStore
 import cc.tanin.qingyu.ui.theme.contrastRatio
 import java.util.Locale
 import kotlin.math.roundToInt
+
+
+/**
+ * UI-164：老子页本地液态玻璃胶囊按钮。QyButton 主按钮为 accent 实底满宽
+ * （Glass.kt 不在本单 filesTouched），故在本文件内以半透明 accent 渐变 +
+ * 描边 + 胶囊圆角替代生硬大蓝实底，透出全局 QyGlassBackdrop 光晕；
+ * 次级为半透明 surface 玻璃。字重 SemiBold、留白与主按钮统一。
+ */
+@Composable
+private fun AppearanceGlassButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    primary: Boolean = true,
+    enabled: Boolean = true,
+) {
+    val c = LocalQyColors.current
+    val shape = RoundedCornerShape(999.dp)
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(
+                when {
+                    !enabled -> Brush.horizontalGradient(
+                        listOf(c.surface3.copy(alpha = 0.55f), c.surface3.copy(alpha = 0.4f)),
+                    )
+                    primary -> Brush.horizontalGradient(
+                        listOf(c.accent.copy(alpha = 0.26f), c.accent2.copy(alpha = 0.16f)),
+                    )
+                    else -> Brush.horizontalGradient(
+                        listOf(
+                            c.surface.copy(alpha = c.cardAlpha.coerceAtLeast(0.55f)),
+                            c.surface.copy(alpha = c.cardAlpha.coerceAtLeast(0.4f)),
+                        ),
+                    )
+                },
+            )
+            .border(
+                width = 0.8.dp,
+                color = when {
+                    !enabled -> c.line
+                    primary -> c.accent.copy(alpha = 0.55f)
+                    else -> if (c.isDark) c.glassBorder else c.line
+                },
+                shape = shape,
+            )
+            .clickable(enabled = enabled) { onClick() }
+            .padding(vertical = 13.dp, horizontal = 18.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = text,
+            color = when {
+                !enabled -> c.text3
+                else -> c.accent
+            },
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
 
 private val ModeKeys = listOf("auto", "light", "dark")
 private val ModeLabels = listOf("跟随系统", "浅色", "深色")
@@ -124,15 +187,22 @@ fun AppearanceScreen(
         }
     }
 
+    // UI-164：根容器全透明透出全局 QyGlassBackdrop 光晕，不再铺不透明双色
+    // 渐变遮挡；statusBarsPadding 放在 verticalScroll 外层，滚动视口止于
+    // 状态栏下方，内容滑动时不再顶进状态栏与标题栏重叠。
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Transparent),
+    ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            // 根容器先铺不透明底色（sanity 规则），再叠动态双色渐变
             .background(Color.Transparent)
-            .background(Brush.verticalGradient(listOf(c.bgStart, c.bgEnd)))
+            .statusBarsPadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
-            .padding(top = 8.dp, bottom = 24.dp),
+            .padding(top = 12.dp, bottom = 24.dp),
     ) {
         QyTopBar(title = "外观与主题", onBack = onBack)
 
@@ -355,7 +425,7 @@ fun AppearanceScreen(
         }
 
         Spacer(Modifier.height(18.dp))
-        QyButton(
+        AppearanceGlassButton(
             text = "恢复默认外观",
             primary = false,
             modifier = Modifier.fillMaxWidth(),
@@ -370,6 +440,19 @@ fun AppearanceScreen(
                 )
             },
         )
+    }
+    // UI-164：滚动边缘柔和渐变，内容滑至顶部时渐隐而非硬切进状态栏区域。
+    Box(
+        modifier = Modifier
+            .align(Alignment.TopCenter)
+            .fillMaxWidth()
+            .height(36.dp)
+            .background(
+                Brush.verticalGradient(
+                    listOf(c.bgStart.copy(alpha = 0.72f), Color.Transparent),
+                ),
+            ),
+    )
     }
 }
 
@@ -452,11 +535,16 @@ private fun AppearancePreview(appearance: QyAppearance) {
             Spacer(Modifier.height(12.dp))
             Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(c.accent)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(
+                        Brush.horizontalGradient(
+                            listOf(c.accent.copy(alpha = 0.26f), c.accent2.copy(alpha = 0.16f)),
+                        ),
+                    )
+                    .border(0.8.dp, c.accent.copy(alpha = 0.55f), RoundedCornerShape(999.dp))
                     .padding(horizontal = 18.dp, vertical = 9.dp),
             ) {
-                Text(text = "连接", color = c.onAccent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Text(text = "连接", color = c.accent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
             }
         }
         Box(
