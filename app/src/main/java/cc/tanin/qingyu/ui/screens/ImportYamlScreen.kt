@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -44,13 +45,16 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -67,7 +71,6 @@ import cc.tanin.qingyu.ui.components.ConfirmDialog
 import cc.tanin.qingyu.ui.components.EmptyState
 import cc.tanin.qingyu.ui.components.GlassGroup
 import cc.tanin.qingyu.ui.components.InfoNote
-import cc.tanin.qingyu.ui.components.QyButton
 import cc.tanin.qingyu.ui.components.QyField
 import cc.tanin.qingyu.ui.components.QySwitch
 import cc.tanin.qingyu.ui.components.QyTopBar
@@ -83,6 +86,67 @@ import kotlinx.coroutines.withContext
 
 // UI-160：图标徽标渐变统一走 QyColors 动态令牌（accent2/accent、ok、warn），
 // 随深浅模式与自定义色盘变化，不再硬编码色值。
+
+/**
+ * UI-164：老子页本地液态玻璃胶囊按钮。QyButton 主按钮为 accent 实底满宽
+ * （Glass.kt 不在本单 filesTouched），故在本文件内以半透明 accent 渐变 +
+ * 描边 + 胶囊圆角替代生硬大蓝实底，透出全局 QyGlassBackdrop 光晕；
+ * 次级为半透明 surface 玻璃。字重 SemiBold、留白与主按钮统一。
+ */
+@Composable
+private fun ImportGlassButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    primary: Boolean = true,
+    enabled: Boolean = true,
+) {
+    val c = LocalQyColors.current
+    val shape = RoundedCornerShape(999.dp)
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(
+                when {
+                    !enabled -> Brush.horizontalGradient(
+                        listOf(c.surface3.copy(alpha = 0.55f), c.surface3.copy(alpha = 0.4f)),
+                    )
+                    primary -> Brush.horizontalGradient(
+                        listOf(c.accent.copy(alpha = 0.26f), c.accent2.copy(alpha = 0.16f)),
+                    )
+                    else -> Brush.horizontalGradient(
+                        listOf(
+                            c.surface.copy(alpha = c.cardAlpha.coerceAtLeast(0.55f)),
+                            c.surface.copy(alpha = c.cardAlpha.coerceAtLeast(0.4f)),
+                        ),
+                    )
+                },
+            )
+            .border(
+                width = 0.8.dp,
+                color = when {
+                    !enabled -> c.line
+                    primary -> c.accent.copy(alpha = 0.55f)
+                    else -> if (c.isDark) c.glassBorder else c.line
+                },
+                shape = shape,
+            )
+            .clickable(enabled = enabled) { onClick() }
+            .padding(vertical = 13.dp, horizontal = 18.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = text,
+            color = when {
+                !enabled -> c.text3
+                else -> c.accent
+            },
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
 
 /**
  * 「配置管理与导入」全屏页（v0.2.3，路由 `import_yaml`）：
@@ -218,6 +282,7 @@ fun ImportYamlScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Transparent)
+            .statusBarsPadding()
             .imePadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
@@ -282,7 +347,7 @@ fun ImportYamlScreen(
         }
         if (active) {
             Spacer(Modifier.height(8.dp))
-            QyButton(
+            ImportGlassButton(
                 text = "切回内置示例配置（保留已保存的配置档案）",
                 onClick = { onSetUseCustomYaml(false) },
                 primary = false,
@@ -383,7 +448,7 @@ fun ImportYamlScreen(
         SectionHeader(title = "本地文件导入")
         GlassGroup {
             Column(modifier = Modifier.padding(14.dp)) {
-                QyButton(
+                ImportGlassButton(
                     text = if (importing) "正在读取…" else "选择本地配置文件（.yaml / .yml / .conf / .txt）",
                     onClick = { picker.launch(arrayOf("*/*")) },
                     enabled = !importing,
@@ -416,7 +481,7 @@ fun ImportYamlScreen(
                     lineHeight = 17.sp,
                 )
                 Spacer(Modifier.height(10.dp))
-                QyButton(
+                ImportGlassButton(
                     text = if (importing) "正在保存…" else "加载默认模板",
                     onClick = onLoadDefaultTemplate,
                     enabled = !importing,
@@ -444,10 +509,10 @@ fun ImportYamlScreen(
                 )
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    QyButton(
+                    ImportGlassButton(
                         text = if (urlFetching) "正在下载解析…" else "下载并解析预览",
                         onClick = {
-                            if (url.isBlank()) return@QyButton
+                            if (url.isBlank()) return@ImportGlassButton
                             urlFetching = true
                             urlPreviewBody = null
                             scope.launch {
@@ -464,7 +529,7 @@ fun ImportYamlScreen(
                         enabled = url.isNotBlank() && !urlFetching && !importing,
                         modifier = Modifier.weight(1f),
                     )
-                    QyButton(
+                    ImportGlassButton(
                         text = if (importing) "正在导入…" else "直接下载并导入",
                         onClick = { onDownload(url.trim(), urlName) },
                         enabled = url.isNotBlank() && !importing,
@@ -514,7 +579,7 @@ fun ImportYamlScreen(
                 )
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    QyButton(
+                    ImportGlassButton(
                         text = "从剪贴板粘贴",
                         onClick = {
                             val pasted = readYamlClipboard(context)
@@ -528,7 +593,7 @@ fun ImportYamlScreen(
                         primary = false,
                         modifier = Modifier.weight(1f),
                     )
-                    QyButton(
+                    ImportGlassButton(
                         text = when {
                             pasteRecognizing -> "识别中…"
                             pasteFailed -> "识别失败，未导入"
@@ -562,9 +627,9 @@ fun ImportYamlScreen(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(c.badSoft)
-                                .border(0.5.dp, c.bad, RoundedCornerShape(12.dp))
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(c.badSoft.copy(alpha = 0.72f))
+                                .border(0.5.dp, c.bad.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
                                 .padding(12.dp),
                         ) {
                             Text(text = "识别失败：$reason", color = c.bad, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, lineHeight = 18.sp)
@@ -583,9 +648,9 @@ fun ImportYamlScreen(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(c.okSoft)
-                                .border(0.5.dp, c.ok, RoundedCornerShape(12.dp))
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(c.okSoft.copy(alpha = 0.72f))
+                                .border(0.5.dp, c.ok.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
                                 .padding(12.dp),
                         ) {
                             Text(
@@ -646,7 +711,7 @@ fun ImportYamlScreen(
         if (showRenameId != null) {
             AlertDialog(
                 onDismissRequest = { showRenameId = null },
-                containerColor = c.surface,
+                containerColor = c.surface.copy(alpha = 0.96f),
                 titleContentColor = c.text,
                 textContentColor = c.text2,
                 title = { Text(text = "重命名配置档案", fontSize = 17.sp, fontWeight = FontWeight.Bold) },
@@ -802,7 +867,7 @@ private fun ResourcePreviewCard(
             }
             if (parsed.kind != ResourceKind.UNKNOWN) {
                 Spacer(Modifier.height(10.dp))
-                QyButton(
+                ImportGlassButton(
                     text = importLabel,
                     onClick = onImport,
                     enabled = parsed.importableCount > 0,
@@ -839,6 +904,7 @@ private fun ProfileFullEditor(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Transparent)
+            .statusBarsPadding()
             .imePadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
@@ -897,13 +963,13 @@ private fun ProfileFullEditor(
         }
         Spacer(Modifier.height(12.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            QyButton(
+            ImportGlassButton(
                 text = "校验",
                 onClick = onValidate,
                 primary = false,
                 modifier = Modifier.weight(1f),
             )
-            QyButton(
+            ImportGlassButton(
                 text = "保存并覆盖",
                 onClick = onSave,
                 modifier = Modifier.weight(1f),
@@ -975,7 +1041,7 @@ private fun pasteFailureHint(text: String, parsed: ParsedResource): Pair<String,
     }
 }
 
-/** 六格式 chips：选中态用 accent 实底 + onAccent 文字，保证对比度；可点选 / 再点取消。 */
+/** 六格式 chips：UI-164 选中态改为半透明 accent 玻璃胶囊 + accent 文字与描边；可点选 / 再点取消。 */
 @Composable
 private fun ImportFormatChips(selected: String?, onSelect: (String) -> Unit) {
     val c = LocalQyColors.current
@@ -988,15 +1054,32 @@ private fun ImportFormatChips(selected: String?, onSelect: (String) -> Unit) {
                         modifier = Modifier
                             .weight(1f)
                             .clip(RoundedCornerShape(999.dp))
-                            .background(if (isSelected) c.accent else c.surface3)
-                            .border(1.dp, if (isSelected) c.accent else c.lineStrong, RoundedCornerShape(999.dp))
+                            .background(
+                                if (isSelected) {
+                                    Brush.horizontalGradient(
+                                        listOf(c.accent.copy(alpha = 0.26f), c.accent2.copy(alpha = 0.16f)),
+                                    )
+                                } else {
+                                    Brush.horizontalGradient(
+                                        listOf(
+                                            c.surface.copy(alpha = c.cardAlpha.coerceAtLeast(0.55f)),
+                                            c.surface.copy(alpha = c.cardAlpha.coerceAtLeast(0.4f)),
+                                        ),
+                                    )
+                                },
+                            )
+                            .border(
+                                0.8.dp,
+                                if (isSelected) c.accent.copy(alpha = 0.55f) else c.lineStrong,
+                                RoundedCornerShape(999.dp),
+                            )
                             .clickable { onSelect(format) }
                             .padding(horizontal = 6.dp, vertical = 8.dp),
                         contentAlignment = androidx.compose.ui.Alignment.Center,
                     ) {
                         Text(
                             text = format,
-                            color = if (isSelected) c.onAccent else c.text,
+                            color = if (isSelected) c.accent else c.text,
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,

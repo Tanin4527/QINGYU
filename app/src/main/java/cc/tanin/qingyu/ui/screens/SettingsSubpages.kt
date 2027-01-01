@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -55,12 +56,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -85,7 +88,6 @@ import cc.tanin.qingyu.ui.components.GlassGroup
 import cc.tanin.qingyu.ui.components.InfoNote
 import cc.tanin.qingyu.ui.components.NotificationPermissionBanner
 import cc.tanin.qingyu.ui.components.PillChip
-import cc.tanin.qingyu.ui.components.QyButton
 import cc.tanin.qingyu.ui.components.QyField
 import cc.tanin.qingyu.ui.components.QyProgress
 import cc.tanin.qingyu.ui.components.QySwitch
@@ -99,7 +101,6 @@ import cc.tanin.qingyu.ui.components.glassGroupItem
 import cc.tanin.qingyu.ui.components.rememberQyHaptics
 import cc.tanin.qingyu.ui.theme.LocalQyColors
 import cc.tanin.qingyu.ui.theme.QyColors
-import cc.tanin.qingyu.ui.theme.onAccentFor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.Locale
@@ -117,6 +118,67 @@ private fun subBadgeSlate(c: QyColors) = c.text3 to c.text2
 private fun subBadgeTeal(c: QyColors) = subBadge(c, c.accent2)
 private fun subBadgeOrange(c: QyColors) = subBadge(c, c.warn)
 private fun subBadgeRed(c: QyColors) = subBadge(c, c.bad)
+
+/**
+ * UI-164：老子页本地液态玻璃胶囊按钮。QyButton 主按钮为 accent 实底满宽
+ * （Glass.kt 不在本单 filesTouched），故在本文件内以半透明 accent 渐变 +
+ * 描边 + 胶囊圆角替代生硬大蓝实底，透出全局 QyGlassBackdrop 光晕；
+ * 次级为半透明 surface 玻璃。字重 SemiBold、留白与主按钮统一。
+ */
+@Composable
+private fun SettingsGlassButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    primary: Boolean = true,
+    enabled: Boolean = true,
+) {
+    val c = LocalQyColors.current
+    val shape = RoundedCornerShape(999.dp)
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(
+                when {
+                    !enabled -> Brush.horizontalGradient(
+                        listOf(c.surface3.copy(alpha = 0.55f), c.surface3.copy(alpha = 0.4f)),
+                    )
+                    primary -> Brush.horizontalGradient(
+                        listOf(c.accent.copy(alpha = 0.26f), c.accent2.copy(alpha = 0.16f)),
+                    )
+                    else -> Brush.horizontalGradient(
+                        listOf(
+                            c.surface.copy(alpha = c.cardAlpha.coerceAtLeast(0.55f)),
+                            c.surface.copy(alpha = c.cardAlpha.coerceAtLeast(0.4f)),
+                        ),
+                    )
+                },
+            )
+            .border(
+                width = 0.8.dp,
+                color = when {
+                    !enabled -> c.line
+                    primary -> c.accent.copy(alpha = 0.55f)
+                    else -> if (c.isDark) c.glassBorder else c.line
+                },
+                shape = shape,
+            )
+            .clickable(enabled = enabled) { onClick() }
+            .padding(vertical = 13.dp, horizontal = 18.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = text,
+            color = when {
+                !enabled -> c.text3
+                else -> c.accent
+            },
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
 
 private val ThemeOptions = listOf("auto", "light", "dark")
 private val ThemeLabels = listOf("跟随系统", "浅色", "深色")
@@ -141,6 +203,7 @@ fun AppIconScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Transparent)
+            .statusBarsPadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
             .padding(top = 8.dp, bottom = 24.dp),
@@ -176,6 +239,7 @@ fun AppearanceThemeScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Transparent)
+            .statusBarsPadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
             .padding(top = 8.dp, bottom = 24.dp),
@@ -290,6 +354,7 @@ fun NetworkSwitchesScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Transparent)
+            .statusBarsPadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
             .padding(top = 8.dp, bottom = 24.dp),
@@ -409,6 +474,7 @@ fun PerAppScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Transparent)
+            .statusBarsPadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
             .padding(top = 8.dp, bottom = 24.dp),
@@ -464,7 +530,8 @@ fun WifiAutoScreen(
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Transparent),
+            .background(Color.Transparent)
+            .statusBarsPadding(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
     ) {
         item(key = "topbar", contentType = "header") {
@@ -632,7 +699,7 @@ private fun WifiAddSsidDialog(onDismiss: () -> Unit, onConfirm: (String, String)
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = c.surface,
+        containerColor = c.surface.copy(alpha = 0.96f),
         titleContentColor = c.text,
         title = { Text(text = "添加 Wi-Fi 规则", fontSize = 17.sp, fontWeight = FontWeight.Bold) },
         text = {
@@ -698,6 +765,7 @@ fun SoftwareUpdateScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Transparent)
+            .statusBarsPadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
             .padding(top = 8.dp, bottom = 24.dp),
@@ -720,7 +788,7 @@ fun SoftwareUpdateScreen(
                 Spacer(Modifier.height(10.dp))
                 Text(text = updateSubtitle(updateState), color = c.text2, fontSize = 13.sp, lineHeight = 18.sp)
                 Spacer(Modifier.height(14.dp))
-                QyButton(
+                SettingsGlassButton(
                     text = when (updateState) {
                         is UpdateUiState.Checking -> "正在检查…"
                         is UpdateUiState.Downloading -> "正在下载 ${(updateState.progress * 100).toInt()}%"
@@ -997,7 +1065,7 @@ private fun UpdateDialog(
     }
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = c.surface,
+        containerColor = c.surface.copy(alpha = 0.96f),
         titleContentColor = c.text,
         title = { Text(text = title, fontSize = 17.sp, fontWeight = FontWeight.Bold) },
         text = {
@@ -1150,6 +1218,7 @@ fun DataResetScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Transparent)
+            .statusBarsPadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
             .padding(top = 8.dp, bottom = 24.dp),
@@ -1232,7 +1301,7 @@ fun DataResetScreen(
                     )
                     Spacer(Modifier.height(12.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        QyButton(
+                        SettingsGlassButton(
                             text = "取消",
                             onClick = { armed = false },
                             primary = false,
@@ -1261,16 +1330,27 @@ private fun DangerButton(
     modifier: Modifier = Modifier,
 ) {
     val c = LocalQyColors.current
-    val shape = RoundedCornerShape(14.dp)
+    // UI-164：危险按钮同步液态玻璃胶囊（bad 半透明渐变 + 描边），不再实色满底。
+    val shape = RoundedCornerShape(999.dp)
     Box(
         modifier = modifier
             .clip(shape)
-            .background(c.bad)
-            .border(0.5.dp, Color.Transparent, shape)
+            .background(
+                Brush.horizontalGradient(
+                    listOf(c.bad.copy(alpha = 0.22f), c.bad.copy(alpha = 0.13f)),
+                ),
+            )
+            .border(0.8.dp, c.bad.copy(alpha = 0.55f), shape)
             .clickable { onClick() }
-            .padding(vertical = 13.dp, horizontal = 12.dp),
+            .padding(vertical = 13.dp, horizontal = 18.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(text = text, color = onAccentFor(c.bad), fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        Text(
+            text = text,
+            color = c.bad,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold,
+            textAlign = TextAlign.Center,
+        )
     }
 }
