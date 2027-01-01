@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import cc.tanin.qingyu.BuildConfig
 import cc.tanin.qingyu.core.engine.DiagLog
 import cc.tanin.qingyu.core.engine.MihomoRuntime
 import cc.tanin.qingyu.core.model.AppState
@@ -21,6 +22,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -124,6 +126,13 @@ object UpdateManager {
 
     const val REPO = "Tanin4527/QINGYU"
     const val LATEST_RELEASE_URL = "https://api.github.com/repos/$REPO/releases/latest"
+
+    /** Beta 预览版通道（BuildConfig.UPDATE_CHANNEL == "beta"）：只列 Pre-release，绝不回落到正式版。 */
+    const val UPDATE_CHANNEL_BETA = "beta"
+
+    /** 预览版 tag 前缀与 GitHub Releases 列表接口（每页 15 条，覆盖全部 v0.4.0-preview.uiN）。 */
+    const val BETA_PREVIEW_TAG_PREFIX = "v0.4.0-preview.ui"
+    const val BETA_RELEASES_API_URL = "https://api.github.com/repos/$REPO/releases?per_page=15"
 
     /** 网页版 releases/latest：GitHub 返回 302 → /releases/tag/<tag>，不消耗 API 匿名配额。 */
     const val RELEASES_LATEST_PAGE_URL = "https://github.com/$REPO/releases/latest"
@@ -301,13 +310,68 @@ object UpdateManager {
 
     // ------------------------------------------------------------ 资产选择
 
-    /** 从 Release 资源里挑安装包：只认 `.apk`，优先文件名不带 debug 的（release 包），其次含 release 的。 */
+    /** 从 Release 资源里挑安装包：只认 `.apk`，优先 Beta 预览包（含 coexist / beta），其次文件名不带 debug 的（release 包），再其次含 release 的。 */
     fun pickApkAsset(assets: List<GithubAsset>): GithubAsset? {
         val apks = assets.filter { it.name.endsWith(".apk", ignoreCase = true) && it.browser_download_url.isNotBlank() }
         if (apks.isEmpty()) return null
+        val betaPreview = apks.filter {
+            it.name.contains("coexist", ignoreCase = true) || it.name.contains("beta", ignoreCase = true)
+        }
+        if (betaPreview.isNotEmpty()) {
+            return betaPreview.firstOrNull { it.name.contains("coexist", ignoreCase = true) } ?: betaPreview.first()
+        }
         val nonDebug = apks.filter { !it.name.contains("debug", ignoreCase = true) }
         val pool = nonDebug.ifEmpty { apks }
         return pool.firstOrNull { it.name.contains("release", ignoreCase = true) } ?: pool.first()
+    }
+
+    // ------------------------------------------------------------ Beta 预览版通道解析 / 选择（纯函数，可单测）
+
+    /** 当前安装包是否走 Beta 预览版更新通道（由 BuildConfig.UPDATE_CHANNEL 写入）。 */
+    fun isBetaChannel(): Boolean = BuildConfig.UPDATE_CHANNEL == UPDATE_CHANNEL_BETA
+
+    /** 当前内置的预览版标签（BuildConfig.BETA_PREVIEW_TAG，如 v0.4.0-preview.ui3）。 */
+    fun currentBetaPreviewTag(): String = BuildConfig.BETA_PREVIEW_TAG
+
+    /** 解析预览版 tag 的 ui 序号：`v0.4.0-preview.ui3` → 3；不符合格式返回 null。 */
+    fun parseBetaPreviewUi(tag: String): Int? {
+        val m = Regex("^v0\\.4\\.0-preview\\.ui(\\d+)$").matchEntire(tag.trim()) ?: return null
+        return m.groupValues[1].toIntOrNull()
+    }
+
+    /** 远端预览版是否严格新于当前内置预览版（按 ui 序号数值比较：ui10 > ui3）。 */
+    fun isNewerBetaPreview(remoteTag: String, currentTag: String): Boolean {
+        val remote = parseBetaPreviewUi(remoteTag) ?: return false
+        val current = parseBetaPreviewUi(currentTag) ?: return false
+        return remote > current
+    }
+
+    /** 是否为可用的预览版条目：非 draft、prerelease、tag 为 v0.4.0-preview.uiN 且带 .apk 资产。 */
+    fun isBetaPreviewRelease(release: GithubRelease): Boolean =
+        !release.draft &&
+            release.prerelease &&
+            release.tag_name.trim().startsWith(BETA_PREVIEW_TAG_PREFIX) &&
+            parseBetaPreviewUi(release.tag_name) != null &&
+            pickBetaApkAsset(release.assets) != null
+
+    /** 从 /releases 列表里挑出 ui 序号最大的可用预览版；没有可用条目返回 null。 */
+    fun pickLatestBetaPreview(releases: List<GithubRelease>): GithubRelease? =
+        releases.filter { isBetaPreviewRelease(it) }
+            .maxByOrNull { parseBetaPreviewUi(it.tag_name) ?: -1 }
+
+    /** 从资产里挑 Beta 预览版安装包：只认 .apk，优先文件名含 coexist，其次含 beta。 */
+    fun pickBetaApkAsset(assets: List<GithubAsset>): GithubAsset? {
+        val apks = assets.filter { it.name.endsWith(".apk", ignoreCase = true) && it.browser_download_url.isNotBlank() }
+        if (apks.isEmpty()) return null
+        val preferred = apks.filter {
+            it.name.contains("coexist", ignoreCase = true) || it.name.contains("beta", ignoreCase = true)
+        }
+        val pool = preferred.ifEmpty {
+            apks.filter { !it.name.contains("debug", ignoreCase = true) }.ifEmpty { apks }
+        }
+        return pool.firstOrNull { it.name.contains("coexist", ignoreCase = true) }
+            ?: pool.firstOrNull { it.name.contains("beta", ignoreCase = true) }
+            ?: pool.first()
     }
 
     // ------------------------------------------------------------ 检查更新
@@ -328,6 +392,10 @@ object UpdateManager {
     ): Result<GithubRelease> =
         withContext(Dispatchers.IO) {
             runCatching {
+                // Beta 预览版通道：只查 Pre-release 的 v0.4.0-preview.uiN，绝不请求正式版 releases/latest
+                if (isBetaChannel()) {
+                    return@runCatching fetchLatestBetaPreview(currentVersion, config)
+                }
                 val proxyReachable = LocalProxy.isListening()
                 val plan = UpdateRoutePlanner.plan(
                     channel = config.channel,
@@ -554,6 +622,72 @@ object UpdateManager {
         throw last ?: IllegalStateException("检查更新失败：未知网络错误")
     }
 
+    /**
+     * Beta 预览版通道（BuildConfig.UPDATE_CHANNEL == "beta"）：
+     * 只请求 `api.github.com/repos/<repo>/releases?per_page=15`（遵守所选下载通道与 gh-proxy 镜像前缀），
+     * 过滤 draft=false && prerelease=true && tag 为 v0.4.0-preview.ui<N> 且带 APK 的条目，
+     * 按 ui<N> 数值取最新一条。绝不请求正式版 releases/latest。
+     */
+    private fun fetchLatestBetaPreview(currentVersion: String, config: UpdateDownloadConfig): GithubRelease {
+        val proxyReachable = LocalProxy.isListening()
+        val plan = UpdateRoutePlanner.plan(
+            channel = config.channel,
+            proxyReachable = proxyReachable,
+            selectedMirrorId = config.selectedMirrorId,
+            customMirrorUrl = config.customMirrorUrl,
+            mirrorOrder = config.mirrorOrder,
+        )
+        if (plan.isEmpty()) {
+            error(
+                UpdateRoutePlanner.emptyPlanMessage(
+                    config.channel, proxyReachable, config.selectedMirrorId, config.customMirrorUrl,
+                ) ?: "没有可用的预览版检查通道"
+            )
+        }
+        val errors = ArrayList<String>()
+        val deadlineNs = System.nanoTime() + 30_000_000_000L
+        for ((idx, route) in plan.withIndex()) {
+            if (idx > 0 && System.nanoTime() > deadlineNs) break
+            val apiUrl = urlFor(route, BETA_RELEASES_API_URL)
+            if (apiUrl == null) {
+                errors += "${route.label}：镜像地址无效"
+                continue
+            }
+            val request = Request.Builder()
+                .url(apiUrl)
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "QingYu/$currentVersion (Android)")
+                .build()
+            val attempt = runCatching {
+                clientFor(route, quick = true).newCall(request).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    when {
+                        resp.code == 404 -> error("仓库里还没有已发布的预览版")
+                        resp.code == 403 || resp.code == 429 ->
+                            error("GitHub 访问受限（HTTP ${resp.code}），请稍后再试")
+                        !resp.isSuccessful -> error("检查预览版更新失败：HTTP ${resp.code}")
+                    }
+                    val releases = json.decodeFromString(ListSerializer(GithubRelease.serializer()), body)
+                    pickLatestBetaPreview(releases) ?: error("预览版通道暂无可用的预览版安装包")
+                }
+            }
+            val release = attempt.getOrNull()
+            if (release != null) {
+                if (idx > 0) DiagLog.add("UPDATE", "检查预览版更新：通过${route.label}通道获取到最新预览版 ${release.tag_name}")
+                return release
+            }
+            val reason = attempt.exceptionOrNull()?.message ?: "未知错误"
+            errors += "${route.label}：$reason"
+            DiagLog.add("UPDATE", "检查预览版更新（${config.channel.label}）：${route.label}通道失败（$reason），尝试下一条通道")
+        }
+        when {
+            errors.any { isRateLimited(it) } -> error("GitHub 访问受限（HTTP 403），请稍后再试")
+            errors.size == 1 -> error(errors[0])
+            errors.isNotEmpty() -> error("检查预览版更新失败：${errors.joinToString("；")}")
+            else -> error("检查预览版更新失败：未知网络错误")
+        }
+    }
+
     private fun friendlyCheckError(e: Throwable): String {
         val raw = e.message?.trim().orEmpty()
         return when {
@@ -700,8 +834,13 @@ object UpdateManager {
             return null
         }
         val tag = meta.tag.trim()
-        // 版本已经装上（currentVersion >= tag）或元数据无效：旧包与元数据一并清掉
-        if (!isNewerVersion(tag, currentVersion)) {
+        // 版本已经装上（Beta 预览通道按 ui 序号比较，正式版按语义版本比较）或元数据无效：旧包与元数据一并清掉
+        val pendingNewer = if (isBetaChannel()) {
+            isNewerBetaPreview(tag, currentBetaPreviewTag())
+        } else {
+            isNewerVersion(tag, currentVersion)
+        }
+        if (!pendingNewer) {
             clearPendingUpdate(context)
             return null
         }
