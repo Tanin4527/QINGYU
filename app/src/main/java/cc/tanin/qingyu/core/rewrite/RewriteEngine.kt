@@ -333,7 +333,7 @@ class RewriteEngine(
 
         /** 1×1 透明 GIF（43 字节）。 */
         private val TINY_GIF_BYTES: ByteArray = Base64.getDecoder()
-            .decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
+            .decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==")
 
         /**
          * 把 [template] 展开后拼回 [input] 的匹配区间之外部分：
