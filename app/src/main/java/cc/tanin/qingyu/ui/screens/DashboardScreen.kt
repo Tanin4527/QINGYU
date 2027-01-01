@@ -1,7 +1,10 @@
 package cc.tanin.qingyu.ui.screens
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
@@ -11,6 +14,7 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -289,6 +293,8 @@ fun DashboardScreen(
         }
     }
 
+    // UI-159：根容器保持全透明，不铺实色底，透出 NavHost 层 QyGlassBackdrop 光晕；
+    // 卡片本身仍用 surface×cardAlpha 的玻璃面，深浅色均无割裂底色块。
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -439,7 +445,7 @@ fun DashboardScreen(
                 title = "规则集",
                 count = state.ruleSets.size,
                 icon = Icons.Rounded.Layers,
-                iconTint = Color(0xFF7C3AED),
+                iconTint = c.accent2,
                 modifier = Modifier.weight(1f),
                 onClick = onGoRules,
             )
@@ -733,7 +739,7 @@ private fun TrafficChartCard(
             Box(
                 modifier = Modifier
                     .clip(RoundedCornerShape(999.dp))
-                    .background(c.surface2)
+                    .background(c.surface2.copy(alpha = 0.68f))
                     .border(Dp.Hairline, c.line, RoundedCornerShape(999.dp))
                     .clickable { onToggleChart() }
                     .padding(horizontal = 10.dp, vertical = 5.dp),
@@ -879,10 +885,23 @@ private fun HeroCard(
                     connecting -> "连接中…"
                     else -> "未连接"
                 }
+                // UI-159：状态胶囊底色/字色随连接态平滑过渡，宽度变化（未连接→已连接·时长）
+                // 由 animateContentSize 缓动，不再硬切跳变。
+                val animatedStatusBg by animateColorAsState(
+                    targetValue = statusBg,
+                    animationSpec = tween(280),
+                    label = "statusCapsuleBg",
+                )
+                val animatedStatusFg by animateColorAsState(
+                    targetValue = statusFg,
+                    animationSpec = tween(280),
+                    label = "statusCapsuleFg",
+                )
                 Row(
                     modifier = Modifier
+                        .animateContentSize(animationSpec = tween(280))
                         .clip(RoundedCornerShape(999.dp))
-                        .background(statusBg)
+                        .background(animatedStatusBg)
                         .padding(horizontal = 10.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -890,12 +909,12 @@ private fun HeroCard(
                         Modifier
                             .size(7.dp)
                             .clip(CircleShape)
-                            .background(statusFg),
+                            .background(animatedStatusFg),
                     )
                     Spacer(Modifier.width(6.dp))
                     Text(
                         text = statusLabel,
-                        color = statusFg,
+                        color = animatedStatusFg,
                         style = TabularStyle.copy(fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold),
                         maxLines = 1,
                     )
@@ -968,15 +987,15 @@ private fun HeroCard(
                 if (transitioning) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(24.dp),
-                        color = if (connected) Color.White else c.accent,
-                        trackColor = if (connected) Color.White.copy(alpha = 0.25f) else c.accent.copy(alpha = 0.22f),
+                        color = if (connected) c.onAccent else c.accent,
+                        trackColor = if (connected) c.onAccent.copy(alpha = 0.25f) else c.accent.copy(alpha = 0.22f),
                         strokeWidth = 3.dp,
                     )
                 } else {
                     Icon(
                         imageVector = Icons.Filled.PowerSettingsNew,
                         contentDescription = "连接开关",
-                        tint = if (connected) Color.White else c.text2,
+                        tint = if (connected) c.onAccent else c.text2,
                         modifier = Modifier.size(26.dp),
                     )
                 }
@@ -1025,6 +1044,8 @@ private fun HeroCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                // UI-159：WAN↔LAN 内容高度差由 animateContentSize 平滑过渡。
+                .animateContentSize(animationSpec = tween(280))
                 .clip(innerShape)
                 .background(innerBg)
                 .border(Dp.Hairline, c.glassBorder, innerShape)
@@ -1044,12 +1065,19 @@ private fun HeroCard(
                         .padding(horizontal = 2.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = if (showLan) "LAN" else "WAN",
-                        color = c.text2,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
+                    AnimatedContent(
+                        targetState = showLan,
+                        transitionSpec = {
+                            fadeIn(animationSpec = tween(220)) togetherWith fadeOut(animationSpec = tween(160))
+                        },
+                    ) { lan ->
+                        Text(
+                            text = if (lan) "LAN" else "WAN",
+                            color = c.text2,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
                     Spacer(Modifier.width(4.dp))
                     Icon(
                         imageVector = Icons.Rounded.SwapHoriz,
@@ -1093,7 +1121,15 @@ private fun HeroCard(
 
             Spacer(Modifier.height(10.dp))
 
-            if (showLan) {
+            // UI-159：WAN↔LAN 卡片内容交叉淡入淡出切换，不再硬切。
+            AnimatedContent(
+                targetState = showLan,
+                transitionSpec = {
+                    fadeIn(animationSpec = tween(260)) togetherWith fadeOut(animationSpec = tween(180))
+                },
+            ) { lan ->
+              Column {
+            if (lan) {
                 WanKvRow(
                     label = "IP",
                     value = lanInfo?.ipv4 ?: "未检测到内网 IP",
@@ -1143,6 +1179,8 @@ private fun HeroCard(
                     isMono = false,
                     onClick = { if (connected) onExitClick() else onWanDetail() },
                 )
+            }
+              }
             }
         }
 
@@ -1316,7 +1354,7 @@ private fun LoonStatCard(
                 modifier = Modifier
                     .size(22.dp)
                     .clip(CircleShape)
-                    .background(c.surface3),
+                    .background(c.surface3.copy(alpha = 0.72f)),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(text = "›", color = c.text2, fontSize = 14.sp, fontWeight = FontWeight.Bold)
@@ -1338,7 +1376,7 @@ private fun LoonStatCard(
                 Icon(
                     imageVector = icon,
                     contentDescription = title,
-                    tint = Color.White,
+                    tint = c.onAccent,
                     modifier = Modifier.size(16.dp),
                 )
             }
@@ -1405,7 +1443,7 @@ private fun PublicIpDetailDialog(
                     modifier = Modifier
                         .size(30.dp)
                         .clip(CircleShape)
-                        .background(c.surface3)
+                        .background(c.surface3.copy(alpha = 0.72f))
                         .clickable { onDismiss() },
                     contentAlignment = Alignment.Center,
                 ) {
@@ -1491,7 +1529,7 @@ private fun PublicIpDetailDialog(
                                 .fillMaxWidth()
                                 .height(8.dp)
                                 .clip(RoundedCornerShape(999.dp))
-                                .background(c.surface3),
+                                .background(c.surface3.copy(alpha = 0.72f)),
                         ) {
                             val score = p.purityScore
                             if (score != null) {
@@ -1567,7 +1605,7 @@ private fun PublicIpDetailDialog(
                     modifier = Modifier
                         .weight(1f)
                         .clip(RoundedCornerShape(999.dp))
-                        .background(c.surface3)
+                        .background(c.surface3.copy(alpha = 0.72f))
                         .clickable(enabled = probe != null) {
                             if (probe != null) {
                                 clipboard.setText(AnnotatedString(probeSummary(probe)))
@@ -1609,21 +1647,21 @@ private fun PublicIpDetailDialog(
                         if (loading) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(16.dp),
-                                color = Color.White,
+                                color = c.onAccent,
                                 strokeWidth = 2.dp,
                             )
                         } else {
                             Icon(
                                 imageVector = Icons.Rounded.Refresh,
                                 contentDescription = null,
-                                tint = Color.White,
+                                tint = c.onAccent,
                                 modifier = Modifier.size(16.dp),
                             )
                         }
                         Spacer(Modifier.width(6.dp))
                         Text(
                             text = if (loading) "探测中…" else "重新探测",
-                            color = Color.White,
+                            color = c.onAccent,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
@@ -1684,7 +1722,7 @@ private fun LanDetailDialog(
                     modifier = Modifier
                         .size(30.dp)
                         .clip(CircleShape)
-                        .background(c.surface3)
+                        .background(c.surface3.copy(alpha = 0.72f))
                         .clickable { onDismiss() },
                     contentAlignment = Alignment.Center,
                 ) {
@@ -1728,7 +1766,7 @@ private fun LanDetailDialog(
                     modifier = Modifier
                         .weight(1f)
                         .clip(RoundedCornerShape(999.dp))
-                        .background(c.surface3)
+                        .background(c.surface3.copy(alpha = 0.72f))
                         .clickable(enabled = lanInfo?.ipv4 != null) {
                             lanInfo?.ipv4?.let {
                                 clipboard.setText(AnnotatedString(it))
@@ -1754,7 +1792,7 @@ private fun LanDetailDialog(
                         .padding(vertical = 12.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text(text = "局域网共享设置", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    Text(text = "局域网共享设置", color = c.onAccent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
@@ -1953,7 +1991,7 @@ private fun SpeedChart(chartType: String, active: Boolean, history: List<Traffic
     Box(
         modifier = modifier
             .clip(SpeedShape)
-            .background(c.surface2)
+            .background(c.surface2.copy(alpha = 0.55f))
             .border(Dp.Hairline, c.line, SpeedShape)
             .drawBehind {
                 val pad = 6.dp.toPx()
