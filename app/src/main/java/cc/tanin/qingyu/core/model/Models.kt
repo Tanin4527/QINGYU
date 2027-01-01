@@ -463,6 +463,12 @@ data class GeneralConfig(
      * 端口/TUN 释放；关闭时仅记录日志，控制器端口走 CTRL-56 动态空闲端口避让。
      */
     val exclusiveTakeover: Boolean = false,
+    /**
+     * FIX-180：统一延迟（mihomo `unified-delay`，默认开，旧 JSON 缺字段回落 true；
+     * 已显式保存的 true/false 按原值保留）。开启后延迟测试扣除握手等固定开销，
+     * 各节点延迟更可比；由 YamlExporter 输出顶级 `unified-delay: true/false` 真实生效。
+     */
+    val unifiedDelay: Boolean = true,
 ) {
     companion object {
         const val DEFAULT_BYPASS_TUN =
