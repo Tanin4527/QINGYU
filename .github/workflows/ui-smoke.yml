@@ -106,6 +106,24 @@ jobs:
           echo "PKG=$PKG"
           printf '%s\n' "$PACKAGES" | grep -qx "package:${PKG}"
 
+          # 屏幕尺寸（pixel_6 = 1080x2400，这里动态取，滑动手势按比例算坐标）
+          SIZE="$(adb shell wm size | tr -d '\r' | sed -n 's/.*: \([0-9]*\)x\([0-9]*\).*/\1 \2/p' | head -n 1 || true)"
+          if [ -z "$SIZE" ]; then SIZE="1080 2400"; fi
+          W="${SIZE%% *}"
+          H="${SIZE##* }"
+          CX=$((W / 2))
+          SWIPE_DOWN_Y=$((H * 72 / 100))
+          SWIPE_UP_Y=$((H * 26 / 100))
+          echo "Screen ${W}x${H}"
+
+          # QA-179 修复：抑制系统 ANR / 崩溃弹窗（如 Pixel Launcher isn't responding 遮罩），并关闭过场动画
+          adb shell settings put global hide_error_dialogs 1 || true
+          adb shell settings put global window_animation_scale 0.0 || true
+          adb shell settings put global transition_animation_scale 0.0 || true
+          adb shell settings put global animator_duration_scale 0.0 || true
+          echo "hide_error_dialogs=$(adb shell settings get global hide_error_dialogs | tr -d '\r')"
+          adb shell wm dismiss-keyguard || true
+
           # 启动主界面并等首帧稳定
           adb shell am start -W -n "${PKG}/.MainActivity"
           sleep 5
@@ -117,13 +135,9 @@ jobs:
             adb pull "/sdcard/${name}.png" "artifacts/screens/${name}.png" > /dev/null
           }
 
-          # 通过 uiautomator 文本定位点按，找不到返回 1（由调用方决定跳过，不让冒烟假失败）
-          tap_text() {
-            local label="$1"
-            adb shell uiautomator dump /sdcard/ui-dump.xml > /dev/null 2>&1 || return 1
-            adb pull /sdcard/ui-dump.xml artifacts/ui-dump.xml > /dev/null 2>&1 || return 1
-            local xy
-            xy="$(python3 - "$label" artifacts/ui-dump.xml <<'PY'
+          # 在 uiautomator dump 里找 text / content-desc 匹配的控件中心点
+          # 匹配优先级：完全相等（text 或 content-desc）→ 分隔后整词相等 → 包含；同级优先可点击、面积更小
+          cat > /tmp/find_xy.py <<'PY'
           import re
           import sys
           import xml.etree.ElementTree as ET
@@ -133,47 +147,205 @@ jobs:
               root = ET.parse(path).getroot()
           except Exception:
               sys.exit(1)
+
+          bounds_re = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
+
+          def center(node):
+              m = bounds_re.match(node.get("bounds") or "")
+              if not m:
+                  return None
+              x1, y1, x2, y2 = map(int, m.groups())
+              if x2 <= x1 or y2 <= y1:
+                  return None
+              return (x1 + x2) // 2, (y1 + y2) // 2, (x2 - x1) * (y2 - y1)
+
+          def tokens(value):
+              return [t.strip() for t in re.split(r"[,\n，、·|]", value or "") if t.strip()]
+
+          best = None
           for node in root.iter("node"):
-              if node.get("text") == label or node.get("content-desc") == label:
-                  m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds") or "")
-                  if m:
-                      x1, y1, x2, y2 = map(int, m.groups())
-                      print((x1 + x2) // 2, (y1 + y2) // 2)
-                      sys.exit(0)
-          sys.exit(1)
+              texts = [node.get("text") or "", node.get("content-desc") or ""]
+              exact = any(t == label for t in texts)
+              token = any(label in tokens(t) for t in texts)
+              partial = any(label in t for t in texts if t)
+              if not (exact or token or partial):
+                  continue
+              c = center(node)
+              if c is None:
+                  continue
+              clickable = node.get("clickable") == "true"
+              tier = 0 if exact else (1 if token else 2)
+              key = (tier, 0 if clickable else 1, c[2])
+              if best is None or key < best[0]:
+                  best = (key, c[0], c[1])
+
+          if best is None:
+              sys.exit(1)
+          print(best[1], best[2])
           PY
-          )" || return 1
+
+          dump_ui() {
+            local out="$1"
+            local i=0
+            while [ $i -lt 3 ]; do
+              if adb shell uiautomator dump /sdcard/ui-dump.xml > /dev/null 2>&1; then
+                if adb pull /sdcard/ui-dump.xml "$out" > /dev/null 2>&1 && [ -s "$out" ]; then
+                  return 0
+                fi
+              fi
+              i=$((i + 1))
+              sleep 1
+            done
+            return 1
+          }
+
+          # 通过 uiautomator 文本定位点按，找不到返回 1（由调用方决定跳过，不让冒烟假失败）
+          tap_text() {
+            local label="$1"
+            local xy=""
+            if dump_ui artifacts/ui-dump.xml; then
+              xy="$(python3 /tmp/find_xy.py "$label" artifacts/ui-dump.xml || true)"
+            fi
+            if [ -z "$xy" ]; then
+              sleep 2
+              if dump_ui artifacts/ui-dump.xml; then
+                xy="$(python3 /tmp/find_xy.py "$label" artifacts/ui-dump.xml || true)"
+              fi
+            fi
+            if [ -z "$xy" ]; then
+              return 1
+            fi
             local x y
             x="${xy%% *}"
             y="${xy##* }"
+            echo "tap ${label} @ ${x},${y}"
             adb shell input tap "$x" "$y"
             sleep 2
             return 0
           }
 
+          # 清理系统弹窗（ANR「isn't responding」/「Close app」/「Wait」等，packages=android）：
+          # 优先点 Close app，找不到就按返回键 / 菜单键收起，最多重试 6 次
+          dismiss_system_dialogs() {
+            local tries=0
+            while [ $tries -lt 6 ]; do
+              if ! dump_ui artifacts/ui-dialog-check.xml; then
+                sleep 1
+                tries=$((tries + 1))
+                continue
+              fi
+              local is_dialog=0
+              if grep -q 'package="android"' artifacts/ui-dialog-check.xml \
+                && grep -qE "isn't responding|isn't Responding|Close app|Wait" artifacts/ui-dialog-check.xml; then
+                is_dialog=1
+              fi
+              if [ "$is_dialog" -eq 0 ]; then
+                return 0
+              fi
+              echo "::warning::检测到系统弹窗（第 $((tries + 1)) 次），自动清理"
+              local xy=""
+              xy="$(python3 /tmp/find_xy.py "Close app" artifacts/ui-dialog-check.xml || true)"
+              if [ -n "$xy" ]; then
+                adb shell input tap "${xy%% *}" "${xy##* }" || true
+              else
+                adb shell input keyevent 4 || true
+                sleep 1
+                adb shell input keyevent 82 || true
+              fi
+              sleep 2
+              tries=$((tries + 1))
+            done
+            adb shell input keyevent 4 || true
+            sleep 1
+            adb shell input keyevent 82 || true
+            return 0
+          }
+
+          ensure_app_foreground() {
+            if ! adb shell dumpsys activity activities 2>/dev/null | grep -qE "ResumedActivity.*${PKG}/"; then
+              echo "轻羽不在前台，重新拉起 ${PKG}/.MainActivity"
+              adb shell am start -W -n "${PKG}/.MainActivity" || true
+              sleep 3
+            fi
+          }
+
+          scroll_down() {
+            local i=0
+            while [ $i -lt 4 ]; do
+              adb shell input swipe "$CX" "$SWIPE_DOWN_Y" "$CX" "$SWIPE_UP_Y" 250
+              sleep 1
+              i=$((i + 1))
+            done
+            sleep 1
+          }
+
+          scroll_up() {
+            local i=0
+            while [ $i -lt 4 ]; do
+              adb shell input swipe "$CX" "$SWIPE_UP_Y" "$CX" "$SWIPE_DOWN_Y" 250
+              sleep 1
+              i=$((i + 1))
+            done
+            sleep 1
+          }
+
+          # 启动后先清弹窗，再确认前台是轻羽
+          dismiss_system_dialogs
+          ensure_app_foreground
+          sleep 1
+
           # 01 仪表盘（首页）
           shot 01-dashboard
 
-          # 02 策略
+          # 01b 仪表盘滚到底部，核验悬浮底栏 84dp 安全留白（末项不被底栏遮挡）
+          scroll_down
+          shot 01b-dashboard-bottom
+          scroll_up
+
+          # 02 策略（底栏）
           tap_text "策略" || echo "::warning::未找到「策略」入口，截图可能停留在首页"
+          sleep 1
           shot 02-policy
 
-          # 03 设置
+          # 03 设置（底栏）
           tap_text "设置" || echo "::warning::未找到「设置」入口"
+          sleep 1
           shot 03-settings
 
-          # 04 节点 / 05 规则：回到仪表盘后从统计卡子页进入（NODES-140 后不在底栏）
+          # 04 节点 / 05 规则集：NODES-140 后不在底栏，从仪表盘三联统计卡（节点 / 策略组 / 规则集）进入子页
           tap_text "仪表盘" || true
-          tap_text "节点" && shot 04-nodes || echo "::warning::未找到「节点」入口，跳过 04-nodes"
-          adb shell input keyevent KEYCODE_BACK
           sleep 1
+          if tap_text "节点"; then
+            sleep 1
+            shot 04-nodes
+            adb shell input keyevent 4
+            sleep 2
+          else
+            echo "::warning::未找到「节点」入口，跳过 04-nodes"
+          fi
+
           tap_text "仪表盘" || true
-          tap_text "规则" && shot 05-rules || echo "::warning::未找到「规则」入口，跳过 05-rules"
+          sleep 1
+          if tap_text "规则集" || tap_text "规则"; then
+            sleep 1
+            shot 05-rules
+            adb shell input keyevent 4
+            sleep 1
+          else
+            echo "::warning::未找到「规则集」入口，跳过 05-rules"
+          fi
 
           # 掉帧报告（framestats 原始行 + 汇总）与末尾日志
           adb shell dumpsys gfxinfo "$PKG" framestats > artifacts/gfxinfo-framestats.txt || true
           adb shell dumpsys gfxinfo "$PKG" > artifacts/gfxinfo-summary.txt || true
-          adb logcat -d -t 300 > artifacts/logcat-tail.txt || true
+          adb logcat -d -t 500 > artifacts/logcat-tail.txt || true
+          {
+            echo "hide_error_dialogs=$(adb shell settings get global hide_error_dialogs | tr -d '\r')"
+            echo "window_animation_scale=$(adb shell settings get global window_animation_scale | tr -d '\r')"
+            echo "transition_animation_scale=$(adb shell settings get global transition_animation_scale | tr -d '\r')"
+            echo "animator_duration_scale=$(adb shell settings get global animator_duration_scale | tr -d '\r')"
+            adb shell dumpsys window | grep -E "mCurrentFocus|mFocusedApp" || true
+          } > artifacts/device-state.txt || true
 
           test -s artifacts/screens/01-dashboard.png
           ls -lh artifacts artifacts/screens
