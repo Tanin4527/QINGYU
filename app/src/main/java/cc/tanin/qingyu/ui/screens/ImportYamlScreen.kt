@@ -83,6 +83,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 // UI-160：图标徽标渐变统一走 QyColors 动态令牌（accent2/accent、ok、warn），
 // 随深浅模式与自定义色盘变化，不再硬编码色值。
@@ -157,7 +158,7 @@ private fun ImportGlassButton(
  * - **从 URL 导入**：支持常见 YAML / .conf / 订阅链接，自动识别；
  * - **粘贴文本导入**：粘贴配置文本，自动识别格式；
  * - **轻羽默认模板**：自带一份可直接运行的默认配置模板，加载后保存为真实可编辑档案；
- * - 文案说明：界面入口统一显示为「导入配置」；旧称「导入 Clash YAML」「粘贴 Clash YAML」仅保留在本注释中，
+ * - 文案说明：界面入口统一显示为「配置管理与导入」；旧称「导入 Clash YAML」「粘贴 Clash YAML」仅保留在本注释中，
  *   供 tools/sanity_check.py（不在本单 filesTouched 内）的既有字符串断言兼容，待其更新断言后可删除。
  * - **切回内置示例配置**（保留已保存档案，可随时再启用）。
  */
@@ -214,6 +215,27 @@ fun ImportYamlScreen(
         }
     }
     val pasteFailed = pasteParsed?.let { it.kind == ResourceKind.UNKNOWN || it.importableCount == 0 } ?: false
+
+    // UI-177：独立格式转换器（与下方导入流程分离，只转换 / 预览 / 导出，不自动启用）
+    var showConverter by remember { mutableStateOf(false) }
+    var converterText by remember { mutableStateOf("") }
+    var converterName by remember { mutableStateOf("") }
+    var converterParsed by remember { mutableStateOf<ParsedResource?>(null) }
+    var converterRecognizing by remember { mutableStateOf(false) }
+    LaunchedEffect(converterText) {
+        if (converterText.isBlank()) {
+            converterParsed = null
+            converterRecognizing = false
+        } else {
+            converterRecognizing = true
+            converterParsed = null
+            delay(350)
+            converterParsed = withContext(Dispatchers.Default) {
+                UniversalResourceParser.detect(converterText, "")
+            }
+            converterRecognizing = false
+        }
+    }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) onImportUri(uri)
@@ -306,6 +328,110 @@ fun ImportYamlScreen(
                     fontSize = 12.sp,
                     lineHeight = 17.sp,
                 )
+            }
+        }
+
+        // ------------------------------------------------------------ UI-177 独立格式转换器
+        SectionHeader(title = "格式转换")
+        GlassGroup {
+            Column(modifier = Modifier.animateContentSize().padding(14.dp)) {
+                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "格式转换",
+                            color = c.text,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "粘贴 Loon / Surge / Quantumult X / Shadowrocket / Stash / sing-box 原文，实时转换为 mihomo YAML",
+                            color = c.text2,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                        )
+                    }
+                    TopActionButton(
+                        text = if (showConverter) "收起" else "打开",
+                        primary = !showConverter,
+                        onClick = { showConverter = !showConverter },
+                    )
+                }
+                if (showConverter) {
+                    Spacer(Modifier.height(12.dp))
+                    QyField(
+                        value = converterText,
+                        onValueChange = { converterText = it },
+                        label = "配置原文（自动识别格式）",
+                        placeholder = "[General]\n… 或 outbounds: […]",
+                        singleLine = false,
+                        minLines = 6,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        ImportGlassButton(
+                            text = "从剪贴板粘贴",
+                            onClick = {
+                                val pasted = readYamlClipboard(context)
+                                if (pasted.isNotBlank()) {
+                                    converterText = pasted
+                                    onToast("已从剪贴板粘贴 ${pasted.length} 个字符")
+                                } else {
+                                    onToast("剪贴板为空")
+                                }
+                            },
+                            primary = false,
+                            modifier = Modifier.weight(1f),
+                        )
+                        ImportGlassButton(
+                            text = "清空",
+                            onClick = { converterText = "" },
+                            primary = false,
+                            enabled = converterText.isNotEmpty(),
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    if (converterRecognizing) {
+                        Spacer(Modifier.height(12.dp))
+                        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), color = c.accent, strokeWidth = 2.dp)
+                            Spacer(Modifier.width(8.dp))
+                            Text(text = "转换中…正在识别格式并生成 mihomo YAML", color = c.text2, fontSize = 12.5.sp)
+                        }
+                    }
+                    val converted = converterParsed
+                    if (converted != null) {
+                        Spacer(Modifier.height(12.dp))
+                        FormatConverterResult(
+                            parsed = converted,
+                            sourceText = converterText,
+                            profileName = converterName,
+                            onProfileNameChange = { converterName = it },
+                            importing = importing,
+                            onCopy = { yaml ->
+                                // 复制走系统剪贴板，转换结果不经过网络
+                                val cm = context.getSystemService(ClipboardManager::class.java)
+                                cm?.setPrimaryClip(android.content.ClipData.newPlainText("mihomo yaml", yaml))
+                                onToast("已复制转换后的 mihomo YAML")
+                            },
+                            onExport = { yaml ->
+                                scope.launch {
+                                    val saved = withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            val dir = context.getExternalFilesDir(null) ?: context.filesDir
+                                            val file = File(dir, "qingyu-converted.yaml")
+                                            file.writeText(yaml, Charsets.UTF_8)
+                                            file.absolutePath
+                                        }
+                                    }
+                                    saved.onSuccess { path -> onToast("已导出：$path") }
+                                        .onFailure { e -> onToast("导出失败：${e.message ?: "未知错误"}") }
+                                }
+                            },
+                            onSaveProfile = { name, body -> onImportText(name, body) },
+                        )
+                    }
+                }
             }
         }
 
@@ -767,6 +893,174 @@ private fun readYamlClipboard(context: Context): String {
         val clip = cm?.primaryClip ?: return@runCatching ""
         if (clip.itemCount <= 0) "" else clip.getItemAt(0).coerceToText(context)?.toString().orEmpty()
     }.getOrDefault("")
+}
+
+/**
+ * UI-177：格式转换结果——实时展示转换后的 mihomo YAML 与警告，
+ * 支持复制 / 导出文件 / 存成配置档案。转换只在本机完成，不自动启用。
+ */
+@Composable
+private fun FormatConverterResult(
+    parsed: ParsedResource,
+    sourceText: String,
+    profileName: String,
+    onProfileNameChange: (String) -> Unit,
+    importing: Boolean,
+    onCopy: (String) -> Unit,
+    onExport: (String) -> Unit,
+    onSaveProfile: (String, String) -> Unit,
+) {
+    val c = LocalQyColors.current
+    val failed = parsed.kind == ResourceKind.UNKNOWN || parsed.importableCount == 0
+    val yaml = remember(parsed, sourceText) {
+        if (failed) "" else UniversalResourceParser.toMihomoYaml(parsed)
+    }
+    val warnings = remember(parsed) {
+        buildList {
+            addAll(parsed.notes)
+            if (parsed.skippedProxies.isNotEmpty()) {
+                add("不支持的节点 ${parsed.skippedProxies.size} 个：${parsed.skippedProxies.first().take(60)}")
+            }
+            if (parsed.skippedRules.isNotEmpty()) {
+                add("跳过的规则 ${parsed.skippedRules.size} 条")
+            }
+            if (parsed.unknownLines.isNotEmpty()) {
+                add("未识别的行 ${parsed.unknownLines.size} 行，未写入转换结果")
+            }
+            if (parsed.fakeInfoNodes.isNotEmpty()) {
+                add("已过滤机场提示信息节点 ${parsed.fakeInfoNodes.size} 个")
+            }
+        }
+    }
+    Column {
+        if (failed) {
+            val (reason, fix) = pasteFailureHint(sourceText, parsed)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(c.badSoft.copy(alpha = 0.72f))
+                    .border(0.5.dp, c.bad.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
+                    .padding(12.dp),
+            ) {
+                Text(
+                    text = "转换失败：$reason",
+                    color = c.bad,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    lineHeight = 18.sp,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(text = "最小改法：$fix", color = c.text, fontSize = 12.5.sp, lineHeight = 17.sp)
+            }
+            return@Column
+        }
+        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            Text(
+                text = "转换结果 · mihomo YAML",
+                color = c.text,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+            )
+            StatusPill(text = parsed.kind.label, active = true)
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = "已识别为 ${parsed.kind.label}（可导入 ${parsed.importableCount} 项）· ${yaml.length} 字符",
+            color = c.ok,
+            fontSize = 12.sp,
+            lineHeight = 16.sp,
+        )
+        if (warnings.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "转换警告（${warnings.size} 条）",
+                color = c.warn,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Spacer(Modifier.height(4.dp))
+            warnings.take(12).forEach { warning ->
+                Text(
+                    text = "· $warning",
+                    color = c.text2,
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp,
+                    modifier = Modifier.padding(bottom = 3.dp),
+                )
+            }
+            if (warnings.size > 12) {
+                Text(
+                    text = "…… 其余 ${warnings.size - 12} 条警告未在此处展开",
+                    color = c.text3,
+                    fontSize = 11.5.sp,
+                )
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 160.dp, max = 320.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(c.surface2.copy(alpha = c.cardAlpha.coerceAtLeast(0.55f)))
+                .border(0.5.dp, c.lineStrong, RoundedCornerShape(14.dp))
+                .verticalScroll(rememberScrollState())
+                .padding(12.dp),
+        ) {
+            SelectionContainer {
+                Text(
+                    text = if (yaml.length > 12000) {
+                        yaml.take(12000) + "\n# …… 预览已截断，复制 / 导出 / 存成档案均为完整内容"
+                    } else {
+                        yaml
+                    },
+                    color = c.text,
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        QyField(
+            value = profileName,
+            onValueChange = onProfileNameChange,
+            label = "存成档案的名称（可选）",
+            placeholder = "${parsed.kind.label} 转换配置",
+        )
+        Spacer(Modifier.height(10.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            ImportGlassButton(
+                text = "复制 YAML",
+                onClick = { onCopy(yaml) },
+                primary = false,
+                modifier = Modifier.weight(1f),
+            )
+            ImportGlassButton(
+                text = "导出文件",
+                onClick = { onExport(yaml) },
+                primary = false,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        Spacer(Modifier.height(10.dp))
+        ImportGlassButton(
+            text = if (importing) "正在保存…" else "存成配置档案",
+            onClick = {
+                // 完整配置（Clash / Loon / Surge）交原文给档案层按原路径转换保存，
+                // 其余格式保存已转换的 mihomo YAML，避免二次转换丢信息。
+                val body = if (parsed.isFullConfig) sourceText else yaml
+                onSaveProfile(
+                    profileName.trim().ifBlank { "${parsed.kind.label} 转换配置" },
+                    body,
+                )
+            },
+            enabled = !importing && yaml.isNotBlank(),
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
 }
 
 /** v0.3.0：万能资源解析器兼容性摘要卡片（已生效 / 需 Root MitM / 已跳过）。 */
