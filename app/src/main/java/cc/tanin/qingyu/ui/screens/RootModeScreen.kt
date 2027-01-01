@@ -2,6 +2,7 @@ package cc.tanin.qingyu.ui.screens
 
 import androidx.compose.ui.graphics.Color
 
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -79,7 +80,7 @@ fun RootModeScreen(
         )
 
         SectionHeader(title = "模式能力")
-        GlassGroup {
+        GlassGroup(modifier = Modifier.animateContentSize()) {
             Column(modifier = Modifier.padding(14.dp)) {
                 CapabilityRow(
                     title = "免 Root（默认）",
@@ -96,7 +97,7 @@ fun RootModeScreen(
         }
 
         SectionHeader(title = "Root 模式选项")
-        GlassGroup {
+        GlassGroup(modifier = Modifier.animateContentSize()) {
             Defaults.rootOptMeta.forEachIndexed { index, (key, label, sub) ->
                 val tproxyUnimplemented = key == "tproxy"
                 // UI-87：MITM / 系统 CA / 银行绕过与 TPROXY 统一规划中模板——
@@ -152,7 +153,7 @@ fun RootModeScreen(
             )
         }
         Spacer(Modifier.height(6.dp))
-        InfoNote("说明：MITM HTTPS 解密、系统级 CA、透明代理与银行 / 支付绕过均为规划中功能，当前不会实际生效；部分应用的证书校验无法绕过，轻羽不承诺适用于所有应用。")
+        InfoNote("说明：部分应用的证书校验无法绕过，轻羽不承诺适用于所有应用。")
     }
 }
 
