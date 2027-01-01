@@ -3,6 +3,7 @@
 package cc.tanin.qingyu.ui.components
 
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -16,6 +17,8 @@ import android.os.Build
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,7 +35,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -47,11 +49,13 @@ import androidx.compose.material.icons.rounded.Contrast
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -71,9 +75,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import cc.tanin.qingyu.ui.theme.LocalQyColors
 import cc.tanin.qingyu.ui.theme.QyColors
 import cc.tanin.qingyu.ui.theme.onAccentFor
+import cc.tanin.qingyu.ui.theme.qyDitheredBackdrop
 import dev.chrisbanes.haze.HazeInputScale
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.HazeStyle
@@ -121,7 +127,8 @@ fun qyHazeStyle(colors: QyColors, surfaceAlpha: Float): HazeStyle {
         backgroundColor = colors.surface,
         tints = listOf(HazeTint(colors.surface.copy(alpha = alpha * 0.22f))),
         blurRadius = colors.blurDp.coerceIn(1f, 40f).dp,
-        noiseFactor = 0.05f,
+        // UI-172：零噪点——Haze 默认噪点在玻璃卡片上呈白颗粒，点击时尤为刺眼，彻底关闭。
+        noiseFactor = 0f,
         fallbackTint = HazeTint(colors.surface.copy(alpha = alpha.coerceAtLeast(0.88f))),
     )
 }
@@ -151,6 +158,157 @@ fun Modifier.qyAnimateContentSize(): Modifier =
     this.animateContentSize(
         animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
     )
+
+/**
+ * UI-172 轻按压态：按下时微缩放（默认 0.98）+ 轻压暗，替代 Compose 默认刺眼的亮白
+ * Ripple 水波纹（indication = null）。玻璃表面上水波纹会泛白破坏毛玻璃质感，
+ * 改用与 iOS 一致的整体缩放反馈；松手自动回弹，不消费额外手势、不影响滚动。
+ */
+@Composable
+fun Modifier.qySoftPressable(
+    enabled: Boolean = true,
+    pressedScale: Float = 0.98f,
+    onClick: () -> Unit,
+): Modifier {
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed && enabled) pressedScale else 1f,
+        animationSpec = tween(durationMillis = 120, easing = FastOutSlowInEasing),
+        label = "qySoftPressScale",
+    )
+    return this
+        .graphicsLayer {
+            scaleX = scale
+            scaleY = scale
+            alpha = if (pressed && enabled) 0.92f else 1f
+        }
+        .clickable(
+            interactionSource = interactionSource,
+            indication = null,
+            enabled = enabled,
+            onClick = onClick,
+        )
+}
+
+/**
+ * UI-172 统一不透底圆角毛玻璃面板：26.dp 大圆角、高不透明（约 97%）深/浅玻璃底色、
+ * 0.5.dp 高光描边、统一顶栏（标题 + 关闭钮）。弹窗是独立窗口、采样不到根层 hazeSource，
+ * 故不用半透明底硬凑毛玻璃——高不透明底色杜绝透底重影，靠渐变 + 顶部内高光保留玻璃质感。
+ * 供弹窗 / 底部面板 / 界外页面统一迁移使用，只新增不破坏既有调用方。
+ */
+@Composable
+fun QyGlassPanel(
+    modifier: Modifier = Modifier,
+    title: String? = null,
+    onClose: (() -> Unit)? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val c = LocalQyColors.current
+    val shape = RoundedCornerShape(26.dp)
+    Column(
+        modifier = modifier
+            .clip(shape)
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(
+                        c.surface.copy(alpha = 0.97f),
+                        c.surface2.copy(alpha = 0.97f),
+                    ),
+                ),
+            )
+            .qyGlassHighlight(c, 26.dp)
+            .border(0.5.dp, c.glassBorder, shape),
+    ) {
+        if (title != null || onClose != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 20.dp, end = 14.dp, top = 16.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = title.orEmpty(),
+                    color = c.text,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (onClose != null) {
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(CircleShape)
+                            .background(c.surface3.copy(alpha = 0.8f))
+                            .qySoftPressable { onClose() },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(text = "✕", color = c.text2, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+        Column(
+            modifier = Modifier.padding(
+                start = 20.dp,
+                end = 20.dp,
+                top = if (title != null || onClose != null) 8.dp else 20.dp,
+                bottom = 20.dp,
+            ),
+            content = content,
+        )
+    }
+}
+
+/** UI-172 统一玻璃弹窗：[QyGlassPanel] + Dialog 外壳，点外部 / 返回键走 [onDismiss]。 */
+@Composable
+fun QyGlassDialog(
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+    title: String? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        QyGlassPanel(
+            modifier = modifier.fillMaxWidth(),
+            title = title,
+            onClose = onDismiss,
+            content = content,
+        )
+    }
+}
+
+/**
+ * UI-172 统一玻璃底部面板容器：顶部拖拽柄 + [QyGlassPanel] 同款不透底大圆角底色。
+ * 调用方负责定位（底部对齐 / ModalBottomSheet 的 sheetContent 等），本容器只管外观与顶栏。
+ */
+@Composable
+fun QyGlassSheetContainer(
+    modifier: Modifier = Modifier,
+    title: String? = null,
+    onClose: (() -> Unit)? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val c = LocalQyColors.current
+    Column(modifier = modifier.fillMaxWidth()) {
+        Box(
+            modifier = Modifier
+                .align(Alignment.CenterHorizontally)
+                .padding(bottom = 8.dp)
+                .size(width = 36.dp, height = 4.dp)
+                .clip(PillShape)
+                .background(c.lineStrong),
+        )
+        QyGlassPanel(
+            modifier = Modifier.fillMaxWidth(),
+            title = title,
+            onClose = onClose,
+            content = content,
+        )
+    }
+}
 
 /**
  * 液态玻璃光影：顶部柔和光晕 + 顶部内高光细线（颜色取动态令牌 glassHi，无写死蓝 / 黑 / 白）。
@@ -397,7 +555,7 @@ fun GlassRow(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .then(if (onClick != null) Modifier.clickable { onClick() } else Modifier),
+            .then(if (onClick != null) Modifier.qySoftPressable { onClick() } else Modifier),
     ) {
         Row(
             modifier = Modifier
@@ -511,7 +669,7 @@ fun SectionHeader(
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
-                    .clickable { onAction() }
+                    .qySoftPressable { onAction() }
                     .padding(horizontal = 6.dp, vertical = 4.dp),
             )
         }
@@ -548,7 +706,7 @@ fun SegmentedToggle(
                         color = if (active && !c.isDark) c.line else Color.Transparent,
                         shape = PillShape,
                     )
-                    .clickable { onSelect(index) }
+                    .qySoftPressable { onSelect(index) }
                     .padding(vertical = 9.dp, horizontal = 4.dp),
                 contentAlignment = Alignment.Center,
             ) {
@@ -573,7 +731,7 @@ fun PillChip(text: String, selected: Boolean, onClick: () -> Unit) {
             .clip(PillShape)
             .background(if (selected) c.accentSoft else c.surface)
             .border(0.5.dp, if (selected) c.accent else c.line, PillShape)
-            .clickable { onClick() }
+            .qySoftPressable { onClick() }
             .padding(horizontal = 14.dp, vertical = 7.dp),
     ) {
         Text(
@@ -642,7 +800,7 @@ fun LatencyBadge(
         }
     }
     val pillModifier = if (onClick != null) {
-        Modifier.clip(PillShape).background(bg).clickable { onClick() }
+        Modifier.clip(PillShape).background(bg).qySoftPressable { onClick() }
     } else {
         Modifier.background(bg, PillShape)
     }
@@ -730,7 +888,7 @@ fun QyTopBar(
                     .qyHazeGlass(c, c.cardAlpha)
                     .background(c.surface.copy(alpha = c.cardAlpha.coerceAtLeast(0.55f)))
                     .border(0.5.dp, if (c.isDark) c.glassBorder else c.line, CircleShape)
-                    .clickable { onBack() },
+                    .qySoftPressable { onBack() },
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
@@ -843,7 +1001,7 @@ fun QyButton(
                 }
             )
             .border(0.5.dp, if (primary || !enabled) Color.Transparent else c.line, shape)
-            .clickable(enabled = enabled) { onClick() }
+            .qySoftPressable(enabled = enabled) { onClick() }
             .padding(vertical = 13.dp, horizontal = 12.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -874,7 +1032,7 @@ fun QyThemeToggleButton(modifier: Modifier = Modifier) {
             .qyHazeGlass(c, c.cardAlpha)
             .background(c.surface.copy(alpha = c.cardAlpha.coerceAtLeast(0.55f)))
             .border(0.5.dp, if (c.isDark) c.glassBorder else c.line, CircleShape)
-            .clickable {
+            .qySoftPressable {
                 haptics.tick()
                 val cur = cc.tanin.qingyu.ui.theme.QyAppearanceStore.load(context)
                 val nextMode = if (c.isDark) "light" else "dark"
@@ -905,7 +1063,7 @@ fun TopActionButton(
             .clip(shape)
             .background(if (primary) c.accent else c.surface)
             .border(0.5.dp, if (primary) Color.Transparent else c.line, shape)
-            .clickable { onClick() }
+            .qySoftPressable { onClick() }
             .padding(horizontal = 13.dp, vertical = 8.dp),
     ) {
         Text(
@@ -1007,7 +1165,7 @@ fun SettingsGroupRow(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .then(if (onClick != null) Modifier.clickable { onClick() } else Modifier),
+            .then(if (onClick != null) Modifier.qySoftPressable { onClick() } else Modifier),
     ) {
         Row(
             modifier = Modifier
@@ -1070,24 +1228,23 @@ fun ConfirmDialog(
     onDismiss: () -> Unit,
 ) {
     val c = LocalQyColors.current
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = c.surface,
-        titleContentColor = c.text,
-        textContentColor = c.text2,
-        title = { Text(text = title, fontSize = 17.sp, fontWeight = FontWeight.Bold) },
-        text = { Text(text = message, fontSize = 14.sp, lineHeight = 20.sp) },
-        confirmButton = {
-            TextButton(onClick = { onConfirm(); onDismiss() }) {
-                Text(text = confirmText, color = c.bad, fontWeight = FontWeight.SemiBold)
-            }
-        },
-        dismissButton = {
+    // UI-172：统一走不透底玻璃弹窗容器，不再用 Material AlertDialog 的实底 + 默认水波纹。
+    QyGlassDialog(onDismiss = onDismiss, title = title) {
+        Text(text = message, color = c.text2, fontSize = 14.sp, lineHeight = 20.sp)
+        Spacer(Modifier.height(14.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             TextButton(onClick = onDismiss) {
                 Text(text = "取消", color = c.text2, fontWeight = FontWeight.SemiBold)
             }
-        },
-    )
+            TextButton(onClick = { onConfirm(); onDismiss() }) {
+                Text(text = confirmText, color = c.bad, fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
 }
 
 /**
@@ -1124,11 +1281,10 @@ fun QyGlassBackdrop(modifier: Modifier = Modifier) {
                     ),
             )
         } else {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Brush.verticalGradient(listOf(c.bgStart, c.bgEnd))),
-            )
+            // UI-172：无壁纸时走 Theme 的 dither 渐变底（线性底 + 两团径向柔光一并抖动），
+            // 抗暗色 8-bit 色阶断层；下方柔光层只在壁纸分支叠加，避免重复绘制。
+            Box(modifier = Modifier.fillMaxSize().qyDitheredBackdrop(c))
+            return@Box
         }
         Box(
             modifier = Modifier

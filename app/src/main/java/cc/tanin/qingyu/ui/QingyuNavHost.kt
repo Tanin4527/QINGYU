@@ -10,12 +10,12 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -30,7 +30,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -94,6 +93,7 @@ import cc.tanin.qingyu.ui.components.QyGlassBackdrop
 import cc.tanin.qingyu.ui.components.qyGlassHighlight
 import cc.tanin.qingyu.ui.components.qyHazeActive
 import cc.tanin.qingyu.ui.components.qyHazeStyle
+import cc.tanin.qingyu.ui.components.qySoftPressable
 import cc.tanin.qingyu.ui.components.rememberQyHaptics
 import cc.tanin.qingyu.ui.theme.LocalQyColors
 import dev.chrisbanes.haze.HazeInputScale
@@ -182,27 +182,27 @@ fun QingyuNavHost(
         }
     }
 
-    // THEME-138 接线：根层铺全局液态玻璃背景（双色渐变 + 柔光），Scaffold 透明让背景透出；
-    // 各屏自身的不透明底色保持不变（最小改动）。
+    // THEME-138 接线：根层铺全局液态玻璃背景（双色渐变 + 柔光），内容透明让背景透出。
     // UI-157：根层创建全局 HazeState 并经 LocalHazeState 下发，QyGlassBackdrop 注册为
     // hazeSource（模糊源），各页 GlassGroup / glassGroupItem 与底部导航以 hazeEffect 采样；
     // 模糊半径联动外观「模糊度」c.blurDp，低版本由 Haze 自动回落半透明 scrim。
+    // UI-172：去掉 Scaffold.bottomBar 硬切槽位——真实滚动内容整体以 hazeSource 包裹，
+    // 胶囊底栏改 Box 叠放悬浮于内容之上，滚动时内容从底栏下方穿过并被真实模糊；
+    // 内容底部留 84dp 安全留白（底栏高 58 + 上下边距），末项不被遮挡、顶部仍有
+    // 一段内容滑入底栏下方供穿透模糊。状态栏 / 导航栏 inset 手动避开（原 Scaffold 职责）。
     val hazeState = remember { HazeState() }
     CompositionLocalProvider(LocalHazeState provides hazeState) {
     Box(modifier = Modifier.fillMaxSize()) {
         QyGlassBackdrop(modifier = Modifier.fillMaxSize().hazeSource(state = hazeState))
-        Scaffold(
-            containerColor = Color.Transparent,
-            bottomBar = {
-                if (currentRoute in topLevelRoutes) {
-                    QyBottomBar(currentRoute = currentRoute, order = tabOrder, onSelect = { switchTab(it) })
-                }
-            },
-        ) { innerPadding ->
+        Box(modifier = Modifier.fillMaxSize().hazeSource(state = hazeState)) {
             NavHost(
             navController = navController,
             startDestination = "home",
-            modifier = Modifier.padding(innerPadding),
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(bottom = if (currentRoute in topLevelRoutes) 84.dp else 0.dp),
             enterTransition = { EnterTransition.None },
             exitTransition = { ExitTransition.None },
             popEnterTransition = { EnterTransition.None },
@@ -662,9 +662,15 @@ composable("ai_mcp") {
             }
         }
         }
+        // UI-172：悬浮胶囊底栏（Box 叠放，不占布局槽位）；二级页不显示、返回路径不变。
+        if (currentRoute in topLevelRoutes) {
+            Box(modifier = Modifier.align(Alignment.BottomCenter)) {
+                QyBottomBar(currentRoute = currentRoute, order = tabOrder, onSelect = { switchTab(it) })
+            }
+        }
         // UI-161：顶部柔和渐变——状态栏到内容区之间一层由背景色向透明的淡出，
         // 滚动内容（外观页等）上滑时不硬顶进状态栏。纯绘制、无指针输入，不挡触控；
-        // Scaffold 的 innerPadding 已避开状态栏，这里只做视觉过渡、不改布局。
+        // NavHost 已 statusBarsPadding 避开状态栏，这里只做视觉过渡、不改布局。
         val rootColors = LocalQyColors.current
         Box(
             modifier = Modifier
@@ -697,8 +703,8 @@ internal fun QyBottomBar(currentRoute: String, order: List<String>, onSelect: (S
         routes.mapNotNull { route -> bottomTabs.firstOrNull { it.route == route } }
     }
     // NAV-143：悬浮胶囊底栏（对齐 v2 原型）——四周留边距、大圆角、磨砂半透明 + 玻璃描边，
-    // 不再全宽贴边。仍放在 Scaffold bottomBar 槽位里，Scaffold 会把胶囊高度（含上下边距）
-    // 计入 innerPadding，各页列表末项不会被遮挡；二级页不显示底栏、返回路径不变。
+    // 不再全宽贴边。UI-172 起由根层 Box 叠放悬浮（不再进 Scaffold 槽位），内容以
+    // hazeSource 包裹从底栏下方穿过；NavHost 底部 84dp 安全留白保证末项不被遮挡。
     val capsuleShape = RoundedCornerShape(999.dp)
     val itemPillShape = RoundedCornerShape(999.dp)
     // UI-161：悬浮通透胶囊——启用真模糊（API 31+）时不透明度下限放宽到 0.24，
@@ -746,7 +752,7 @@ internal fun QyBottomBar(currentRoute: String, order: List<String>, onSelect: (S
                         .weight(1f)
                         .fillMaxHeight()
                         .clip(itemPillShape)
-                        .clickable {
+                        .qySoftPressable {
                             if (!selected) haptics.tick()
                             onSelect(tab.route)
                         },
