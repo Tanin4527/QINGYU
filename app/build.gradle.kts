@@ -157,6 +157,8 @@ dependencies {
     implementation(libs.androidx.material3)
     implementation(libs.androidx.material.icons.extended)
     implementation(libs.androidx.navigation.compose)
+    // UI-157：真毛玻璃背景模糊（Haze）；版本见 gradle/libs.versions.toml 的兼容说明。
+    implementation(libs.chrisbanes.haze)
 
     implementation(libs.androidx.datastore.preferences)
     implementation(libs.kotlinx.serialization.json)
