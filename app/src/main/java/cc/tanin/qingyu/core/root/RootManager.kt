@@ -8,7 +8,9 @@ import java.util.concurrent.TimeUnit
  *
  * - [requestRoot]：主动执行 `su -c id`（最长 30 秒），让 Magisk / KernelSU 真正弹出授权提示；
  * - [checkRoot]：只读检测 su 是否可用（状态展示 / 兜底）；
- * - 以下「计划文本」只生成将要执行的命令，**不执行**任何 CA 挂载、iptables / TPROXY 规则或 MITM 解密
+ * - [installSystemCa] / [uninstallSystemCa]（MITM-155）：用户显式开启 HTTPS 解密并确认后，
+ *   经 su 把本机 CA 以临时 bind mount 挂入系统证书目录（不改系统分区，卸载 / 重启即恢复）；
+ *   除此之外以下「计划文本」只生成命令，**不自动执行** iptables / TPROXY 规则
  *   （0.2.0 的 mihomo 真内核只在 Root 模式下直开 /dev/tun；TPROXY 仅写入 tproxy-port，规则未执行）：
  *
  * 1. 系统级 CA 自动挂载（Magisk / KernelSU 模块）：
@@ -254,7 +256,11 @@ object RootManager {
         }
     }
 
-    private fun runSu(cmd: List<String>, timeoutSeconds: Long = 2): String {
+    private fun runSu(cmd: List<String>, timeoutSeconds: Long = 2): String =
+        runSuResult(cmd, timeoutSeconds).second
+
+    /** 同 [runSu]，但同时返回退出码（超时 / 启动失败为 -1）。 */
+    private fun runSuResult(cmd: List<String>, timeoutSeconds: Long = 2): Pair<Int, String> {
         return runCatching {
             val process = ProcessBuilder(cmd).redirectErrorStream(true).start()
             val output = StringBuilder()
@@ -270,11 +276,11 @@ object RootManager {
             val finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
             if (!finished) {
                 process.destroy()
-                return@runCatching ""
+                return@runCatching -1 to ""
             }
             drain.join(800)
-            output.toString().trim()
-        }.getOrDefault("")
+            process.exitValue() to output.toString().trim()
+        }.getOrDefault(-1 to "")
     }
 
     // ---------------------------------------------------------------- 计划文本
@@ -310,5 +316,129 @@ object RootManager {
             "iptables -t mangle -A OUTPUT -p udp -j QINGYU_TPROXY",
             "# 退出时：iptables -t mangle -D OUTPUT -j QINGYU_TPROXY; iptables -t mangle -F QINGYU_TPROXY; iptables -t mangle -X QINGYU_TPROXY",
         )
+    }
+
+    // ---------------------------------------------------------------- 系统 CA（MITM-155）
+    // 以下安装 / 卸载只在用户显式开启 HTTPS 解密并确认后调用，绝不自动执行。
+    // 做法：把 CA 证书拷到 /data/adb/qingyu/ca/<hash>.0，再为每个系统证书目录
+    // 准备「原目录内容 + 本机 CA」的合并目录并 bind mount 叠加回原位；
+    // 不修改系统分区，卸载 umount 即恢复，重启后挂载天然清除。
+    // Android 14+ 实际信任 APEX Conscrypt 目录，两个目录都覆盖（存在的才挂）。
+    // 已运行应用的 mount namespace 可能看不到新挂载，安装后应重启目标应用验证。
+
+    /** 系统 CA 安装 / 卸载结果。 */
+    data class SystemCaResult(
+        val success: Boolean,
+        val detail: String,
+    )
+
+    private val certHashPattern = Regex("""[0-9a-f]{8}""")
+
+    /** 路径中不允许出现的 shell 元字符（防注入）。 */
+    private val shellMetaChars = setOf('\'', '"', '\\', '$', '`', ';', '&', '|', '<', '>', '(', ')')
+
+    /** 校验 subject_hash_old 格式（8 位小写十六进制），防脚本注入。 */
+    fun isValidCertHash(certHash: String): Boolean = certHashPattern.matches(certHash)
+
+    /**
+     * 生成系统 CA 安装脚本（纯文本，可单测；[installSystemCa] 经 su 执行）。
+     * [certSourcePath] 必须是应用私有目录里导出的 CA 证书文件路径，
+     * 含 shell 元字符的路径直接拒绝。
+     */
+    fun buildSystemCaInstallScript(certSourcePath: String, certHash: String): String {
+        require(isValidCertHash(certHash)) { "invalid cert hash: $certHash" }
+        require(
+            certSourcePath.startsWith("/") &&
+                certSourcePath.none { it in shellMetaChars || it.isWhitespace() },
+        ) { "invalid cert source path" }
+        val fileName = "$certHash.0"
+        return buildString {
+            appendLine("set -e")
+            appendLine("mkdir -p /data/adb/qingyu/ca")
+            appendLine("cp -f '$certSourcePath' /data/adb/qingyu/ca/$fileName")
+            appendLine("chmod 644 /data/adb/qingyu/ca/$fileName")
+            systemCaDirs.forEachIndexed { index, dir ->
+                val merged = "/data/adb/qingyu/cacerts-merged-$index"
+                appendLine("if [ -d $dir ]; then")
+                appendLine("  rm -rf $merged")
+                appendLine("  mkdir -p $merged")
+                appendLine("  cp -a $dir/. $merged/ 2>/dev/null || true")
+                appendLine("  cp -f /data/adb/qingyu/ca/$fileName $merged/$fileName")
+                appendLine("  chmod 644 $merged/$fileName")
+                appendLine("  chcon u:object_r:system_file:s0 $merged/$fileName 2>/dev/null || true")
+                appendLine("  mount --bind $merged $dir")
+                appendLine("  [ -f $dir/$fileName ]")
+                appendLine("fi")
+            }
+            appendLine("echo QINGYU_CA_INSTALLED")
+        }.trimEnd()
+    }
+
+    /** 生成系统 CA 卸载脚本：umount 两个目录并删除本机 CA 文件。 */
+    fun buildSystemCaUninstallScript(certHash: String): String {
+        require(isValidCertHash(certHash)) { "invalid cert hash: $certHash" }
+        val fileName = "$certHash.0"
+        return buildString {
+            // 逆序卸载；某目录未挂载时 umount 失败不阻断其余清理。
+            systemCaDirs.reversed().forEach { dir ->
+                appendLine("umount $dir 2>/dev/null || true")
+            }
+            appendLine("rm -f /data/adb/qingyu/ca/$fileName")
+            systemCaDirs.indices.forEach { index ->
+                appendLine("rm -f /data/adb/qingyu/cacerts-merged-$index/$fileName")
+            }
+            systemCaDirs.forEach { dir ->
+                appendLine("if [ -d $dir ] && [ -f $dir/$fileName ]; then echo QINGYU_CA_STILL_PRESENT; exit 1; fi")
+            }
+            appendLine("echo QINGYU_CA_REMOVED")
+        }.trimEnd()
+    }
+
+    /**
+     * 一键安装系统证书（Root 机）。调用前须已确认 Root 授权与用户意愿；
+     * 成功以脚本输出标记 + 退出码为准，失败如实返回原因尾行。
+     */
+    fun installSystemCa(certSourcePath: String, certHash: String): SystemCaResult {
+        val script = runCatching { buildSystemCaInstallScript(certSourcePath, certHash) }
+            .getOrElse { return SystemCaResult(false, "参数不合法：${it.message}") }
+        if (!java.io.File(certSourcePath).isFile) {
+            return SystemCaResult(false, "CA 证书文件不存在：$certSourcePath")
+        }
+        DiagLog.add("ROOT", "正在安装 MITM 系统证书（$certHash.0，临时挂载，不改系统分区）…")
+        val (exit, output) = runSuResult(listOf("su", "-c", script), timeoutSeconds = 30)
+        val success = exit == 0 && "QINGYU_CA_INSTALLED" in output
+        val detail = if (success) {
+            "系统证书已安装（$certHash.0）；请重启目标应用后验证，卸载或重启即可恢复"
+        } else {
+            val tail = output.lineSequence().lastOrNull { it.isNotBlank() } ?: "su 无响应或已超时"
+            "系统证书安装失败（exit=$exit）：$tail"
+        }
+        DiagLog.add("ROOT", detail)
+        return SystemCaResult(success, detail)
+    }
+
+    /** 一键卸载系统证书（Root 机）：umount 并删除本机 CA 文件。 */
+    fun uninstallSystemCa(certHash: String): SystemCaResult {
+        val script = runCatching { buildSystemCaUninstallScript(certHash) }
+            .getOrElse { return SystemCaResult(false, "参数不合法：${it.message}") }
+        DiagLog.add("ROOT", "正在卸载 MITM 系统证书（$certHash.0）…")
+        val (exit, output) = runSuResult(listOf("su", "-c", script), timeoutSeconds = 30)
+        val success = exit == 0 && "QINGYU_CA_REMOVED" in output
+        val detail = if (success) {
+            "系统证书已卸载（$certHash.0）"
+        } else {
+            val tail = output.lineSequence().lastOrNull { it.isNotBlank() } ?: "su 无响应或已超时"
+            "系统证书卸载未确认（exit=$exit）：$tail；重启设备后临时挂载会自动清除"
+        }
+        DiagLog.add("ROOT", detail)
+        return SystemCaResult(success, detail)
+    }
+
+    /** 系统证书目录里是否已有该 CA（只读文件探测，不执行 su）。 */
+    fun isSystemCaInstalled(certHash: String): Boolean {
+        if (!isValidCertHash(certHash)) return false
+        return systemCaDirs.any { dir ->
+            runCatching { java.io.File(dir, "$certHash.0").isFile }.getOrDefault(false)
+        }
     }
 }
