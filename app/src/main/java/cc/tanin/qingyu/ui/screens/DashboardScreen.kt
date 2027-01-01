@@ -1070,7 +1070,6 @@ private fun HeroCard(
                         transitionSpec = {
                             fadeIn(animationSpec = tween(220)) togetherWith fadeOut(animationSpec = tween(160))
                         },
-                        label = "wanLanTitle",
                     ) { lan ->
                         Text(
                             text = if (lan) "LAN" else "WAN",
@@ -1128,7 +1127,6 @@ private fun HeroCard(
                 transitionSpec = {
                     fadeIn(animationSpec = tween(260)) togetherWith fadeOut(animationSpec = tween(180))
                 },
-                label = "wanLanBody",
             ) { lan ->
               Column {
             if (lan) {
