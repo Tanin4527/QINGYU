@@ -1,6 +1,7 @@
 package cc.tanin.qingyu.ui.screens
 
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
@@ -12,6 +13,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -35,12 +37,13 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -48,7 +51,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -83,9 +85,8 @@ import cc.tanin.qingyu.ui.components.InfoNote
 import cc.tanin.qingyu.ui.components.LatencyBadge
 import cc.tanin.qingyu.ui.components.ModePill
 import cc.tanin.qingyu.ui.components.PillChip
+import cc.tanin.qingyu.ui.components.PolicyMemberOption
 import cc.tanin.qingyu.ui.components.PolicyMemberPicker
-import cc.tanin.qingyu.ui.components.QyButton
-import cc.tanin.qingyu.ui.components.QyField
 import cc.tanin.qingyu.ui.components.QyPullRefreshBox
 import cc.tanin.qingyu.ui.components.QyThemeToggleButton
 import cc.tanin.qingyu.ui.components.QyTopBar
@@ -99,14 +100,43 @@ import kotlinx.coroutines.delay
 private val GroupTypes = listOf("select", "url-test", "fallback", "load-balance", "ssid")
 private val LoadBalanceAlgorithms = listOf("PCC", "Round-Robin", "Random")
 
+// UI-174：策略类型在编辑页只显示中文名，英文值仅作内部存储，不再裸露给用户。
+private val GroupTypeLabels = mapOf(
+    "select" to "手动选择",
+    "url-test" to "自动测速",
+    "fallback" to "故障转移",
+    "load-balance" to "负载均衡",
+    "ssid" to "Wi-Fi 场景",
+)
+private val GroupTypeDescriptions = mapOf(
+    "select" to "手动点选成员切换",
+    "url-test" to "自动测速并选用延迟最低的成员",
+    "fallback" to "按成员顺序故障转移，选用第一个可用成员",
+    "load-balance" to "按算法在成员间分配流量",
+    "ssid" to "按当前 Wi-Fi / 蜂窝网络场景切换",
+)
+
+/**
+ * UI-174：本页点击态去掉默认亮白水波纹（深色玻璃卡上刺眼），改以底色 / 描边 /
+ * 触感反馈按下状态。共享组件（TopActionButton / PillChip 等）内部的 indication
+ * 在 Glass.kt，不在本单 filesTouched 内，留待维护者统一处理。
+ */
+@Composable
+private fun Modifier.qyNoRippleClickable(onClick: () -> Unit): Modifier =
+    this.clickable(
+        interactionSource = remember { MutableInteractionSource() },
+        indication = null,
+        onClick = onClick,
+    )
+
 /**
  * 策略页（v0.3.0 · Loon 3.5.5 风格；UI-20 高级分层）：
  * - **手风琴单展开**：默认全部折叠（v0.3.0 产品决策，sanity_check 门禁锁定；UI-20 座位
- *   「默认展开主组」与该门禁冲突，改为顶栏 ⋯ 菜单一键「展开主策略组」，其余保持折叠）；
+ *   「默认展开主组」与该门禁冲突，改为顶栏更多菜单一键「展开主策略组」，其余保持折叠）；
  *   折叠头行清晰显示「状态点 + 当前选中 + 成员数 + 选中节点延迟」，29 组也能一眼扫完；
  * - 圆角箭头 `KeyboardArrowDown` + 180° 平滑旋转动画；展开态头行带 accent 底色区分；
  * - 展开卡片只保留成员切换 + 「编辑策略组 / 删除策略组」；配置文本预览移到编辑页；
- * - 顶栏 `⋯` 菜单：排序（显示 ↑↓ 移动把手）/ 添加 / 收起全部；
+ * - 顶栏更多菜单：排序（显示 ↑↓ 移动把手）/ 添加 / 收起全部；
  * - 完整策略组编辑页：名称、类型、url、interval、tolerance、maxTimeout、algorithm、SSID、成员多选。
  */
 @Composable
@@ -131,7 +161,7 @@ fun PoliciesScreen(
     // v0.3.3：顶部搜索栏——按策略组名 / 成员节点名过滤（29 组的 Loon 配置如 iKeLee.lcf 必备）
     var search by remember { mutableStateOf("") }
     // UI-20：手风琴单展开（同时只展开一组）。默认全部折叠为 v0.3.0 既定决策且被
-    // sanity_check 门禁锁定，故不做默认展开主组；⋯ 菜单提供一键「展开主策略组」。
+    // sanity_check 门禁锁定，故不做默认展开主组；更多菜单提供一键「展开主策略组」。
     // POL-92B：expandedId 用 rememberSaveable，配置变更 / 进程重建后保留展开组。
     var expandedId by rememberSaveable { mutableStateOf<String?>(null) }
     // POL-92B：底部「辅助分组」折叠区展开态（默认折叠），同样跨重建保留。
@@ -140,7 +170,12 @@ fun PoliciesScreen(
     var pendingJumpId by rememberSaveable { mutableStateOf<String?>(null) }
     // UI-106：jumpToGroup 定位后短暂高亮目标卡片，滚动到位后一眼能找到。
     var highlightedId by remember { mutableStateOf<String?>(null) }
-    var showAdd by remember { mutableStateOf(false) }
+    // UI-174：点「+ 策略组」直接打开完整编辑页一步创建，不再先弹窗起名。
+    var creating by remember { mutableStateOf(false) }
+    // onAddGroup 只接收名称+类型；完整草稿（成员/参数）等新组落入 state 后，
+    // 按「创建前不存在的 id」定位新组，再经 onUpdateGroup 一次写回，避免丢成员。
+    var pendingCreateDraft by remember { mutableStateOf<ProxyGroup?>(null) }
+    var pendingCreateExistingIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var pendingDelete by remember { mutableStateOf<ProxyGroup?>(null) }
     var editingId by remember { mutableStateOf<String?>(null) }
     var menuOpen by remember { mutableStateOf(false) }
@@ -257,6 +292,16 @@ fun PoliciesScreen(
         if (highlightedId == id) highlightedId = null
     }
 
+    // UI-174：一步新建的草稿回写——新组出现后立即把完整草稿写入该组。
+    LaunchedEffect(pendingCreateDraft, state.groups) {
+        val draft = pendingCreateDraft ?: return@LaunchedEffect
+        val created = state.groups.firstOrNull { it.id !in pendingCreateExistingIds }
+            ?: return@LaunchedEffect
+        pendingCreateDraft = null
+        pendingCreateExistingIds = emptySet()
+        onUpdateGroup(draft.copy(id = created.id))
+    }
+
     // UI-159：根容器保持全透明透出 QyGlassBackdrop 光晕，不铺实色底；
     // imePadding 让列表随软键盘收缩，搜索框聚焦与底部内容不被键盘遮挡。
     QyPullRefreshBox(
@@ -280,7 +325,23 @@ fun PoliciesScreen(
                     QyThemeToggleButton()
                     Spacer(Modifier.width(8.dp))
                     Box {
-                        TopActionButton(text = "⋯", onClick = { menuOpen = true })
+                        // UI-174：字符省略号改居中矢量图标按钮，与主题切换钮同高同形。
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(c.surface)
+                                .border(0.5.dp, c.line, RoundedCornerShape(999.dp))
+                                .qyNoRippleClickable { menuOpen = true }
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.MoreHoriz,
+                                contentDescription = "更多操作",
+                                tint = c.accent,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
                         DropdownMenu(
                             expanded = menuOpen,
                             onDismissRequest = { menuOpen = false },
@@ -297,7 +358,7 @@ fun PoliciesScreen(
                                 text = { Text(text = "添加", color = c.text, fontSize = 14.sp) },
                                 onClick = {
                                     menuOpen = false
-                                    showAdd = true
+                                    creating = true
                                 },
                             )
                             DropdownMenuItem(
@@ -347,7 +408,7 @@ fun PoliciesScreen(
                                 fontSize = 14.sp,
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(8.dp))
-                                    .clickable {
+                                    .qyNoRippleClickable {
                                         haptics.tick()
                                         search = ""
                                     }
@@ -395,7 +456,7 @@ fun PoliciesScreen(
                     onTestAll()
                 })
                 Spacer(Modifier.width(8.dp))
-                TopActionButton(text = "+ 策略组", onClick = { showAdd = true }, primary = true)
+                TopActionButton(text = "+ 策略组", onClick = { creating = true }, primary = true)
             }
         }
         if (state.mode == "direct" || state.mode == "global") {
@@ -441,7 +502,9 @@ fun PoliciesScreen(
             contentType = { "group" },
         ) { group ->
             val selectedId = selectedIdOf(state, group)
+            // UI-174：头与展开体同属一个 LazyColumn item，邻近卡片以 animateItem 平滑让位。
             GroupCard(
+                modifier = Modifier.animateItem(),
                 labels = labels,
                 group = group,
                 groupsById = groupsById,
@@ -465,11 +528,11 @@ fun PoliciesScreen(
         }
         if (showAuxSection) {
             item(key = "aux_header", contentType = "header") {
-                GlassGroup(modifier = Modifier.padding(bottom = 10.dp)) {
+                GlassGroup(modifier = Modifier.animateItem().padding(bottom = 10.dp)) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable {
+                            .qyNoRippleClickable {
                                 haptics.tick()
                                 auxExpanded = !auxExpanded
                             }
@@ -510,6 +573,7 @@ fun PoliciesScreen(
                 ) { group ->
                     val selectedId = selectedIdOf(state, group)
                     GroupCard(
+                        modifier = Modifier.animateItem(),
                         labels = labels,
                         group = group,
                         groupsById = groupsById,
@@ -542,12 +606,19 @@ fun PoliciesScreen(
       }
     }
 
-    if (showAdd) {
-        AddGroupDialog(
-            onDismiss = { showAdd = false },
-            onConfirm = { name, type ->
-                onAddGroup(name, type)
-                showAdd = false
+    if (creating) {
+        // UI-174：一步创建——直接进完整编辑页填名称/类型/参数/成员，保存即建组。
+        GroupEditScreen(
+            state = state,
+            group = ProxyGroup(id = "", name = "", type = "select", items = emptyList()),
+            labels = labels,
+            title = "新建策略组",
+            onDismiss = { creating = false },
+            onSave = { draft ->
+                pendingCreateExistingIds = state.groups.map { it.id }.toSet()
+                pendingCreateDraft = draft
+                onAddGroup(draft.name.trim(), draft.type)
+                creating = false
             },
         )
     }
@@ -617,6 +688,7 @@ private fun isAuxiliaryGroup(group: ProxyGroup): Boolean {
 
 @Composable
 private fun GroupCard(
+    modifier: Modifier = Modifier,
     labels: Map<String, String>,
     group: ProxyGroup,
     groupsById: Map<String, ProxyGroup>,
@@ -679,7 +751,7 @@ private fun GroupCard(
         else -> latencyText(shownMs, latencyEstimated)
     }
     val summaryCurrent = if (allPlaceholder) PolicyDisplay.UNMATCHED_DETAIL else resolved.display
-    // UI-89：删除收进「⋯ 更多」菜单，不再裸露紧贴编辑按钮（点选后仍走确认弹窗）。
+    // UI-89：删除收进「更多」菜单，不再裸露紧贴编辑按钮（点选后仍走确认弹窗）。
     var moreOpen by remember { mutableStateOf(false) }
     // v0.3.0：圆角箭头 180° 平滑旋转
     val chevronRotation by animateFloatAsState(
@@ -689,7 +761,7 @@ private fun GroupCard(
     )
 
     GlassGroup(
-        modifier = Modifier
+        modifier = modifier
             // UI-166：这里切勿再加外层尺寸动画（UI-159 曾加，已移除）。
             // 卡片高度只由下方 AnimatedVisibility 的 expand/shrink 一套动画驱动；
             // 外层再套一层尺寸动画会与内层脱节，LazyColumn item 测量高度跟不上，
@@ -708,7 +780,7 @@ private fun GroupCard(
                 .fillMaxWidth()
                 // 透明底透出液态玻璃卡片，展开态叠轻柔 accentSoft
                 .background(if (expanded) c.accentSoft else Color.Transparent)
-                .clickable {
+                .qyNoRippleClickable {
                     haptics.tick()
                     onToggleExpand()
                 }
@@ -802,19 +874,22 @@ private fun GroupCard(
             Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
                 // 按手动 vs 自动策略展示清晰引导文案，避免自动组误导用户以为可点选。
                 // UI-171：当前命中/已选只在顶部摘要与成员卡各说一遍，这里不再括号重复。
-                Text(
-                    text = when {
-                        isLoadBalance -> "自动策略 · 由内核按算法分发流量，不可手动切换"
-                        isAuto -> "自动策略 · 由内核自动择优，不可手动切换"
-                        else -> "手动策略 · 点选下方节点或策略组立即切换"
-                    },
-                    color = c.text3,
-                    fontSize = 12.sp,
-                    lineHeight = 16.sp,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Spacer(Modifier.height(8.dp))
+                // UI-174：手动组不再挂啰嗦提示行；自动组保留不可手切的必要说明。
+                if (isAuto) {
+                    Text(
+                        text = if (isLoadBalance) {
+                            "自动策略 · 由内核按算法分发流量，不可手动切换"
+                        } else {
+                            "自动策略 · 由内核自动择优，不可手动切换"
+                        },
+                        color = c.text3,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                }
                 if (allPlaceholder) {
                     // 组内成员全是未命中的内部 provider 占位名：清晰提示，不裸露内部 id、不可点选
                     Text(
@@ -897,22 +972,33 @@ private fun GroupCard(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     TopActionButton(text = "编辑策略组", onClick = onEdit)
                     Spacer(Modifier.weight(1f))
-                    // UI-89：删除区隔——收进「⋯ 更多」菜单，与编辑按钮拉开距离防误触；
+                    // UI-89：删除区隔——收进「更多」菜单，与编辑按钮拉开距离防误触；
                     // 菜单里点「删除策略组」后仍弹确认弹窗（pendingDelete），不会直接删。
                     Box {
-                        Text(
-                            text = "⋯ 更多",
-                            color = c.text2,
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.SemiBold,
+                        Row(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
-                                .clickable {
+                                .qyNoRippleClickable {
                                     haptics.tick()
                                     moreOpen = true
                                 }
                                 .padding(horizontal = 8.dp, vertical = 4.dp),
-                        )
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.MoreHoriz,
+                                contentDescription = "更多操作",
+                                tint = c.text2,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(2.dp))
+                            Text(
+                                text = "更多",
+                                color = c.text2,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
                         DropdownMenu(
                             expanded = moreOpen,
                             onDismissRequest = { moreOpen = false },
@@ -935,8 +1021,12 @@ private fun GroupCard(
 }
 
 /** UI-89：延迟文案——估算值带「估」前缀，与实测明确区分。 */
-private fun latencyText(ms: Int, estimated: Boolean): String =
-    if (estimated) "估 $ms ms" else "$ms ms"
+private fun latencyText(ms: Int, estimated: Boolean): String = when {
+    // UI-174：未测速（ms<=0）只说「未测」，绝不拼出假「估 0 ms」。
+    ms <= 0 -> "未测"
+    estimated -> "估 $ms ms"
+    else -> "$ms ms"
+}
 
 /** UI-89：成员行延迟徽标——复用全仓 LatencyBadge（估算标「估」、未测为灰），无延迟信息时不占位。 */
 @Composable
@@ -985,7 +1075,7 @@ private fun MemberChip(
                 },
                 shape,
             )
-            .then(if (enabled) Modifier.clickable { onClick() } else Modifier)
+            .then(if (enabled) Modifier.qyNoRippleClickable { onClick() } else Modifier)
             .padding(horizontal = 11.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1033,7 +1123,7 @@ private fun MemberChip(
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
-                    .clickable { trailingOpen() }
+                    .qyNoRippleClickable { trailingOpen() }
                     .padding(horizontal = 8.dp, vertical = 6.dp),
             )
         }
@@ -1044,6 +1134,64 @@ private fun MemberChip(
  * v0.3.0：策略组完整编辑页（全屏 Dialog）：名称、类型、Test-URL、interval / tolerance / maxTimeout、
  * 负载均衡算法、SSID 映射、成员多选（内置 / 节点 / 策略组分组）+ 配置文本预览（从展开卡片移到这里）。
  */
+/**
+ * UI-174：编辑页字段行——左标题 + 右值分组列表式排布，不再用描边输入框；
+ * 值区为无边框 BasicTextField，分隔线区分行，深/浅底色下均可读。
+ */
+@Composable
+private fun EditorFieldRow(
+    label: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String = "",
+    singleLine: Boolean = true,
+    minLines: Int = 1,
+    showDivider: Boolean = true,
+) {
+    val c = LocalQyColors.current
+    Column {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = label,
+                color = c.text2,
+                fontSize = 13.sp,
+                modifier = Modifier.width(104.dp),
+            )
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = singleLine,
+                minLines = minLines,
+                textStyle = TextStyle(fontSize = 14.sp, color = c.text),
+                cursorBrush = SolidColor(c.accent),
+                modifier = Modifier.weight(1f),
+                decorationBox = { innerTextField ->
+                    Box {
+                        if (value.isEmpty() && placeholder.isNotEmpty()) {
+                            Text(text = placeholder, color = c.text3, fontSize = 13.sp)
+                        }
+                        innerTextField()
+                    }
+                },
+            )
+        }
+        if (showDivider) {
+            HorizontalDivider(thickness = 0.5.dp, color = c.line)
+        }
+    }
+}
+
+/**
+ * v0.3.0：策略组完整编辑页（全屏 Dialog）：名称、类型、Test-URL、interval / tolerance / maxTimeout、
+ * 负载均衡算法、SSID 映射、成员多选（内置 / 节点 / 策略组分组）+ 配置文本预览（从展开卡片移到这里）。
+ * UI-174：同一编辑页兼作一步新建（title =「新建策略组」）；底色改全不透明，
+ * 背后策略列表不再穿透成鬼影；只留右上角保存，删底部重复大按钮。
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun GroupEditScreen(
@@ -1052,12 +1200,31 @@ private fun GroupEditScreen(
     labels: Map<String, String>,
     onDismiss: () -> Unit,
     onSave: (ProxyGroup) -> Unit,
+    title: String = "编辑策略组",
 ) {
     val c = LocalQyColors.current
     var draft by remember(group.id) { mutableStateOf(group) }
+    var nameError by remember(group.id) { mutableStateOf("") }
+    var memberSearch by remember(group.id) { mutableStateOf("") }
+    var collapsedMemberGroups by remember(group.id) { mutableStateOf<Set<String>>(emptySet()) }
     val memberOptions = remember(state.nodes, state.groups, group.id) { buildMemberOptions(state, group.id) }
     val previewText = remember(draft, labels) { YamlExporter.buildGroupConfigText(draft, labels) }
     val needsUrl = draft.type in setOf("url-test", "fallback", "load-balance")
+    // UI-174 成员选择：搜索过滤 + 已选置顶（按已选顺序）+ 分组折叠（折叠组不进列表）。
+    val memberGroupNames = remember(memberOptions) { memberOptions.map { it.group }.distinct() }
+    val displayMemberOptions = remember(memberOptions, draft.items, memberSearch, collapsedMemberGroups) {
+        val mq = memberSearch.trim().lowercase()
+        fun matches(opt: PolicyMemberOption): Boolean =
+            mq.isEmpty() || opt.title.lowercase().contains(mq) || opt.sub.lowercase().contains(mq)
+        val selectedSet = draft.items.toSet()
+        val pinned = draft.items.mapNotNull { id -> memberOptions.firstOrNull { it.id == id } }
+            .filter { matches(it) }
+            .map { it.copy(group = "已选置顶") }
+        val rest = memberOptions.filter {
+            it.id !in selectedSet && it.group !in collapsedMemberGroups && matches(it)
+        }
+        pinned + rest
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -1066,7 +1233,9 @@ private fun GroupEditScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Transparent)
+                // UI-174：不透底——深色 c.bg / 浅色 c.bg 均为全不透明实色，
+                // 杜绝背后列表穿透；内层 GlassGroup 只在这层实底上叠玻璃质感。
+                .background(c.bg)
                 // UI-159：编辑页多输入框，imePadding 避让软键盘（Dialog 已设
                 // decorFitsSystemWindows=false 收到 IME insets，与 PolicyPicker 同口径；
                 // statusBars/navigationBarsPadding 补回系统栏避让）。
@@ -1077,9 +1246,21 @@ private fun GroupEditScreen(
                 .padding(top = 8.dp),
         ) {
             QyTopBar(
-                title = "编辑策略组",
+                title = title,
                 onBack = onDismiss,
-                actions = { TopActionButton(text = "保存", onClick = { onSave(draft) }, primary = true) },
+                actions = {
+                    TopActionButton(
+                        text = "保存",
+                        onClick = {
+                            if (draft.name.isBlank()) {
+                                nameError = "策略组名称不能为空"
+                            } else {
+                                onSave(draft.copy(name = draft.name.trim()))
+                            }
+                        },
+                        primary = true,
+                    )
+                },
             )
             Column(
                 modifier = Modifier
@@ -1088,106 +1269,139 @@ private fun GroupEditScreen(
                     .padding(bottom = 24.dp),
             ) {
                 GlassGroup {
-                    Column(modifier = Modifier.padding(14.dp)) {
-                        QyField(
+                    Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) {
+                        EditorFieldRow(
+                            label = "名称（必填）",
                             value = draft.name,
-                            onValueChange = { draft = draft.copy(name = it) },
-                            label = "别名（必填）",
+                            onValueChange = {
+                                draft = draft.copy(name = it)
+                                if (it.isNotBlank()) nameError = ""
+                            },
                             placeholder = "如：香港时延优选",
                         )
-                        Spacer(Modifier.height(12.dp))
-                        Text(text = "策略类型", color = c.text2, fontSize = 12.5.sp)
-                        Spacer(Modifier.height(6.dp))
-                        // POL-69：策略类型 chips 换行排布，load-balance 不再被横向截断。
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            GroupTypes.forEach { t ->
-                                PillChip(text = t, selected = draft.type == t, onClick = { draft = draft.copy(type = t) })
-                            }
-                        }
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            text = Defaults.groupTypeLabels[draft.type] ?: draft.type,
-                            color = c.text3,
-                            fontSize = 12.sp,
-                        )
-                        if (needsUrl) {
-                            Spacer(Modifier.height(12.dp))
-                            QyField(
-                                value = draft.url,
-                                onValueChange = { draft = draft.copy(url = it) },
-                                label = "Test-URL",
-                                placeholder = "http://www.gstatic.com/generate_204",
+                        if (nameError.isNotEmpty()) {
+                            Text(
+                                text = nameError,
+                                color = c.bad,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(vertical = 6.dp),
                             )
-                            Spacer(Modifier.height(10.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                QyField(
-                                    value = draft.interval.toString(),
-                                    onValueChange = { t -> t.toIntOrNull()?.let { draft = draft.copy(interval = it) } },
-                                    label = "测试间隔（秒）",
-                                    modifier = Modifier.weight(1f),
-                                )
-                                QyField(
-                                    value = draft.maxTimeout.toString(),
-                                    onValueChange = { t -> t.toIntOrNull()?.let { draft = draft.copy(maxTimeout = it) } },
-                                    label = "最大超时（ms）",
-                                    modifier = Modifier.weight(1f),
-                                )
-                                if (draft.type == "url-test") {
-                                    QyField(
-                                        value = draft.tolerance.toString(),
-                                        onValueChange = { t -> t.toIntOrNull()?.let { draft = draft.copy(tolerance = it) } },
-                                        label = "容差（ms）",
-                                        modifier = Modifier.weight(1f),
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "策略类型",
+                                color = c.text2,
+                                fontSize = 13.sp,
+                                modifier = Modifier.width(104.dp),
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                GroupTypes.forEach { t ->
+                                    PillChip(
+                                        text = GroupTypeLabels[t] ?: t,
+                                        selected = draft.type == t,
+                                        onClick = { draft = draft.copy(type = t) },
                                     )
                                 }
                             }
                         }
+                        Text(
+                            text = GroupTypeDescriptions[draft.type] ?: "",
+                            color = c.text3,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(start = 104.dp, bottom = 10.dp),
+                        )
+                        if (needsUrl) {
+                            HorizontalDivider(thickness = 0.5.dp, color = c.line)
+                            EditorFieldRow(
+                                label = "测速地址",
+                                value = draft.url,
+                                onValueChange = { draft = draft.copy(url = it) },
+                                placeholder = "https://example.com/generate_204",
+                            )
+                            EditorFieldRow(
+                                label = "测试间隔（秒）",
+                                value = draft.interval.toString(),
+                                onValueChange = { t -> t.toIntOrNull()?.let { draft = draft.copy(interval = it) } },
+                            )
+                            EditorFieldRow(
+                                label = "最大超时（ms）",
+                                value = draft.maxTimeout.toString(),
+                                onValueChange = { t -> t.toIntOrNull()?.let { draft = draft.copy(maxTimeout = it) } },
+                                showDivider = draft.type == "url-test",
+                            )
+                            if (draft.type == "url-test") {
+                                EditorFieldRow(
+                                    label = "容差（ms）",
+                                    value = draft.tolerance.toString(),
+                                    onValueChange = { t -> t.toIntOrNull()?.let { draft = draft.copy(tolerance = it) } },
+                                    showDivider = false,
+                                )
+                            }
+                        }
                         if (draft.type == "load-balance") {
-                            Spacer(Modifier.height(12.dp))
-                            Text(text = "负载均衡算法", color = c.text2, fontSize = 12.5.sp)
-                            Spacer(Modifier.height(6.dp))
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            HorizontalDivider(thickness = 0.5.dp, color = c.line)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                LoadBalanceAlgorithms.forEach { a ->
-                                    PillChip(text = a, selected = draft.algorithm == a, onClick = { draft = draft.copy(algorithm = a) })
+                                Text(
+                                    text = "均衡算法",
+                                    color = c.text2,
+                                    fontSize = 13.sp,
+                                    modifier = Modifier.width(104.dp),
+                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    LoadBalanceAlgorithms.forEach { a ->
+                                        PillChip(text = a, selected = draft.algorithm == a, onClick = { draft = draft.copy(algorithm = a) })
+                                    }
                                 }
                             }
-                            Spacer(Modifier.height(4.dp))
                             Text(
                                 text = "PCC 会让相同主机名的请求锁定同一节点；Round-Robin / Random 轮询 / 随机选择子策略。",
                                 color = c.text3,
                                 fontSize = 11.5.sp,
                                 lineHeight = 16.sp,
+                                modifier = Modifier.padding(start = 104.dp, bottom = 10.dp),
                             )
                         }
                         if (draft.type == "ssid") {
-                            Spacer(Modifier.height(12.dp))
-                            QyField(
+                            HorizontalDivider(thickness = 0.5.dp, color = c.line)
+                            EditorFieldRow(
+                                label = "默认成员",
                                 value = draft.ssid.default,
                                 onValueChange = { draft = draft.copy(ssid = draft.ssid.copy(default = it)) },
-                                label = "默认成员 id（default）",
-                                placeholder = "如 us2",
+                                placeholder = "成员 id，如 us2",
                             )
-                            Spacer(Modifier.height(10.dp))
-                            QyField(
+                            EditorFieldRow(
+                                label = "蜂窝成员",
                                 value = draft.ssid.cellular,
                                 onValueChange = { draft = draft.copy(ssid = draft.ssid.copy(cellular = it)) },
-                                label = "蜂窝网络成员 id（cellular）",
-                                placeholder = "如 hk1",
+                                placeholder = "成员 id，如 hk1",
                             )
-                            Spacer(Modifier.height(10.dp))
-                            QyField(
+                            EditorFieldRow(
+                                label = "Wi-Fi 映射",
                                 value = draft.ssid.wifi,
                                 onValueChange = { draft = draft.copy(ssid = draft.ssid.copy(wifi = it)) },
-                                label = "Wi-Fi 映射（每行 SSID=成员 id）",
-                                placeholder = "Home_5G=hk1\nOffice=jp1",
+                                placeholder = "每行 SSID=成员 id",
                                 singleLine = false,
                                 minLines = 2,
+                                showDivider = false,
                             )
                         }
                     }
@@ -1202,7 +1416,33 @@ private fun GroupEditScreen(
                     modifier = Modifier.padding(start = 4.dp, bottom = 6.dp),
                 )
                 GlassGroup {
-                    Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
+                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
+                        EditorFieldRow(
+                            label = "搜索成员",
+                            value = memberSearch,
+                            onValueChange = { memberSearch = it },
+                            placeholder = "按名称搜索",
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        // UI-174：分组折叠开关——点 chip 展开 / 收起对应分组。
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            memberGroupNames.forEach { groupName ->
+                                val collapsed = groupName in collapsedMemberGroups
+                                val count = memberOptions.count { it.group == groupName }
+                                PillChip(
+                                    text = "$groupName ($count) ${if (collapsed) "▸" else "▾"}",
+                                    selected = !collapsed,
+                                    onClick = {
+                                        collapsedMemberGroups =
+                                            if (collapsed) collapsedMemberGroups - groupName
+                                            else collapsedMemberGroups + groupName
+                                    },
+                                )
+                            }
+                        }
                         if (draft.items.isNotEmpty()) {
                             Text(
                                 text = "已选 ${draft.items.size} 个：" + draft.items.joinToString("、") { labels[it] ?: it },
@@ -1210,17 +1450,31 @@ private fun GroupEditScreen(
                                 fontSize = 11.5.sp,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                                modifier = Modifier.padding(top = 8.dp),
                             )
                         }
-                        PolicyMemberPicker(
-                            options = memberOptions,
-                            selected = draft.items,
-                            onToggle = { id ->
-                                val next = if (id in draft.items) draft.items - id else draft.items + id
-                                draft = draft.copy(items = next)
-                            },
-                        )
+                        if (displayMemberOptions.isEmpty()) {
+                            Text(
+                                text = if (memberSearch.isNotBlank()) {
+                                    "没有匹配「$memberSearch」的成员"
+                                } else {
+                                    "暂无可显示成员（分组已折叠或暂无候选）"
+                                },
+                                color = c.text3,
+                                fontSize = 12.5.sp,
+                                modifier = Modifier.padding(vertical = 12.dp),
+                            )
+                        } else {
+                            PolicyMemberPicker(
+                                options = displayMemberOptions,
+                                selected = draft.items,
+                                onToggle = { id ->
+                                    val next = if (id in draft.items) draft.items - id else draft.items + id
+                                    draft = draft.copy(items = next)
+                                },
+                            )
+                        }
+                        Spacer(Modifier.height(6.dp))
                     }
                 }
 
@@ -1244,80 +1498,10 @@ private fun GroupEditScreen(
                         )
                     }
                 }
-
-                Spacer(Modifier.height(12.dp))
-                QyButton(
-                    text = "保存策略组",
-                    onClick = { onSave(draft) },
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                // UI-174：底部重复「保存策略组」大按钮已删除，仅右上角保存。
             }
         }
     }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun AddGroupDialog(onDismiss: () -> Unit, onConfirm: (String, String) -> Unit) {
-    val c = LocalQyColors.current
-    var name by remember { mutableStateOf("") }
-    var type by remember { mutableStateOf("select") }
-    // POL-69：空名称内联报错并保持弹窗打开。
-    var formError by remember { mutableStateOf("") }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = c.surface,
-        titleContentColor = c.text,
-        title = { Text(text = "新建策略组", fontSize = 17.sp, fontWeight = FontWeight.Bold) },
-        text = {
-            Column {
-                // POL-69：TextField 纯同步受控——onValueChange 只把新值原样写回 state，
-                // 不做 trim/过滤/格式化等二次改写，避免受控回写与输入法组合态打架导致乱序；
-                // 去空白只发生在点「创建」提交时。
-                QyField(
-                    value = name,
-                    onValueChange = { name = it; if (it.isNotBlank()) formError = "" },
-                    label = "策略组名称",
-                    placeholder = "如：游戏加速",
-                )
-                if (formError.isNotEmpty()) {
-                    Spacer(Modifier.height(8.dp))
-                    Text(text = formError, color = c.bad, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
-                }
-                Spacer(Modifier.height(12.dp))
-                Text(text = "类型", color = c.text2, fontSize = 12.5.sp)
-                Spacer(Modifier.height(6.dp))
-                // POL-69：类型 chips 换行排布，load-balance 完整可见、不被弹窗裁切。
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    GroupTypes.forEach { t ->
-                        PillChip(text = t, selected = type == t, onClick = { type = t })
-                    }
-                }
-                Spacer(Modifier.height(8.dp))
-                InfoNote("创建后展开该策略组点「编辑策略组」，可补全 Test-URL、间隔、超时、容差、算法与成员。")
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = {
-                if (name.isBlank()) {
-                    formError = "策略组名称不能为空"
-                } else {
-                    onConfirm(name.trim(), type)
-                }
-            }) {
-                Text(text = "创建", color = c.accent, fontWeight = FontWeight.SemiBold)
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(text = "取消", color = c.text2, fontWeight = FontWeight.SemiBold)
-            }
-        },
-    )
 }
 
 private fun groupHint(type: String): String = when (type.lowercase()) {
