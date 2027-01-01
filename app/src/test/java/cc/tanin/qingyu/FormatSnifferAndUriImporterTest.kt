@@ -259,6 +259,7 @@ class FormatSnifferAndUriImporterTest {
         )
         val text = listOf(
             ssUri(),
+            "naive://password@example.com:443#Naive-Node",
             "anytls://password@example.com:443#AnyTLS-Node",
             "ssr://$ssrBody",
             "vless://@example.com:443#NoUuid",
@@ -268,10 +269,10 @@ class FormatSnifferAndUriImporterTest {
 
         val result = importer.importConfig(text)
         assertNotNull(result.config)
-        // ss + SSR(Unknown 保留) + TUIC(近似导入)；anytls / 缺 uuid / 缺 cipher 被丢弃并记录。
-        assertEquals(3, result.config!!.proxies.size)
-        val unknown = result.config!!.proxies.filterIsInstance<ProxySpec.Unknown>().single()
-        assertEquals("shadowsocksr", unknown.type)
+        // ss + AnyTLS + SSR + TUIC(近似导入)；naive / 缺 uuid / 缺 cipher 被丢弃并记录。
+        assertEquals(4, result.config!!.proxies.size)
+        assertEquals(1, result.config!!.proxies.filterIsInstance<ProxySpec.AnyTls>().size)
+        assertEquals(1, result.config!!.proxies.filterIsInstance<ProxySpec.ShadowsocksR>().size)
 
         val codes = result.lossReport.items.map { it.code }
         assertTrue(codes.contains("proxy.protocol-unsupported"))
@@ -283,7 +284,7 @@ class FormatSnifferAndUriImporterTest {
         )
         assertTrue(
             result.lossReport.items.any {
-                it.severity == LossSeverity.UNSUPPORTED && it.sourceItem.contains("anytls")
+                it.severity == LossSeverity.UNSUPPORTED && it.sourceItem.contains("naive")
             },
         )
         assertTrue(
@@ -345,7 +346,7 @@ class FormatSnifferAndUriImporterTest {
         assertEquals("import.unsupported-format", yaml.validation.errors.single().code)
         assertFalse(importer.canImport("proxies:\n  - name: HK-1\n"))
 
-        val onlyUnsupported = importer.importConfig("anytls://password@example.com:443#AnyTLS")
+        val onlyUnsupported = importer.importConfig("naive://password@example.com:443#Naive")
         assertNull(onlyUnsupported.config)
         assertEquals("import.no-proxies", onlyUnsupported.validation.errors.single().code)
         assertEquals(1, onlyUnsupported.lossReport.items.size)

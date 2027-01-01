@@ -156,9 +156,9 @@ class StashAndSingBoxImporterTest {
         assertTrue(config.dns.enabled)
         assertEquals(DnsEnhancedMode.FAKE_IP, config.dns.enhancedMode)
 
-        // smart 组近似 select，test-url 映射为 url。
+        // smart 组近似 url-test，test-url 映射为 url。
         val smart = config.proxyGroups.first { it.name == "Smart" }
-        assertEquals(ProxyGroupType.SELECT, smart.type)
+        assertEquals(ProxyGroupType.URL_TEST, smart.type)
         assertEquals("https://www.example.com/generate_204", smart.url)
         assertFalse(smart.extensions.containsKey("test-url"))
 
@@ -506,7 +506,7 @@ class StashAndSingBoxImporterTest {
               "outbounds": [
                 {"type": "selector", "tag": "proxy", "outbounds": ["broken", "mystery", "chained", "direct"]},
                 {"type": "shadowsocks", "tag": "broken", "server": "", "server_port": 0, "method": "aes-128-gcm", "password": "example-password"},
-                {"type": "anytls", "tag": "mystery", "server": "any.example.com", "server_port": 443, "password": "example-password"},
+                {"type": "tor", "tag": "mystery", "server": "tor.example.com", "server_port": 443},
                 {"type": "trojan", "tag": "chained", "server": "chain.example.com", "server_port": 443, "password": "example-password",
                  "detour": "direct", "multiplex": {"enabled": true, "protocol": "smux"},
                  "tls": {"enabled": true, "server_name": "chain.example.com"}},
@@ -526,7 +526,7 @@ class StashAndSingBoxImporterTest {
         assertFalse(config.proxies.any { it.name == "broken" })
         val mystery = config.proxies.first { it.name == "mystery" }
         assertTrue(mystery is ProxySpec.Unknown)
-        assertEquals("anytls", mystery.type)
+        assertEquals("tor", mystery.type)
         val chained = config.proxies.first { it.name == "chained" }
         assertEquals("DIRECT", chained.extensions["dialer-proxy"])
         assertEquals(
@@ -568,7 +568,7 @@ class StashAndSingBoxImporterTest {
         assertTrue(ss.pluginOpts.contains("host=cdn.example.com"))
         val hy2 = config.proxies.first { it.name == "hy2-hop" } as ProxySpec.Hysteria2
         assertEquals(20000, hy2.port)
-        assertEquals("20000:30000", hy2.ports)
+        assertEquals("20000-30000", hy2.ports)
         assertEquals(30, hy2.hopIntervalSeconds)
         assertEquals("100 Mbps", hy2.bandwidthUp)
         assertEquals("200 Mbps", hy2.bandwidthDown)
