@@ -60,6 +60,7 @@ android {
 
     defaultConfig {
         applicationId = "cc.tanin.qingyu"
+        applicationIdSuffix = ".beta"
         minSdk = 26
         targetSdk = 35
         versionCode = 50
