@@ -16,7 +16,7 @@ import java.util.Locale
  * 覆盖的 Loon 区块：
  * `[General]`（含 `wifi-access-socket5-port` 旧拼写）、`[Proxy]`（Shadowsocks / ShadowsocksR / VMess / VLESS /
  * Trojan / Hysteria / Hysteria2 / AnyTLS / HTTP / HTTPS / SOCKS5 / OpenSnell(Snell) / WireGuard 尽力而为）、`[Remote Proxy]`
- * → `proxy-providers`、`[Remote Filter]` → 带 `use:` + `filter:` 的 select 策略组、`[Proxy Group]`
+ * → `proxy-providers`、`[Remote Filter]` → 筛选字典（引用它的策略组内联 `use:` + `filter:`，仅被规则直接引用时才兜底保留 select 组）、`[Proxy Group]`
  * （select / url-test / fallback / load-balance，ssid 近似为 select）、`[Rule]`、`[Remote Rule]` → `rule-providers` +
  * `RULE-SET`、`[Host]` → `hosts` + `dns.nameserver-policy`。
  *
@@ -368,7 +368,7 @@ object LoonConfConverter {
             if (block != null) proxyBlocks.add(block) else proxyNames.remove(name)
         }
 
-        // ---------- 5. [Remote Filter] → 带 use + filter 的 select 策略组 ----------
+        // ---------- 5. [Remote Filter] → 筛选字典（CONV-167：不再默认输出独立 select 假组） ----------
         data class FilterDef(val name: String, val mode: String, val providers: List<String>, val key: String)
         val filterDefs = ArrayList<FilterDef>()
         for (rawLine in sections["remotefilter"].orEmpty()) {
@@ -401,21 +401,31 @@ object LoonConfConverter {
             filterDefs.add(FilterDef(name, mode, providers, key))
         }
 
-        val filterGroupNames = LinkedHashSet<String>()
-        val filterGroupBlocks = ArrayList<String>()
+        // CONV-167：筛选只存字典，不再默认输出独立 type: select 假组——否则引用筛选名的
+        // url-test/fallback/load-balance 自动组会退化成单成员指向 select 假组而失效。
+        // 策略组成员引用筛选名时内联为该组的 use: + filter:（见第 6 节）；仅当 [Rule]/FINAL/
+        // [Remote Rule] 直接引用筛选名时，才在输出阶段兜底保留同名 select 组并告警。
+        data class ResolvedFilter(val name: String, val providers: List<String>, val regex: String)
+        val filterByName = LinkedHashMap<String, ResolvedFilter>()
         for (fd in filterDefs) {
             if (fd.name.uppercase(Locale.US) == "DIRECT" || fd.name == "PROXY" || fd.name in proxyNames || fd.name in providerNames) {
                 warn("[Remote Filter] 筛选「${fd.name}」与已有节点/订阅/内置策略重名，已跳过该筛选")
                 continue
             }
-            if (!filterGroupNames.add(fd.name)) {
+            if (fd.name in filterByName) {
                 warn("[Remote Filter] 筛选名「${fd.name}」重复，已跳过后一条")
                 continue
             }
+            // CONV-167：省略订阅名是 Loon 合法语法，语义为作用于全部 enabled [Remote Proxy]
+            //（providerNames 只含 enabled 订阅）；写了订阅名则只挂写明的、且真实存在的订阅。
             val validProviders = ArrayList<String>()
-            for (p in fd.providers) {
-                if (p in providerNames) validProviders.add(p)
-                else warn("[Remote Filter] 筛选「${fd.name}」引用了不存在的订阅「$p」，已忽略该订阅")
+            if (fd.providers.isEmpty()) {
+                validProviders.addAll(providerNames)
+            } else {
+                for (p in fd.providers) {
+                    if (p in providerNames) validProviders.add(p)
+                    else warn("[Remote Filter] 筛选「${fd.name}」引用了不存在的订阅「$p」，已忽略该订阅")
+                }
             }
             val regex: String
             var unusable = false
@@ -446,30 +456,17 @@ object LoonConfConverter {
                     regex = ""
                 }
             }
-            if (unusable) {
-                filterGroupNames.remove(fd.name)
-                continue
+            if (unusable) continue
+            filterByName[fd.name] = ResolvedFilter(fd.name, validProviders.distinct(), regex)
+            if (validProviders.isEmpty()) {
+                // 全局无任何可用订阅（如无订阅 URL 导入模板）时保留 filter 意图：引用该筛选的
+                // 策略组会带 filter: + proxies: ["DIRECT"] 占位防零成员组（mihomo 校验报
+                // "use or proxies missing"），后续 SubscriptionMerger 合入订阅时自动补挂 use:。
+                warn("[Remote Filter] 筛选「${fd.name}」暂无可用订阅，已保留 filter 筛选意图并将在引用它的策略组补 proxies: [\"DIRECT\"] 占位防零成员组；合入订阅后将自动补挂订阅源")
             }
-            val sb = StringBuilder()
-            sb.appendLine("  - name: ${yq(fd.name)}")
-            sb.appendLine("    type: select")
-            if (validProviders.isNotEmpty()) {
-                sb.appendLine("    use: [${validProviders.joinToString(", ") { yq(it) }}]")
-                if (regex.isNotBlank()) sb.appendLine("    filter: ${ysq(regex)}")
-            } else {
-                // MERGE-16：无可用订阅（如无订阅 URL 导入 iKeLee.lcf 模板）时绝不能只写死
-                // proxies: [\"DIRECT\"] 并丢掉 filter —— 那会让 9 个地区/全球筛选组永久退化为只有
-                // DIRECT。保留 filter: 意图（NodeSelect 无关键词则用 .* 表示全选），后续
-                // SubscriptionMerger 合入订阅时会自动补挂 use: [provider] + 原有 filter:。
-                sb.appendLine("    filter: ${ysq(regex.ifBlank { ".*" })}")
-                // CFG-23（修正 MERGE-16 回归）：只有 filter: 的组是零成员组，mihomo 校验
-                // 直接报 "use or proxies missing" 无法加载；必须同时补 DIRECT 占位，
-                // 合入订阅补挂 use: 后再由 SubscriptionMerger 处理占位成员。
-                sb.appendLine("    proxies: [\"DIRECT\"]")
-                warn("[Remote Filter] 筛选「${fd.name}」暂无可用订阅，已保留 filter 筛选意图并补 proxies: [\"DIRECT\"] 占位防零成员组；合入订阅后将自动补挂订阅源")
-            }
-            filterGroupBlocks.add(sb.toString().trimEnd('\n'))
         }
+        // 被规则（[Rule]/FINAL/[Remote Rule]）直接引用的筛选名，输出阶段才兜底保留 select 组。
+        val ruleReferencedFilters = LinkedHashSet<String>()
 
         // ---------- 6. [Proxy Group] ----------
         data class RawGroup(
@@ -523,7 +520,7 @@ object LoonConfConverter {
         val usedNames = LinkedHashSet<String>()
         usedNames.addAll(proxyNames)
         usedNames.addAll(providerNames)
-        usedNames.addAll(filterGroupNames)
+        usedNames.addAll(filterByName.keys)
         val acceptedGroups = ArrayList<RawGroup>()
         val acceptedGroupNames = LinkedHashSet<String>()
         for (rg in rawGroups) {
@@ -556,10 +553,12 @@ object LoonConfConverter {
         val allPolicyNames = HashSet<String>()
         allPolicyNames.addAll(proxyNames)
         allPolicyNames.addAll(acceptedGroupNames)
-        allPolicyNames.addAll(filterGroupNames)
+        allPolicyNames.addAll(filterByName.keys)
         val firstProxy = proxyNames.firstOrNull()
-        val firstGroup = acceptedGroups.firstOrNull()?.name ?: filterGroupNames.firstOrNull()
-        val resolver = PolicyResolver(allPolicyNames, providerNames, warnings, firstProxy, firstGroup)
+        val firstGroup = acceptedGroups.firstOrNull()?.name ?: filterByName.keys.firstOrNull()
+        val resolver = PolicyResolver(allPolicyNames, providerNames, warnings, firstProxy, firstGroup) {
+            if (it in filterByName) ruleReferencedFilters.add(it)
+        }
 
         data class GroupBuild(
             val name: String,
@@ -594,11 +593,21 @@ object LoonConfConverter {
             }
             val proxies = ArrayList<String>()
             val use = ArrayList<String>()
+            val filterParts = ArrayList<String>()
             for (rawMember in rg.members) {
                 val member = rawMember.trim().trim('"', '\'')
                 if (member.isBlank()) continue
                 when {
                     member in providerNames -> if (member !in use) use.add(member)
+                    member in filterByName -> {
+                        // CONV-167：内联筛选——订阅进 use:、正则进 filter:，筛选名不进 proxies，
+                        // 组保留原类型（url-test/fallback/load-balance/select），自动组不再套娃。
+                        val fd = filterByName.getValue(member)
+                        for (p in fd.providers) if (p !in use) use.add(p)
+                        // NodeSelect 不加 filter；但无订阅占位时用 .* 保留全选意图供合入订阅补挂。
+                        val part = fd.regex.ifBlank { if (fd.providers.isEmpty()) ".*" else "" }
+                        if (part.isNotBlank() && part !in filterParts) filterParts.add(part)
+                    }
                     member in allPolicyNames || member.uppercase(Locale.US) == "DIRECT" ||
                         member.uppercase(Locale.US).startsWith("REJECT") -> {
                         val resolved = when {
@@ -638,13 +647,20 @@ object LoonConfConverter {
                 }
                 if (provName !in use) use.add(provName)
             }
-            var filter = rg.params["policy-regex-filter"]?.trim().orEmpty()
-            if (filter.isNotBlank()) {
-                filter = convertNameRegex(filter)
-                if (use.isEmpty() && !includeAll) {
+            val policyRegex = rg.params["policy-regex-filter"]?.trim().orEmpty()
+            if (policyRegex.isNotBlank()) {
+                val converted = convertNameRegex(policyRegex)
+                if (use.isEmpty() && !includeAll && filterParts.isEmpty()) {
                     warn("[Proxy Group] 策略组「${rg.name}」设置了 policy-regex-filter，但未引用任何订阅（use），filter 不生效，已忽略")
-                    filter = ""
+                } else if (converted.isNotBlank() && converted !in filterParts) {
+                    filterParts.add(converted)
                 }
+            }
+            // CONV-167：多筛选正则用 (?:re1)|(?:re2) 并联；单个保持原样。
+            val filter = when (filterParts.size) {
+                0 -> ""
+                1 -> filterParts[0]
+                else -> filterParts.joinToString("|") { "(?:$it)" }
             }
             if (rg.params.containsKey("max-timeout")) anyMaxTimeout = true
             // POL-92A：ssid 降级已在上方合并汇总提醒，渲染时再逐组写注释标记。
@@ -706,7 +722,7 @@ object LoonConfConverter {
         for (g in groupBuilds) {
             val proxies = g.proxies.distinct()
             val use = g.use.distinct()
-            if (proxies.isEmpty() && use.isEmpty() && !g.includeAll) {
+            if (proxies.isEmpty() && use.isEmpty() && !g.includeAll && g.filter.isBlank()) {
                 warn("[Proxy Group] 策略组「${g.name}」没有任何可用成员，已回落为仅含 DIRECT")
             }
             val finalProxies = if (proxies.isEmpty() && use.isEmpty() && !g.includeAll) listOf("DIRECT") else proxies
@@ -726,7 +742,8 @@ object LoonConfConverter {
             if (g.includeAll) {
                 sb.appendLine("    include-all: true")
             }
-            if (g.filter.isNotBlank() && (use.isNotEmpty() || g.includeAll)) {
+            if (g.filter.isNotBlank()) {
+                // 无 use: 时是无订阅占位（filter + DIRECT），合入订阅后由 SubscriptionMerger 补挂。
                 sb.appendLine("    filter: ${ysq(g.filter)}")
             }
             when (g.type) {
@@ -1143,7 +1160,7 @@ object LoonConfConverter {
         // ---------- 12. 输出 YAML ----------
         val sb = StringBuilder()
         val srcLabel = sourceName.trim().ifBlank { "粘贴文本" }.replace('\n', ' ')
-        val reportPreviewCounts = "节点 ${proxyBlocks.size} · 订阅 ${providerBlocks.size} · 筛选 ${filterGroupBlocks.size} · 策略组 ${convertedGroups} · 规则 ${allRuleLines.size} · 远程规则集 ${ruleProviderBlocks.size} · Hosts ${hostsMap.size}"
+        val reportPreviewCounts = "节点 ${proxyBlocks.size} · 订阅 ${providerBlocks.size} · 筛选 ${filterByName.size} · 策略组 ${convertedGroups} · 规则 ${allRuleLines.size} · 远程规则集 ${ruleProviderBlocks.size} · Hosts ${hostsMap.size}"
         sb.appendLine("# 轻羽 v0.3.6 · Loon .conf → mihomo 自动转换")
         sb.appendLine("# 来源：$srcLabel")
         sb.appendLine("# 转换统计：$reportPreviewCounts")
@@ -1220,8 +1237,27 @@ object LoonConfConverter {
             sb.appendLine()
         }
 
-        // proxy-groups
-        val allGroupBlocks = filterGroupBlocks + groupBlocks
+        // proxy-groups：CONV-167 仅被规则直接引用的筛选才兜底保留同名 select 组并告警，
+        // 其余筛选已内联进引用它的策略组，不再生成假筛选组。
+        val filterFallbackBlocks = ArrayList<String>()
+        for (name in ruleReferencedFilters) {
+            val fd = filterByName[name] ?: continue
+            warn("[Remote Filter] 筛选「$name」被规则直接引用，已兜底保留为 select 策略组（use + filter）；策略组引用筛选时则内联，不生成假筛选组")
+            val regex = fd.regex
+            val fsb = StringBuilder()
+            fsb.appendLine("  - name: ${yq(fd.name)}")
+            fsb.appendLine("    type: select")
+            if (fd.providers.isNotEmpty()) {
+                fsb.appendLine("    use: [${fd.providers.joinToString(", ") { yq(it) }}]")
+                if (regex.isNotBlank()) fsb.appendLine("    filter: ${ysq(regex)}")
+            } else {
+                val placeholderRegex = regex.ifBlank { ".*" }
+                fsb.appendLine("    filter: ${ysq(placeholderRegex)}")
+                fsb.appendLine("    proxies: [\"DIRECT\"]")
+            }
+            filterFallbackBlocks.add(fsb.toString().trimEnd('\n'))
+        }
+        val allGroupBlocks = filterFallbackBlocks + groupBlocks
         if (allGroupBlocks.isNotEmpty()) {
             sb.appendLine("proxy-groups:")
             allGroupBlocks.forEach { sb.appendLine(it) }
@@ -1263,7 +1299,7 @@ object LoonConfConverter {
         val report = ConversionReport(
             convertedProxies = proxyBlocks.size,
             convertedProviders = providerBlocks.size,
-            convertedFilters = filterGroupBlocks.size,
+            convertedFilters = filterByName.size,
             convertedGroups = convertedGroups,
             convertedRules = allRuleLines.size,
             convertedRuleProviders = ruleProviderBlocks.size,
@@ -2155,6 +2191,7 @@ object LoonConfConverter {
         private val warnings: MutableSet<String>,
         private val firstProxy: String?,
         private val firstGroup: String?,
+        private val onPolicyResolved: (String) -> Unit = {},
     ) {
         fun resolve(rawIn: String, ctx: String): String {
             val raw = rawIn.trim().trim('"', '\'')
@@ -2167,12 +2204,17 @@ object LoonConfConverter {
                 if (policyNames.contains("PROXY")) return "PROXY"
                 val fb = firstGroup ?: firstProxy ?: "DIRECT"
                 warnings.add("Loon 内置策略 PROXY 没有同名策略组可对应，已统一映射为「$fb」")
+                onPolicyResolved(fb)
                 return fb
             }
-            if (policyNames.contains(raw)) return raw
+            if (policyNames.contains(raw)) {
+                onPolicyResolved(raw)
+                return raw
+            }
             if (providerNames.contains(raw)) {
                 val fb = firstGroup ?: firstProxy ?: "DIRECT"
                 warnings.add("$ctx 指向订阅名「$raw」（mihomo 规则不能直接指向 proxy-provider），已回落为「$fb」")
+                onPolicyResolved(fb)
                 return fb
             }
             return fallback(ctx, raw)
@@ -2181,6 +2223,7 @@ object LoonConfConverter {
         private fun fallback(ctx: String, raw: String): String {
             val fb = firstGroup ?: firstProxy ?: "DIRECT"
             warnings.add("$ctx 引用的策略「$raw」不存在，已回落为「$fb」")
+            onPolicyResolved(fb)
             return fb
         }
     }

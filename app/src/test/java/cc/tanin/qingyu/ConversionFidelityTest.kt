@@ -166,9 +166,11 @@ class ConversionFidelityTest {
         assertTrue(yaml.contains("obfs-password: \"obfs-secret\""))
         assertTrue(yaml.contains("- name: \"AU-Tuic\""))
         assertTrue(yaml.contains("type: tuic"))
-        assertTrue(yaml.contains("- name: \"HKFilter\""))
-        assertTrue(yaml.contains("filter: '(?i)(HK|香港)'"))
-        assertTrue(yaml.contains("- name: \"JPFilter\""))
+        // CONV-167：筛选不再生成独立假组，内联进引用它的 Proxy 组（use + 多筛选正则并联）
+        assertFalse(yaml.contains("- name: \"HKFilter\""))
+        assertFalse(yaml.contains("- name: \"JPFilter\""))
+        assertTrue(yaml.contains("use: [\"AirportSub\"]"))
+        assertTrue(yaml.contains("filter: '(?:(?i)(HK|香港))|(?:(JP|日本))'"))
         assertTrue(res.report.warnings.any { "Plugin" in it })
     }
 

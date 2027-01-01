@@ -581,22 +581,19 @@ class ProfileUiSyncTest {
         assertEquals(4, report.convertedRules)
 
         val synced = ProfileUiSync.parse(converted.yaml)
-        // 过滤器组（2）+ [Proxy Group]（4）= 6 个策略组；规则 4 条（含兜底 MATCH）
-        assertEquals(report.convertedFilters + report.convertedGroups, synced.groupCount)
-        assertEquals(6, synced.groupCount)
+        // CONV-167：HK/AI 筛选内联进 PROXY 组，不再生成独立假组；策略组 = [Proxy Group] 4 个
+        assertEquals(report.convertedGroups, synced.groupCount)
+        assertEquals(4, synced.groupCount)
         assertEquals(report.convertedRules, synced.ruleCount)
         assertEquals(4, synced.ruleCount)
-
-        val hk = synced.groups.first { it.name == "HK" }
-        assertEquals("select", hk.type)
-        assertEquals(listOf("Subs"), hk.items)
-        assertEquals("(?i)^.*HK$", hk.filter)
-
-        val ai = synced.groups.first { it.name == "AI" }
-        assertEquals(listOf("Subs"), ai.items)
-        assertEquals("(?i)(OpenAI|ChatGPT)", ai.filter)
+        assertTrue(synced.groups.none { it.name == "HK" || it.name == "AI" })
 
         val proxy = synced.groups.first { it.name == "PROXY" }
+        // 内联筛选：use 挂 Subs、多筛选正则并联，筛选名不进成员
+        assertTrue(proxy.items.contains("Subs"))
+        assertFalse(proxy.items.contains("HK"))
+        assertFalse(proxy.items.contains("AI"))
+        assertEquals("(?:(?i)^.*HK$)|(?:(?i)(OpenAI|ChatGPT))", proxy.filter)
         assertEquals("select", proxy.type)
         assertTrue(proxy.items.contains("HK#1"))
         assertTrue(proxy.items.contains("Alias:节点 #1"))
