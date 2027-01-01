@@ -375,8 +375,8 @@ else:
 app_gradle = (ROOT / "app/build.gradle.kts").read_text(encoding="utf-8")
 for needle in [
     'applicationId = "cc.tanin.qingyu"',
-    'versionName = "0.4.0-beta3"',
-    "versionCode = 49",
+    'versionName = "0.4.0-beta4"',
+    "versionCode = 50",
     "compileSdk = 35",
     "minSdk = 26",
     "targetSdk = 35",
