@@ -500,7 +500,12 @@ object LoonConfConverter {
                     if (m != null) {
                         val k = unquote(m.groupValues[1].trim()).lowercase(Locale.US)
                         val v = unquote(m.groupValues[2].trim())
-                        if (k in setOf("img-url", "img-bg-color", "hidden", "tag", "policy-select-name")) continue
+                        // CONV-168：img-url/hidden 需保留待映射为 icon/hidden，
+                        // img-bg-color/tag/policy-select-name 保留待统一告警，均不作组成员。
+                        if (k in setOf("img-url", "img-bg-color", "hidden", "tag", "policy-select-name")) {
+                            params[k] = v
+                            continue
+                        }
                         params[k] = v
                         if (k != "policy-regex-filter" && v.isNotBlank()) members.add(v)
                     } else if (tok.value.isNotBlank()) {
@@ -572,6 +577,8 @@ object LoonConfConverter {
             val strategy: String,
             val fromSsid: Boolean,
             val includeAll: Boolean = false,
+            val icon: String = "",
+            val hidden: Boolean = false,
         )
         val groupBuilds = ArrayList<GroupBuild>()
         var anyMaxTimeout = false
@@ -623,7 +630,16 @@ object LoonConfConverter {
                         if (fb !in proxies) proxies.add(fb)
                         warn("[Proxy Group] 策略组「${rg.name}」引用了 Loon 内置 PROXY，mihomo 无同名策略组，已映射为「$fb」")
                     }
-                    else -> warn("[Proxy Group] 策略组「${rg.name}」引用了不存在的节点 / 订阅 / 筛选「$member」，已忽略")
+                    else -> {
+                        // CONV-168：未知组参数若排在已知参数之前会被当作位置成员；
+                        // 成员不存在且形如 key=value 时按未知组参数明确告警，零静默丢弃。
+                        val pm = PARAM_RE.find(member)
+                        if (pm != null) {
+                            warn("[Proxy Group] 策略组「${rg.name}」含未知组参数「${pm.groupValues[1].lowercase(Locale.US)}」，mihomo 无对应，已忽略")
+                        } else {
+                            warn("[Proxy Group] 策略组「${rg.name}」引用了不存在的节点 / 订阅 / 筛选「$member」，已忽略")
+                        }
+                    }
                 }
             }
             val includeAll = parseBool(rg.params["include-all-proxies"]) == true
@@ -683,8 +699,40 @@ object LoonConfConverter {
                     }
                 }
             }
+            // CONV-168：img-url → icon、hidden=true → hidden: true 原生映射；
+            // GROUP_PARAM_KEYS 中未映射键与未知组参数逐组汇总告警（只报键名不报值，零静默丢弃）。
+            val icon = rg.params["img-url"]?.trim().orEmpty()
+            val hidden = parseBool(rg.params["hidden"]) == true
+            val unmappedKeys = ArrayList<String>()
+            val unknownKeys = ArrayList<String>()
+            for (k in rg.params.keys) {
+                when (k) {
+                    "img-url" -> if (icon.isBlank()) unmappedKeys.add(k)
+                    "hidden", "include-all-proxies" ->
+                        if (parseBool(rg.params[k]) == null) unmappedKeys.add(k)
+                    // policy-regex-filter / max-timeout 已有专门告警路径，不重复报
+                    "policy-regex-filter", "max-timeout" -> Unit
+                    "policy-path" ->
+                        if (!policyPath.startsWith("http://", true) && !policyPath.startsWith("https://", true)) unmappedKeys.add(k)
+                    "update-interval" ->
+                        if (!policyPath.startsWith("http://", true) && !policyPath.startsWith("https://", true)) unmappedKeys.add(k)
+                    "url", "interval" -> if (type == "select") unmappedKeys.add(k)
+                    "tolerance" -> if (type != "url-test") unmappedKeys.add(k)
+                    "algorithm" -> if (type != "load-balance") unmappedKeys.add(k)
+                    // ssid 组的 default/cellular 已作为降级成员消费，并有汇总降级提醒
+                    "default", "cellular" -> if (rg.type != "ssid") unmappedKeys.add(k)
+                    in GROUP_PARAM_KEYS -> unmappedKeys.add(k)
+                    else -> unknownKeys.add(k)
+                }
+            }
+            if (unmappedKeys.isNotEmpty() || unknownKeys.isNotEmpty()) {
+                val parts = ArrayList<String>()
+                if (unmappedKeys.isNotEmpty()) parts.add("未映射组参数（${unmappedKeys.joinToString("、")}）")
+                if (unknownKeys.isNotEmpty()) parts.add("未知组参数（${unknownKeys.joinToString("、")}）")
+                warn("[Proxy Group] 策略组「${rg.name}」的${parts.joinToString("与")}在 mihomo 中无对应，已忽略")
+            }
             groupBuilds.add(
-                GroupBuild(rg.name, type, proxies, use, filter, url, interval, tolerance, strategy, rg.type == "ssid", includeAll),
+                GroupBuild(rg.name, type, proxies, use, filter, url, interval, tolerance, strategy, rg.type == "ssid", includeAll, icon, hidden),
             )
         }
         if (anyMaxTimeout) {
@@ -740,7 +788,8 @@ object LoonConfConverter {
                 sb.appendLine("    use: [${use.joinToString(", ") { yq(it) }}]")
             }
             if (g.includeAll) {
-                sb.appendLine("    include-all: true")
+                // CONV-168：原生 include-all-proxies 只纳入本地节点，不再用会混入订阅节点的 include-all
+                sb.appendLine("    include-all-proxies: true")
             }
             if (g.filter.isNotBlank()) {
                 // 无 use: 时是无订阅占位（filter + DIRECT），合入订阅后由 SubscriptionMerger 补挂。
@@ -762,6 +811,8 @@ object LoonConfConverter {
                     sb.appendLine("    strategy: ${g.strategy}")
                 }
             }
+            if (g.icon.isNotBlank()) sb.appendLine("    icon: ${yq(g.icon)}")
+            if (g.hidden) sb.appendLine("    hidden: true")
             groupBlocks.add(sb.toString().trimEnd('\n'))
             convertedGroups++
         }
@@ -962,6 +1013,11 @@ object LoonConfConverter {
             val ctx = "规则第 $lineNo 行（$type）"
             if (type == "FINAL" || type == "MATCH") {
                 val target = tokens.getOrNull(1)?.value?.trim().orEmpty()
+                // CONV-168：FINAL 附加选项（如 dns-failed）mihomo MATCH 无对应，明确告警不静默丢弃
+                val finalOptions = tokens.drop(2).map { it.value.trim() }.filter { it.isNotEmpty() }
+                if (finalOptions.isNotEmpty()) {
+                    warn("[$ctx] FINAL 附加选项（${finalOptions.joinToString("、")}）在 mihomo MATCH 中无对应，已忽略")
+                }
                 if (finalTargetRaw == null) {
                     finalTargetRaw = target.ifBlank { "PROXY" }
                     finalLineSeen = lineNo
@@ -1142,11 +1198,13 @@ object LoonConfConverter {
             }
         }
 
-        // ---------- 11. 汇总规则（本地规则 → 远程规则集 → 系统规则 → MATCH） ----------
+        // ---------- 11. 汇总规则（本地规则 → 系统规则 → 远程规则集 → MATCH） ----------
+        // CONV-168：disable-stun 等 [General] 生成的 REJECT 系统规则必须排在远程规则集之前，
+        // 否则远程规则集先命中会绕过 STUN/UDP 封禁。
         val allRuleLines = ArrayList<String>()
         allRuleLines.addAll(localRules)
-        allRuleLines.addAll(ruleSetRules)
         allRuleLines.addAll(systemRules)
+        allRuleLines.addAll(ruleSetRules)
         val finalRaw = finalTargetRaw
         val finalTarget: String
         if (finalRaw == null) {

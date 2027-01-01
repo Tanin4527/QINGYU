@@ -111,7 +111,9 @@ class ConversionFidelityTest {
         assertTrue(yaml.contains("password: \"pass1\""))
         assertTrue(yaml.contains("- name: \"WG-Node\""))
         assertTrue(yaml.contains("reserved: [1, 2, 3]"))
-        assertTrue(yaml.contains("include-all: true"))
+        // CONV-168：include-all-proxies 原生映射，不再写会混入订阅节点的 include-all
+        assertTrue(yaml.contains("include-all-proxies: true"))
+        assertFalse(yaml.contains("include-all: true"))
         assertTrue(yaml.contains("use: [\"SubGroup_sub\"]"))
         assertTrue(yaml.contains("filter: '(HK|JP)'"))
         assertTrue(yaml.contains("- name: \"SmartGroup\"\n    type: url-test"))
@@ -125,6 +127,8 @@ class ConversionFidelityTest {
         assertTrue(res.report.warnings.any { "URL-REGEX" in it })
         assertTrue(res.report.warnings.any { "MITM" in it })
         assertTrue(res.report.warnings.any { "URL Rewrite" in it })
+        // CONV-168：FINAL 附加选项 dns-failed 明确告警，不静默丢弃
+        assertTrue(res.report.warnings.any { "FINAL" in it && "dns-failed" in it })
     }
 
     @Test
