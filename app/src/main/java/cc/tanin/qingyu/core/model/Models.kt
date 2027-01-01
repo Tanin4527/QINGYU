@@ -210,6 +210,8 @@ data class SubItem(
     val totalGb: Double = 100.0,
     val expire: String = "",
     val active: Boolean = true,
+    /** UI-175：订阅编辑自定义 User-Agent；留空走默认 UA 链（clash-verge → Loon）。 */
+    val userAgent: String = "",
 )
 
 @Immutable

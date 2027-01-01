@@ -902,9 +902,10 @@ else:
             errors.append(f"LoonConfConverterTest.kt 缺少：{needle}")
 
 nodes_src = (screens_dir / "NodesScreen.kt").read_text(encoding="utf-8")
-for needle in ["导入 Clash YAML", "onGoImportYaml"]:
-    if needle not in nodes_src:
-        errors.append(f"NodesScreen.kt 缺少（导入 Clash YAML 入口）：{needle}")
+# UI-175：导入 Clash YAML 卡片已移出节点页（统一在设置/配置管理入口），节点页不得再混塞。
+for needle in ["导入 Clash YAML", "配置导出", "OkHttp"]:
+    if needle in nodes_src:
+        errors.append(f"NodesScreen.kt 仍混塞（UI-175 应移出节点页）：{needle}")
 yaml_prev_src = (screens_dir / "YamlPreviewScreen.kt").read_text(encoding="utf-8")
 for needle in ["导入 Clash YAML", "onGoImportYaml"]:
     if needle not in yaml_prev_src:

@@ -5,9 +5,12 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.IndicationNodeFactory
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.InteractionSource
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -34,11 +37,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
@@ -47,6 +48,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -60,6 +62,9 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.ContentDrawScope
+import androidx.compose.ui.node.DelegatableNode
+import androidx.compose.ui.node.DrawModifierNode
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -73,27 +78,47 @@ import cc.tanin.qingyu.core.loon.YamlExporter
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.Defaults
 import cc.tanin.qingyu.core.model.NodeItem
+import cc.tanin.qingyu.core.model.ChainItem
+import cc.tanin.qingyu.core.model.FilterItem
 import cc.tanin.qingyu.core.model.SubItem
 import cc.tanin.qingyu.ui.components.ConfirmDialog
 import cc.tanin.qingyu.ui.components.EmptyState
 import cc.tanin.qingyu.ui.components.GlassGroup
-import cc.tanin.qingyu.ui.components.GlassRow
 import cc.tanin.qingyu.ui.components.InfoNote
 import cc.tanin.qingyu.ui.components.LatencyBadge
 import cc.tanin.qingyu.ui.components.PillChip
 import cc.tanin.qingyu.ui.components.QyField
+import cc.tanin.qingyu.ui.components.QyGlassDialog
 import cc.tanin.qingyu.ui.components.QyProgress
 import cc.tanin.qingyu.ui.components.QyPullRefreshBox
 import cc.tanin.qingyu.ui.components.QySwitch
 import cc.tanin.qingyu.ui.components.QyTopBar
 import cc.tanin.qingyu.ui.components.SectionHeader
-import cc.tanin.qingyu.ui.components.SettingsGroupRow
 import cc.tanin.qingyu.ui.components.Tag
 import cc.tanin.qingyu.ui.components.TopActionButton
 import cc.tanin.qingyu.ui.components.glassGroupItem
 import cc.tanin.qingyu.ui.components.rememberQyHaptics
 import cc.tanin.qingyu.ui.theme.LocalQyColors
 import org.json.JSONArray
+
+/**
+ * UI-175：Compose 1.7 起 LocalIndication 的类型是非空 Indication，`provides null` 编译不过。
+ * 这里给一个只调用 drawContent()、不绘制水波纹/叠加色的 no-op Indication，
+ * 保持本页「点击态无亮白水波纹、靠背景与触感反馈」的原意。
+ */
+private object NoIndication : IndicationNodeFactory {
+    private class NoIndicationNode : Modifier.Node(), DrawModifierNode {
+        override fun ContentDrawScope.draw() {
+            drawContent()
+        }
+    }
+
+    override fun create(interactionSource: InteractionSource): DelegatableNode = NoIndicationNode()
+
+    override fun equals(other: Any?): Boolean = other === this
+
+    override fun hashCode(): Int = 0
+}
 
 private fun matchesNode(n: NodeItem, q: String): Boolean =
     q.isEmpty() || n.name.lowercase().contains(q) || n.code.lowercase().contains(q) ||
@@ -251,6 +276,12 @@ fun NodesScreen(
     onGoImportYaml: () -> Unit,
     onToggleFilter: (String) -> Unit,
     onToggleChain: (String) -> Unit,
+    // UI-175：订阅编辑（id, 名称, URL, 自定义 UA）与筛选/链式真实增删改
+    onEditSub: (String, String, String, String) -> Unit = { _, _, _, _ -> },
+    onSaveFilter: (FilterItem) -> Unit = {},
+    onDeleteFilter: (String) -> Unit = {},
+    onSaveChain: (ChainItem) -> Unit = {},
+    onDeleteChain: (String) -> Unit = {},
     onAddNode: (NodeItem) -> Unit,
     onUpdateNode: (NodeItem) -> Unit,
     onDeleteNode: (String) -> Unit,
@@ -270,12 +301,16 @@ fun NodesScreen(
     var showAddSheet by remember { mutableStateOf(false) }
     // NODES-140：顶栏「≡」排列/删除模式开关
     var arrangeMode by rememberSaveable { mutableStateOf(false) }
-    var toolsExpanded by rememberSaveable { mutableStateOf(false) }
     // NODES-140：节点行手风琴——同一时间只展开一行详情
     var expandedNodeId by rememberSaveable { mutableStateOf<String?>(null) }
     var editingNode by remember { mutableStateOf<NodeItem?>(null) }
     var pendingDeleteNode by remember { mutableStateOf<NodeItem?>(null) }
     var pendingDeleteSub by remember { mutableStateOf<SubItem?>(null) }
+    var editingSub by remember { mutableStateOf<SubItem?>(null) }
+    // UI-175：排列模式多选（订阅 id / 本地节点 id 分开记，批量删除走既有删除回调）
+    var selectedSubIds by rememberSaveable(stateSaver = StringSetSaver) { mutableStateOf<Set<String>>(emptySet()) }
+    var selectedLocalIds by rememberSaveable(stateSaver = StringSetSaver) { mutableStateOf<Set<String>>(emptySet()) }
+    var confirmBatchDelete by remember { mutableStateOf(false) }
     var showFilters by remember { mutableStateOf(false) }
     // UI-88：顶部横幅可关闭；横幅内容（档案文案 / 测速提示）变化时重新出现，不永久吞掉新提示。
     val bannerKey = (coreProfileInfo?.bannerText ?: "") + "|" + testNotice.orEmpty()
@@ -370,8 +405,15 @@ fun NodesScreen(
             sub.id to ((if (state.connected) msList.size else 0) to msList.minOrNull())
         }
     }
-    // NODE-63：任一策略组当前选中的成员键（可能是节点 id 或真实节点名），行内标「已选」
+    // NODE-63/UI-175：任一策略组当前选中的成员键（可能是节点 id 或真实节点名），行内标「已选」。
+    // 同名节点（多订阅常见）按名匹配会同时标两个「已选」：名字只有在全表唯一时才按名标，
+    // 重名时只认 id 精确匹配，保证至多一行被标。
     val selectedItemKeys = remember(state.groupSelections) { state.groupSelections.values.toSet() }
+    val uniqueNodeNames = remember(state.nodes) {
+        state.nodes.groupingBy { it.name }.eachCount().filterValues { it == 1 }.keys
+    }
+    fun isNodeSelected(node: NodeItem): Boolean =
+        node.id in selectedItemKeys || (node.name in uniqueNodeNames && node.name in selectedItemKeys)
     val enabledFilters = remember(state.filters) { state.filters.count { it.on } }
     val enabledChains = remember(state.chains) { state.chains.count { it.on } }
 
@@ -431,7 +473,12 @@ fun NodesScreen(
                             }
                         },
                         onUpdate = { onUpdateSub(sub.id) },
+                        onEdit = { editingSub = sub },
                         onDelete = { pendingDeleteSub = sub },
+                        multiSelected = sub.id in selectedSubIds,
+                        onToggleMultiSelect = {
+                            selectedSubIds = if (sub.id in selectedSubIds) selectedSubIds - sub.id else selectedSubIds + sub.id
+                        },
                     )
                 }
             }
@@ -450,7 +497,7 @@ fun NodesScreen(
                             node = node,
                             connected = state.connected,
                             showDivider = false,
-                            selected = node.id in selectedItemKeys || node.name in selectedItemKeys,
+                            selected = isNodeSelected(node),
                             expanded = expandedNodeId == node.id,
                             onToggleExpand = {
                                 expandedNodeId = if (expandedNodeId == node.id) null else node.id
@@ -488,22 +535,6 @@ fun NodesScreen(
                     .padding(horizontal = 16.dp, vertical = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(width = 24.dp, height = 14.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(c.accent),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .padding(start = 3.dp)
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(Color.White),
-                    )
-                }
-                Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "本地节点",
@@ -514,7 +545,7 @@ fun NodesScreen(
                         overflow = TextOverflow.Ellipsis,
                     )
                     if (arrangeMode) {
-                        Text(text = "置顶 · 不可移动", color = c.warn, fontSize = 11.sp)
+                        Text(text = if (localAll.isEmpty()) "暂无本地节点" else "排列中 · ↑↓ 调整 · 多选删除", color = c.warn, fontSize = 11.sp)
                     }
                 }
                 Text(
@@ -569,7 +600,7 @@ fun NodesScreen(
                             node = node,
                             connected = state.connected,
                             showDivider = false,
-                            selected = node.id in selectedItemKeys || node.name in selectedItemKeys,
+                            selected = isNodeSelected(node),
                             expanded = expandedNodeId == node.id,
                             onToggleExpand = {
                                 expandedNodeId = if (expandedNodeId == node.id) null else node.id
@@ -583,6 +614,10 @@ fun NodesScreen(
                             canMoveDown = fullIndex in 0 until localAllOrdered.lastIndex,
                             onMoveUp = { moveLocalNode(node.id, -1) },
                             onMoveDown = { moveLocalNode(node.id, 1) },
+                            multiSelected = node.id in selectedLocalIds,
+                            onToggleMultiSelect = {
+                                selectedLocalIds = if (node.id in selectedLocalIds) selectedLocalIds - node.id else selectedLocalIds + node.id
+                            },
                         )
                     }
                 }
@@ -593,6 +628,8 @@ fun NodesScreen(
         }
     }
 
+    // UI-175：点击态去掉刺眼亮白水波纹（本页统一无 indication，靠背景/触感反馈）
+    CompositionLocalProvider(LocalIndication provides NoIndication) {
     QyPullRefreshBox(
         isRefreshing = isRefreshing,
         onRefresh = onRefreshSubs,
@@ -623,16 +660,6 @@ fun NodesScreen(
                     )
                     Spacer(Modifier.width(8.dp))
                     NodeCircleIconButton(
-                        icon = Icons.Rounded.Tune,
-                        contentDescription = "筛选与排列",
-                        primary = toolsExpanded || arrangeMode,
-                        onClick = {
-                            haptics.tick()
-                            toolsExpanded = !toolsExpanded
-                        },
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    NodeCircleIconButton(
                         icon = Icons.Rounded.Add,
                         contentDescription = "添加节点或订阅",
                         primary = true,
@@ -658,8 +685,9 @@ fun NodesScreen(
             }
         }
 
-        // 工具栏（点顶栏 ≡ 展开：搜索、排序、全部测速、排列、节点筛选、链式代理、导入 Clash YAML）
-        if (toolsExpanded || q.isNotEmpty()) {
+        // UI-175：工具栏默认常驻展开（搜索、排序、全部测速、排列、节点筛选、链式代理），
+        // 不再藏进顶栏按钮；配置导入/导出已移出节点页（统一在设置/配置管理入口操作）。
+        run {
             item(key = "search_row", contentType = "header") {
                 Column {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -725,74 +753,40 @@ fun NodesScreen(
                 }
             }
 
-            item(key = "import_yaml_entry", contentType = "header") {
-                Column {
-                    GlassGroup {
-                        SettingsGroupRow(
-                            title = "导入 Clash YAML",
-                            sub = if (state.useCustomYaml && state.customYamlName.isNotBlank()) {
-                                "正在使用自定义 YAML：${state.customYamlName}"
-                            } else {
-                                "从链接下载 / 粘贴 Clash YAML，直接跑真实机场配置"
-                            },
-                            icon = Icons.Rounded.Description,
-                            iconStart = Color(0xFF5AC8FA),
-                            iconEnd = Color(0xFF0A84FF),
-                            showChevron = true,
-                            showDivider = false,
-                            trailing = if (state.useCustomYaml) {
-                                { Tag(text = "已启用", kind = "ok") }
-                            } else null,
-                            onClick = onGoImportYaml,
-                        )
-                    }
-                    Spacer(Modifier.height(12.dp))
-                }
-            }
         }
 
         if (arrangeMode) {
             item(key = "arrange_hint", contentType = "header") {
                 Column {
                     InfoNote(
-                        "排列/删除模式：本地节点固定置顶、不可移动；订阅卡与本地节点可用 ↑ / ↓ 调整顺序、✕ 删除（需确认）。" +
+                        "排列模式：订阅卡与本地节点可用 ↑ / ↓ 调整顺序；勾选多项后可批量删除（需确认），单个 ✕ 仍可删。" +
                             "顺序保存在本机，冷启动后自动恢复；点「完成排列」退出。",
                     )
+                    val batchCount = selectedSubIds.size + selectedLocalIds.size
+                    if (batchCount > 0) {
+                        Spacer(Modifier.height(8.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(text = "已选 $batchCount 项", color = c.text2, fontSize = 12.5.sp, modifier = Modifier.weight(1f))
+                            TopActionButton(text = "取消选择", onClick = { selectedSubIds = emptySet(); selectedLocalIds = emptySet() })
+                            Spacer(Modifier.width(8.dp))
+                            TopActionButton(text = "删除所选", primary = true, onClick = { confirmBatchDelete = true })
+                        }
+                    }
                     Spacer(Modifier.height(12.dp))
                 }
             }
         }
 
-        // 对齐 v2 原型：本地节点卡置顶，其下每个订阅一张简洁玻璃卡片
-        localSection()
-        subsSection()
+        // UI-175：本地节点为空时不硬置顶占位置，先订阅后本地；有本地节点时本地在前。
+        if (localAll.isEmpty()) {
+            subsSection()
+            localSection()
+        } else {
+            localSection()
+            subsSection()
+        }
 
-        // ---------------------------------------------------- 配置导出（收进 ≡ 工具栏，功能保留）
-        if (toolsExpanded) {
-        item(key = "export_header", contentType = "header") {
-            Column {
-                Spacer(Modifier.height(12.dp))
-                SectionHeader(title = "配置导出")
-            }
-        }
-        item(key = "export_group", contentType = "header") {
-            GlassGroup {
-                GlassRow(
-                    title = "mihomo YAML 配置",
-                    sub = "实时预览、复制并导出 .yaml 备份",
-                    showChevron = true,
-                    showDivider = false,
-                    onClick = onGoYaml,
-                )
-            }
-        }
-        item(key = "footer_note", contentType = "footer") {
-            Column {
-                Spacer(Modifier.height(8.dp))
-                InfoNote("连接 mihomo 内核后测速为真实延迟（GET /proxies/{node}/delay）；未连接时为按地区估算的本地数值，不代表真实延迟。订阅更新通过 OkHttp 拉取真实链接。下拉可一键更新全部订阅。")
-            }
-        }
-        }
+    }
     }
     }
 
@@ -843,12 +837,40 @@ fun NodesScreen(
         )
     }
 
+    if (confirmBatchDelete) {
+        ConfirmDialog(
+            title = "批量删除",
+            message = "确定删除所选 ${selectedSubIds.size} 个订阅与 ${selectedLocalIds.size} 个本地节点？订阅下的全部节点会一并删除，此操作不可恢复。",
+            onConfirm = {
+                selectedLocalIds.forEach { onDeleteNode(it) }
+                selectedSubIds.forEach { onDeleteSub(it) }
+                selectedSubIds = emptySet()
+                selectedLocalIds = emptySet()
+                confirmBatchDelete = false
+            },
+            onDismiss = { confirmBatchDelete = false },
+        )
+    }
+    editingSub?.let { sub ->
+        SubEditDialog(
+            sub = sub,
+            onDismiss = { editingSub = null },
+            onSave = { name, url, ua ->
+                onEditSub(sub.id, name, url, ua)
+                editingSub = null
+            },
+        )
+    }
     if (showFilters) {
         FilterChainDialog(
             state = state,
             mode = "filters",
             onToggleFilter = onToggleFilter,
             onToggleChain = onToggleChain,
+            onSaveFilter = onSaveFilter,
+            onDeleteFilter = onDeleteFilter,
+            onSaveChain = onSaveChain,
+            onDeleteChain = onDeleteChain,
             onDismiss = { showFilters = false },
         )
     }
@@ -858,6 +880,10 @@ fun NodesScreen(
             mode = "chains",
             onToggleFilter = onToggleFilter,
             onToggleChain = onToggleChain,
+            onSaveFilter = onSaveFilter,
+            onDeleteFilter = onDeleteFilter,
+            onSaveChain = onSaveChain,
+            onDeleteChain = onDeleteChain,
             onDismiss = { showChains = false },
         )
     }
@@ -1056,7 +1082,10 @@ private fun SubCardHeader(
     onMoveDown: () -> Unit = {},
     onToggleExpand: () -> Unit,
     onUpdate: () -> Unit,
+    onEdit: () -> Unit = {},
     onDelete: () -> Unit,
+    multiSelected: Boolean = false,
+    onToggleMultiSelect: () -> Unit = {},
 ) {
     val c = LocalQyColors.current
     val chevronRotation by animateFloatAsState(
@@ -1078,21 +1107,13 @@ private fun SubCardHeader(
             ),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
+            // UI-175：左侧无功能装饰假药丸已删除，只留真实状态点。
             Box(
                 modifier = Modifier
-                    .size(width = 24.dp, height = 14.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(c.accentSoft)
-                    .border(0.5.dp, c.accent.copy(alpha = 0.4f), RoundedCornerShape(999.dp)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(latencyDotColor(bestMs, estimated = !connected)),
-                )
-            }
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(latencyDotColor(bestMs, estimated = !connected)),
+            )
             Spacer(Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1231,10 +1252,26 @@ private fun SubCardHeader(
             )
             Spacer(Modifier.width(8.dp))
             if (arrangeMode) {
+                MultiCheckBox(checked = multiSelected, onClick = onToggleMultiSelect)
+                Spacer(Modifier.width(4.dp))
                 ArrangeArrow(text = "↑", enabled = canMoveUp, onClick = onMoveUp)
                 Spacer(Modifier.width(4.dp))
                 ArrangeArrow(text = "↓", enabled = canMoveDown, onClick = onMoveDown)
             } else {
+                // UI-175：订阅卡「编辑」入口（名称 / URL / UA）
+                Text(
+                    text = "编辑",
+                    color = c.text2,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(c.surface3.copy(alpha = 0.72f))
+                        .clickable { onEdit() }
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                )
+                Spacer(Modifier.width(8.dp))
                 Text(
                     text = "更新",
                     color = c.accent,
@@ -1289,6 +1326,8 @@ private fun NodeRow(
     canMoveDown: Boolean = false,
     onMoveUp: () -> Unit = {},
     onMoveDown: () -> Unit = {},
+    multiSelected: Boolean = false,
+    onToggleMultiSelect: () -> Unit = {},
 ) {
     val c = LocalQyColors.current
     val haptics = rememberQyHaptics()
@@ -1356,6 +1395,10 @@ private fun NodeRow(
             }
             Spacer(Modifier.width(4.dp))
             if (arrangeMode) {
+                if (onDelete != null) {
+                    MultiCheckBox(checked = multiSelected, onClick = onToggleMultiSelect)
+                    Spacer(Modifier.width(4.dp))
+                }
                 ArrangeArrow(text = "↑", enabled = canMoveUp, onClick = onMoveUp)
                 Spacer(Modifier.width(4.dp))
                 ArrangeArrow(text = "↓", enabled = canMoveDown, onClick = onMoveDown)
@@ -1453,6 +1496,23 @@ private fun NodeRow(
             }
         }
         if (showDivider) HorizontalDivider(thickness = 0.5.dp, color = c.line)
+    }
+}
+
+/** UI-175：排列模式多选勾选框（真实勾选态，批量删除在排列提示区确认）。 */
+@Composable
+private fun MultiCheckBox(checked: Boolean, onClick: () -> Unit) {
+    val c = LocalQyColors.current
+    Box(
+        modifier = Modifier
+            .size(22.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(if (checked) c.accent else Color.Transparent)
+            .border(1.dp, if (checked) c.accent else c.lineStrong, RoundedCornerShape(6.dp))
+            .clickable { onClick() },
+        contentAlignment = Alignment.Center,
+    ) {
+        if (checked) Text(text = "✓", color = c.onAccent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
     }
 }
 
@@ -1891,90 +1951,359 @@ private fun SwitchLine(label: String, checked: Boolean, onChange: (Boolean) -> U
     }
 }
 
+/** UI-175：订阅编辑弹窗（名称 / URL / 自定义 UA），保存走 onEditSub 真落盘。 */
+@Composable
+private fun SubEditDialog(
+    sub: SubItem,
+    onDismiss: () -> Unit,
+    onSave: (String, String, String) -> Unit,
+) {
+    val c = LocalQyColors.current
+    var name by remember(sub.id) { mutableStateOf(sub.name) }
+    var url by remember(sub.id) { mutableStateOf(sub.url) }
+    var ua by remember(sub.id) { mutableStateOf(sub.userAgent) }
+    val canSave = name.isNotBlank() && (url.startsWith("http://") || url.startsWith("https://"))
+    QyGlassDialog(onDismiss = onDismiss, title = "编辑订阅") {
+        Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+            QyField(value = name, onValueChange = { name = it }, label = "订阅名称", placeholder = "如：备用机场")
+            Spacer(Modifier.height(10.dp))
+            QyField(value = url, onValueChange = { url = it }, label = "订阅链接", placeholder = "https://example.com/sub")
+            Spacer(Modifier.height(10.dp))
+            QyField(
+                value = ua,
+                onValueChange = { ua = it },
+                label = "User-Agent（可选）",
+                placeholder = "留空使用默认 UA 拉取",
+            )
+            Spacer(Modifier.height(8.dp))
+            InfoNote("保存后点订阅卡「更新」按新链接 / UA 重新拉取；已有节点不会被清空。")
+            if (!canSave) {
+                Spacer(Modifier.height(6.dp))
+                Text(text = "名称不能为空，链接需以 http(s):// 开头", color = c.bad, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            TextButton(onClick = onDismiss) { Text(text = "取消", color = c.text2, fontWeight = FontWeight.SemiBold) }
+            TextButton(enabled = canSave, onClick = { onSave(name.trim(), url.trim(), ua.trim()) }) {
+                Text(text = "保存", color = if (canSave) c.accent else c.text3, fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+/** UI-175：节点单选列表（链式中转/落地）；同名节点按 id 区分，副标题带协议与来源。 */
+@Composable
+private fun NodePickList(
+    nodes: List<NodeItem>,
+    selectedId: String,
+    onSelect: (String) -> Unit,
+) {
+    val c = LocalQyColors.current
+    if (nodes.isEmpty()) {
+        EmptyState("暂无可用节点，请先添加订阅或本地节点")
+        return
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(max = 168.dp)
+            .verticalScroll(rememberScrollState()),
+    ) {
+        nodes.forEach { node ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (node.id == selectedId) c.accentSoft else Color.Transparent)
+                    .clickable { onSelect(node.id) }
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = if (node.id == selectedId) "●" else "○",
+                    color = if (node.id == selectedId) c.accent else c.text3,
+                    fontSize = 12.sp,
+                )
+                Spacer(Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(text = node.name, color = c.text, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(text = "${node.proto} · ${if (node.source == "local") "本地" else "订阅"}", color = c.text3, fontSize = 11.sp)
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun FilterChainDialog(
     state: AppState,
     mode: String,
     onToggleFilter: (String) -> Unit,
     onToggleChain: (String) -> Unit,
+    onSaveFilter: (FilterItem) -> Unit = {},
+    onDeleteFilter: (String) -> Unit = {},
+    onSaveChain: (ChainItem) -> Unit = {},
+    onDeleteChain: (String) -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     val c = LocalQyColors.current
-    // 配置文本只在对应数据变化时生成，拨动开关不再逐行重拼字符串
     val filterTexts = remember(state.filters, state.subs) {
         state.filters.associate { it.id to YamlExporter.buildFilterConfigText(state, it) }
     }
     val chainTexts = remember(state.chains, state.nodes, state.groups) {
         state.chains.associate { it.id to YamlExporter.buildChainConfigText(state, it) }
     }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = c.surface,
-        titleContentColor = c.text,
-        title = {
-            Text(
-                text = if (mode == "filters") "节点筛选（Remote Filter）" else "链式代理（Proxy Chain）",
-                fontSize = 17.sp,
-                fontWeight = FontWeight.Bold,
-            )
-        },
-        text = {
-            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                if (mode == "filters") {
-                    if (state.filters.isEmpty()) EmptyState("暂无节点筛选")
+    // UI-175：真实增删改表单状态（editing 为空 id = 新增，null = 列表态）
+    var editingFilter by remember { mutableStateOf<FilterItem?>(null) }
+    var editingChain by remember { mutableStateOf<ChainItem?>(null) }
+    var pendingDeleteFilter by remember { mutableStateOf<FilterItem?>(null) }
+    var pendingDeleteChain by remember { mutableStateOf<ChainItem?>(null) }
+    val pickableNodes = remember(state.nodes) { state.nodes.filter { !it.builtin } }
+
+    QyGlassDialog(
+        onDismiss = onDismiss,
+        title = if (mode == "filters") "节点筛选（Remote Filter）" else "链式代理（Proxy Chain）",
+    ) {
+        Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+            if (mode == "filters") {
+                val editing = editingFilter
+                if (editing == null) {
+                    if (state.filters.isEmpty()) EmptyState("暂无节点筛选，点下方「+ 新增」创建")
                     state.filters.forEach { f ->
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 6.dp),
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(text = f.name, color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                                 Text(
                                     text = filterTexts[f.id] ?: "",
-                                    color = c.text3,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    lineHeight = 15.sp,
+                                    color = c.text3, fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace, lineHeight = 15.sp,
                                 )
+                            }
+                            TextButton(onClick = { editingFilter = f }) {
+                                Text(text = "编辑", color = c.accent, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            TextButton(onClick = { pendingDeleteFilter = f }) {
+                                Text(text = "删除", color = c.bad, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                             }
                             QySwitch(checked = f.on, onCheckedChange = { onToggleFilter(f.id) })
                         }
                     }
+                    Spacer(Modifier.height(8.dp))
+                    TopActionButton(
+                        text = "+ 新增筛选",
+                        primary = true,
+                        onClick = {
+                            editingFilter = FilterItem(
+                                id = "", name = "", type = "NameRegex",
+                                source = state.subs.firstOrNull()?.id ?: "", key = "", on = true,
+                            )
+                        },
+                    )
                     Spacer(Modifier.height(6.dp))
-                    InfoNote("Loon [Remote Filter]：NodeSelect 手动选择 / NameKeyword 关键词 / NameRegex 正则；(?i) 内联标志在真机内核侧会转换为不区分大小写。")
+                    InfoNote("Loon [Remote Filter]：NodeSelect 手动选择 / NameKeyword 关键词 / NameRegex 正则；保存后立即落盘并写入导出配置注释。")
                 } else {
-                    if (state.chains.isEmpty()) EmptyState("暂无链式代理")
+                    var name by remember(editing.id, editing.name) { mutableStateOf(editing.name) }
+                    var type by remember(editing.id) { mutableStateOf(editing.type) }
+                    var source by remember(editing.id) { mutableStateOf(editing.source) }
+                    var key by remember(editing.id) { mutableStateOf(editing.key) }
+                    var selectedItems by remember(editing.id) { mutableStateOf(editing.items.toSet()) }
+                    val canSave = name.isNotBlank() &&
+                        (if (type == "NodeSelect") selectedItems.isNotEmpty() else key.isNotBlank())
+                    FormLabel(if (editing.id.isBlank()) "新增筛选" else "编辑筛选")
+                    Spacer(Modifier.height(8.dp))
+                    QyField(value = name, onValueChange = { name = it }, label = "筛选名称", placeholder = "如：香港节点")
+                    Spacer(Modifier.height(10.dp))
+                    FormLabel("筛选类型")
+                    Spacer(Modifier.height(6.dp))
+                    ChoicePills(options = listOf("NameRegex", "NameKeyword", "NodeSelect"), selected = type, perRow = 3) { type = it }
+                    if (state.subs.isNotEmpty()) {
+                        FormLabel("来源订阅")
+                        Spacer(Modifier.height(6.dp))
+                        ChoicePills(
+                            options = state.subs.map { it.name },
+                            selected = state.subs.firstOrNull { it.id == source }?.name ?: "",
+                            perRow = 3,
+                        ) { picked -> source = state.subs.firstOrNull { it.name == picked }?.id ?: source }
+                    }
+                    if (type == "NodeSelect") {
+                        FormLabel("选择节点（可多选）")
+                        Spacer(Modifier.height(6.dp))
+                        if (pickableNodes.isEmpty()) {
+                            EmptyState("暂无可用节点，请先添加订阅或本地节点")
+                        } else {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().heightIn(max = 200.dp)
+                                    .verticalScroll(rememberScrollState()),
+                            ) {
+                                pickableNodes.forEach { node ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(if (node.id in selectedItems) c.accentSoft else Color.Transparent)
+                                            .clickable {
+                                                selectedItems = if (node.id in selectedItems) {
+                                                    selectedItems - node.id
+                                                } else {
+                                                    selectedItems + node.id
+                                                }
+                                            }
+                                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        MultiCheckBox(checked = node.id in selectedItems, onClick = {
+                                            selectedItems = if (node.id in selectedItems) {
+                                                selectedItems - node.id
+                                            } else {
+                                                selectedItems + node.id
+                                            }
+                                        })
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(
+                                            text = node.name, color = c.text, fontSize = 13.sp,
+                                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Text(text = node.proto, color = c.text3, fontSize = 11.sp)
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        QyField(
+                            value = key,
+                            onValueChange = { key = it },
+                            label = if (type == "NameRegex") "正则（FilterKey）" else "关键词（FilterKey）",
+                            placeholder = if (type == "NameRegex") "(?i)(HK|香港)" else "香港",
+                        )
+                    }
+                    if (!canSave) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "名称不能为空；关键词/正则类型需填 FilterKey，手动选择需至少选一个节点",
+                            color = c.bad, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        TextButton(onClick = { editingFilter = null }) {
+                            Text(text = "返回列表", color = c.text2, fontWeight = FontWeight.SemiBold)
+                        }
+                        TextButton(
+                            enabled = canSave,
+                            onClick = {
+                                onSaveFilter(
+                                    editing.copy(
+                                        name = name.trim(), type = type, source = source,
+                                        key = key.trim(), items = selectedItems.toList(),
+                                    ),
+                                )
+                                editingFilter = null
+                            },
+                        ) {
+                            Text(text = "保存", color = if (canSave) c.accent else c.text3, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            } else {
+                val editing = editingChain
+                if (editing == null) {
+                    if (state.chains.isEmpty()) EmptyState("暂无链式代理，点下方「+ 新增」创建")
                     state.chains.forEach { chain ->
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 6.dp),
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(text = chain.name, color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                                 Text(
                                     text = chainTexts[chain.id] ?: "",
-                                    color = c.text3,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    lineHeight = 15.sp,
+                                    color = c.text3, fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace, lineHeight = 15.sp,
                                 )
+                            }
+                            TextButton(onClick = { editingChain = chain }) {
+                                Text(text = "编辑", color = c.accent, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            TextButton(onClick = { pendingDeleteChain = chain }) {
+                                Text(text = "删除", color = c.bad, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                             }
                             QySwitch(checked = chain.on, onCheckedChange = { onToggleChain(chain.id) })
                         }
                     }
+                    Spacer(Modifier.height(8.dp))
+                    TopActionButton(
+                        text = "+ 新增链路",
+                        primary = true,
+                        onClick = { editingChain = ChainItem(id = "", name = "", relay = "", exit = "", on = true) },
+                    )
                     Spacer(Modifier.height(6.dp))
                     InfoNote("启用的链路会在 YAML 里为落地节点写入 dialer-proxy，经由中转节点出站。")
+                } else {
+                    var name by remember(editing.id, editing.name) { mutableStateOf(editing.name) }
+                    var relay by remember(editing.id) { mutableStateOf(editing.relay) }
+                    var exit by remember(editing.id) { mutableStateOf(editing.exit) }
+                    val canSave = name.isNotBlank() && relay.isNotBlank() && exit.isNotBlank() && relay != exit
+                    FormLabel(if (editing.id.isBlank()) "新增链路" else "编辑链路")
+                    Spacer(Modifier.height(8.dp))
+                    QyField(value = name, onValueChange = { name = it }, label = "链路名称", placeholder = "如：香港中转 → 美国落地")
+                    Spacer(Modifier.height(10.dp))
+                    FormLabel("中转节点（relay）")
+                    Spacer(Modifier.height(6.dp))
+                    NodePickList(nodes = pickableNodes, selectedId = relay, onSelect = { relay = it })
+                    Spacer(Modifier.height(10.dp))
+                    FormLabel("落地节点（exit）")
+                    Spacer(Modifier.height(6.dp))
+                    NodePickList(nodes = pickableNodes, selectedId = exit, onSelect = { exit = it })
+                    if (!canSave) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "名称不能为空，中转与落地需各选一个且不能相同",
+                            color = c.bad, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        TextButton(onClick = { editingChain = null }) {
+                            Text(text = "返回列表", color = c.text2, fontWeight = FontWeight.SemiBold)
+                        }
+                        TextButton(
+                            enabled = canSave,
+                            onClick = {
+                                onSaveChain(editing.copy(name = name.trim(), relay = relay, exit = exit))
+                                editingChain = null
+                            },
+                        ) {
+                            Text(text = "保存", color = if (canSave) c.accent else c.text3, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
                 }
             }
-        },
-        confirmButton = {
+        }
+        Spacer(Modifier.height(12.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
             TextButton(onClick = onDismiss) {
                 Text(text = "完成", color = c.accent, fontWeight = FontWeight.SemiBold)
             }
-        },
-    )
+        }
+    }
+    pendingDeleteFilter?.let { f ->
+        ConfirmDialog(
+            title = "删除节点筛选",
+            message = "确定删除「${f.name}」？",
+            onConfirm = { onDeleteFilter(f.id) },
+            onDismiss = { pendingDeleteFilter = null },
+        )
+    }
+    pendingDeleteChain?.let { chain ->
+        ConfirmDialog(
+            title = "删除链式代理",
+            message = "确定删除「${chain.name}」？落地节点的 dialer-proxy 会随之移除。",
+            onConfirm = { onDeleteChain(chain.id) },
+            onDismiss = { pendingDeleteChain = null },
+        )
+    }
 }
