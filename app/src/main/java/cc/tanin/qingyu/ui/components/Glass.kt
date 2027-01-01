@@ -12,6 +12,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.runtime.remember
 import androidx.compose.foundation.Image
 import android.net.Uri
+import android.os.Build
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -46,6 +47,7 @@ import androidx.compose.material.icons.rounded.Contrast
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -89,10 +91,23 @@ private val TagShape = RoundedCornerShape(6.dp)
  */
 val LocalHazeState = staticCompositionLocalOf<HazeState?> { null }
 
-/** 当前是否真正启用 Haze 模糊：有根层状态且外观「模糊度」大于 0。 */
+/**
+ * UI-161 嵌套玻璃深度：GlassGroup / GlassCard 向其内容下发 depth+1，内层玻璃容器
+ * （嵌套卡片、分段控件、顶栏圆钮等）据此跳过 hazeEffect，只用半透明底 + 高光描边。
+ * 避免玻璃套玻璃时重复采样同一背景源、叠加 tint 把卡面糊成实底，也省一层离屏模糊；
+ * 模糊源始终只有根层 QyGlassBackdrop，容器本身永不注册为 source，不会自采样。
+ */
+val LocalQyGlassDepth = staticCompositionLocalOf { 0 }
+
+/**
+ * 当前是否真正启用 Haze 真模糊：有根层状态、外观「模糊度」大于 0，且系统为
+ * Android 12（API 31）+（原生 RenderEffect 模糊）。API 26–30 无原生模糊，
+ * 平滑回落到半透明底 + 高光描边（见各容器回落分支），不走近实色的 fallback scrim。
+ */
 @Composable
 fun qyHazeActive(colors: QyColors): Boolean =
-    LocalHazeState.current != null && colors.blurDp > 0.5f
+    LocalHazeState.current != null && colors.blurDp > 0.5f &&
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
 
 /**
  * 由动态令牌生成 Haze 样式：模糊半径直接联动外观「模糊度」[QyColors.blurDp]（0–40dp），
@@ -104,7 +119,7 @@ fun qyHazeStyle(colors: QyColors, surfaceAlpha: Float): HazeStyle {
     val alpha = surfaceAlpha.coerceIn(0.05f, 1f)
     return HazeStyle(
         backgroundColor = colors.surface,
-        tints = listOf(HazeTint(colors.surface.copy(alpha = alpha * 0.35f))),
+        tints = listOf(HazeTint(colors.surface.copy(alpha = alpha * 0.22f))),
         blurRadius = colors.blurDp.coerceIn(1f, 40f).dp,
         noiseFactor = 0.05f,
         fallbackTint = HazeTint(colors.surface.copy(alpha = alpha.coerceAtLeast(0.88f))),
@@ -120,7 +135,9 @@ fun qyHazeStyle(colors: QyColors, surfaceAlpha: Float): HazeStyle {
 @Composable
 fun Modifier.qyHazeGlass(colors: QyColors, surfaceAlpha: Float): Modifier {
     val state = LocalHazeState.current
-    if (state == null || colors.blurDp <= 0.5f) return this
+    // 嵌套在另一层玻璃内（depth > 0）时不再采样，防重复模糊 / tint 叠加；
+    // API < 31 回落半透明底 + 描边。两种情况都原样返回，触控不受影响。
+    if (state == null || !qyHazeActive(colors) || LocalQyGlassDepth.current > 0) return this
     return this.hazeEffect(state = state, style = qyHazeStyle(colors, surfaceAlpha)) {
         inputScale = HazeInputScale.Auto
     }
@@ -184,18 +201,44 @@ fun GlassGroup(
     val c = LocalQyColors.current
     val shape = RoundedCornerShape(radius)
     val hazeActive = qyHazeActive(c)
+    val depth = LocalQyGlassDepth.current
     Column(
         modifier = modifier
             .fillMaxWidth()
             .qyAnimateContentSize()
             .clip(shape)
             .qyHazeGlass(c, c.cardAlpha)
-            // 启用模糊时底色再压一档，让被模糊的背景透出来；回落时用足 cardAlpha 保可读性。
-            .background(c.surface.copy(alpha = if (hazeActive) c.cardAlpha * 0.6f else c.cardAlpha))
+            // UI-161：启用真模糊时卡面只留 cardAlpha 的约 1/3 作 tint 层，让滚动时
+            // 背景（壁纸 / 柔光）透过模糊层真正可见，而不是被近实底盖住；
+            // 回落（API < 31 / 模糊度 0 / 无根层状态）用足 cardAlpha 保可读性。
+            .background(
+                c.surface.copy(
+                    alpha = if (hazeActive && depth == 0) c.cardAlpha * 0.35f else c.cardAlpha,
+                ),
+            )
             .qyGlassHighlight(c, radius)
             .border(0.5.dp, c.glassBorder, shape),
-        content = content,
-    )
+    ) {
+        // 内容里的内层玻璃容器 depth+1，不再重复采样（防自采样 / tint 叠加）。
+        CompositionLocalProvider(LocalQyGlassDepth provides depth + 1) {
+            content()
+        }
+    }
+}
+
+/**
+ * 通用玻璃卡片（UI-161）：与 [GlassGroup] 同一套真毛玻璃表面——API 31+ 接
+ * LocalHazeState 的 hazeEffect（模糊半径联动 c.blurDp、tint 联动 c.cardAlpha），
+ * 低版本 / 模糊度 0 回落半透明底 + 高光描边，嵌套时不重复采样。
+ * 语义上区别于「分组列表」：单张信息卡用 GlassCard，一组设置行用 GlassGroup。
+ */
+@Composable
+fun GlassCard(
+    modifier: Modifier = Modifier,
+    radius: Dp = 22.dp,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    GlassGroup(modifier = modifier, radius = radius, content = content)
 }
 
 /**
@@ -223,7 +266,7 @@ fun Modifier.glassGroupItem(
         bottomEnd = if (lastRow) radius else 0.dp,
         bottomStart = if (lastRow) radius else 0.dp,
     )
-    val hazeActive = qyHazeActive(colors)
+    val hazeActive = qyHazeActive(colors) && LocalQyGlassDepth.current == 0
     return this
         .clip(rowShape)
         .qyHazeGlass(colors, colors.cardAlpha)
@@ -256,7 +299,7 @@ fun Modifier.glassGroupItem(
         // 启用模糊时底色压一档让模糊背景透出；回落（无 Haze / 模糊度 0 / 低版本）用足不透明度。
         drawPath(
             bg,
-            colors.surface.copy(alpha = if (hazeActive) colors.cardAlpha * 0.6f else colors.cardAlpha),
+            colors.surface.copy(alpha = if (hazeActive) colors.cardAlpha * 0.35f else colors.cardAlpha),
         )
         // 首行顶部光晕 + 内高光，与 GlassGroup 的液态玻璃光影一致。
         if (first) {
@@ -487,7 +530,8 @@ fun SegmentedToggle(
         modifier = modifier
             .fillMaxWidth()
             .clip(PillShape)
-            .background(if (c.isDark) c.surface3.copy(alpha = 0.75f) else c.surface3.copy(alpha = 0.9f))
+            .qyHazeGlass(c, c.cardAlpha)
+            .background(if (c.isDark) c.surface3.copy(alpha = 0.55f) else c.surface3.copy(alpha = 0.7f))
             .border(0.5.dp, if (c.isDark) c.line else Color.Transparent, PillShape)
             .padding(3.dp),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
@@ -683,7 +727,8 @@ fun QyTopBar(
                 modifier = Modifier
                     .size(36.dp)
                     .clip(CircleShape)
-                    .background(c.surface.copy(alpha = c.cardAlpha.coerceAtLeast(0.75f)))
+                    .qyHazeGlass(c, c.cardAlpha)
+                    .background(c.surface.copy(alpha = c.cardAlpha.coerceAtLeast(0.55f)))
                     .border(0.5.dp, if (c.isDark) c.glassBorder else c.line, CircleShape)
                     .clickable { onBack() },
                 contentAlignment = Alignment.Center,
@@ -826,7 +871,8 @@ fun QyThemeToggleButton(modifier: Modifier = Modifier) {
         modifier = modifier
             .size(36.dp)
             .clip(CircleShape)
-            .background(c.surface.copy(alpha = c.cardAlpha.coerceAtLeast(0.75f)))
+            .qyHazeGlass(c, c.cardAlpha)
+            .background(c.surface.copy(alpha = c.cardAlpha.coerceAtLeast(0.55f)))
             .border(0.5.dp, if (c.isDark) c.glassBorder else c.line, CircleShape)
             .clickable {
                 haptics.tick()
