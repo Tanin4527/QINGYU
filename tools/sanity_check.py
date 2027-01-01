@@ -408,7 +408,7 @@ for needle in ["cc.tanin.qingyu.core.model.**", "cc.tanin.qingyu.core.net.**", "
 
 # 版本号一致性（gradle / Defaults.APP_VERSION / YamlExporter / SubscriptionFetcher UA）
 ver_files = {
-    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.4.0-beta3"',
+    "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt": 'APP_VERSION = "0.4.0-beta4"',
     "app/src/main/java/cc/tanin/qingyu/core/loon/YamlExporter.kt": 'VERSION_LABEL = "v0.4.0-beta3"',
     "app/src/main/java/cc/tanin/qingyu/core/net/SubscriptionFetcher.kt": "QingYu/0.4.0-beta3 (Android)",
 }
