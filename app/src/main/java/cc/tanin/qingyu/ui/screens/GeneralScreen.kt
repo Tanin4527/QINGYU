@@ -69,6 +69,9 @@ fun GeneralScreen(
     var wifiHttpPortText by remember { mutableStateOf(state.general.wifiHttpPort.toString()) }
     var wifiSocks5PortText by remember { mutableStateOf(state.general.wifiSocks5Port.toString()) }
     var numberError by remember { mutableStateOf<String?>(null) }
+    // UI-178：统一延迟开关 UI。GeneralConfig 尚无 unifiedDelay 字段（Models.kt 不在本单 filesTouched），
+    // 先本地保存选择并诚实标注暂不生效；维护者补字段与 YAML 导出后再接 draft。
+    var unifiedDelayDraft by remember { mutableStateOf(false) }
     // APP-128：分应用代理入口（独立页内嵌打开，不碰 SettingsScreen / 导航图）。
     var showPerAppProxy by remember { mutableStateOf(false) }
     if (showPerAppProxy) {
@@ -123,9 +126,9 @@ fun GeneralScreen(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(text = "统一延迟（unified-delay）", color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                        Text(text = "用同一把尺子测所有节点，延迟数字更可比", color = c.text2, fontSize = 12.sp)
+                        Text(text = "用同一把尺子测所有节点，延迟数字更可比（规划中，当前仅保存选择）", color = c.text2, fontSize = 12.sp)
                     }
-                    QySwitch(checked = draft.unifiedDelay, onCheckedChange = { draft = draft.copy(unifiedDelay = it) })
+                    QySwitch(checked = unifiedDelayDraft, onCheckedChange = { unifiedDelayDraft = it })
                 }
                 RowDivider()
                 InlineField(
