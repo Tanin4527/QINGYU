@@ -330,7 +330,7 @@ object UpdateManager {
     /** 当前安装包是否走 Beta 预览版更新通道（由 BuildConfig.UPDATE_CHANNEL 写入）。 */
     fun isBetaChannel(): Boolean = BuildConfig.UPDATE_CHANNEL == UPDATE_CHANNEL_BETA
 
-    /** 当前内置的预览版标签（BuildConfig.BETA_PREVIEW_TAG，如 v0.4.0-preview.ui4）。 */
+    /** 当前内置的预览版标签（BuildConfig.BETA_PREVIEW_TAG，如 v0.4.0-preview.ui5）。 */
     fun currentBetaPreviewTag(): String = BuildConfig.BETA_PREVIEW_TAG
 
     /** 解析预览版 tag 的 ui 序号：`v0.4.0-preview.ui3` → 3；不符合格式返回 null。 */

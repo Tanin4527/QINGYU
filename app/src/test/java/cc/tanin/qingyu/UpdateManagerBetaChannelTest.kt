@@ -129,11 +129,11 @@ class UpdateManagerBetaChannelTest {
         assertFalse(UpdateManager.isBetaPreviewRelease(release("v0.4.0-preview.ui3", assets = emptyList())))
     }
 
-    @Test fun buildConfigWiresBetaChannelToUi4() {
+    @Test fun buildConfigWiresBetaChannelToUi5() {
         assertTrue(UpdateManager.isBetaChannel())
-        assertEquals("v0.4.0-preview.ui4", UpdateManager.currentBetaPreviewTag())
-        // ui4 自身不算更新（点了检查应显示「已是最新预览版」）；远端 ui5 才提示更新
-        assertFalse(UpdateManager.isNewerBetaPreview("v0.4.0-preview.ui4", UpdateManager.currentBetaPreviewTag()))
-        assertTrue(UpdateManager.isNewerBetaPreview("v0.4.0-preview.ui5", UpdateManager.currentBetaPreviewTag()))
+        assertEquals("v0.4.0-preview.ui5", UpdateManager.currentBetaPreviewTag())
+        // ui5 自身不算更新（点了检查应显示「已是最新预览版」）；远端 ui6 才提示更新
+        assertFalse(UpdateManager.isNewerBetaPreview("v0.4.0-preview.ui5", UpdateManager.currentBetaPreviewTag()))
+        assertTrue(UpdateManager.isNewerBetaPreview("v0.4.0-preview.ui6", UpdateManager.currentBetaPreviewTag()))
     }
 }
