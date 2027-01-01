@@ -58,6 +58,131 @@ jobs:
       - name: Build debug APK
         run: gradle :app:assembleDebug --no-daemon --stacktrace
 
+      - name: Prepare emulator smoke script
+        run: |
+          cat > /tmp/ui-smoke.sh <<'SMOKE_EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          mkdir -p artifacts/screens
+
+          # 动态定位 assembleDebug 产物（默认 app-debug.apk；兼容带 ABI / 版本号前缀的文件名）
+          APK=""
+          if [ -f app/build/outputs/apk/debug/app-debug.apk ]; then
+            APK=app/build/outputs/apk/debug/app-debug.apk
+          else
+            APK="$(find app/build/outputs/apk/debug -type f -name '*debug*.apk' ! -name '*unsigned*' 2>/dev/null | sort | head -n 1 || true)"
+          fi
+          if [ -z "$APK" ] || [ ! -f "$APK" ]; then
+            echo "::error::未找到 Debug APK，app/build/outputs 目录内容："
+            ls -laR app/build/outputs 2>/dev/null || true
+            exit 1
+          fi
+          echo "APK=$APK"
+          ls -lh "$APK"
+
+          adb wait-for-device
+          adb install -r "$APK"
+
+          # 解析 APK 实际包名（兼容正式包 cc.tanin.qingyu 与共存包 cc.tanin.qingyu.beta）
+          AAPT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}/build-tools/35.0.0/aapt"
+          PKG=""
+          if [ -x "$AAPT" ]; then
+            PKG="$("$AAPT" dump badging "$APK" 2>/dev/null | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n 1 || true)"
+          fi
+          PACKAGES="$(adb shell pm list packages | tr -d '\r')"
+          if [ -z "$PKG" ]; then
+            for candidate in cc.tanin.qingyu cc.tanin.qingyu.beta; do
+              if printf '%s\n' "$PACKAGES" | grep -qx "package:${candidate}"; then
+                PKG="$candidate"
+                break
+              fi
+            done
+          fi
+          if [ -z "$PKG" ]; then
+            echo "::error::安装后未找到 cc.tanin.qingyu 或 cc.tanin.qingyu.beta 包"
+            printf '%s\n' "$PACKAGES" | grep -i qingyu || true
+            exit 1
+          fi
+          echo "PKG=$PKG"
+          printf '%s\n' "$PACKAGES" | grep -qx "package:${PKG}"
+
+          # 启动主界面并等首帧稳定
+          adb shell am start -W -n "${PKG}/.MainActivity"
+          sleep 5
+          adb shell dumpsys gfxinfo "$PKG" reset > /dev/null || true
+
+          shot() {
+            local name="$1"
+            adb shell screencap -p "/sdcard/${name}.png"
+            adb pull "/sdcard/${name}.png" "artifacts/screens/${name}.png" > /dev/null
+          }
+
+          # 通过 uiautomator 文本定位点按，找不到返回 1（由调用方决定跳过，不让冒烟假失败）
+          tap_text() {
+            local label="$1"
+            adb shell uiautomator dump /sdcard/ui-dump.xml > /dev/null 2>&1 || return 1
+            adb pull /sdcard/ui-dump.xml artifacts/ui-dump.xml > /dev/null 2>&1 || return 1
+            local xy
+            xy="$(python3 - "$label" artifacts/ui-dump.xml <<'PY'
+          import re
+          import sys
+          import xml.etree.ElementTree as ET
+
+          label, path = sys.argv[1], sys.argv[2]
+          try:
+              root = ET.parse(path).getroot()
+          except Exception:
+              sys.exit(1)
+          for node in root.iter("node"):
+              if node.get("text") == label or node.get("content-desc") == label:
+                  m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds") or "")
+                  if m:
+                      x1, y1, x2, y2 = map(int, m.groups())
+                      print((x1 + x2) // 2, (y1 + y2) // 2)
+                      sys.exit(0)
+          sys.exit(1)
+          PY
+          )" || return 1
+            local x y
+            x="${xy%% *}"
+            y="${xy##* }"
+            adb shell input tap "$x" "$y"
+            sleep 2
+            return 0
+          }
+
+          # 01 仪表盘（首页）
+          shot 01-dashboard
+
+          # 02 策略
+          tap_text "策略" || echo "::warning::未找到「策略」入口，截图可能停留在首页"
+          shot 02-policy
+
+          # 03 设置
+          tap_text "设置" || echo "::warning::未找到「设置」入口"
+          shot 03-settings
+
+          # 04 节点 / 05 规则：回到仪表盘后从统计卡子页进入（NODES-140 后不在底栏）
+          tap_text "仪表盘" || true
+          tap_text "节点" && shot 04-nodes || echo "::warning::未找到「节点」入口，跳过 04-nodes"
+          adb shell input keyevent KEYCODE_BACK
+          sleep 1
+          tap_text "仪表盘" || true
+          tap_text "规则" && shot 05-rules || echo "::warning::未找到「规则」入口，跳过 05-rules"
+
+          # 掉帧报告（framestats 原始行 + 汇总）与末尾日志
+          adb shell dumpsys gfxinfo "$PKG" framestats > artifacts/gfxinfo-framestats.txt || true
+          adb shell dumpsys gfxinfo "$PKG" > artifacts/gfxinfo-summary.txt || true
+          adb logcat -d -t 300 > artifacts/logcat-tail.txt || true
+
+          test -s artifacts/screens/01-dashboard.png
+          ls -lh artifacts artifacts/screens
+          SMOKE_EOF
+          chmod +x /tmp/ui-smoke.sh
+          bash -n /tmp/ui-smoke.sh
+
+      # reactivecircus/android-emulator-runner 会把 script 按行拆开、每行单独 sh -c 执行，
+      # 多行 shell 变量 / 函数 / heredoc 必须在上一动作步骤写成脚本文件，这里只执行那一个文件。
       - name: Boot API 35 emulator, capture screenshots and gfxinfo
         uses: reactivecircus/android-emulator-runner@v2
         with:
@@ -67,87 +192,7 @@ jobs:
           profile: pixel_6
           disable-animations: true
           emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          script: |
-            set -euo pipefail
-            mkdir -p artifacts/screens
-            APK=app/build/outputs/apk/debug/app-debug.apk
-            test -f "$APK"
-            adb wait-for-device
-
-            adb install -r "$APK"
-            adb shell pm list packages | grep -q 'package:cc.tanin.qingyu'
-
-            # 启动主界面并等首帧稳定
-            adb shell am start -W -n cc.tanin.qingyu/.MainActivity
-            sleep 5
-            adb shell dumpsys gfxinfo cc.tanin.qingyu reset > /dev/null || true
-
-            shot() {
-              local name="$1"
-              adb shell screencap -p "/sdcard/${name}.png"
-              adb pull "/sdcard/${name}.png" "artifacts/screens/${name}.png" > /dev/null
-            }
-
-            # 通过 uiautomator 文本定位点按，找不到返回 1（由调用方决定跳过，不让冒烟假失败）
-            tap_text() {
-              local label="$1"
-              adb shell uiautomator dump /sdcard/ui-dump.xml > /dev/null 2>&1 || return 1
-              adb pull /sdcard/ui-dump.xml artifacts/ui-dump.xml > /dev/null 2>&1 || return 1
-              local xy
-              xy="$(python3 - "$label" artifacts/ui-dump.xml <<'PY'
-            import re
-            import sys
-            import xml.etree.ElementTree as ET
-
-            label, path = sys.argv[1], sys.argv[2]
-            try:
-                root = ET.parse(path).getroot()
-            except Exception:
-                sys.exit(1)
-            for node in root.iter("node"):
-                if node.get("text") == label or node.get("content-desc") == label:
-                    m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds") or "")
-                    if m:
-                        x1, y1, x2, y2 = map(int, m.groups())
-                        print((x1 + x2) // 2, (y1 + y2) // 2)
-                        sys.exit(0)
-            sys.exit(1)
-            PY
-            )" || return 1
-              local x y
-              x="${xy%% *}"
-              y="${xy##* }"
-              adb shell input tap "$x" "$y"
-              sleep 2
-              return 0
-            }
-
-            # 01 仪表盘（首页）
-            shot 01-dashboard
-
-            # 02 策略
-            tap_text "策略" || echo "::warning::未找到「策略」入口，截图可能停留在首页"
-            shot 02-policy
-
-            # 03 设置
-            tap_text "设置" || echo "::warning::未找到「设置」入口"
-            shot 03-settings
-
-            # 04 节点 / 05 规则：回到仪表盘后从统计卡子页进入（NODES-140 后不在底栏）
-            tap_text "仪表盘" || true
-            tap_text "节点" && shot 04-nodes || echo "::warning::未找到「节点」入口，跳过 04-nodes"
-            adb shell input keyevent KEYCODE_BACK
-            sleep 1
-            tap_text "仪表盘" || true
-            tap_text "规则" && shot 05-rules || echo "::warning::未找到「规则」入口，跳过 05-rules"
-
-            # 掉帧报告（framestats 原始行 + 汇总）与末尾日志
-            adb shell dumpsys gfxinfo cc.tanin.qingyu framestats > artifacts/gfxinfo-framestats.txt || true
-            adb shell dumpsys gfxinfo cc.tanin.qingyu > artifacts/gfxinfo-summary.txt || true
-            adb logcat -d -t 300 > artifacts/logcat-tail.txt || true
-
-            test -s artifacts/screens/01-dashboard.png
-            ls -lh artifacts artifacts/screens
+          script: bash /tmp/ui-smoke.sh
 
       - name: Upload UI smoke artifacts
         if: always()
