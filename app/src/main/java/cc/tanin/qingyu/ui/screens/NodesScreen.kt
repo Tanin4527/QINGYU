@@ -5,9 +5,11 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.IndicationNodeFactory
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.InteractionSource
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -60,6 +62,9 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.ContentDrawScope
+import androidx.compose.ui.node.DelegatableNode
+import androidx.compose.ui.node.DrawModifierNode
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -95,6 +100,25 @@ import cc.tanin.qingyu.ui.components.glassGroupItem
 import cc.tanin.qingyu.ui.components.rememberQyHaptics
 import cc.tanin.qingyu.ui.theme.LocalQyColors
 import org.json.JSONArray
+
+/**
+ * UI-175：Compose 1.7 起 LocalIndication 的类型是非空 Indication，`provides null` 编译不过。
+ * 这里给一个只调用 drawContent()、不绘制水波纹/叠加色的 no-op Indication，
+ * 保持本页「点击态无亮白水波纹、靠背景与触感反馈」的原意。
+ */
+private object NoIndication : IndicationNodeFactory {
+    private class NoIndicationNode : Modifier.Node(), DrawModifierNode {
+        override fun ContentDrawScope.draw() {
+            drawContent()
+        }
+    }
+
+    override fun create(interactionSource: InteractionSource): DelegatableNode = NoIndicationNode()
+
+    override fun equals(other: Any?): Boolean = other === this
+
+    override fun hashCode(): Int = 0
+}
 
 private fun matchesNode(n: NodeItem, q: String): Boolean =
     q.isEmpty() || n.name.lowercase().contains(q) || n.code.lowercase().contains(q) ||
@@ -605,7 +629,7 @@ fun NodesScreen(
     }
 
     // UI-175：点击态去掉刺眼亮白水波纹（本页统一无 indication，靠背景/触感反馈）
-    CompositionLocalProvider(LocalIndication provides null) {
+    CompositionLocalProvider(LocalIndication provides NoIndication) {
     QyPullRefreshBox(
         isRefreshing = isRefreshing,
         onRefresh = onRefreshSubs,
