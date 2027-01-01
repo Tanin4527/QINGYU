@@ -456,6 +456,69 @@ object ExitProbe {
         return if (flag.isEmpty()) body else "$flag $body"
     }
 
+    /**
+     * UI-173 中英双语地区：中文国家-城市后保留上游英文城市名，
+     * 如「🇺🇸 美国-洛杉矶 Los Angeles」。未收录城市原样英文显示、不重复拼接；
+     * 只有国家时补英文国家名（如「🇯🇵 日本 Japan」），无英文来源则只显示中文。
+     * [formatLocation] 保持原有格式不变，供既有调用与单测使用。
+     */
+    fun formatLocationBilingual(
+        countryCode: String?,
+        countryName: String?,
+        city: String?,
+        region: String?,
+    ): String {
+        val base = formatLocation(countryCode, countryName, city, region)
+        if (base == UNAVAILABLE_LABEL) return base
+        val code = normalizeCountryCode(countryCode)
+            ?: countryName?.trim()?.lowercase(Locale.US)?.let { COUNTRY_CODES_BY_NAME_EN[it] }
+        val countryZh = code?.let { COUNTRY_NAMES_ZH[it] }
+        val cityDisplay = localizePlace(city)
+        val regionDisplay = localizePlace(region)
+        val useRegion = cityDisplay != null && countryZh != null && cityDisplay == countryZh &&
+            regionDisplay != null && regionDisplay != cityDisplay
+        val placeDisplay = when {
+            cityDisplay == null -> regionDisplay
+            useRegion -> regionDisplay
+            else -> cityDisplay
+        }
+        val placeEnglish = (if (useRegion || cityDisplay == null) region else city)
+            ?.trim()?.takeIf { it.isNotEmpty() }
+        if (placeDisplay != null && placeEnglish != null &&
+            !placeEnglish.equals(placeDisplay, ignoreCase = true)
+        ) {
+            return "$base $placeEnglish"
+        }
+        if (placeDisplay == null && countryZh != null) {
+            val countryEnglish = countryName?.trim()?.takeIf {
+                it.isNotEmpty() && !it.equals(countryZh, ignoreCase = true)
+            }
+            if (countryEnglish != null) return "$base $countryEnglish"
+        }
+        return base
+    }
+
+    /** UI-173 单地名中英双语：收录城市「洛杉矶 Los Angeles」，未收录原样显示。 */
+    fun formatPlaceBilingual(raw: String?): String {
+        val value = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return ""
+        val zh = localizePlace(value) ?: return value
+        return if (zh.equals(value, ignoreCase = true)) value else "$zh $value"
+    }
+
+    /** UI-173 国家中英双语：如「美国 United States」；缺一项时只显示已有的一项。 */
+    fun formatCountryBilingual(countryCode: String?, countryName: String?): String {
+        val code = normalizeCountryCode(countryCode)
+            ?: countryName?.trim()?.lowercase(Locale.US)?.let { COUNTRY_CODES_BY_NAME_EN[it] }
+        val zh = code?.let { COUNTRY_NAMES_ZH[it] }
+        val en = countryName?.trim()?.takeIf { it.isNotEmpty() }
+        return when {
+            zh != null && en != null && !zh.equals(en, ignoreCase = true) -> "$zh $en"
+            zh != null -> zh
+            en != null -> en
+            else -> code.orEmpty()
+        }
+    }
+
     private fun localizePlace(raw: String?): String? {
         val value = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val key = value.lowercase(Locale.US).replace(Regex("\\s+"), " ")
