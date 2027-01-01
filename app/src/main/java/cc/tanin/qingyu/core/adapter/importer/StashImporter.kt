@@ -10,6 +10,7 @@ import cc.tanin.qingyu.core.adapter.ValidationIssue
 import cc.tanin.qingyu.core.adapter.ValidationResult
 import cc.tanin.qingyu.core.adapter.ValidationSeverity
 import cc.tanin.qingyu.core.model.ProxyGroupSpec
+import cc.tanin.qingyu.core.model.ProxyGroupType
 import cc.tanin.qingyu.core.model.ProxySpec
 import java.util.Locale
 
@@ -102,14 +103,22 @@ class StashImporter(
             val old = losses[index]
             losses[index] = LossItem(
                 LossSeverity.APPROXIMATED, "stash.group-type", old.sourceItem,
-                "Stash smart 策略组（按延迟 / 可用性自动选择）近似为 Mihomo select，需手动选择节点",
-                fallback = "select",
+                "Stash smart 策略组（按延迟 / 可用性自动选择）已近似映射为 Mihomo url-test",
+                fallback = "url-test",
             )
         }
 
-        // 3) test-url / benchmark-url -> url；4) 重名去重。
+        // 3) smart -> url-test + test-url / benchmark-url -> url；4) 重名去重。
+        val smartNames = smartLossIndexes.map { losses[it].sourceItem.substringBefore(" (") }.toSet()
         val groups = config.proxyGroups.map { group ->
-            mapGroupTestUrl(group, losses)
+            val withUrl = mapGroupTestUrl(group, losses)
+            if (withUrl.name in smartNames) {
+                withUrl.copy(
+                    type = ProxyGroupType.URL_TEST,
+                    url = withUrl.url.ifBlank { "http://www.gstatic.com/generate_204" },
+                    intervalSeconds = if (withUrl.intervalSeconds > 0) withUrl.intervalSeconds else 300,
+                )
+            } else withUrl
         }
         val (proxies, dedupedGroups) = dedupeNames(config.proxies, groups, losses)
 
@@ -210,6 +219,10 @@ class StashImporter(
         is ProxySpec.Socks5 -> proxy.copy(name = name)
         is ProxySpec.Http -> proxy.copy(name = name)
         is ProxySpec.WireGuard -> proxy.copy(name = name)
+        is ProxySpec.AnyTls -> proxy.copy(name = name)
+        is ProxySpec.ShadowsocksR -> proxy.copy(name = name)
+        is ProxySpec.Hysteria -> proxy.copy(name = name)
+        is ProxySpec.Snell -> proxy.copy(name = name)
         is ProxySpec.BuiltIn -> proxy.copy(name = name)
         is ProxySpec.Unknown -> proxy.copy(name = name)
     }

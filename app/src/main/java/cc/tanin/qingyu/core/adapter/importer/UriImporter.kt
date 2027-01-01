@@ -295,6 +295,8 @@ class UriImporter : ConfigImporter {
                         hopIntervalSeconds = node.hopInterval.trim().removeSuffix("s").toIntOrNull() ?: 0,
                         obfs = query["obfs"] ?: if (node.obfsPassword.isNotBlank()) "salamander" else "",
                         obfsPassword = node.obfsPassword,
+                        bandwidthUp = node.bandwidthUp.takeIf { it.isNotBlank() }?.let { if (it.all(Char::isDigit)) "$it Mbps" else it }.orEmpty(),
+                        bandwidthDown = node.bandwidthDown.takeIf { it.isNotBlank() }?.let { if (it.all(Char::isDigit)) "$it Mbps" else it }.orEmpty(),
                         tls = tls.copy(enabled = true),
                     )
                 }
@@ -333,6 +335,28 @@ class UriImporter : ConfigImporter {
             "http" -> ProxySpec.Http(
                 name = node.name, server = server, port = port,
                 username = node.username, password = node.password, tls = tls,
+            )
+            "anytls" -> ProxySpec.AnyTls(
+                name = node.name, server = server, port = port,
+                password = node.password, udp = node.udp,
+                tls = tls.copy(enabled = true),
+            )
+            "wireguard" -> ProxySpec.WireGuard(
+                name = node.name, server = server, port = port,
+                privateKey = node.wgPrivateKey, publicKey = node.wgPublicKey,
+                preSharedKey = node.wgPreSharedKey,
+                ip = node.wgIp, ipv6 = node.wgIpv6, mtu = node.wgMtu,
+                udp = true,
+                reserved = Regex("\\d+").findAll(node.wgReserved).mapNotNull { it.value.toIntOrNull() }.toList(),
+            )
+            "shadowsocksr" -> ProxySpec.ShadowsocksR(
+                name = node.name, server = server, port = port,
+                cipher = node.cipher, password = node.password,
+                protocol = node.ssrProtocol.ifBlank { "origin" },
+                protocolParam = node.ssrProtocolParam,
+                obfs = node.ssrObfs.ifBlank { "plain" },
+                obfsParam = node.ssrObfsParam,
+                udp = node.udp,
             )
             else -> {
                 // IR 尚未建模的协议（如 SSR）：用 Unknown 保留原始选项，
@@ -453,6 +477,10 @@ class UriImporter : ConfigImporter {
         is ProxySpec.Socks5 -> spec.copy(name = name)
         is ProxySpec.Http -> spec.copy(name = name)
         is ProxySpec.WireGuard -> spec.copy(name = name)
+        is ProxySpec.AnyTls -> spec.copy(name = name)
+        is ProxySpec.ShadowsocksR -> spec.copy(name = name)
+        is ProxySpec.Hysteria -> spec.copy(name = name)
+        is ProxySpec.Snell -> spec.copy(name = name)
         is ProxySpec.BuiltIn -> spec.copy(name = name)
         is ProxySpec.Unknown -> spec.copy(name = name)
     }

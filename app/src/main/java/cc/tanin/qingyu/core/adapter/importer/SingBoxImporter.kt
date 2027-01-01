@@ -418,6 +418,7 @@ private class SingBoxImport(
         val name = entry.name
         val server = m.jStr("server")
         val port = effectivePort(m, entry.type)
+        val tfo = m.jBool("tcp_fast_open")
         val extensions = commonExtensions(entry)
         val udp = udpFlag(entry)
         val known = COMMON_OUTBOUND_KEYS.toMutableSet()
@@ -482,13 +483,13 @@ private class SingBoxImport(
                 ProxySpec.Hysteria2(
                     name = name, server = server, port = port,
                     password = m.jStr("password"),
-                    ports = m["server_ports"].jStrList().joinToString(","),
+                    ports = m["server_ports"].jStrList().joinToString(",") { portRange(it) },
                     hopIntervalSeconds = parseDurationSeconds(m.jStr("hop_interval")),
                     obfs = if (obfsType == "salamander") "salamander" else "",
                     obfsPassword = if (obfsType == "salamander") obfs.jStr("password") else "",
                     bandwidthUp = m.jInt("up_mbps").takeIf { it > 0 }?.let { "$it Mbps" }.orEmpty(),
                     bandwidthDown = m.jInt("down_mbps").takeIf { it > 0 }?.let { "$it Mbps" }.orEmpty(),
-                    tls = parseTls(entry, forceEnabled = true),
+                    tls = parseTls(entry, forceEnabled = true), tfo = tfo,
                     extensions = extensions,
                 )
             }
@@ -501,7 +502,7 @@ private class SingBoxImport(
                     uuid = m.jStr("uuid"), password = m.jStr("password"),
                     congestionControl = m.jStr("congestion_control"),
                     udpRelayMode = m.jStr("udp_relay_mode"),
-                    tls = parseTls(entry, forceEnabled = true),
+                    tls = parseTls(entry, forceEnabled = true), tfo = tfo,
                     extensions = extensions,
                 )
             }
@@ -518,7 +519,7 @@ private class SingBoxImport(
                 ProxySpec.Socks5(
                     name = name, server = server, port = port,
                     username = m.jStr("username"), password = m.jStr("password"),
-                    udp = udp, tls = parseTls(entry, forceEnabled = false),
+                    udp = udp, tls = parseTls(entry, forceEnabled = false), tfo = tfo,
                     extensions = extensions,
                 )
             }
@@ -533,7 +534,7 @@ private class SingBoxImport(
                 ProxySpec.Http(
                     name = name, server = server, port = port,
                     username = m.jStr("username"), password = m.jStr("password"),
-                    tls = parseTls(entry, forceEnabled = false),
+                    tls = parseTls(entry, forceEnabled = false), tfo = tfo,
                     extensions = extensions,
                 )
             }
@@ -550,7 +551,18 @@ private class SingBoxImport(
                     preSharedKey = m.jStr("pre_shared_key"),
                     ip = addresses.firstOrNull { ':' !in it }.orEmpty(),
                     ipv6 = addresses.firstOrNull { ':' in it }.orEmpty(),
-                    mtu = m.jInt("mtu"), udp = udp, extensions = extensions,
+                    mtu = m.jInt("mtu"), udp = udp,
+                    reserved = (m["reserved"] as? List<*>).orEmpty().mapNotNull { it?.toString()?.trim()?.toIntOrNull() },
+                    tfo = tfo, extensions = extensions,
+                ).also { known += "reserved" }
+            }
+            "anytls" -> {
+                known += setOf("password", "tls", "idle_session_check_interval", "idle_session_timeout", "min_idle_session")
+                ProxySpec.AnyTls(
+                    name = name, server = server, port = port,
+                    password = m.jStr("password"), udp = udp, tfo = tfo,
+                    tls = parseTls(entry, forceEnabled = true),
+                    extensions = extensions,
                 )
             }
             else -> {
@@ -1142,6 +1154,29 @@ private class SingBoxImport(
             )
             return
         }
+        if (rule.jStr("type").equals("logical", ignoreCase = true)) {
+            val mode = rule.jStr("mode").trim().uppercase(Locale.US)
+            val subRules = (rule["rules"] as? List<*>).orEmpty().map { it.jMap() }.filter { it.isNotEmpty() }
+            if ((mode == "AND" || mode == "OR") && subRules.isNotEmpty()) {
+                val subExprs = subRules.mapNotNull { sub -> buildSubRuleExpr(sub, index) }
+                if (subExprs.size == subRules.size) {
+                    val combined = "(${subExprs.joinToString(",")})"
+                    val invertLogical = rule.jBool("invert")
+                    if (invertLogical) {
+                        rules += RuleSpec(type = "NOT", payload = "(($mode,$combined))", policy = policy)
+                    } else {
+                        rules += RuleSpec(type = mode, payload = combined, policy = policy)
+                    }
+                    return
+                }
+            }
+            loss(
+                LossSeverity.DROPPED, "sing-box.route-rule",
+                "route.rules[$index] -> $policy",
+                "logical 规则含无法映射的子条件，整条规则已丢弃",
+            )
+            return
+        }
 
         val categories = mutableListOf<List<Atom>>()
         val unknownConditions = mutableListOf<String>()
@@ -1155,6 +1190,11 @@ private class SingBoxImport(
                 )
                 "domain_keyword" -> categories += atoms("DOMAIN-KEYWORD", value.jStrList(), index)
                 "domain_regex" -> categories += atoms("DOMAIN-REGEX", value.jStrList(), index)
+                "geoip" -> categories += value.jStrList().mapNotNull { v ->
+                    val c = v.trim().uppercase(Locale.US)
+                    if (c.isBlank() || ',' in c) null else Atom("GEOIP", c, listOf("no-resolve"))
+                }
+                "geosite" -> categories += atoms("GEOSITE", value.jStrList(), index)
                 "ip_cidr" -> categories += cidrAtoms(value.jStrList(), source = false, index)
                 "source_ip_cidr" -> categories += cidrAtoms(value.jStrList(), source = true, index)
                 "ip_is_private" -> if (value.jBoolValue()) {
@@ -1248,6 +1288,42 @@ private class SingBoxImport(
                 rules += RuleSpec(type = "AND", payload = "($payload)", policy = policy)
             }
         }
+    }
+
+    private fun buildSubRuleExpr(sub: Map<String, Any?>, index: Int): String? {
+        val cats = mutableListOf<List<Atom>>()
+        for ((key, value) in sub) {
+            when (key) {
+                "invert" -> Unit
+                "domain" -> cats += atoms("DOMAIN", value.jStrList(), index)
+                "domain_suffix" -> cats += atoms("DOMAIN-SUFFIX", value.jStrList().map { it.trim().removePrefix(".") }, index)
+                "domain_keyword" -> cats += atoms("DOMAIN-KEYWORD", value.jStrList(), index)
+                "domain_regex" -> cats += atoms("DOMAIN-REGEX", value.jStrList(), index)
+                "geoip" -> cats += value.jStrList().mapNotNull { v ->
+                    val c = v.trim().uppercase(Locale.US)
+                    if (c.isBlank() || ',' in c) null else Atom("GEOIP", c)
+                }
+                "geosite" -> cats += atoms("GEOSITE", value.jStrList(), index)
+                "ip_cidr" -> cats += cidrAtoms(value.jStrList(), source = false, index)
+                "source_ip_cidr" -> cats += cidrAtoms(value.jStrList(), source = true, index)
+                "port" -> cats += atoms("DST-PORT", value.jStrList(), index)
+                "source_port" -> cats += atoms("SRC-PORT", value.jStrList(), index)
+                "port_range" -> cats += atoms("DST-PORT", value.jStrList().map { portRange(it) }, index)
+                "network" -> {
+                    val nets = value.jStrList().map { it.trim().uppercase(Locale.US) }
+                    if (nets.all { it == "TCP" || it == "UDP" }) cats += atoms("NETWORK", nets, index) else return null
+                }
+                "process_name" -> cats += atoms("PROCESS-NAME", value.jStrList(), index)
+                else -> return null
+            }
+        }
+        val usable = cats.filter { it.isNotEmpty() }
+        if (usable.isEmpty()) return null
+        val parts = usable.map { atoms ->
+            if (atoms.size == 1) "(${atoms.single().render()})" else "(OR,(${atoms.joinToString(",") { "(${it.render()})" }}))"
+        }
+        val expr = if (parts.size == 1) parts.single() else "(AND,(${parts.joinToString(",")}))"
+        return if (sub.jBool("invert")) "(NOT,($expr))" else expr
     }
 
     private fun atoms(type: String, values: List<String>, ruleIndex: Int): List<Atom> =
@@ -1375,7 +1451,7 @@ private class SingBoxImport(
         )
         private val KNOWN_PROXY_TYPES = setOf(
             "shadowsocks", "vmess", "vless", "trojan", "hysteria2", "tuic",
-            "socks", "http", "wireguard",
+            "socks", "http", "wireguard", "anytls",
         )
         // 只列已真正处理的拨号字段；domain_resolver / routing_mark 等
         // 未建模字段不在此列，会被聚合记入 LossReport。

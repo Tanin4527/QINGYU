@@ -408,6 +408,10 @@ object TransformPipeline {
         is ProxySpec.Socks5 -> proxy.copy(name = name)
         is ProxySpec.Http -> proxy.copy(name = name)
         is ProxySpec.WireGuard -> proxy.copy(name = name)
+        is ProxySpec.AnyTls -> proxy.copy(name = name)
+        is ProxySpec.ShadowsocksR -> proxy.copy(name = name)
+        is ProxySpec.Hysteria -> proxy.copy(name = name)
+        is ProxySpec.Snell -> proxy.copy(name = name)
         is ProxySpec.BuiltIn -> proxy.copy(name = name)
         is ProxySpec.Unknown -> proxy.copy(name = name)
     }
