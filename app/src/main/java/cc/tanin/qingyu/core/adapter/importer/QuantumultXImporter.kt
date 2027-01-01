@@ -14,6 +14,10 @@ import cc.tanin.qingyu.core.adapter.ValidationSeverity
 import cc.tanin.qingyu.core.model.ConfigMetadata
 import cc.tanin.qingyu.core.model.DnsSpec
 import cc.tanin.qingyu.core.model.ProxyGroupSpec
+import cc.tanin.qingyu.core.model.ProxyProviderSpec
+import cc.tanin.qingyu.core.model.RuleSetBehavior
+import cc.tanin.qingyu.core.model.RuleSetSpec
+import cc.tanin.qingyu.core.model.RuleSetType
 import cc.tanin.qingyu.core.model.ProxyGroupType
 import cc.tanin.qingyu.core.model.ProxySpec
 import cc.tanin.qingyu.core.model.QingyuConfig
@@ -104,7 +108,9 @@ class QuantumultXImporter : ConfigImporter {
             proxies += dedupeName(spec, losses, usedNames)
         }
 
-        if (proxies.isEmpty()) {
+        val proxyProviders = parseServerRemote(sections["serverremote"].orEmpty(), losses)
+        val (ruleSets, remoteRules) = parseFilterRemote(sections["filterremote"].orEmpty(), losses)
+        if (proxies.isEmpty() && proxyProviders.isEmpty()) {
             return ImportResult(
                 config = null,
                 lossReport = LossReport(losses),
@@ -116,9 +122,9 @@ class QuantumultXImporter : ConfigImporter {
             )
         }
 
-        val groups = parsePolicies(sections["policy"].orEmpty(), proxies, losses, usedNames)
-        val rules = parseFilters(sections["filterlocal"].orEmpty(), losses)
-        val dns = parseGeneral(sections["general"].orEmpty(), losses)
+        val groups = parsePolicies(sections["policy"].orEmpty(), proxies, proxyProviders, losses, usedNames)
+        val rules = (parseFilters(sections["filterlocal"].orEmpty(), losses) + remoteRules).distinct()
+        val dns = parseGeneralAndDns(sections["general"].orEmpty(), sections["dns"].orEmpty(), losses)
         reportUnsupportedSections(sections, losses)
 
         val finalGroups = ensureGroups(groups, proxies, rules, losses)
@@ -151,7 +157,9 @@ class QuantumultXImporter : ConfigImporter {
                 dns = dns,
                 proxies = proxies,
                 proxyGroups = finalGroups,
+                proxyProviders = proxyProviders,
                 rules = finalRules,
+                ruleSets = ruleSets,
             ),
             lossReport = lossReport,
             validation = validation,
@@ -195,6 +203,7 @@ class QuantumultXImporter : ConfigImporter {
         val udp = parseBool(params["udp-relay"]) ?: parseBool(params["udp"]) ?: true
         val tls = tlsSpec(params)
         val transport = transportSpec(params)
+        val tfo = parseBool(params["fast-open"]) == true || parseBool(params["tfo"]) == true
 
         return when (proto) {
             "shadowsocks" -> {
@@ -205,30 +214,36 @@ class QuantumultXImporter : ConfigImporter {
                     null
                 } else {
                     val obfs = params["obfs"]?.lowercase(Locale.US).orEmpty()
-                    val plugin = when (obfs) {
-                        "http", "tls" -> "obfs"
-                        "" -> ""
+                    val (plugin, pluginOpts) = when (obfs) {
+                        "http", "tls" -> "obfs" to buildString {
+                            append("mode=").append(obfs)
+                            params["obfs-host"]?.takeIf { it.isNotBlank() }
+                                ?.let { append(";host=").append(it) }
+                        }
+                        "ws", "wss" -> "v2ray-plugin" to buildString {
+                            append("mode=websocket")
+                            if (obfs == "wss") append(";tls=true")
+                            params["obfs-host"]?.takeIf { it.isNotBlank() }
+                                ?.let { append(";host=").append(it) }
+                            params["obfs-uri"]?.takeIf { it.isNotBlank() }
+                                ?.let { append(";path=").append(it) }
+                            if (parseBool(params["tls-verification"]) == false) {
+                                append(";skip-cert-verify=true")
+                            }
+                        }
+                        "" -> "" to ""
                         else -> {
                             losses += LossItem(
                                 LossSeverity.APPROXIMATED, "proxy.unmapped-options",
                                 "$name ($proto)", "obfs=$obfs 无 mihomo 对应插件模式，已忽略混淆设置",
                             )
-                            ""
+                            "" to ""
                         }
                     }
                     ProxySpec.Shadowsocks(
                         name = name, server = server, port = port,
                         cipher = cipher, password = password, udp = udp,
-                        plugin = plugin,
-                        pluginOpts = if (plugin.isNotEmpty()) {
-                            buildString {
-                                append("mode=").append(obfs)
-                                params["obfs-host"]?.takeIf { it.isNotBlank() }
-                                    ?.let { append(";host=").append(it) }
-                            }
-                        } else {
-                            ""
-                        },
+                        plugin = plugin, pluginOpts = pluginOpts, tfo = tfo,
                     )
                 }
             }
@@ -238,11 +253,20 @@ class QuantumultXImporter : ConfigImporter {
                     losses += missingField(proto, lineNo, "password(uuid)")
                     null
                 } else {
+                    val rawCipher = params["method"]?.trim()?.lowercase(Locale.US).orEmpty()
+                    val normCipher = when (rawCipher) {
+                        "", "auto" -> "auto"
+                        "chacha20-ietf-poly1305", "chacha20-poly1305" -> "chacha20-poly1305"
+                        "aes-128-gcm", "none", "zero" -> rawCipher
+                        else -> "auto"
+                    }
+                    val aead = parseBool(params["aead"])
+                    val alterId = params["alterid"]?.toIntOrNull()?.coerceAtLeast(0)
+                        ?: if (aead == false) 64 else 0
                     ProxySpec.Vmess(
                         name = name, server = server, port = port, uuid = uuid,
-                        alterId = params["alterid"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
-                        cipher = params["method"]?.takeIf { it.isNotBlank() } ?: "auto",
-                        udp = udp, tls = tls, transport = transport,
+                        alterId = alterId, cipher = normCipher,
+                        udp = udp, tls = tls, transport = transport, tfo = tfo,
                     )
                 }
             }
@@ -262,7 +286,7 @@ class QuantumultXImporter : ConfigImporter {
                             realityShortId = params["reality-hex-shortid"]
                                 ?: params["reality-short-id"] ?: tls.realityShortId,
                         ),
-                        transport = transport,
+                        transport = transport, tfo = tfo,
                     )
                 }
             }
@@ -274,7 +298,24 @@ class QuantumultXImporter : ConfigImporter {
                 } else {
                     ProxySpec.Trojan(
                         name = name, server = server, port = port, password = password,
-                        udp = udp, tls = tls.copy(enabled = true), transport = transport,
+                        udp = udp, tls = tls.copy(enabled = true), transport = transport, tfo = tfo,
+                    )
+                }
+            }
+            "hysteria2", "hy2" -> {
+                val password = params["password"].orEmpty()
+                if (password.isBlank()) {
+                    losses += missingField(proto, lineNo, "password")
+                    null
+                } else {
+                    ProxySpec.Hysteria2(
+                        name = name, server = server, port = port, password = password,
+                        ports = (params["mport"] ?: params["ports"] ?: "").replace(':', '-'),
+                        obfs = params["obfs"].orEmpty(),
+                        obfsPassword = params["obfs-password"] ?: params["salamander-password"] ?: "",
+                        bandwidthUp = params["up"] ?: params["upload-bandwidth"] ?: "",
+                        bandwidthDown = params["down"] ?: params["download-bandwidth"] ?: "",
+                        tls = tls.copy(enabled = true), tfo = tfo,
                     )
                 }
             }
@@ -282,13 +323,13 @@ class QuantumultXImporter : ConfigImporter {
                 name = name, server = server, port = port,
                 username = params["username"].orEmpty(),
                 password = params["password"].orEmpty(),
-                tls = tls.copy(enabled = tls.enabled || proto == "https"),
+                tls = tls.copy(enabled = tls.enabled || proto == "https"), tfo = tfo,
             )
             "socks5" -> ProxySpec.Socks5(
                 name = name, server = server, port = port,
                 username = params["username"].orEmpty(),
                 password = params["password"].orEmpty(),
-                udp = udp, tls = tls,
+                udp = udp, tls = tls, tfo = tfo,
             )
             else -> {
                 losses += LossItem(
@@ -363,11 +404,13 @@ class QuantumultXImporter : ConfigImporter {
     private fun parsePolicies(
         lines: List<String>,
         proxies: List<ProxySpec>,
+        providers: List<ProxyProviderSpec>,
         losses: MutableList<LossItem>,
         usedNames: MutableSet<String>,
     ): List<ProxyGroupSpec> {
         val groups = ArrayList<ProxyGroupSpec>()
         val nodeNames = proxies.map { it.name }.toSet()
+        val providerNames = providers.map { it.name }
         for (rawLine in lines) {
             val line = rawLine.trim()
             if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) continue
@@ -381,15 +424,19 @@ class QuantumultXImporter : ConfigImporter {
             for (token in tokens.drop(1)) {
                 val ix = token.indexOf('=')
                 val key = if (ix > 0) token.substring(0, ix).trim().lowercase(Locale.US) else ""
-                if (key in POLICY_PARAM_KEYS) {
-                    params[key] = token.substring(ix + 1).trim()
-                } else if (token.isNotBlank()) {
-                    members += normalizePolicy(token)
+                when {
+                    key in POLICY_PARAM_KEYS -> params[key] = unquote(token.substring(ix + 1).trim())
+                    kind == "ssid" && ix > 0 -> {
+                        val rhs = unquote(token.substring(ix + 1).trim())
+                        if (rhs.isNotBlank()) members += normalizePolicy(rhs)
+                    }
+                    ix > 0 -> Unit // ignore unknown policy key=value options instead of creating fake members
+                    token.isNotBlank() -> members += normalizePolicy(token)
                 }
             }
             val type = when (kind) {
                 "static" -> ProxyGroupType.SELECT
-                "available" -> ProxyGroupType.URL_TEST
+                "available", "url-latency-benchmark" -> ProxyGroupType.URL_TEST
                 "round-robin" -> ProxyGroupType.LOAD_BALANCE
                 "ssid" -> {
                     losses += LossItem(
@@ -413,17 +460,32 @@ class QuantumultXImporter : ConfigImporter {
                 )
                 continue
             }
+            val filterRegex = params["server-tag-regex"].orEmpty()
+            val resourceRegex = params["resource-tag-regex"].orEmpty()
+            val matchedUses = if (resourceRegex.isNotBlank()) {
+                val re = runCatching { Regex(resourceRegex, RegexOption.IGNORE_CASE) }.getOrNull()
+                if (re != null) providerNames.filter { re.containsMatchIn(it) } else emptyList()
+            } else {
+                emptyList()
+            }
+            val needsTestUrl = type == ProxyGroupType.URL_TEST || type == ProxyGroupType.LOAD_BALANCE || type == ProxyGroupType.FALLBACK
+            val resolvedMembers = members.distinct().ifEmpty {
+                if (matchedUses.isNotEmpty()) emptyList() else proxies.map { it.name }
+            }
             groups += ProxyGroupSpec(
                 name = groupName,
                 type = type,
-                proxies = members.distinct().ifEmpty { proxies.map { it.name } },
-                url = params["check-url"] ?: params["url"]
-                    ?: if (type == ProxyGroupType.URL_TEST) DEFAULT_TEST_URL else "",
+                proxies = resolvedMembers,
+                use = matchedUses,
+                filter = filterRegex,
+                url = params["check-url"] ?: params["test-url"] ?: params["url"]
+                    ?: if (needsTestUrl) DEFAULT_TEST_URL else "",
                 intervalSeconds = params["check-interval"]?.toIntOrNull()
                     ?: params["interval"]?.toIntOrNull()
-                    ?: if (type == ProxyGroupType.URL_TEST) 300 else 0,
+                    ?: if (needsTestUrl) 300 else 0,
                 tolerance = params["tolerance"]?.toIntOrNull() ?: 0,
                 icon = params["img-url"].orEmpty(),
+                strategy = if (type == ProxyGroupType.LOAD_BALANCE) "round-robin" else "",
             )
         }
         return groups
@@ -474,11 +536,14 @@ class QuantumultXImporter : ConfigImporter {
     }
 
     /** QX 内置策略名归一：direct / reject 大写；proxy 待组确定后解析。 */
-    private fun normalizePolicy(raw: String): String = when (raw.trim().lowercase(Locale.US)) {
-        "direct" -> "DIRECT"
-        "reject" -> "REJECT"
-        "reject-drop" -> "REJECT-DROP"
-        else -> raw.trim()
+    private fun normalizePolicy(raw: String): String {
+        val low = raw.trim().lowercase(Locale.US)
+        return when {
+            low == "direct" -> "DIRECT"
+            low == "reject-drop" -> "REJECT-DROP"
+            low == "reject" || low.startsWith("reject-") -> "REJECT"
+            else -> raw.trim()
+        }
     }
 
     /**
@@ -532,7 +597,7 @@ class QuantumultXImporter : ConfigImporter {
                 proxies = group.proxies.map {
                     if (it.equals("proxy", ignoreCase = true)) proxyTarget else it
                 }.filter { it != group.name }.distinct()
-                    .ifEmpty { nodeNames + "DIRECT" },
+                    .ifEmpty { if (group.use.isNotEmpty() || group.includeAll) emptyList() else nodeNames + "DIRECT" },
             )
         }
     }
@@ -558,6 +623,120 @@ class QuantumultXImporter : ConfigImporter {
     }
 
     // ------------------------------------------------------------ general / 不支持段
+
+    private fun parseServerRemote(
+        lines: List<String>,
+        losses: MutableList<LossItem>,
+    ): List<ProxyProviderSpec> {
+        val providers = ArrayList<ProxyProviderSpec>()
+        val seen = HashSet<String>()
+        for ((idx, rawLine) in lines.withIndex()) {
+            val line = rawLine.trim()
+            if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) continue
+            val tokens = splitCsv(line).map { unquote(it.trim()) }
+            val url = tokens.firstOrNull()?.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) } ?: continue
+            val params = LinkedHashMap<String, String>()
+            for (tok in tokens.drop(1)) {
+                val ix = tok.indexOf('=')
+                if (ix > 0) params[tok.substring(0, ix).trim().lowercase(Locale.US)] = unquote(tok.substring(ix + 1).trim())
+            }
+            if (parseBool(params["enabled"]) == false) continue
+            val baseTag = params["tag"]?.takeIf { it.isNotBlank() } ?: "qx_sub_${idx + 1}"
+            var tag = baseTag
+            var seq = 2
+            while (!seen.add(tag)) tag = "${baseTag}_${seq++}"
+            val interval = params["update-interval"]?.toIntOrNull()?.coerceAtLeast(60) ?: 86400
+            val safePath = tag.replace(Regex("[^A-Za-z0-9._-]"), "_")
+            providers += ProxyProviderSpec(
+                name = tag,
+                type = "http",
+                url = url,
+                path = "./providers/${safePath}_${idx + 1}.yaml",
+                intervalSeconds = interval,
+                healthCheckUrl = DEFAULT_TEST_URL,
+                healthCheckIntervalSeconds = 600,
+            )
+        }
+        return providers
+    }
+
+    private fun parseFilterRemote(
+        lines: List<String>,
+        losses: MutableList<LossItem>,
+    ): Pair<List<RuleSetSpec>, List<RuleSpec>> {
+        val ruleSets = ArrayList<RuleSetSpec>()
+        val rules = ArrayList<RuleSpec>()
+        val seen = HashSet<String>()
+        for ((idx, rawLine) in lines.withIndex()) {
+            val line = rawLine.trim()
+            if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) continue
+            val tokens = splitCsv(line).map { unquote(it.trim()) }
+            val url = tokens.firstOrNull()?.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) } ?: continue
+            val params = LinkedHashMap<String, String>()
+            for (tok in tokens.drop(1)) {
+                val ix = tok.indexOf('=')
+                if (ix > 0) params[tok.substring(0, ix).trim().lowercase(Locale.US)] = unquote(tok.substring(ix + 1).trim())
+            }
+            if (parseBool(params["enabled"]) == false) continue
+            val baseTag = params["tag"]?.takeIf { it.isNotBlank() } ?: "qx_rule_${idx + 1}"
+            var tag = baseTag
+            var seq = 2
+            while (!seen.add(tag)) tag = "${baseTag}_${seq++}"
+            val interval = params["update-interval"]?.toIntOrNull()?.coerceAtLeast(60) ?: 86400
+            val policy = normalizePolicy(params["force-policy"]?.takeIf { it.isNotBlank() } ?: "proxy")
+            val safePath = tag.replace(Regex("[^A-Za-z0-9._-]"), "_")
+            ruleSets += RuleSetSpec(
+                name = tag,
+                type = RuleSetType.HTTP,
+                behavior = RuleSetBehavior.CLASSICAL,
+                url = url,
+                path = "./ruleset/${safePath}_${idx + 1}.yaml",
+                intervalSeconds = interval,
+                format = "text",
+            )
+            rules += RuleSpec(type = "RULE-SET", payload = tag, policy = policy)
+        }
+        return ruleSets to rules
+    }
+
+    private fun parseGeneralAndDns(
+        generalLines: List<String>,
+        dnsLines: List<String>,
+        losses: MutableList<LossItem>,
+    ): DnsSpec {
+        val baseDns = parseGeneral(generalLines, losses)
+        val nameservers = LinkedHashSet<String>(baseDns.nameserver)
+        val hosts = LinkedHashMap<String, String>(baseDns.hosts)
+        for (rawLine in dnsLines) {
+            val line = rawLine.trim()
+            if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) continue
+            if (line.equals("no-system", ignoreCase = true) || line.equals("no-ipv6", ignoreCase = true)) continue
+            val eq = line.indexOf('=')
+            if (eq <= 0) continue
+            val key = line.substring(0, eq).trim().lowercase(Locale.US)
+            val value = unquote(line.substring(eq + 1).trim())
+            when (key) {
+                "server", "doh-server", "dot-server", "doq-server" -> {
+                    val clean = value.substringBefore(',').trim()
+                    if (clean.isNotBlank() && !clean.equals("system", ignoreCase = true)) nameservers += clean
+                }
+                "host" -> {
+                    val sep = if (value.contains('=')) '=' else ':'
+                    val i = value.indexOf(sep)
+                    if (i > 0) {
+                        val dom = value.substring(0, i).trim()
+                        val ip = value.substring(i + 1).trim()
+                        if (dom.isNotBlank() && ip.isNotBlank()) hosts[dom] = ip
+                    }
+                }
+            }
+        }
+        return if (nameservers.isEmpty() && hosts.isEmpty()) {
+            DnsSpec()
+        } else {
+            DnsSpec(enabled = true, nameserver = nameservers.toList(), hosts = hosts)
+        }
+    }
 
     private fun parseGeneral(lines: List<String>, losses: MutableList<LossItem>): DnsSpec {
         val nameservers = LinkedHashSet<String>()
@@ -724,6 +903,10 @@ class QuantumultXImporter : ConfigImporter {
         is ProxySpec.Socks5 -> spec.copy(name = name)
         is ProxySpec.Http -> spec.copy(name = name)
         is ProxySpec.WireGuard -> spec.copy(name = name)
+        is ProxySpec.AnyTls -> spec.copy(name = name)
+        is ProxySpec.ShadowsocksR -> spec.copy(name = name)
+        is ProxySpec.Hysteria -> spec.copy(name = name)
+        is ProxySpec.Snell -> spec.copy(name = name)
         is ProxySpec.BuiltIn -> spec.copy(name = name)
         is ProxySpec.Unknown -> spec.copy(name = name)
     }
@@ -734,7 +917,7 @@ class QuantumultXImporter : ConfigImporter {
         const val DEFAULT_TEST_URL = "http://www.gstatic.com/generate_204"
         val SECTION_REGEX = Regex("^\\[([^]]+)]\\s*$")
         val SERVER_PROTOS = setOf(
-            "shadowsocks", "vmess", "trojan", "vless", "http", "https", "socks5",
+            "shadowsocks", "vmess", "trojan", "vless", "hysteria2", "hy2", "http", "https", "socks5",
         )
         val FILTER_TYPES = mapOf(
             "host" to "DOMAIN",
@@ -744,11 +927,17 @@ class QuantumultXImporter : ConfigImporter {
             "ip-cidr" to "IP-CIDR",
             "ip6-cidr" to "IP-CIDR6",
             "geoip" to "GEOIP",
+            "ip-asn" to "IP-ASN",
+            "domain" to "DOMAIN",
+            "domain-suffix" to "DOMAIN-SUFFIX",
+            "domain-keyword" to "DOMAIN-KEYWORD",
+            "domain-wildcard" to "DOMAIN-WILDCARD",
         )
-        val HANDLED_SECTIONS = setOf("", "general", "serverlocal", "filterlocal", "policy")
+        val HANDLED_SECTIONS = setOf("", "general", "dns", "serverlocal", "serverremote", "filterlocal", "filterremote", "policy")
         val POLICY_PARAM_KEYS = setOf(
-            "img-url", "check-interval", "interval", "tolerance", "check-url", "url",
-            "alive-check", "resource-tag",
+            "img-url", "check-interval", "interval", "tolerance", "check-url", "test-url", "url",
+            "alive-check", "resource-tag", "resource-tag-regex", "server-tag-regex", "policy-path",
+            "update-interval", "enabled",
         )
         val RESERVED_NAMES = setOf(
             SELECT_GROUP_NAME, AUTO_GROUP_NAME,
@@ -761,6 +950,8 @@ class QuantumultXImporter : ConfigImporter {
             "flow", "transport", "path", "host", "grpc-service-name", "service-name",
             "reality-base64-pubkey", "reality-public-key",
             "reality-hex-shortid", "reality-short-id",
+            "aead", "tfo", "mport", "ports", "obfs-password", "salamander-password",
+            "up", "down", "upload-bandwidth", "download-bandwidth",
         )
     }
 }

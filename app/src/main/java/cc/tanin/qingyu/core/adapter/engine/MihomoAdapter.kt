@@ -44,6 +44,7 @@ class MihomoAdapter : CoreAdapter {
         supportedProtocols = setOf(
             "shadowsocks", "vmess", "vless", "trojan", "hysteria2",
             "tuic", "socks5", "http", "wireguard",
+            "anytls", "ssr", "hysteria", "snell",
         ),
         supportedGroupTypes = setOf(
             ProxyGroupType.SELECT,
@@ -53,8 +54,8 @@ class MihomoAdapter : CoreAdapter {
             ProxyGroupType.RELAY,
         ),
         supportedRuleTypes = setOf(
-            "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-REGEX",
-            "GEOSITE", "IP-CIDR", "IP-CIDR6", "IP-SUFFIX", "GEOIP",
+            "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-WILDCARD", "DOMAIN-REGEX",
+            "GEOSITE", "IP-CIDR", "IP-CIDR6", "IP-SUFFIX", "IP-ASN", "GEOIP",
             "SRC-GEOIP", "SRC-IP-CIDR", "SRC-IP-SUFFIX", "DST-PORT",
             "SRC-PORT", "IN-PORT", "IN-TYPE", "IN-USER", "IN-NAME",
             "PROCESS-PATH", "PROCESS-PATH-REGEX", "PROCESS-NAME",
@@ -135,7 +136,7 @@ class MihomoAdapter : CoreAdapter {
                 error("proxy.duplicate-name", "节点 / 策略组名称重复", path)
             }
             if (proxy is ProxySpec.BuiltIn) continue
-            if (!capabilities.supportsProtocol(proxy.type)) {
+            if (proxy is ProxySpec.Unknown || !capabilities.supportsProtocol(proxy.type)) {
                 warn("proxy.protocol", "mihomo 适配器不支持协议 ${proxy.type}，渲染时将丢弃", path)
                 continue
             }
@@ -188,7 +189,7 @@ class MihomoAdapter : CoreAdapter {
             if (!capabilities.supportsGroupType(group.type)) {
                 warn("proxy-group.type", "mihomo 不支持策略组类型 ${group.type}", path)
             }
-            if (group.proxies.isEmpty() && group.use.isEmpty()) {
+            if (group.proxies.isEmpty() && group.use.isEmpty() && !group.includeAll) {
                 warn("proxy-group.empty", "策略组没有成员节点也没有引用 proxy-provider", path)
             }
             if (group.type != ProxyGroupType.SELECT && group.type != ProxyGroupType.RELAY &&
@@ -593,6 +594,8 @@ class MihomoAdapter : CoreAdapter {
             }
             if (group.tolerance > 0) groupLines += "    tolerance: ${group.tolerance}"
             if (group.lazy) groupLines += "    lazy: true"
+            if (group.includeAll) groupLines += "    include-all: true"
+            if (group.strategy.isNotBlank()) groupLines += "    strategy: ${q(group.strategy)}"
             if (group.filter.isNotBlank()) groupLines += "    filter: ${q(group.filter)}"
             if (group.excludeFilter.isNotBlank()) {
                 groupLines += "    exclude-filter: ${q(group.excludeFilter)}"
@@ -706,11 +709,21 @@ class MihomoAdapter : CoreAdapter {
                 if (proxy.password.isNotBlank()) lines += "    password: ${q(proxy.password)}"
                 lines += "    udp: ${proxy.udp}"
                 if (proxy.plugin.isNotBlank()) {
-                    lines += "    plugin: ${q(proxy.plugin)}"
+                    val rawPlugin = proxy.plugin.trim()
+                    val normPlugin = if (rawPlugin.equals("obfs-local", ignoreCase = true) || rawPlugin.equals("simple-obfs", ignoreCase = true)) "obfs" else rawPlugin
+                    lines += "    plugin: ${q(normPlugin)}"
                     val opts = parsePluginOpts(proxy.pluginOpts)
                     if (opts.isNotEmpty()) {
                         lines += "    plugin-opts:"
-                        for ((key, value) in opts) lines += "      $key: ${q(value)}"
+                        for ((key, value) in opts) {
+                            val nk = if (normPlugin == "obfs") when (key.lowercase()) {
+                                "obfs" -> "mode"
+                                "obfs-host" -> "host"
+                                else -> key
+                            } else key
+                            val formatted = if (value.equals("true", ignoreCase = true) || value.equals("false", ignoreCase = true)) value.lowercase() else q(value)
+                            lines += "      $nk: $formatted"
+                        }
                     } else if (proxy.pluginOpts.isNotBlank()) {
                         loss(
                             LossSeverity.APPROXIMATED,
@@ -825,11 +838,75 @@ class MihomoAdapter : CoreAdapter {
                 }
                 if (proxy.ip.isNotBlank()) lines += "    ip: ${q(proxy.ip)}"
                 if (proxy.ipv6.isNotBlank()) lines += "    ipv6: ${q(proxy.ipv6)}"
+                if (proxy.reserved.isNotEmpty()) {
+                    lines += "    reserved: [${proxy.reserved.joinToString(", ")}]"
+                }
                 if (proxy.mtu > 0) lines += "    mtu: ${proxy.mtu}"
+                lines += "    udp: ${proxy.udp}"
+            }
+            is ProxySpec.AnyTls -> {
+                lines += "    type: anytls"
+                lines += "    server: ${q(proxy.server)}"
+                lines += "    port: ${proxy.port}"
+                lines += "    password: ${q(proxy.password)}"
+                lines += "    udp: ${proxy.udp}"
+                lines += tlsLines(proxy.tls.copy(enabled = false), serverNameKey = "sni")
+            }
+            is ProxySpec.ShadowsocksR -> {
+                lines += "    type: ssr"
+                lines += "    server: ${q(proxy.server)}"
+                lines += "    port: ${proxy.port}"
+                lines += "    cipher: ${q(proxy.cipher)}"
+                lines += "    password: ${q(proxy.password)}"
+                lines += "    protocol: ${q(proxy.protocol.ifBlank { "origin" })}"
+                if (proxy.protocolParam.isNotBlank()) lines += "    protocol-param: ${q(proxy.protocolParam)}"
+                lines += "    obfs: ${q(proxy.obfs.ifBlank { "plain" })}"
+                if (proxy.obfsParam.isNotBlank()) lines += "    obfs-param: ${q(proxy.obfsParam)}"
+                lines += "    udp: ${proxy.udp}"
+            }
+            is ProxySpec.Hysteria -> {
+                lines += "    type: hysteria"
+                lines += "    server: ${q(proxy.server)}"
+                lines += "    port: ${proxy.port}"
+                if (proxy.authStr.isNotBlank()) lines += "    auth-str: ${q(proxy.authStr)}"
+                if (proxy.bandwidthUp.isNotBlank()) lines += "    up: ${q(proxy.bandwidthUp)}"
+                if (proxy.bandwidthDown.isNotBlank()) lines += "    down: ${q(proxy.bandwidthDown)}"
+                if (proxy.obfs.isNotBlank()) lines += "    obfs: ${q(proxy.obfs)}"
+                if (proxy.protocol.isNotBlank()) lines += "    protocol: ${q(proxy.protocol)}"
+                lines += tlsLines(proxy.tls.copy(enabled = false), serverNameKey = "sni")
+            }
+            is ProxySpec.Snell -> {
+                lines += "    type: snell"
+                lines += "    server: ${q(proxy.server)}"
+                lines += "    port: ${proxy.port}"
+                lines += "    psk: ${q(proxy.psk)}"
+                if (proxy.version > 0) lines += "    version: ${proxy.version}"
+                if (proxy.obfs.isNotBlank()) {
+                    lines += "    obfs-opts:"
+                    lines += "      mode: ${q(proxy.obfs)}"
+                    if (proxy.obfsHost.isNotBlank()) lines += "      host: ${q(proxy.obfsHost)}"
+                }
                 lines += "    udp: ${proxy.udp}"
             }
             is ProxySpec.BuiltIn, is ProxySpec.Unknown -> Unit // 调用方已处理
         }
+        val tfo = when (proxy) {
+            is ProxySpec.Shadowsocks -> proxy.tfo
+            is ProxySpec.Vmess -> proxy.tfo
+            is ProxySpec.Vless -> proxy.tfo
+            is ProxySpec.Trojan -> proxy.tfo
+            is ProxySpec.Hysteria2 -> proxy.tfo
+            is ProxySpec.Tuic -> proxy.tfo
+            is ProxySpec.Socks5 -> proxy.tfo
+            is ProxySpec.Http -> proxy.tfo
+            is ProxySpec.WireGuard -> proxy.tfo
+            is ProxySpec.AnyTls -> proxy.tfo
+            is ProxySpec.ShadowsocksR -> proxy.tfo
+            is ProxySpec.Hysteria -> proxy.tfo
+            is ProxySpec.Snell -> proxy.tfo
+            is ProxySpec.BuiltIn, is ProxySpec.Unknown -> false
+        }
+        if (tfo) lines += "    tfo: true"
         for (key in PROXY_EXTENSION_KEYS) {
             val value = proxy.extensions[key] ?: continue
             if (value.isNotBlank()) lines += "    $key: ${q(value)}"
@@ -843,6 +920,8 @@ class MihomoAdapter : CoreAdapter {
             is ProxySpec.Tuic -> proxy.tls
             is ProxySpec.Socks5 -> proxy.tls
             is ProxySpec.Http -> proxy.tls
+            is ProxySpec.AnyTls -> proxy.tls
+            is ProxySpec.Hysteria -> proxy.tls
             else -> null
         }
         if (tls != null) {
@@ -952,6 +1031,10 @@ class MihomoAdapter : CoreAdapter {
         is ProxySpec.Socks5 -> proxy.server
         is ProxySpec.Http -> proxy.server
         is ProxySpec.WireGuard -> proxy.server
+        is ProxySpec.AnyTls -> proxy.server
+        is ProxySpec.ShadowsocksR -> proxy.server
+        is ProxySpec.Hysteria -> proxy.server
+        is ProxySpec.Snell -> proxy.server
         is ProxySpec.BuiltIn, is ProxySpec.Unknown -> null
     }
 
@@ -965,6 +1048,10 @@ class MihomoAdapter : CoreAdapter {
         is ProxySpec.Socks5 -> proxy.port
         is ProxySpec.Http -> proxy.port
         is ProxySpec.WireGuard -> proxy.port
+        is ProxySpec.AnyTls -> proxy.port
+        is ProxySpec.ShadowsocksR -> proxy.port
+        is ProxySpec.Hysteria -> proxy.port
+        is ProxySpec.Snell -> proxy.port
         is ProxySpec.BuiltIn, is ProxySpec.Unknown -> null
     }
 

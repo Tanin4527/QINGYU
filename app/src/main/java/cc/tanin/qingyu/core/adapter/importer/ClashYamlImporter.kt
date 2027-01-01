@@ -118,7 +118,7 @@ class ClashYamlImporter : ConfigImporter {
         val extensions = LinkedHashMap<String, String>()
         for ((key, value) in top) {
             when {
-                key in HANDLED_TOP_KEYS -> Unit
+                key in HANDLED_TOP_KEYS || key in GENERAL_KEYS -> Unit
                 key in IGNORED_TOP_KEYS -> losses += LossItem(
                     LossSeverity.DROPPED, "config.ignored-section", key,
                     "顶层段 $key 未建模到 IR，已忽略（值不保留）",
@@ -343,6 +343,7 @@ class ClashYamlImporter : ConfigImporter {
         collectUnknown(m, PROXY_KEYS, "proxies[$name]", ext, losses)
         val tls = parseTls(m)
         val transport = parseTransport(m)
+        val tfo = m.bool("tfo")
         return when (typeRaw) {
             "ss", "shadowsocks" -> ProxySpec.Shadowsocks(
                 name = name, server = server, port = port,
@@ -353,6 +354,7 @@ class ClashYamlImporter : ConfigImporter {
                     is Map<*, *> -> opts.entries.joinToString(",") { "${it.key}=${stringify(it.value)}" }
                     else -> stringify(opts)
                 },
+                tfo = tfo,
                 extensions = ext,
             )
             "vmess" -> ProxySpec.Vmess(
@@ -360,18 +362,18 @@ class ClashYamlImporter : ConfigImporter {
                 uuid = m.str("uuid"), alterId = m.int("alterId"),
                 cipher = m.str("cipher").ifBlank { "auto" },
                 udp = m.bool("udp", default = true), tls = tls, transport = transport,
-                extensions = ext,
+                tfo = tfo, extensions = ext,
             )
             "vless" -> ProxySpec.Vless(
                 name = name, server = server, port = port,
                 uuid = m.str("uuid"), flow = m.str("flow"),
                 udp = m.bool("udp", default = true), tls = tls, transport = transport,
-                extensions = ext,
+                tfo = tfo, extensions = ext,
             )
             "trojan" -> ProxySpec.Trojan(
                 name = name, server = server, port = port,
                 password = m.str("password"), udp = m.bool("udp", default = true),
-                tls = tls.copy(enabled = true), transport = transport, extensions = ext,
+                tls = tls.copy(enabled = true), transport = transport, tfo = tfo, extensions = ext,
             )
             "hysteria2", "hy2" -> ProxySpec.Hysteria2(
                 name = name, server = server, port = port,
@@ -379,33 +381,65 @@ class ClashYamlImporter : ConfigImporter {
                 hopIntervalSeconds = m.int("hop-interval"),
                 obfs = m.str("obfs"), obfsPassword = m.str("obfs-password"),
                 bandwidthUp = m.str("up"), bandwidthDown = m.str("down"),
-                tls = tls.copy(enabled = true), extensions = ext,
+                tls = tls.copy(enabled = true), tfo = tfo, extensions = ext,
             )
             "tuic" -> ProxySpec.Tuic(
                 name = name, server = server, port = port,
                 uuid = m.str("uuid"), password = m.str("password"),
                 congestionControl = m.str("congestion-controller"),
                 udpRelayMode = m.str("udp-relay-mode"),
-                tls = tls.copy(enabled = true), extensions = ext,
+                tls = tls.copy(enabled = true), tfo = tfo, extensions = ext,
             )
             "socks5", "socks" -> ProxySpec.Socks5(
                 name = name, server = server, port = port,
                 username = m.str("username"), password = m.str("password"),
-                udp = m.bool("udp", default = true), tls = tls, extensions = ext,
+                udp = m.bool("udp", default = true), tls = tls, tfo = tfo, extensions = ext,
             )
             "http", "https" -> ProxySpec.Http(
                 name = name, server = server, port = port,
                 username = m.str("username"), password = m.str("password"),
                 tls = if (typeRaw == "https") tls.copy(enabled = true) else tls,
-                extensions = ext,
+                tfo = tfo, extensions = ext,
             )
             "wireguard", "wg" -> ProxySpec.WireGuard(
                 name = name, server = server, port = port,
                 privateKey = m.str("private-key"), publicKey = m.str("public-key"),
                 preSharedKey = m.str("pre-shared-key"),
                 ip = m.str("ip"), ipv6 = m.str("ipv6"), mtu = m.int("mtu"),
-                udp = m.bool("udp", default = true), extensions = ext,
+                udp = m.bool("udp", default = true),
+                reserved = m["reserved"].asList().mapNotNull { stringify(it).trim().toIntOrNull() },
+                tfo = tfo, extensions = ext,
             )
+            "anytls" -> ProxySpec.AnyTls(
+                name = name, server = server, port = port,
+                password = m.str("password"), udp = m.bool("udp", default = true),
+                tfo = tfo, tls = tls.copy(enabled = true), extensions = ext,
+            )
+            "ssr", "shadowsocksr" -> ProxySpec.ShadowsocksR(
+                name = name, server = server, port = port,
+                cipher = m.str("cipher"), password = m.str("password"),
+                protocol = m.str("protocol"), protocolParam = m.str("protocol-param"),
+                obfs = m.str("obfs"), obfsParam = m.str("obfs-param"),
+                udp = m.bool("udp", default = true), tfo = tfo, extensions = ext,
+            )
+            "hysteria", "hy" -> ProxySpec.Hysteria(
+                name = name, server = server, port = port,
+                authStr = m.str("auth-str").ifBlank { m.str("auth_str") },
+                bandwidthUp = m.str("up"), bandwidthDown = m.str("down"),
+                obfs = m.str("obfs"), protocol = m.str("protocol"),
+                udp = m.bool("udp", default = true), tfo = tfo,
+                tls = tls.copy(enabled = true), extensions = ext,
+            )
+            "snell", "opensnell" -> {
+                val obfsOpts = m["obfs-opts"].asMap()
+                ProxySpec.Snell(
+                    name = name, server = server, port = port,
+                    psk = m.str("psk"), version = m.int("version").takeIf { it > 0 } ?: 4,
+                    obfs = obfsOpts.str("mode").ifBlank { m.str("obfs") },
+                    obfsHost = obfsOpts.str("host").ifBlank { m.str("obfs-host") },
+                    udp = m.bool("udp", default = true), tfo = tfo, extensions = ext,
+                )
+            }
             "direct" -> ProxySpec.BuiltIn(name = name, policy = "DIRECT", extensions = ext)
             "reject" -> ProxySpec.BuiltIn(name = name, policy = "REJECT", extensions = ext)
             else -> {
@@ -494,6 +528,7 @@ class ClashYamlImporter : ConfigImporter {
                 tolerance = m.int("tolerance"), lazy = m.bool("lazy"),
                 filter = m.str("filter"), excludeFilter = m.str("exclude-filter"),
                 hidden = m.bool("hidden"), icon = m.str("icon"),
+                includeAll = m.bool("include-all"), strategy = m.str("strategy"),
                 extensions = ext,
             )
         }
@@ -658,11 +693,12 @@ class ClashYamlImporter : ConfigImporter {
             "username", "private-key", "public-key", "pre-shared-key", "ip", "ipv6", "mtu",
             "tls", "servername", "sni", "alpn", "skip-cert-verify", "client-fingerprint",
             "fingerprint", "reality-opts", "network", "ws-opts", "grpc-opts", "h2-opts",
-            "http-opts",
+            "http-opts", "tfo", "reserved", "protocol", "protocol-param", "obfs-param",
+            "auth-str", "auth_str", "psk", "version", "obfs-opts", "obfs-host",
         )
         private val GROUP_KEYS = setOf(
             "name", "type", "proxies", "use", "url", "interval", "tolerance", "lazy",
-            "filter", "exclude-filter", "hidden", "icon",
+            "filter", "exclude-filter", "hidden", "icon", "include-all", "strategy",
         )
         private val PROVIDER_KEYS = setOf(
             "type", "url", "path", "interval", "health-check", "filter", "exclude-filter",

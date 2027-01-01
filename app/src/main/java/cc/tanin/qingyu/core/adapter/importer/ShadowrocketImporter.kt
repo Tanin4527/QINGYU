@@ -202,6 +202,10 @@ class ShadowrocketImporter(
         is ProxySpec.Socks5 -> spec.copy(name = name)
         is ProxySpec.Http -> spec.copy(name = name)
         is ProxySpec.WireGuard -> spec.copy(name = name)
+        is ProxySpec.AnyTls -> spec.copy(name = name)
+        is ProxySpec.ShadowsocksR -> spec.copy(name = name)
+        is ProxySpec.Hysteria -> spec.copy(name = name)
+        is ProxySpec.Snell -> spec.copy(name = name)
         is ProxySpec.BuiltIn -> spec.copy(name = name)
         is ProxySpec.Unknown -> spec.copy(name = name)
     }
@@ -248,7 +252,7 @@ class ShadowrocketImporter(
             val key = if (ix > 0) token.substring(0, ix).trim().lowercase(Locale.US) else ""
             when {
                 key in SR_PARAM_KEYS -> params[key] = unquote(token.substring(ix + 1).trim())
-                key.isNotEmpty() && key in KNOWN_PARAM_KEYS -> passthrough += token
+                key.isNotEmpty() -> passthrough += token
                 else -> positional += token
             }
         }
