@@ -779,11 +779,25 @@ fun SoftwareUpdateScreen(
             Column(modifier = Modifier.padding(16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(text = "轻羽", color = c.text2, fontSize = 12.5.sp)
+                        Text(text = if (UpdateManager.isBetaChannel()) "轻羽 Beta" else "轻羽", color = c.text2, fontSize = 12.5.sp)
                         Spacer(Modifier.height(2.dp))
-                        Text(text = "v${Defaults.APP_VERSION}", color = c.text, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            text = if (UpdateManager.isBetaChannel()) UpdateManager.currentBetaPreviewTag() else "v${Defaults.APP_VERSION}",
+                            color = c.text,
+                            fontSize = 24.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
                     }
                     StatusPill(text = updateStatusLabel(updateState), active = updateState is UpdateUiState.UpToDate)
+                }
+                if (UpdateManager.isBetaChannel()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "预览版通道 · 当前 ${UpdateManager.currentBetaPreviewTag()}",
+                        color = c.accent,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 }
                 Spacer(Modifier.height(10.dp))
                 Text(text = updateSubtitle(updateState), color = c.text2, fontSize = 13.sp, lineHeight = 18.sp)
@@ -803,6 +817,9 @@ fun SoftwareUpdateScreen(
         }
 
         // ---- v0.3.6：下载通道（自动 / 本机代理 / 镜像加速 / 直连）----
+        if (UpdateManager.isBetaChannel()) {
+            InfoNote("预览版通道：当前内置 ${UpdateManager.currentBetaPreviewTag()}；只检查 GitHub Pre-release 里的 v0.4.0-preview.uiN 并取最新一条，不会拉取正式版 releases/latest。远端 uiN 严格大于当前版本时才提示更新，否则显示「已是最新预览版」。")
+        }
         SectionHeader(title = "下载通道")
         GlassGroup {
             Column(modifier = Modifier.padding(14.dp)) {
@@ -1028,7 +1045,7 @@ private fun ProbeBadge(probe: MirrorProbeResult) {
 private fun updateStatusLabel(state: UpdateUiState): String = when (state) {
     is UpdateUiState.Idle -> "未检查"
     is UpdateUiState.Checking -> "检查中"
-    is UpdateUiState.UpToDate -> "已是最新"
+    is UpdateUiState.UpToDate -> if (UpdateManager.isBetaChannel()) "已是最新预览版" else "已是最新"
     is UpdateUiState.Available -> "发现新版"
     is UpdateUiState.Downloading -> "下载中"
     is UpdateUiState.ReadyToInstall -> "待安装"
@@ -1057,7 +1074,11 @@ private fun UpdateDialog(
     val c = LocalQyColors.current
     val title = when (state) {
         is UpdateUiState.Error -> "检查更新失败"
-        is UpdateUiState.Available -> "发现新版本 ${UpdateManager.versionLabel(state.release.tag_name)}"
+        is UpdateUiState.Available -> if (UpdateManager.isBetaChannel()) {
+            "发现新预览版 ${UpdateManager.versionLabel(state.release.tag_name)}"
+        } else {
+            "发现新版本 ${UpdateManager.versionLabel(state.release.tag_name)}"
+        }
         is UpdateUiState.Downloading -> "正在下载 ${UpdateManager.versionLabel(state.release.tag_name)}"
         is UpdateUiState.ReadyToInstall -> "更新包已就绪 ${UpdateManager.versionLabel(state.release.tag_name)}"
         is UpdateUiState.InstallingRoot -> "正在 Root 静默安装"
