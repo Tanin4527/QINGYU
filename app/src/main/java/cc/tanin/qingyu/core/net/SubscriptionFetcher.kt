@@ -67,38 +67,35 @@ object SubscriptionFetcher {
      * 拉取订阅并自动识别格式（Clash YAML / Base64 URI 列表 / 纯文本 URI / SIP008 / Loon·Surge 节点行 / Quantumult X）。
      * 主 UA 为 clash-verge/v1.7.7；内容无法识别时自动换 Loon/3.5.5 重试一次。
      */
-    suspend fun fetch(url: String): Result<FetchedSub> = withContext(Dispatchers.IO) {
+    suspend fun fetch(url: String, userAgent: String = ""): Result<FetchedSub> = withContext(Dispatchers.IO) {
         runCatching {
             require(url.startsWith("http://") || url.startsWith("https://")) { "订阅链接需以 http(s):// 开头" }
             val nameHint = fileNameHint(url)
-            val first = requestOnce(url, UA_CLASH)
-            val firstParsed = UniversalResourceParser.detect(first.body, nameHint)
-            var raw = first
-            var parsed = firstParsed
-            var uaUsed = UA_CLASH
+            // UI-175：订阅编辑里填了自定义 UA 时优先用它；内容无法识别再依次回落默认 UA 链。
+            val candidates = listOf(userAgent.trim(), UA_CLASH, UA_LOON).filter { it.isNotEmpty() }.distinct()
+            var raw: RawResponse? = null
+            var parsed: ParsedResource? = null
+            var uaUsed = candidates.first()
             var retried = false
-            if (firstParsed.kind == ResourceKind.UNKNOWN) {
-                // 主 UA 返回内容无法识别：换 Loon UA 重试一次（部分机场按 UA 返回 Clash YAML / Base64）
-                retried = true
-                val second = runCatching { requestOnce(url, UA_LOON) }.getOrNull()
-                if (second != null) {
-                    val secondParsed = UniversalResourceParser.detect(second.body, nameHint)
-                    if (secondParsed.kind != ResourceKind.UNKNOWN) {
-                        raw = second
-                        parsed = secondParsed
-                        uaUsed = UA_LOON
-                    }
+            for ((index, ua) in candidates.withIndex()) {
+                val resp = if (index == 0) requestOnce(url, ua) else runCatching { requestOnce(url, ua) }.getOrNull() ?: continue
+                val p = UniversalResourceParser.detect(resp.body, nameHint)
+                if (raw == null || p.kind != ResourceKind.UNKNOWN) {
+                    raw = resp; parsed = p; uaUsed = ua; retried = index > 0
                 }
+                if (p.kind != ResourceKind.UNKNOWN) break
             }
+            val rawFinal = requireNotNull(raw)
+            val parsedFinal = requireNotNull(parsed)
             FetchedSub(
-                body = raw.body,
-                lineCount = raw.body.split(Regex("\\r?\\n")).count { it.isNotBlank() && !it.trimStart().startsWith("#") },
-                usedGb = raw.usedGb,
-                totalGb = raw.totalGb,
-                expire = raw.expire,
-                format = parsed.kind.label,
-                formatKind = parsed.kind,
-                parsed = if (parsed.kind == ResourceKind.UNKNOWN) null else parsed,
+                body = rawFinal.body,
+                lineCount = rawFinal.body.split(Regex("\\r?\\n")).count { it.isNotBlank() && !it.trimStart().startsWith("#") },
+                usedGb = rawFinal.usedGb,
+                totalGb = rawFinal.totalGb,
+                expire = rawFinal.expire,
+                format = parsedFinal.kind.label,
+                formatKind = parsedFinal.kind,
+                parsed = if (parsedFinal.kind == ResourceKind.UNKNOWN) null else parsedFinal,
                 userAgent = uaUsed,
                 retried = retried,
             )

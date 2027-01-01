@@ -34,7 +34,9 @@ import cc.tanin.qingyu.core.loon.DefaultTemplate
 import cc.tanin.qingyu.core.loon.UriParser
 import cc.tanin.qingyu.core.loon.YamlExporter
 import cc.tanin.qingyu.core.model.AppState
+import cc.tanin.qingyu.core.model.ChainItem
 import cc.tanin.qingyu.core.model.Defaults
+import cc.tanin.qingyu.core.model.FilterItem
 import cc.tanin.qingyu.core.model.DnsConfig
 import cc.tanin.qingyu.core.model.GeneralConfig
 import cc.tanin.qingyu.core.model.HostMapEntry
@@ -1504,6 +1506,81 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         s.copy(chains = s.chains.map { if (it.id == id) it.copy(on = !it.on) else it })
     }
 
+    // UI-175：节点筛选 / 链式代理真实增删改（表单保存走这里，id 为空表示新增）。
+    fun saveFilter(item: FilterItem) {
+        val name = item.name.trim()
+        if (name.isBlank()) { showToast("请填写筛选名称"); return }
+        if (item.type !in listOf("NodeSelect", "NameKeyword", "NameRegex")) { showToast("筛选类型无效"); return }
+        if (item.type != "NodeSelect" && item.key.isBlank()) { showToast("请填写筛选关键词 / 正则"); return }
+        if (item.type == "NameRegex" && runCatching { Regex(item.key) }.isFailure) { showToast("正则表达式无效"); return }
+        val nodeIds = _state.value.nodes.map { it.id }.toSet()
+        val cleaned = item.copy(
+            name = name,
+            key = if (item.type == "NodeSelect") "" else item.key.trim(),
+            items = if (item.type == "NodeSelect") item.items.filter { it in nodeIds }.distinct() else emptyList(),
+        )
+        if (cleaned.type == "NodeSelect" && cleaned.items.isEmpty()) { showToast("请至少选择一个节点"); return }
+        if (cleaned.id.isBlank()) {
+            val created = cleaned.copy(id = uid("flt"))
+            mutate { s -> s.copy(filters = s.filters + created) }
+            addLog("FILTER", "新增节点筛选：${created.name} · ${created.type}")
+            showToast("已添加节点筛选")
+        } else {
+            if (_state.value.filters.none { it.id == cleaned.id }) { showToast("未找到该筛选"); return }
+            mutate { s -> s.copy(filters = s.filters.map { if (it.id == cleaned.id) cleaned else it }) }
+            addLog("FILTER", "编辑节点筛选：${cleaned.name} · ${cleaned.type}")
+            showToast("已保存节点筛选")
+        }
+    }
+
+    fun deleteFilter(id: String) {
+        val item = _state.value.filters.firstOrNull { it.id == id } ?: return
+        mutate { s -> s.copy(filters = s.filters.filter { it.id != id }) }
+        addLog("FILTER", "删除节点筛选：${item.name}")
+        showToast("已删除节点筛选")
+    }
+
+    fun saveChain(item: ChainItem) {
+        val name = item.name.trim()
+        if (name.isBlank()) { showToast("请填写链式代理名称"); return }
+        val nodeIds = _state.value.nodes.filter { !it.builtin }.map { it.id }.toSet()
+        if (item.relay !in nodeIds || item.exit !in nodeIds) { showToast("请选择中转与落地节点"); return }
+        if (item.relay == item.exit) { showToast("中转与落地不能是同一节点"); return }
+        val cleaned = item.copy(name = name)
+        if (cleaned.id.isBlank()) {
+            val created = cleaned.copy(id = uid("ch"))
+            mutate { s -> s.copy(chains = s.chains + created) }
+            addLog("CHAIN", "新增链式代理：${created.name}")
+            showToast("已添加链式代理")
+        } else {
+            if (_state.value.chains.none { it.id == cleaned.id }) { showToast("未找到该链路"); return }
+            mutate { s -> s.copy(chains = s.chains.map { if (it.id == cleaned.id) cleaned else it }) }
+            addLog("CHAIN", "编辑链式代理：${cleaned.name}")
+            showToast("已保存链式代理")
+        }
+    }
+
+    fun deleteChain(id: String) {
+        val item = _state.value.chains.firstOrNull { it.id == id } ?: return
+        mutate { s -> s.copy(chains = s.chains.filter { it.id != id }) }
+        addLog("CHAIN", "删除链式代理：${item.name}")
+        showToast("已删除链式代理")
+    }
+
+    /** UI-175：订阅编辑（名称 / URL / 自定义 UA）；URL 变更后由用户点「更新」重新拉取，不自动清节点。 */
+    fun updateSubMeta(subId: String, name: String, url: String, userAgent: String) {
+        val sub = _state.value.subs.firstOrNull { it.id == subId } ?: run { showToast("未找到订阅"); return }
+        if (name.isBlank() || url.isBlank()) { showToast("请填写订阅名称和链接"); return }
+        if (!url.startsWith("http://") && !url.startsWith("https://")) { showToast("订阅链接需以 http(s):// 开头"); return }
+        mutate { s ->
+            s.copy(subs = s.subs.map {
+                if (it.id == subId) it.copy(name = name.trim(), url = url.trim(), userAgent = userAgent.trim()) else it
+            })
+        }
+        addLog("SUB", "编辑订阅：${name.trim()}（UA ${if (userAgent.isBlank()) "默认" else "自定义"}）")
+        showToast("已保存订阅，点「更新」重新拉取")
+    }
+
     fun addRuleSet(name: String, url: String, action: String, target: String) {
         if (name.isBlank() || url.isBlank()) { showToast("请填写规则集名称和链接"); return }
         if (!url.startsWith("http://") && !url.startsWith("https://")) { showToast("规则集链接需以 http(s):// 开头"); return }
@@ -1921,7 +1998,7 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
      * 返回（是否成功更新, 日志/提示文案）。
      */
     private suspend fun fetchAndApplySubscription(sub: SubItem): Pair<Boolean, String> {
-        val res = SubscriptionFetcher.fetch(sub.url)
+        val res = SubscriptionFetcher.fetch(sub.url, sub.userAgent)
         return res.fold(
             onSuccess = { f ->
                 val parsed = f.parsed
