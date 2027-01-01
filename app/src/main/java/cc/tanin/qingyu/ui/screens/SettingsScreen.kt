@@ -1,6 +1,7 @@
 package cc.tanin.qingyu.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -94,17 +95,7 @@ import cc.tanin.qingyu.ui.theme.LocalQyColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-// ---- 彩色图标徽章配色（竖向渐变 起→止） ----
-private val BadgeBlue = Color(0xFF5AC8FA) to Color(0xFF0A84FF)
-private val BadgeIndigo = Color(0xFF7B8CFF) to Color(0xFF4F46E5)
-private val BadgeTeal = Color(0xFF40E0D0) to Color(0xFF0EA5A4)
-private val BadgePurple = Color(0xFFB07CFF) to Color(0xFF7C3AED)
-private val BadgeGreen = Color(0xFF5BE584) to Color(0xFF16A34A)
-private val BadgeSlate = Color(0xFF8E9AAF) to Color(0xFF5B6475)
-private val BadgePink = Color(0xFFFF6FAE) to Color(0xFFE11D74)
-private val BadgeOrange = Color(0xFFFFB340) to Color(0xFFF97316)
-private val BadgeCyan = Color(0xFF56CCF2) to Color(0xFF2D9CDB)
-private val BadgeRed = Color(0xFFFF7A7A) to Color(0xFFDC2626)
+// UI-158：原彩色图标徽章硬编码配色已移除（无调用点）；颜色统一走 QyColors 动态令牌。
 
 private fun onOff(v: Boolean): String = if (v) "开" else "关"
 
@@ -325,21 +316,23 @@ fun SettingsScreen(
         // ------------------------------------------------------------ ④ 扩展与自动化（低频，默认折叠）
         CollapsibleSectionHeader(
             title = "扩展与自动化",
-            summary = "Rewrite ${rewriteCounts.second} 条已勾选（规划中）· 脚本 ${scriptCounts.second} 个已勾选（规划中）· 插件 · 快捷指令与深链",
+            summary = "Rewrite ${rewriteCounts.second} 条已勾选 · 脚本 ${scriptCounts.second} 个已勾选 · 插件 · 快捷指令与深链",
             expanded = extensionsExpanded,
             onToggle = { extensionsExpanded = !extensionsExpanded },
         )
         AnimatedVisibility(visible = extensionsExpanded, enter = expandVertically(), exit = shrinkVertically()) {
+            // UI-158：展开/收起时容器尺寸平滑过渡，避免下方分组跳位
+            Column(modifier = Modifier.animateContentSize()) {
             GlassGroup {
                 SettingsGroupRow(
                     title = "Rewrite 复写",
-                    sub = "${rewriteCounts.first} 条 · ${rewriteCounts.second} 条已勾选（规划中）",
+                    sub = "${rewriteCounts.first} 条 · ${rewriteCounts.second} 条已勾选",
                     showChevron = true,
                     onClick = { onOpenRoute("extensions?section=rewrite") },
                 )
                 SettingsGroupRow(
                     title = "脚本管理",
-                    sub = "${scriptCounts.first} 个 · ${scriptCounts.second} 个已勾选（规划中）",
+                    sub = "${scriptCounts.first} 个 · ${scriptCounts.second} 个已勾选",
                     showChevron = true,
                     onClick = { onOpenRoute("extensions?section=script") },
                 )
@@ -356,6 +349,7 @@ fun SettingsScreen(
                     onClick = { onOpenRoute("extensions?section=deeplink") },
                     showDivider = false,
                 )
+            }
             }
         }
 
@@ -411,7 +405,7 @@ fun SettingsScreen(
             )
             SettingsGroupRow(
                 title = "数据与重置",
-                sub = "重置示例配置（危险操作）",
+                sub = "重置全部数据与配置（危险操作）",
                 showChevron = true,
                 onClick = { onOpenRoute("data_reset") },
                 showDivider = false,
@@ -502,6 +496,7 @@ private fun SettingsHeroCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .animateContentSize()
             .clip(shape)
             .background(c.surface.copy(alpha = c.cardAlpha))
             .border(0.5.dp, c.glassBorder, shape)
@@ -645,8 +640,9 @@ internal fun AppIconPicker(selected: String, onSelect: (String) -> Unit) {
                     Column(
                         modifier = Modifier
                             .weight(1f)
+                            .animateContentSize()
                             .clip(shape)
-                            .background(if (active) c.accentSoft else c.surface)
+                            .background(if (active) c.accentSoft else c.surface.copy(alpha = c.cardAlpha))
                             .border(1.dp, if (active) c.accent else c.glassBorder, shape)
                             .clickable { onSelect(opt.key) }
                             .padding(vertical = 14.dp, horizontal = 10.dp),
@@ -668,7 +664,7 @@ internal fun AppIconPicker(selected: String, onSelect: (String) -> Unit) {
                                         .background(c.accent, CircleShape),
                                     contentAlignment = Alignment.Center,
                                 ) {
-                                    Text(text = "✓", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                    Text(text = "✓", color = c.onAccent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                                 }
                             }
                         }

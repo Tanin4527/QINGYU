@@ -1,5 +1,6 @@
 package cc.tanin.qingyu.ui.screens
 
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -55,6 +56,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
@@ -96,18 +98,25 @@ import cc.tanin.qingyu.ui.components.Tag
 import cc.tanin.qingyu.ui.components.glassGroupItem
 import cc.tanin.qingyu.ui.components.rememberQyHaptics
 import cc.tanin.qingyu.ui.theme.LocalQyColors
+import cc.tanin.qingyu.ui.theme.QyColors
+import cc.tanin.qingyu.ui.theme.onAccentFor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.Locale
 
-private val SubBadgeBlue = Color(0xFF5AC8FA) to Color(0xFF0A84FF)
-private val SubBadgeIndigo = Color(0xFF7B8CFF) to Color(0xFF4F46E5)
-private val SubBadgePurple = Color(0xFFB07CFF) to Color(0xFF7C3AED)
-private val SubBadgeGreen = Color(0xFF5BE584) to Color(0xFF16A34A)
-private val SubBadgeSlate = Color(0xFF8E9AAF) to Color(0xFF5B6475)
-private val SubBadgeTeal = Color(0xFF40E0D0) to Color(0xFF0EA5A4)
-private val SubBadgeOrange = Color(0xFFFFB340) to Color(0xFFF97316)
-private val SubBadgeRed = Color(0xFFFF7A7A) to Color(0xFFDC2626)
+// UI-158：图标徽章渐变不再写死硬编码色值，统一由 QyColors 动态令牌派生
+// （深浅色与用户自定义色盘下均跟随主题；图标前景由 SettingIconBadge 按 onAccentFor 自动对比）。
+// 语义映射：蓝=accent、靛=accent 向 text 压暗、紫=accent 与 bad 混色、绿=ok、
+// 灰=text3→text2、青=accent2、橙=warn、红=bad。起点为令牌向 surface 提亮的同色系浅色。
+private fun subBadge(c: QyColors, end: Color): Pair<Color, Color> = lerp(end, c.surface, 0.35f) to end
+private fun subBadgeBlue(c: QyColors) = subBadge(c, c.accent)
+private fun subBadgeIndigo(c: QyColors) = subBadge(c, lerp(c.accent, c.text, 0.25f))
+private fun subBadgePurple(c: QyColors) = subBadge(c, lerp(c.accent, c.bad, 0.45f))
+private fun subBadgeGreen(c: QyColors) = subBadge(c, c.ok)
+private fun subBadgeSlate(c: QyColors) = c.text3 to c.text2
+private fun subBadgeTeal(c: QyColors) = subBadge(c, c.accent2)
+private fun subBadgeOrange(c: QyColors) = subBadge(c, c.warn)
+private fun subBadgeRed(c: QyColors) = subBadge(c, c.bad)
 
 private val ThemeOptions = listOf("auto", "light", "dark")
 private val ThemeLabels = listOf("跟随系统", "浅色", "深色")
@@ -162,7 +171,7 @@ fun AppearanceThemeScreen(
     val haptics = rememberQyHaptics()
     val systemHaptic = LocalHapticFeedback.current
     val icons = listOf(Icons.Rounded.BrightnessAuto, Icons.Rounded.LightMode, Icons.Rounded.DarkMode)
-    val badges = listOf(SubBadgeIndigo, SubBadgeOrange, SubBadgeSlate)
+    val badges = listOf(subBadgeIndigo(c), subBadgeOrange(c), subBadgeSlate(c))
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -207,8 +216,8 @@ fun AppearanceThemeScreen(
                     "已关闭 · 全局触感已静默，打开后立即恢复"
                 },
                 icon = Icons.Rounded.Vibration,
-                iconStart = SubBadgeTeal.first,
-                iconEnd = SubBadgeTeal.second,
+                iconStart = subBadgeTeal(c).first,
+                iconEnd = subBadgeTeal(c).second,
                 showDivider = false,
                 trailing = {
                     QySwitch(
@@ -292,8 +301,8 @@ fun NetworkSwitchesScreen(
                 title = "局域网共享",
                 sub = "允许同 Wi-Fi 设备走本机代理（allow-lan · 配置端口 $configuredPort）",
                 icon = Icons.Rounded.Wifi,
-                iconStart = SubBadgeGreen.first,
-                iconEnd = SubBadgeGreen.second,
+                iconStart = subBadgeGreen(c).first,
+                iconEnd = subBadgeGreen(c).second,
                 trailing = { QySwitch(checked = state.general.allowWifiAccess, onCheckedChange = { onToggleOption("lan") }) },
             )
             if (state.general.allowWifiAccess) {
@@ -308,8 +317,8 @@ fun NetworkSwitchesScreen(
                             "未开启 · 同 Wi-Fi 设备可直接使用本机代理，无需账号密码"
                     },
                     icon = Icons.Rounded.Lan,
-                    iconStart = SubBadgeOrange.first,
-                    iconEnd = SubBadgeOrange.second,
+                    iconStart = subBadgeOrange(c).first,
+                    iconEnd = subBadgeOrange(c).second,
                     trailing = {
                         QySwitch(
                             checked = wifiAuthEnabled,
@@ -321,7 +330,7 @@ fun NetworkSwitchesScreen(
                     },
                 )
                 if (wifiAuthEnabled) {
-                    Column(modifier = Modifier.padding(horizontal = 15.dp, vertical = 10.dp)) {
+                    Column(modifier = Modifier.animateContentSize().padding(horizontal = 15.dp, vertical = 10.dp)) {
                         QyField(
                             value = wifiAuthUser,
                             onValueChange = { user ->
@@ -349,16 +358,16 @@ fun NetworkSwitchesScreen(
                 title = "IPv6 路由",
                 sub = "接管 IPv6 流量，防止 IPv6 绕过代理泄漏",
                 icon = Icons.Rounded.Public,
-                iconStart = SubBadgeBlue.first,
-                iconEnd = SubBadgeBlue.second,
+                iconStart = subBadgeBlue(c).first,
+                iconEnd = subBadgeBlue(c).second,
                 trailing = { QySwitch(checked = state.options["ipv6"] ?: false, onCheckedChange = { onToggleOption("ipv6") }) },
             )
             SettingsGroupRow(
                 title = "绕过私有地址",
                 sub = "内网路由器与 NAS 默认直连（写入 bypass-tun / route-exclude-address）",
                 icon = Icons.Rounded.Lan,
-                iconStart = SubBadgePurple.first,
-                iconEnd = SubBadgePurple.second,
+                iconStart = subBadgePurple(c).first,
+                iconEnd = subBadgePurple(c).second,
                 showDivider = false,
                 trailing = { QySwitch(checked = state.options["bypass_lan"] ?: false, onCheckedChange = { onToggleOption("bypass_lan") }) },
             )
@@ -414,8 +423,8 @@ fun PerAppScreen(
                     title = label.substringBefore(" ("),
                     sub = pkg.ifBlank { app.first },
                     icon = Icons.Rounded.Apps,
-                    iconStart = SubBadgePurple.first,
-                    iconEnd = SubBadgePurple.second,
+                    iconStart = subBadgePurple(c).first,
+                    iconEnd = subBadgePurple(c).second,
                     showDivider = index < rows.lastIndex,
                     trailing = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -561,8 +570,11 @@ private fun WifiSsidRow(rule: SsidRule, onToggle: () -> Unit, onDelete: () -> Un
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
-                Spacer(Modifier.width(6.dp))
-                Tag(text = "示例 / 规划中", kind = "warn")
+                // UI-158：仅内置种子规则标「示例」，用户自建规则不再误带占位徽标
+                if (rule.id in setOf("ss_home", "ss_office")) {
+                    Spacer(Modifier.width(6.dp))
+                    Tag(text = "示例", kind = "warn")
+                }
             }
             Text(
                 text = "切到 · ${Defaults.modeLabels[rule.mode] ?: rule.mode}",
@@ -770,6 +782,7 @@ fun SoftwareUpdateScreen(
         }
 
         if (showMirrors) {
+            Column(modifier = Modifier.animateContentSize()) {
             SectionHeader(
                 title = if (mirrorProbe.probing) "镜像节点 · 测速中…" else "镜像节点",
                 actionText = if (mirrorProbe.probing) null else "测速",
@@ -844,6 +857,7 @@ fun SoftwareUpdateScreen(
                 }
             }
             InfoNote("镜像只改写 GitHub 地址（镜像前缀 + 原 GitHub URL）。点「测速」会并发请求全部镜像的 Range 0-65535 字节（6 秒超时、跟随重定向），显示真实延迟；302 重定向会标出「302 → 正常」。「自动择优」会按测速结果从快到慢依次尝试。")
+            }
         }
 
         Spacer(Modifier.height(10.dp))
@@ -852,8 +866,8 @@ fun SoftwareUpdateScreen(
                 title = "启动时自动检查更新",
                 sub = "每次启动静默查询 GitHub Releases，离线时不打扰",
                 icon = Icons.Rounded.Sync,
-                iconStart = SubBadgeTeal.first,
-                iconEnd = SubBadgeTeal.second,
+                iconStart = subBadgeTeal(c).first,
+                iconEnd = subBadgeTeal(c).second,
                 showDivider = false,
                 trailing = { QySwitch(checked = state.autoCheckUpdate, onCheckedChange = onToggleAutoCheck) },
             )
@@ -1148,29 +1162,29 @@ fun DataResetScreen(
                 title = "节点与策略组",
                 sub = "${state.nodes.size} 个节点 · ${state.groups.size} 个策略组",
                 icon = Icons.Rounded.Layers,
-                iconStart = SubBadgeBlue.first,
-                iconEnd = SubBadgeBlue.second,
+                iconStart = subBadgeBlue(c).first,
+                iconEnd = subBadgeBlue(c).second,
             )
             SettingsGroupRow(
                 title = "规则与规则集",
                 sub = "${state.rules.size} 条规则 · ${state.ruleSets.size} 个规则集",
                 icon = Icons.Rounded.Checklist,
-                iconStart = SubBadgeIndigo.first,
-                iconEnd = SubBadgeIndigo.second,
+                iconStart = subBadgeIndigo(c).first,
+                iconEnd = subBadgeIndigo(c).second,
             )
             SettingsGroupRow(
                 title = "订阅",
                 sub = "${state.subs.size} 个订阅",
                 icon = Icons.Rounded.Cloud,
-                iconStart = SubBadgeGreen.first,
-                iconEnd = SubBadgeGreen.second,
+                iconStart = subBadgeGreen(c).first,
+                iconEnd = subBadgeGreen(c).second,
             )
             SettingsGroupRow(
                 title = "扩展配置",
                 sub = "$extCount 项（Rewrite ${state.rewrites.size} · 脚本 ${state.scripts.size} · 插件 ${state.plugins.size}）",
                 icon = Icons.Rounded.Extension,
-                iconStart = SubBadgeOrange.first,
-                iconEnd = SubBadgeOrange.second,
+                iconStart = subBadgeOrange(c).first,
+                iconEnd = subBadgeOrange(c).second,
             )
             SettingsGroupRow(
                 title = "内核基础配置来源",
@@ -1178,15 +1192,15 @@ fun DataResetScreen(
                     "自定义 Clash YAML：${state.customYamlName.ifBlank { "custom_config.yaml" }}"
                 } else "内置配置（按界面状态实时生成）",
                 icon = Icons.Rounded.Description,
-                iconStart = SubBadgeTeal.first,
-                iconEnd = SubBadgeTeal.second,
+                iconStart = subBadgeTeal(c).first,
+                iconEnd = subBadgeTeal(c).second,
             )
             SettingsGroupRow(
                 title = "诊断日志",
                 sub = "最多保留 300 条",
                 icon = Icons.Rounded.BugReport,
-                iconStart = SubBadgeSlate.first,
-                iconEnd = SubBadgeSlate.second,
+                iconStart = subBadgeSlate(c).first,
+                iconEnd = subBadgeSlate(c).second,
                 showDivider = false,
                 trailing = { Text(text = "$logCount 条", color = c.text3, fontSize = 12.5.sp) },
             )
@@ -1200,14 +1214,14 @@ fun DataResetScreen(
                     sub = "删除订阅、节点与远程凭证等全部数据（仅保留主题、图表与自动检查更新偏好）",
                     titleColor = c.bad,
                     icon = Icons.Rounded.DeleteSweep,
-                    iconStart = SubBadgeRed.first,
-                    iconEnd = SubBadgeRed.second,
+                    iconStart = subBadgeRed(c).first,
+                    iconEnd = subBadgeRed(c).second,
                     showChevron = true,
                     showDivider = false,
                     onClick = { armed = true },
                 )
             } else {
-                Column(modifier = Modifier.padding(15.dp)) {
+                Column(modifier = Modifier.animateContentSize().padding(15.dp)) {
                     Text(text = "确认重置全部数据与配置？", color = c.bad, fontSize = 15.sp, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.height(6.dp))
                     Text(
@@ -1257,6 +1271,6 @@ private fun DangerButton(
             .padding(vertical = 13.dp, horizontal = 12.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(text = text, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        Text(text = text, color = onAccentFor(c.bad), fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
     }
 }
