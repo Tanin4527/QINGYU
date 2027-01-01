@@ -45,6 +45,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -661,6 +662,24 @@ composable("ai_mcp") {
             }
         }
         }
+        // UI-161：顶部柔和渐变——状态栏到内容区之间一层由背景色向透明的淡出，
+        // 滚动内容（外观页等）上滑时不硬顶进状态栏。纯绘制、无指针输入，不挡触控；
+        // Scaffold 的 innerPadding 已避开状态栏，这里只做视觉过渡、不改布局。
+        val rootColors = LocalQyColors.current
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .height(84.dp)
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            rootColors.bgStart.copy(alpha = if (rootColors.isDark) 0.5f else 0.55f),
+                            Color.Transparent,
+                        ),
+                    ),
+                ),
+        )
     }
     }
 }
@@ -682,13 +701,13 @@ internal fun QyBottomBar(currentRoute: String, order: List<String>, onSelect: (S
     // 计入 innerPadding，各页列表末项不会被遮挡；二级页不显示底栏、返回路径不变。
     val capsuleShape = RoundedCornerShape(999.dp)
     val itemPillShape = RoundedCornerShape(999.dp)
-    // UI-157：底栏接真毛玻璃采样根层背景；启用模糊时不透明度下限放宽到 0.45，
-    // 让外观「导航栏不透明度」真正生效（默认 0.32 会被可读性下限托到 0.45）；
-    // 回落（无 Haze / 模糊度 0 / 低版本 scrim）保持原 0.68 下限保文字可读。
+    // UI-161：悬浮通透胶囊——启用真模糊（API 31+）时不透明度下限放宽到 0.24，
+    // 让外观「导航栏不透明度」默认值 0.32 真正生效、背景透过模糊层可见；
+    // 回落（无 Haze / 模糊度 0 / API < 31 半透明底）保持 0.68 下限保文字可读。
     val hazeState = LocalHazeState.current
     val hazeActive = qyHazeActive(c)
     val navAlpha = if (hazeActive) {
-        c.navAlpha.coerceIn(0.45f, 0.96f)
+        c.navAlpha.coerceIn(0.24f, 0.96f)
     } else {
         c.navAlpha.coerceIn(0.68f, 0.96f)
     }
@@ -696,12 +715,12 @@ internal fun QyBottomBar(currentRoute: String, order: List<String>, onSelect: (S
         modifier = Modifier
             .navigationBarsPadding()
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 6.dp)
-            .height(60.dp)
-            .shadow(elevation = 10.dp, shape = capsuleShape, clip = false)
+            .padding(horizontal = 20.dp, vertical = 8.dp)
+            .height(58.dp)
+            .shadow(elevation = 6.dp, shape = capsuleShape, clip = false)
             .clip(capsuleShape)
             .then(
-                if (hazeState != null && c.blurDp > 0.5f) {
+                if (hazeState != null && hazeActive) {
                     Modifier.hazeEffect(state = hazeState, style = qyHazeStyle(c, navAlpha)) {
                         inputScale = HazeInputScale.Auto
                     }
@@ -709,9 +728,9 @@ internal fun QyBottomBar(currentRoute: String, order: List<String>, onSelect: (S
                     Modifier
                 },
             )
-            .background(c.surface.copy(alpha = if (hazeActive) navAlpha * 0.6f else navAlpha))
+            .background(c.surface.copy(alpha = if (hazeActive) navAlpha * 0.45f else navAlpha))
             .qyGlassHighlight(c, 30.dp)
-            .border(width = 0.8.dp, color = if (c.isDark) c.glassBorder else c.lineStrong, shape = capsuleShape)
+            .border(width = 0.5.dp, color = if (c.isDark) c.glassBorder else c.lineStrong, shape = capsuleShape)
             .padding(4.dp),
     ) {
         Row(
@@ -720,33 +739,45 @@ internal fun QyBottomBar(currentRoute: String, order: List<String>, onSelect: (S
         ) {
             ordered.forEach { tab ->
                 val selected = currentRoute == tab.route
-                Column(
+                // UI-161：选中态收成贴合图标+文字的小胶囊（不再整栏满高蓝色大椭圆），
+                // 底色再压一档透明度，整栏点击区域不变。
+                Box(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
                         .clip(itemPillShape)
-                        .background(if (selected) c.accentSoft else Color.Transparent)
                         .clickable {
                             if (!selected) haptics.tick()
                             onSelect(tab.route)
                         },
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center,
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Icon(
-                        imageVector = tab.icon,
-                        contentDescription = tab.label,
-                        tint = if (selected) c.accent else c.text2,
-                        modifier = Modifier.size(21.dp),
-                    )
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        text = tab.label,
-                        color = if (selected) c.accent else c.text2,
-                        fontSize = 10.5.sp,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                        maxLines = 1,
-                    )
+                    Column(
+                        modifier = Modifier
+                            .clip(itemPillShape)
+                            .background(
+                                if (selected) c.accentSoft.copy(alpha = c.accentSoft.alpha * 0.75f)
+                                else Color.Transparent,
+                            )
+                            .padding(horizontal = 18.dp, vertical = 5.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        Icon(
+                            imageVector = tab.icon,
+                            contentDescription = tab.label,
+                            tint = if (selected) c.accent else c.text2,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(Modifier.height(1.dp))
+                        Text(
+                            text = tab.label,
+                            color = if (selected) c.accent else c.text2,
+                            fontSize = 10.5.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
         }
