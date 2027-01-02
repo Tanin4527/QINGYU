@@ -142,10 +142,15 @@ fun qyHazeStyle(colors: QyColors, surfaceAlpha: Float): HazeStyle {
 @Composable
 fun Modifier.qyHazeGlass(colors: QyColors, surfaceAlpha: Float): Modifier {
     val state = LocalHazeState.current
+    // FIX-190：HazeStyle 必须 remember 稳定化。此前每次重组都新建 style 对象，
+    // hazeEffect 修饰符随之失效重建 RenderEffect 并整层重绘；流量（1s）/ 连接（2s）
+    // 等周期状态让整屏重组时，所有玻璃容器被连带重绘，是 SlowDraw 的一来源。
+    // colors 为 data class，值不变时 remember 不重建，模糊层可被 GPU 缓存复用。
+    val style = remember(colors, surfaceAlpha) { qyHazeStyle(colors, surfaceAlpha) }
     // 嵌套在另一层玻璃内（depth > 0）时不再采样，防重复模糊 / tint 叠加；
     // API < 31 回落半透明底 + 描边。两种情况都原样返回，触控不受影响。
     if (state == null || !qyHazeActive(colors) || LocalQyGlassDepth.current > 0) return this
-    return this.hazeEffect(state = state, style = qyHazeStyle(colors, surfaceAlpha)) {
+    return this.hazeEffect(state = state, style = style) {
         inputScale = HazeInputScale.Auto
     }
 }
@@ -403,9 +408,12 @@ fun GlassCard(
  * LazyColumn 列表项专用的「零阴影玻璃分组」修饰符。
  *
  * 与 [GlassGroup] 视觉一致（20dp 圆角、0.5dp 发丝边框、0.5dp 行间分隔线），但每一行都是独立的
- * Lazy 项：只有首行/末行画圆角与外沿边框，中间行只画左右细边。UI-157 起每行同样接
- * hazeEffect（inputScale=Auto 降采样控制成本）并按整组轮廓裁切；长列表（节点 / 规则 /
- * 日志）滚动时逐行回收、不重复组合。
+ * Lazy 项：只有首行/末行画圆角与外沿边框，中间行只画左右细边。
+ *
+ * FIX-190：行不再逐行接 hazeEffect。此前每个可见行都是一次独立模糊采样（源为整屏
+ * 内容），滚动时每帧十余次离屏模糊叠加，是 S20 实测 SlowDraw 85 / Janky 13.09% 的
+ * 主因。行改为与嵌套玻璃（depth > 0）相同的半透明底（足 cardAlpha）+ 高光描边，
+ * 视觉仍为玻璃面；真模糊只保留在非列表的 [GlassGroup] 卡片与底栏等少数容器上。
  */
 @Composable
 fun Modifier.glassGroupItem(
@@ -424,10 +432,8 @@ fun Modifier.glassGroupItem(
         bottomEnd = if (lastRow) radius else 0.dp,
         bottomStart = if (lastRow) radius else 0.dp,
     )
-    val hazeActive = qyHazeActive(colors) && LocalQyGlassDepth.current == 0
     return this
         .clip(rowShape)
-        .qyHazeGlass(colors, colors.cardAlpha)
         .drawBehind {
         val w = size.width
         val h = size.height
@@ -454,11 +460,8 @@ fun Modifier.glassGroupItem(
                 ),
             )
         }
-        // 启用模糊时底色压一档让模糊背景透出；回落（无 Haze / 模糊度 0 / 低版本）用足不透明度。
-        drawPath(
-            bg,
-            colors.surface.copy(alpha = if (hazeActive) colors.cardAlpha * 0.35f else colors.cardAlpha),
-        )
+        // FIX-190：行无模糊层垫底，用足 cardAlpha 保可读性（同嵌套玻璃回落口径）。
+        drawPath(bg, colors.surface.copy(alpha = colors.cardAlpha))
         // 首行顶部光晕 + 内高光，与 GlassGroup 的液态玻璃光影一致。
         if (first) {
             val sheenAlpha = (colors.glassHi.alpha * if (colors.isDark) 1.6f else 0.25f)
