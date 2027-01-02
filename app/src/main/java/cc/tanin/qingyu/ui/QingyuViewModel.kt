@@ -669,6 +669,17 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 refreshCoreProfileInfo()
             }
         }
+        // FEAT-193：TPROXY 下发失败时引擎已停内核并写入失败原因，这里回滚
+        // rootOpts.tproxy 开关并明示原因，绝不留假开启态；用户可改走 /dev/tun 重连。
+        viewModelScope.launch {
+            MihomoRuntime.tproxyFailure.collect { failure ->
+                if (failure.isNotBlank() && _state.value.rootOpts.tproxy) {
+                    mutate { it.copy(rootOpts = it.rootOpts.copy(tproxy = false)) }
+                    addLog("ROOT", "TPROXY 下发失败，开关已回滚为关：$failure")
+                    showToast("TPROXY 开启失败，开关已回滚：$failure")
+                }
+            }
+        }
         // ALIVE-109：运行中周期重读 /proxies 的 now。provider 拉取失败 / 节点全死往往发生在
         // 启动同步之后，只在启动时读一次会让首页一直报旧出口「已连接 + 历史延迟」；
         // 周期同步后 now 变 COMPATIBLE 即可降级为连接异常，恢复真实节点也能自动回正。
@@ -1198,9 +1209,34 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         if (key == "tproxy") {
-            // v0.3.2 TPROXY 诚实护栏：iptables TPROXY 尚未实现，不再假开关
-            showToast("TPROXY 透明代理（iptables）尚未实现：Root 模式当前走 /dev/tun 直开 TUN")
-            addLog("ROOT", "TPROXY 选项已忽略：iptables TPROXY 规则尚未接入，Root 模式流量仍由 mihomo /dev/tun 接管")
+            // FEAT-193：TPROXY 真接通。开启须已有 Root 授权，否则不落开关、
+            // 明示降级路径（/dev/tun 或免 Root 端口模式），不静默失败；
+            // 规则在连接时由引擎下发（内核就绪后），下发失败自动回滚本开关。
+            if (value && _rootStatus.value?.available != true) {
+                showToast("未获得 Root 授权，TPROXY 未开启：请先点「授权」，或走 /dev/tun / 免 Root 端口模式")
+                addLog("ROOT", "TPROXY 开启被拒：Root 未授权（rootStatus=${_rootStatus.value?.detail ?: "未检测"}），开关保持关闭，降级走 /dev/tun 或免 Root 端口模式")
+                return
+            }
+            mutate { it.copy(rootOpts = it.rootOpts.copy(tproxy = value)) }
+            if (value) {
+                addLog("ROOT", "TPROXY → 开：连接时写入 tproxy-port 并下发 iptables QINGYU_TPROXY 链，与 /dev/tun 互斥${if (_state.value.connected) "；当前连接仍走原路径，断开重连后生效" else ""}")
+                showToast(if (_state.value.connected) "TPROXY 已开启，断开重连后生效（与 TUN 互斥）" else "TPROXY 已开启，连接时下发规则")
+            } else {
+                // 关闭即清理已下发规则（幂等）；当前连接的内核仍监听 tproxy-port
+                // 但不再接管流量，须断开重连切回 /dev/tun。
+                val wasApplied = MihomoRuntime.tproxyApplied.value
+                if (wasApplied) {
+                    viewModelScope.launch {
+                        val removed = withContext(Dispatchers.IO) { RootManager.removeTproxy() }
+                        if (!removed.success) {
+                            addLog("ROOT", "TPROXY 关闭时清理规则未确认：${removed.detail}")
+                            showToast("TPROXY 已关闭，但规则清理未确认：${removed.detail}")
+                        }
+                    }
+                }
+                addLog("ROOT", "TPROXY → 关：${if (wasApplied) "已清理 iptables QINGYU_TPROXY 链，" else ""}断开重连后切回 /dev/tun 直开 TUN")
+                showToast("TPROXY 已关闭，断开重连后切回 TUN")
+            }
             return
         }
         mutate { s ->

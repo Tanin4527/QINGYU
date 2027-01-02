@@ -138,7 +138,7 @@ object Defaults {
     val rootOptMeta = listOf(
         Triple("mitm", "MITM HTTPS 解密", "本地 MITM 代理层，解密 HTTPS 供 Rewrite 与改包脚本使用"),
         Triple("sysCa", "系统级 CA 自动挂载", "挂载到 /system/etc/security/cacerts 或 APEX Conscrypt"),
-        Triple("tproxy", "TPROXY 透明代理", "未实现：iptables TPROXY 规则尚未接入，Root 模式目前一律走 /dev/tun 直开 TUN"),
+        Triple("tproxy", "TPROXY 透明代理", "连接时下发 iptables QINGYU_TPROXY 链接管 IPv4 流量（tproxy-port 7893），与 /dev/tun 互斥；下发失败自动回滚开关"),
         Triple("pinBypass", "银行 / 支付 App 默认绕过（SSL Pinning）", "对银行与支付类 App 默认直接绕过 MITM"),
     )
 
