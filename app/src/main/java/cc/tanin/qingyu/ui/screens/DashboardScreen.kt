@@ -414,7 +414,11 @@ fun DashboardScreen(
 
         Spacer(Modifier.height(14.dp))
 
-        // 三联统计卡：节点 / 策略组 / 规则集（真实计数，对齐 v2 原型）
+        // 三联统计卡：节点 / 策略组 / 分流规则（真实计数，对齐 v2 原型）。
+        // UI-185：第三卡原为「规则集 + state.ruleSets.size」（远程规则集口径，
+        // 无 rule-providers 时为 0），点击却落在规则页默认的「分流规则」Tab，
+        // 数字与所见对不上。改为与落地 Tab 同口径的「分流规则 + state.rules.size」，
+        // 远程规则集仍可在规则页第二个 Tab 查看其真实计数。
         val nodeCountTop = state.nodes.count { !it.builtin && it.source != "builtin" }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             LoonStatCard(
@@ -434,8 +438,8 @@ fun DashboardScreen(
                 onClick = onGoPolicies,
             )
             LoonStatCard(
-                title = "规则集",
-                count = state.ruleSets.size,
+                title = "分流规则",
+                count = state.rules.size,
                 icon = Icons.Rounded.Layers,
                 iconTint = c.accent2,
                 modifier = Modifier.weight(1f),
