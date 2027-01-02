@@ -329,6 +329,10 @@ jobs:
           if tap_text "规则集" || tap_text "规则"; then
             sleep 1
             shot 05-rules
+            # 05b 规则页滚到底部，确认手势导航条留白（末项不被遮挡）
+            scroll_down
+            scroll_down
+            shot 05b-rules-bottom
             adb shell input keyevent 4
             sleep 1
           else
