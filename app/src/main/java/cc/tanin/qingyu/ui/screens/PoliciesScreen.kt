@@ -480,9 +480,12 @@ fun PoliciesScreen(
                         } else {
                             "当前为「全局代理」模式，所有流量走主出口（已同步至内核 GLOBAL）。"
                         },
+                        // UI-187：橙色（直连）/蓝色横幅文字加深后（见 Theme warn/accentSoft）
+                        // 再加 SemiBold，小字在浅色提示条上更可读。
                         color = if (state.mode == "direct") c.warn else c.accent,
                         fontSize = 12.sp,
                         lineHeight = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
                     )
                 }
             }

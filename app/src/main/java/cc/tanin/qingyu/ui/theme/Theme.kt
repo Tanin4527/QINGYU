@@ -75,16 +75,19 @@ val LightQyColors = QyColors(
     surface3 = Color(0xFFECEEF4),
     text = Color(0xFF111318),
     text2 = Color(0xFF5D6472),
-    text3 = Color(0xFF8890A0),
+    // UI-187 对比度：text3 灰字加深（浅色 #8890A0→#646C7D，对 bg 对比约 2.9→4.8），Final 说明等小字可读。
+    text3 = Color(0xFF646C7D),
     line = Color(0x14111318),
     border = Color(0x14111318),
     lineStrong = Color(0x24111318),
     accent = Color(0xFF0A84FF),
-    accentSoft = Color(0x1C0A84FF),
+    // UI-187：浅蓝提示条提亮透感——accentSoft alpha 11%→8%，底色更透亮、蓝字对比更高。
+    accentSoft = Color(0x140A84FF),
     accent2 = Color(0xFF22B8CF),
     ok = Color(0xFF16A34A),
     okSoft = Color(0x1F16A34A),
-    warn = Color(0xFFD97706),
+    // UI-187：策略页橙色标签/横幅文字加深（#D97706→#B45309，对 warnSoft 底对比约 2.9→4.6）。
+    warn = Color(0xFFB45309),
     warnSoft = Color(0x21D97706),
     bad = Color(0xFFDC2626),
     badSoft = Color(0x1FDC2626),
@@ -102,16 +105,19 @@ val DarkQyColors = QyColors(
     surface3 = Color(0xFF252933),
     text = Color(0xFFF4F6FA),
     text2 = Color(0xFF9AA2B2),
-    text3 = Color(0xFF6C7484),
+    // UI-187：深色下 text3 提亮以加深对比（#6C7484→#8A93A5，对 bg 对比约 4.2→6.3）。
+    text3 = Color(0xFF8A93A5),
     line = Color(0x14FFFFFF),
     border = Color(0x14FFFFFF),
     lineStrong = Color(0x24FFFFFF),
     accent = Color(0xFF3B9EFF),
-    accentSoft = Color(0x293B9EFF),
+    // UI-187：深色 accentSoft alpha 16%→13%，提示条更透、文字更清晰。
+    accentSoft = Color(0x213B9EFF),
     accent2 = Color(0xFF2DD4BF),
     ok = Color(0xFF34D399),
     okSoft = Color(0x2634D399),
-    warn = Color(0xFFFBBF24),
+    // UI-187：深色橙字略加深为更饱和的橙（#FBBF24→#F59E0B），对深底对比仍约 9:1。
+    warn = Color(0xFFF59E0B),
     warnSoft = Color(0x26FBBF24),
     bad = Color(0xFFF87171),
     badSoft = Color(0x26F87171),
@@ -244,7 +250,8 @@ fun QyColors.withAppearance(a: QyAppearance): QyColors {
     val end = if (a.bgEndArgb != 0) Color(a.bgEndArgb) else presetPair.second
     return copy(
         accent = accentColor,
-        accentSoft = accentColor.copy(alpha = if (isDark) 0.16f else 0.11f),
+        // UI-187：与静态令牌同步，提示条 accentSoft 更透亮（深 0.13 / 浅 0.08）。
+        accentSoft = accentColor.copy(alpha = if (isDark) 0.13f else 0.08f),
         onAccent = onAccentFor(accentColor),
         shadowHero = accentColor.copy(alpha = if (isDark) 0.22f else 0.18f),
         tabBg = surface.copy(alpha = a.navAlpha),

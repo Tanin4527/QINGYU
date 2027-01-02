@@ -288,7 +288,17 @@ fun RulesScreen(
                             Text(text = "›", color = c.text3, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
-                    InfoNote("兜底规则会在所有其他规则未匹配时进行匹配。点上方 Final 卡可切换可用策略。")
+                    // UI-187：Final 说明灰字加深——不用 InfoNote 的 text3，改 text2 保证小字对比度；
+                    // 右侧 DIRECT/REJECT 英文胶囊保持原样未动。
+                    Text(
+                        text = "兜底规则会在所有其他规则未匹配时进行匹配。点上方 Final 卡可切换可用策略。",
+                        color = c.text2,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 6.dp, vertical = 8.dp),
+                    )
                 }
             }
 
