@@ -90,7 +90,7 @@ class UiSmokeChecklistTest {
                 "cc.tanin.qingyu",
                 "am start",
                 "screencap",
-                "dumpsys gfxinfo cc.tanin.qingyu framestats",
+                "dumpsys gfxinfo \"\$PKG\" framestats",
                 "actions/upload-artifact@v4",
                 "if: always()",
                 "01-dashboard",
