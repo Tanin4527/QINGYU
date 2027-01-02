@@ -60,10 +60,15 @@ android {
 
     defaultConfig {
         applicationId = "cc.tanin.qingyu"
+        applicationIdSuffix = ".beta"
         minSdk = 26
         targetSdk = 35
         versionCode = 50
         versionName = "0.4.0-beta4"
+        // 预览版内置更新通道（Beta 共存包专用）：只查询 v0.4.0-preview.uiN Pre-release，
+        // 绝不请求正式版 releases/latest；发下一版预览时只需把 BETA_PREVIEW_TAG 改成新的 uiN。
+        buildConfigField("String", "UPDATE_CHANNEL", "\"beta\"")
+        buildConfigField("String", "BETA_PREVIEW_TAG", "\"v0.4.0-preview.ui6\"")
 
         vectorDrawables {
             useSupportLibrary = true

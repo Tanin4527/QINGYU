@@ -3736,19 +3736,45 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         val current = Defaults.APP_VERSION
+        val betaChannel = UpdateManager.isBetaChannel()
+        val betaTag = UpdateManager.currentBetaPreviewTag()
         val config = updateDownloadConfig()
         _updateState.value = UpdateUiState.Checking
-        if (manual) addLog("UPDATE", "手动检查更新（当前 v$current · 通道 ${config.channel.label}）")
+        if (manual) {
+            addLog(
+                "UPDATE",
+                if (betaChannel) "手动检查预览版更新（当前 $betaTag · 预览版通道 · 下载 ${config.channel.label}）"
+                else "手动检查更新（当前 v$current · 通道 ${config.channel.label}）",
+            )
+        }
         viewModelScope.launch {
             UpdateManager.fetchLatestRelease(current, config).onSuccess { release ->
-                if (UpdateManager.isNewerVersion(release.tag_name, current)) {
+                val newer = if (betaChannel) {
+                    UpdateManager.isNewerBetaPreview(release.tag_name, betaTag)
+                } else {
+                    UpdateManager.isNewerVersion(release.tag_name, current)
+                }
+                if (newer) {
                     _updateState.value = UpdateUiState.Available(release)
-                    addLog("UPDATE", "发现新版本 ${release.tag_name}（当前 v$current）")
-                    if (manual) showToast("发现新版本 ${UpdateManager.versionLabel(release.tag_name)}")
+                    addLog(
+                        "UPDATE",
+                        if (betaChannel) "发现新预览版 ${release.tag_name}（当前 $betaTag）"
+                        else "发现新版本 ${release.tag_name}（当前 v$current）",
+                    )
+                    if (manual) {
+                        showToast(
+                            if (betaChannel) "发现新预览版 ${UpdateManager.versionLabel(release.tag_name)}"
+                            else "发现新版本 ${UpdateManager.versionLabel(release.tag_name)}",
+                        )
+                    }
                 } else {
                     _updateState.value = UpdateUiState.UpToDate
-                    addLog("UPDATE", "已是最新版本 v$current（远端 ${release.tag_name}）")
-                    if (manual) showToast("已是最新版本 v$current")
+                    addLog(
+                        "UPDATE",
+                        if (betaChannel) "已是最新预览版 $betaTag（远端 ${release.tag_name}）"
+                        else "已是最新版本 v$current（远端 ${release.tag_name}）",
+                    )
+                    if (manual) showToast(if (betaChannel) "已是最新预览版" else "已是最新版本 v$current")
                 }
             }.onFailure { e ->
                 val msg = e.message ?: "检查更新失败"

@@ -46,16 +46,23 @@ object UpdateNotifier {
     /** 检查最新 Release；有新版时按需发通知。v0.3.6：遵守 App 里保存的更新下载通道（自动 / 本机代理 / 镜像加速 / 直连）。 */
     suspend fun checkAndNotify(context: Context, notify: Boolean = true): CheckResult {
         val current = Defaults.APP_VERSION
+        val betaChannel = UpdateManager.isBetaChannel()
+        val betaTag = UpdateManager.currentBetaPreviewTag()
+        val currentLabel = if (betaChannel) betaTag else "v$current"
         val state = (context.applicationContext as? QingyuApp)?.latestState
         val config = state?.let { UpdateDownloadConfig.fromState(it) } ?: UpdateDownloadConfig()
         return UpdateManager.fetchLatestRelease(current, config).fold(
             onSuccess = { release ->
-                val newer = UpdateManager.isNewerVersion(release.tag_name, current)
+                val newer = if (betaChannel) {
+                    UpdateManager.isNewerBetaPreview(release.tag_name, betaTag)
+                } else {
+                    UpdateManager.isNewerVersion(release.tag_name, current)
+                }
                 val label = UpdateManager.versionLabel(release.tag_name)
                 val asset = UpdateManager.pickApkAsset(release.assets)
                 if (newer) {
                     val blockedReason = if (notify) notificationBlockedReason(context) else "notify_disabled_by_command"
-                    val notified = if (notify) postNewVersionNotification(context, label, release.body) else false
+                    val notified = if (notify) postNewVersionNotification(context, label, release.body, currentLabel, betaChannel) else false
                     val reason = when {
                         notified -> ""
                         blockedReason.isNotBlank() -> blockedReason
@@ -63,7 +70,7 @@ object UpdateNotifier {
                     }
                     DiagLog.add(
                         "UPDATE",
-                        "远程指令 check_update：发现新版本 $label（当前 v$current）" +
+                        "远程指令 check_update：发现${if (betaChannel) "新预览版" else "新版本"} $label（当前 $currentLabel）" +
                             if (notified) " · 已发系统通知" else " · 通知未发送（reason=$reason）"
                     )
                     CheckResult(
@@ -71,20 +78,21 @@ object UpdateNotifier {
                         newer = true,
                         currentVersion = current,
                         latestVersion = label,
-                        message = if (notified) "发现新版本 $label" else "发现新版本 $label（通知未发送：$reason）",
+                        message = if (notified) "发现${if (betaChannel) "新预览版" else "新版本"} $label"
+                        else "发现${if (betaChannel) "新预览版" else "新版本"} $label（通知未发送：$reason）",
                         downloadUrl = asset?.browser_download_url.orEmpty(),
                         htmlUrl = release.html_url,
                         notified = notified,
                         reason = reason,
                     )
                 } else {
-                    DiagLog.add("UPDATE", "远程指令 check_update：已是最新版本 v$current（远端 $label）")
+                    DiagLog.add("UPDATE", "远程指令 check_update：已是最新${if (betaChannel) "预览版" else "版本"} $currentLabel（远端 $label）")
                     CheckResult(
                         ok = true,
                         newer = false,
                         currentVersion = current,
                         latestVersion = label,
-                        message = "已是最新版本 v$current",
+                        message = if (betaChannel) "已是最新预览版" else "已是最新版本 v$current",
                         htmlUrl = release.html_url,
                     )
                 }
@@ -111,7 +119,13 @@ object UpdateNotifier {
     }
 
     /** 发新版本通知；返回是否真正提交给 NotificationManager。 */
-    fun postNewVersionNotification(context: Context, versionLabel: String, releaseBody: String = ""): Boolean = runCatching {
+    fun postNewVersionNotification(
+        context: Context,
+        versionLabel: String,
+        releaseBody: String = "",
+        currentLabel: String = "v${Defaults.APP_VERSION}",
+        preview: Boolean = false,
+    ): Boolean = runCatching {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return false
         if (notificationBlockedReason(context).isNotEmpty()) return false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && manager.getNotificationChannel(CHANNEL_ID) == null) {
@@ -129,10 +143,10 @@ object UpdateNotifier {
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val text = "当前 v${Defaults.APP_VERSION}，已发布 $versionLabel。点按打开轻羽：设置 → 软件更新。"
+        val text = "当前 $currentLabel，已发布 $versionLabel。点按打开轻羽：设置 → 软件更新。"
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_qingyu)
-            .setContentTitle("轻羽有新版本 $versionLabel")
+            .setContentTitle("轻羽有新${if (preview) "预览版" else "版本"} $versionLabel")
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(if (releaseBody.isBlank()) text else "$text\n${releaseBody.take(200)}"))
             .setContentIntent(pending)

@@ -68,6 +68,7 @@ import cc.tanin.qingyu.core.icon.AppIconManager
 import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.Defaults
 import cc.tanin.qingyu.core.model.RunMode
+import cc.tanin.qingyu.core.net.UpdateManager
 import cc.tanin.qingyu.core.remote.RemoteRuntime
 import cc.tanin.qingyu.core.root.RootManager
 import cc.tanin.qingyu.core.vpn.PerAppProxyMode
@@ -380,7 +381,11 @@ fun SettingsScreen(
                             Box(Modifier.size(7.dp).background(c.bad, CircleShape))
                             Spacer(Modifier.width(6.dp))
                         }
-                        Text(text = "v${Defaults.APP_VERSION}", color = c.text3, fontSize = 12.5.sp)
+                        Text(
+                            text = if (UpdateManager.isBetaChannel()) UpdateManager.currentBetaPreviewTag() else "v${Defaults.APP_VERSION}",
+                            color = c.text3,
+                            fontSize = 12.5.sp,
+                        )
                     }
                 },
                 onClick = { onOpenRoute("software_update") },
@@ -553,10 +558,14 @@ internal fun settingsCoreVersionLabel(engineVersion: String, bundledVersion: Str
 }
 
 internal fun updateSubtitle(state: UpdateUiState): String = when (state) {
-    is UpdateUiState.Idle -> "v${Defaults.APP_VERSION} · 点一下立即检查"
+    is UpdateUiState.Idle -> if (UpdateManager.isBetaChannel()) {
+        "${UpdateManager.currentBetaPreviewTag()} · 点一下立即检查"
+    } else "v${Defaults.APP_VERSION} · 点一下立即检查"
     is UpdateUiState.Checking -> "检查中…"
-    is UpdateUiState.UpToDate -> "已是最新版本"
-    is UpdateUiState.Available -> "发现新版 ${cc.tanin.qingyu.core.net.UpdateManager.versionLabel(state.release.tag_name)}"
+    is UpdateUiState.UpToDate -> if (UpdateManager.isBetaChannel()) "已是最新预览版" else "已是最新版本"
+    is UpdateUiState.Available -> if (UpdateManager.isBetaChannel()) {
+        "发现新预览版 ${UpdateManager.versionLabel(state.release.tag_name)}"
+    } else "发现新版 ${UpdateManager.versionLabel(state.release.tag_name)}"
     is UpdateUiState.Downloading -> if (state.statusText.isNotBlank()) "${state.statusText} ${(state.progress * 100).toInt()}%" else "下载中 ${(state.progress * 100).toInt()}%"
     is UpdateUiState.ReadyToInstall -> "更新包已就绪，点一下安装"
     is UpdateUiState.InstallingRoot -> "Root 静默安装中…"
