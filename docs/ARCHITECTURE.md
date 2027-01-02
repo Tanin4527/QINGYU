@@ -2,7 +2,7 @@
 
 > 适用代码：`cc.tanin.qingyu` **0.3.6**（`versionCode 14`，仓库 `Tanin4527/QINGYU`）。
 > 本文档只写**当前代码里真实存在的东西**；尚未实现或仅规划的部分都会明确标注「未实现 / 规划中」。
-> 想认领任务请看 [`TASK-BOARD.md`](TASK-BOARD.md)；想参与协作请看 [`CONTRIBUTING.md`](CONTRIBUTING.md)；两份只读审计报告见 [`docs/`](docs/)。
+> 想认领任务请看 [`TASK-BOARD.md`](TASK-BOARD.md)；想参与协作请看 [`CONTRIBUTING.md`](../CONTRIBUTING.md)；两份只读审计报告见 [`docs/`](../docs/)。
 
 ---
 
@@ -300,7 +300,7 @@ Root 守护（Layer 2）：/data/adb/service.d/99-qingyu-remote.sh（由 RootDae
 
 ## 11. 规划中的 0.4 / 0.5 蓝图：`QingyuConfig` + `CoreAdapter`
 
-> 目标：UI 与持久化只认一份**规范模型 `QingyuConfig`**；mihomo / sing-box / xray 都是可插拔的 `CoreAdapter`；**能力（`CoreCapabilities`）驱动 UI**，不支持的项灰显并写明原因。完整论证见 [`docs/OPEN-SOURCE-ISSUES-DEEPDIVE.md`](docs/OPEN-SOURCE-ISSUES-DEEPDIVE.md) §7 与 [`docs/OPEN-SOURCE-BENCHMARK.md`](docs/OPEN-SOURCE-BENCHMARK.md) §7。
+> 目标：UI 与持久化只认一份**规范模型 `QingyuConfig`**；mihomo / sing-box / xray 都是可插拔的 `CoreAdapter`；**能力（`CoreCapabilities`）驱动 UI**，不支持的项灰显并写明原因。完整论证见 [`docs/OPEN-SOURCE-ISSUES-DEEPDIVE.md`](OPEN-SOURCE-ISSUES-DEEPDIVE.md) §7 与 [`docs/OPEN-SOURCE-BENCHMARK.md`](OPEN-SOURCE-BENCHMARK.md) §7。
 
 ### 11.1 规范模型（草案，尚未实现）
 
@@ -377,8 +377,8 @@ data class CoreCapabilities(
 | --- | --- |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | 本文档：0.3.6 代码地图与 0.4/0.5 蓝图 |
 | [`TASK-BOARD.md`](TASK-BOARD.md) | 可认领任务板（v0.3.7 热修 / v0.4.0 内核大改 / v0.5.x 终极互通） |
-| [`CONTRIBUTING.md`](CONTRIBUTING.md) | 多 AI / 人类协作规则、验证要求、诚实规则、安全红线 |
-| [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md) | PR 检查清单 |
-| [`docs/OPEN-SOURCE-BENCHMARK.md`](docs/OPEN-SOURCE-BENCHMARK.md) | 第一轮深度体检：对标 FlClash / CMFA / SFA / NekoBox / v2rayNG / Box for Root |
-| [`docs/OPEN-SOURCE-ISSUES-DEEPDIVE.md`](docs/OPEN-SOURCE-ISSUES-DEEPDIVE.md) | 第二轮深挖：真实 Issues、源码显微镜（C-1～C-39 / R-1～R-39）、终极蓝图 |
-| [`docs/pr-check.yml.example`](docs/pr-check.yml.example) | 建议的 PR 检查 workflow（由维护者上传为 `.github/workflows/pr-check.yml`） |
+| [`CONTRIBUTING.md`](../CONTRIBUTING.md) | 多 AI / 人类协作规则、验证要求、诚实规则、安全红线 |
+| [`.github/PULL_REQUEST_TEMPLATE.md`](../.github/PULL_REQUEST_TEMPLATE.md) | PR 检查清单 |
+| [`docs/OPEN-SOURCE-BENCHMARK.md`](OPEN-SOURCE-BENCHMARK.md) | 第一轮深度体检：对标 FlClash / CMFA / SFA / NekoBox / v2rayNG / Box for Root |
+| [`docs/OPEN-SOURCE-ISSUES-DEEPDIVE.md`](OPEN-SOURCE-ISSUES-DEEPDIVE.md) | 第二轮深挖：真实 Issues、源码显微镜（C-1～C-39 / R-1～R-39）、终极蓝图 |
+| [`docs/pr-check.yml.example`](pr-check.yml.example) | 建议的 PR 检查 workflow（由维护者上传为 `.github/workflows/pr-check.yml`） |

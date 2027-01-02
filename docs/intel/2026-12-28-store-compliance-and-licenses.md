@@ -257,7 +257,7 @@ Apache-2.0 第 4 条要求再分发时：附许可证副本、保留版权/专�
 
 ### 5.4 P2：历史文档（保留，加注即可）
 
-`docs/OPEN-SOURCE-*.md`、`docs/intel/*`、`ARCHITECTURE.md`、`LANES-10.md`、`TASK-BOARD.md` 中的品牌词属调研与工程记录，指示性使用成立，**不必删除**；建议在 README 与 docs 首页各加一句无关联声明（文案见 §4.4 第 5 条）。`sing-box`、`Shadowrocket`、`box_for_magisk` 等仅出现在文档中，未进应用，无需处理。
+`docs/OPEN-SOURCE-*.md`、`docs/intel/*`、`docs/ARCHITECTURE.md`、`docs/LANES-10.md`、`docs/TASK-BOARD.md` 中的品牌词属调研与工程记录，指示性使用成立，**不必删除**；建议在 README 与 docs 首页各加一句无关联声明（文案见 §4.4 第 5 条）。`sing-box`、`Shadowrocket`、`box_for_magisk` 等仅出现在文档中，未进应用，无需处理。
 
 ### 5.5 替换词表（统一口径）
 
