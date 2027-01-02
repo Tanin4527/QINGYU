@@ -709,9 +709,12 @@ fun NodesScreen(
                     }
                     Spacer(Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        // UI-186：与右侧「手动排列」区分——这里是按延迟重排显示顺序（高亮 = 已启用），
+                        // 手动排列是手动调整订阅卡 / 本地节点的上下位置。
                         TopActionButton(
-                            text = if (sortByLatency) "延迟↑" else "默认排序",
+                            text = if (sortByLatency) "延迟优先" else "按延迟排序",
                             onClick = { sortByLatency = !sortByLatency },
+                            primary = sortByLatency,
                         )
                         TopActionButton(
                             text = "全部测速",
@@ -721,7 +724,7 @@ fun NodesScreen(
                             },
                         )
                         TopActionButton(
-                            text = if (arrangeMode) "完成排列" else "排列顺序",
+                            text = if (arrangeMode) "完成排列" else "手动排列",
                             onClick = {
                                 haptics.tick()
                                 arrangeMode = !arrangeMode
@@ -899,6 +902,13 @@ private fun CoreProfileBanner(
     val c = LocalQyColors.current
     val hasNotice = notice.isNotBlank()
     val danger = info.listMismatch || info.audit.isEmpty || info.audit.placeholderOnly || hasNotice
+    // UI-186：全部占位时副标题已说明，标题再带「· 全部为示例占位」既重复又会把
+    // 「占位）」挤成孤字折行，展示时去掉该后缀（有测速提示占副标题时保留，避免信息丢失）。
+    val bannerTitle = if (info.audit.placeholderOnly && !hasNotice) {
+        info.bannerText.replace(" · 全部为示例占位）", "）")
+    } else {
+        info.bannerText
+    }
     val shape = RoundedCornerShape(16.dp)
     val bg = if (danger) c.warnSoft else c.accentSoft
     val fg = if (danger) c.warn else c.accent
@@ -920,7 +930,7 @@ private fun CoreProfileBanner(
             )
             Spacer(Modifier.width(8.dp))
             Text(
-                text = info.bannerText,
+                text = bannerTitle,
                 color = c.text,
                 fontSize = 12.5.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -942,10 +952,11 @@ private fun CoreProfileBanner(
         if (danger && !hasNotice) {
             Spacer(Modifier.height(3.dp))
             Text(
+                // UI-186：副标题只留后果 / 动作，不再复述标题已说的状态。
                 text = when {
-                    info.audit.isEmpty -> "当前档案没有任何节点，开启前会被防呆拦截；请先导入配置或切换到有节点的档案"
-                    info.audit.placeholderOnly -> "全部是示例占位节点（example.com / your-server 等），不能真正上网"
-                    else -> "节点列表与内核实际加载的档案不一致：测速只对内核里真实存在的节点生效"
+                    info.audit.isEmpty -> "开启前会被防呆拦截；请先导入配置或切换到有节点的档案"
+                    info.audit.placeholderOnly -> "全部是示例占位节点，不能真正上网；请导入真实节点或订阅"
+                    else -> "测速只对内核里真实存在的节点生效"
                 },
                 color = c.text2,
                 fontSize = 11.5.sp,
