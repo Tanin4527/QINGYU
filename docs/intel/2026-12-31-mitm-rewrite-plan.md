@@ -308,7 +308,7 @@ Go `regexp` 本就是 RE2，天然免疫灾难性回溯；但社区规则常用�
 - `RootOptions.pinBypass` 的文案/去留（§1.3）：建议改名为「证书固定失败时透传」或标注未实现。
 - 系统 CA 安装的 Root 执行通道（Magisk 模块打包 vs 运行时 bind）与 RES-18 的 APEX 方案合并排期。
 - 商店合规文案与隐私政策中 MITM 相关段落（§4、§6）。
-- 本文档结论若被采纳，建议在 `ARCHITECTURE.md` §9 的「只保存配置」清单旁加一行指向本文（该文件不在本单白名单内）。
+- 本文档结论若被采纳，建议在 `docs/ARCHITECTURE.md` §9 的「只保存配置」清单旁加一行指向本文（该文件不在本单白名单内）。
 
 ## 参考
 
@@ -317,4 +317,4 @@ Go `regexp` 本就是 RE2，天然免疫灾难性回溯；但社区规则常用�
 - elazarl/goproxy（BSD-3-Clause）：https://github.com/elazarl/goproxy
 - adamfisk/LittleProxy（Apache-2.0）：https://github.com/adamfisk/LittleProxy
 - 仓库内：`docs/intel/2026-12-28-v040-wiring-blueprint.md`（RES-18，APEX CA）、
-  `docs/intel/2026-12-28-store-compliance-and-licenses.md`（许可证与商店合规）、`ARCHITECTURE.md`（现状锚点）
+  `docs/intel/2026-12-28-store-compliance-and-licenses.md`（许可证与商店合规）、`docs/ARCHITECTURE.md`（现状锚点）

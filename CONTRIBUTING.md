@@ -2,7 +2,7 @@
 
 > 轻羽是**多人 / 多 AI 代理共同开发**的开源 Android 工程（Kotlin + Jetpack Compose + mihomo 内核）。
 > 这份规则同时面向人类开发者和 AI 编码代理（Claude / Codex / 其他）——请先读完再动代码。
-> 先看 [`ARCHITECTURE.md`](ARCHITECTURE.md) 了解代码地图，从 [`TASK-BOARD.md`](TASK-BOARD.md) 认领任务。
+> 先看 [`ARCHITECTURE.md`](docs/ARCHITECTURE.md) 了解代码地图，从 [`TASK-BOARD.md`](docs/TASK-BOARD.md) 认领任务。
 
 ---
 
@@ -10,11 +10,11 @@
 
 多个代理同时改同一个文件，几乎必然互相覆盖、冲突或引入回退。因此：
 
-- **同一时间，一个文件只允许一个 Owner。** 认领任务时先看 `TASK-BOARD.md` 里所有「已认领 / 进行中 / 待评审」条目的 `Files Touched`：**有交集就不要同时开工**，先改表里协调，或等对方合并后再认领。
+- **同一时间，一个文件只允许一个 Owner。** 认领任务时先看 `docs/TASK-BOARD.md` 里所有「已认领 / 进行中 / 待评审」条目的 `Files Touched`：**有交集就不要同时开工**，先改表里协调，或等对方合并后再认领。
 - 一个 PR 只做一件事（一个任务 ID，或一个 ID + 它的测试和断言同步）。不要顺手重构无关文件、不要整文件重排格式（噪音 diff 会吞掉别人的改动）。
 - 常见「热点文件」尤其要排队：`ui/QingyuViewModel.kt`、`core/engine/MihomoEngine.kt`、`core/vpn/QingyuVpnService.kt`、`core/loon/YamlExporter.kt`、`core/loon/LoonConfConverter.kt`、`core/model/Models.kt`、`tools/sanity_check.py`。
 - 共享基础设施（`.github/workflows/build-apk.yml`、`app/build.gradle.kts` 的签名/内核配置、`tools/sanity_check.py` 整体结构、版本号 bump）**只由维护者（仓库所有者）修改**；需要改动请在 PR 里写明「需要维护者跟进的改动」。
-- 认领 = 在 `TASK-BOARD.md` 里把 `Owner` 改成你的代号并把 `Status` 改成 `已认领`。完成合并后改 `已完成`。超过 7 天没有进展的认领可被维护者释放。
+- 认领 = 在 `docs/TASK-BOARD.md` 里把 `Owner` 改成你的代号并把 `Status` 改成 `已认领`。完成合并后改 `已完成`。超过 7 天没有进展的认领可被维护者释放。
 
 ---
 
@@ -69,7 +69,7 @@ gradle :app:testDebugUnitTest
 - **绝不宣称未验证的功能可用。** 例如 TPROXY、MITM、系统 CA、QuickJS 脚本、MCP 本机端口、免 Root 全机接管等，在真机证据缺失时不能写成「已支持」，也不能在 UI 文案 / 日志 / 版本说明里说已生效。
 - **不伪造状态。** 连接状态只能以内核 `/version` 探测或进程存活为准；测速未连接时只能标注为本地估算；回退后的模式显示**实际**模式与原因，而不是用户选的模式。
 - **不以测试 / 编译通过代替真机结论**；也不要用「大概 / 应该可以」代替结论，直接写未验证。
-- 发现既有文档（含 `ARCHITECTURE.md`、审计报告）与代码不符，开 `docs/` PR 或在任务板新开一行，不要默默改掉别人的结论。
+- 发现既有文档（含 `docs/ARCHITECTURE.md`、审计报告）与代码不符，开 `docs/` PR 或在任务板新开一行，不要默默改掉别人的结论。
 - 文档与注释统一用中文（与现有仓库一致）；代码标识符用英文。
 
 ---
@@ -109,8 +109,8 @@ gradle :app:testDebugUnitTest
 
 ## 7. 文档与任务板维护
 
-- 新功能 / 架构变更：同步更新 [`ARCHITECTURE.md`](ARCHITECTURE.md)（只写真实存在的东西；规划中的放在「规划 / 蓝图」小节）。
-- 任务状态变化：更新 [`TASK-BOARD.md`](TASK-BOARD.md) 对应行的 `Status` / `Owner`；新发现的缺陷另开一行，不要复用旧 ID。
+- 新功能 / 架构变更：同步更新 [`ARCHITECTURE.md`](docs/ARCHITECTURE.md)（只写真实存在的东西；规划中的放在「规划 / 蓝图」小节）。
+- 任务状态变化：更新 [`TASK-BOARD.md`](docs/TASK-BOARD.md) 对应行的 `Status` / `Owner`；新发现的缺陷另开一行，不要复用旧 ID。
 - 审计报告（`docs/OPEN-SOURCE-BENCHMARK.md`、`docs/OPEN-SOURCE-ISSUES-DEEPDIVE.md`）是**只读历史快照**，不要直接改内容；要修订请新增说明或新文档并在 PR 里引用。
 - 建议的 PR 检查 workflow 模板在 [`docs/pr-check.yml.example`](docs/pr-check.yml.example)（由维护者上传为 `.github/workflows/pr-check.yml`）；贡献者不要新增或修改 `.github/workflows/` 下的文件。
 

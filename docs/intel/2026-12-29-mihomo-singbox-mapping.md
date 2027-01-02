@@ -3,7 +3,7 @@
 - 员工：muse-05（RES-84，座位 84）
 - 用途：给 M3 `SingBoxAdapter` 与 `LossReport` 当字典。逐项对照节点协议、传输层、TLS/Reality/ECH、DNS、规则类型、链式代理（`dialer-proxy` / `detour`），标注无损 / 近似映射 / 必丢项及 fallback 建议。
 - 范围：只新增本文件，不改任何代码。文中所有示例均为 `example.com` / `example.invalid` 占位，不含真实订阅与密钥。
-- 证据原则：字段名以两家官方文档与本仓 `ARCHITECTURE.md` / `TASK-BOARD.md`（U-01/U-02/U-07）为准；版本敏感项标「需实测」，落地时以目标内核版本跑 `mihomo -t` / `sing-box check` 为准。未做真机验证。
+- 证据原则：字段名以两家官方文档与本仓 `docs/ARCHITECTURE.md` / `docs/TASK-BOARD.md`（U-01/U-02/U-07）为准；版本敏感项标「需实测」，落地时以目标内核版本跑 `mihomo -t` / `sing-box check` 为准。未做真机验证。
 
 ## 0. 判定口径与 LossReport 建议
 
@@ -207,7 +207,7 @@ sing-box 等价物（`dialer-proxy` → `detour`，`servername` → `tls.server_
 
 ## 10. 来源与待实测清单
 
-来源（2026-12-29 核对）：mihomo 官方 wiki（wiki.metacubex.one，proxies / proxy-groups / dns / rules 各页）；sing-box 官方文档（sing-box.sagernet.org，configuration/outbound、dns、route/rule、shared/tls、shared/v2ray-transport）；本仓 `ARCHITECTURE.md` §CoreAdapter/LossReport 与 `TASK-BOARD.md` U-01/U-02/U-07。
+来源（2026-12-29 核对）：mihomo 官方 wiki（wiki.metacubex.one，proxies / proxy-groups / dns / rules 各页）；sing-box 官方文档（sing-box.sagernet.org，configuration/outbound、dns、route/rule、shared/tls、shared/v2ray-transport）；本仓 `docs/ARCHITECTURE.md` §CoreAdapter/LossReport 与 `docs/TASK-BOARD.md` U-01/U-02/U-07。
 
 落地 SingBoxAdapter 前须实测（本文标「需实测」处汇总）：
 

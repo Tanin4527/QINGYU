@@ -1,8 +1,8 @@
 # 轻羽 Android · LANES-10：10 工位零冲突并行流水线（Muse #01–#10）
 
 > 基线：`main` @ **v0.3.6**（`versionCode 14`，`HEAD 898cd1a`）· 2026-12-27
-> 任务来源：第三轮报告 [`docs/OPEN-SOURCE-ROUND3-DEEPDIVE.md`](docs/OPEN-SOURCE-ROUND3-DEEPDIVE.md)（下称 **ROUND3**）+ [`TASK-BOARD.md`](TASK-BOARD.md) 的 `H-01`～`H-06`、`H-12`、新增 `S-01`～`S-03`。
-> 协作前提：[`CONTRIBUTING.md`](CONTRIBUTING.md) §1「单文件归属」——同一时间一个文件只允许一个 Owner。本文提前把 10 个工位的文件领地切好：**10 个分支可以同时开工，互不碰同一个 Kotlin 文件，合并零冲突**。
+> 任务来源：第三轮报告 [`docs/OPEN-SOURCE-ROUND3-DEEPDIVE.md`](OPEN-SOURCE-ROUND3-DEEPDIVE.md)（下称 **ROUND3**）+ [`TASK-BOARD.md`](TASK-BOARD.md) 的 `H-01`～`H-06`、`H-12`、新增 `S-01`～`S-03`。
+> 协作前提：[`CONTRIBUTING.md`](../CONTRIBUTING.md) §1「单文件归属」——同一时间一个文件只允许一个 Owner。本文提前把 10 个工位的文件领地切好：**10 个分支可以同时开工，互不碰同一个 Kotlin 文件，合并零冲突**。
 
 ---
 
@@ -52,7 +52,7 @@ git push -u origin <本工位分支>
 ```
 
 - 提交信息风格与仓库历史一致：`fix(0.3.7): 测速徽标 ms==0 不再一律显示拦截 (H-01)`。
-- 推送后再开 PR 到 `main`，标题用本工位卡里的 `[0X号 · ID] …`，正文按 [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md)，**如实写**：跑了哪些命令、结果如何、真机是否验证（未验证就写「未在真机验证」）。
+- 推送后再开 PR 到 `main`，标题用本工位卡里的 `[0X号 · ID] …`，正文按 [`.github/PULL_REQUEST_TEMPLATE.md`](../.github/PULL_REQUEST_TEMPLATE.md)，**如实写**：跑了哪些命令、结果如何、真机是否验证（未验证就写「未在真机验证」）。
 - `.github/workflows/pr-check.yml` 会在 PR 上自动跑 `sanity_check + :app:compileDebugKotlin + :app:testDebugUnitTest`。
 - **不要 push `main`、不要 force-push、不要合并 PR**（合并由维护者做）。
 - 沙箱里没有 Android SDK 时：至少跑通 `python3 tools/sanity_check.py`，并在 PR 里逐条写「未运行 `:app:compileDebugKotlin` / `:app:testDebugUnitTest`（缺 Android SDK）」——这不算通过，只算说明；能装 SDK 就装（API 35 · JDK 17 · Gradle 8.10.2）。
