@@ -423,7 +423,7 @@ fun RulesScreen(
                             }
                         }
                     }
-                    InfoNote("规则来源优先级：本地规则 > 插件规则 > 订阅规则；全部未命中时走 FINAL 兜底策略。短按规则可编辑，长按弹出 启用/禁用 · 上移 · 下移 · 编辑 · 删除。")
+                    InfoNote("规则来源优先级：本地规则 > 插件规则 > 订阅规则；全部未命中时走 Final 兜底策略。短按规则可编辑，长按弹出 启用/禁用 · 上移 · 下移 · 编辑 · 删除。")
                 }
             }
         } else {
@@ -1400,7 +1400,7 @@ private fun RuleEditorDialog(
                     )
                 }
                 if (isFinal) {
-                    InfoNote("mihomo 里 FINAL 导出为 rules 末尾的 MATCH,<策略>；同一时间只建议保留一条启用的 FINAL 规则。")
+                    InfoNote("mihomo 里 Final 导出为 rules 末尾的 MATCH,<策略>；同一时间只建议保留一条启用的 Final 规则。")
                 }
             }
         }
