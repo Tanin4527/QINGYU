@@ -328,6 +328,10 @@ fun DashboardScreen(
                 Spacer(Modifier.width(10.dp))
                 Text(text = "轻羽", color = c.text, fontSize = 24.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.5).sp)
                 Spacer(Modifier.width(8.dp))
+                // UI-195：版本徽章拆分正式版号与渠道后缀——正式版只显示 vX.Y.Z，
+                // Beta/Preview 共存版另加一枚强调色后缀胶囊（如 Beta4），一眼可辨且不挤压版号。
+                val versionBase = Defaults.APP_VERSION.substringBefore('-')
+                val versionSuffix = Defaults.APP_VERSION.substringAfter('-', "")
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(999.dp))
@@ -336,11 +340,28 @@ fun DashboardScreen(
                         .padding(horizontal = 9.dp, vertical = 3.dp),
                 ) {
                     Text(
-                        text = "v${Defaults.APP_VERSION}",
+                        text = "v$versionBase",
                         color = c.text2,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
+                }
+                if (versionSuffix.isNotBlank()) {
+                    Spacer(Modifier.width(6.dp))
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(c.accent.copy(alpha = 0.14f))
+                            .border(Dp.Hairline, c.accent.copy(alpha = 0.35f), RoundedCornerShape(999.dp))
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                    ) {
+                        Text(
+                            text = versionSuffix.replaceFirstChar { it.uppercase() },
+                            color = c.accent,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
                 }
             }
             QyThemeToggleButton()
