@@ -204,6 +204,74 @@ class RootManagerDetectTest {
         assertTrue(RootManager.tproxyResult(1, "Permission denied", "QINGYU_TPROXY_APPLIED", "规则下发").detail.contains("Permission denied"))
     }
 
+    // ------------------------------------------------------------ FIX-197 授权失败分类
+
+    @Test fun classifyRootFailureDistinguishesDeniedTimeoutAndMissingSu() {
+        val denied = RootManager.RootFailure.DENIED
+        // S20 实测：重装后 UID 变化，Magisk 未弹窗直接回 Permission denied
+        assertEquals(denied, RootManager.classifyRootFailure(1, "Permission denied"))
+        assertEquals(denied, RootManager.classifyRootFailure(13, "su: permission denied"))
+        assertEquals(denied, RootManager.classifyRootFailure(1, "not allowed"))
+        assertEquals(
+            RootManager.RootFailure.TIMEOUT,
+            RootManager.classifyRootFailure(-1, "", timedOut = true),
+        )
+        // 超时优先于已捕捉的输出，避免把未确认弹窗误报为已拒绝
+        assertEquals(
+            RootManager.RootFailure.TIMEOUT,
+            RootManager.classifyRootFailure(-1, "Permission denied", timedOut = true),
+        )
+        assertEquals(
+            RootManager.RootFailure.SU_MISSING,
+            RootManager.classifyRootFailure(-1, "Cannot run program \"su\"", launchFailed = true),
+        )
+        assertEquals(
+            RootManager.RootFailure.SU_MISSING,
+            RootManager.classifyRootFailure(127, "su: not found"),
+        )
+        assertEquals(
+            RootManager.RootFailure.UNKNOWN,
+            RootManager.classifyRootFailure(1, "something else"),
+        )
+        assertEquals(
+            RootManager.RootFailure.NONE,
+            RootManager.classifyRootFailure(0, "uid=0(root) gid=0(root)"),
+        )
+    }
+
+    @Test fun rootFailureDetailGuidesManualGrantAndKeepsRawOutput() {
+        val denied = RootManager.rootFailureDetail(
+            RootManager.RootFailure.DENIED, "Permission denied",
+        )
+        assertTrue(denied.contains("Magisk → 超级用户"))
+        assertTrue(denied.contains("手动为轻羽开启授权"))
+        assertTrue(denied.contains("UID 变化"))
+        assertTrue(denied.contains("Permission denied"))
+        val timeout = RootManager.rootFailureDetail(RootManager.RootFailure.TIMEOUT, "")
+        assertTrue(timeout.contains("超时"))
+        assertTrue(timeout.contains("手动为轻羽开启授权"))
+        val missing = RootManager.rootFailureDetail(RootManager.RootFailure.SU_MISSING, "")
+        assertTrue(missing.contains("未找到可用的 su"))
+    }
+
+    @Test fun cleanSuEnvironmentDropsInjectedVarsAndPinsSystemPath() {
+        val env = mutableMapOf(
+            "LD_LIBRARY_PATH" to "/data/app/example/lib",
+            "LD_PRELOAD" to "/data/app/example/hook.so",
+            "CLASSPATH" to "/data/app/example/base.apk",
+            "PATH" to "/data/app/example/bin",
+            "HOME" to "/data/user/0/cc.tanin.qingyu",
+        )
+        RootManager.cleanSuEnvironment(env)
+        assertFalse(env.containsKey("LD_LIBRARY_PATH"))
+        assertFalse(env.containsKey("LD_PRELOAD"))
+        assertFalse(env.containsKey("CLASSPATH"))
+        assertTrue(env.getValue("PATH").startsWith("/system/bin:"))
+        assertFalse(env.getValue("PATH").contains("/data/app/"))
+        // 无关变量保留，不把 su 子进程环境清空
+        assertEquals("/data/user/0/cc.tanin.qingyu", env["HOME"])
+    }
+
     @Test(expected = IllegalArgumentException::class)
     fun tproxyPlanRejectsInvalidPort() {
         RootManager.buildTproxyPlan(tproxyPort = 0)
