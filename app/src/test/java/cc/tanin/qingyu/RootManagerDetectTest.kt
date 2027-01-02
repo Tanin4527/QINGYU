@@ -2,6 +2,8 @@ package cc.tanin.qingyu
 
 import cc.tanin.qingyu.core.root.RootManager
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** ROOT-136：RootManager.managerName() 纯函数识别（su -v/-V 关键词、/data/adb 目录、管理器包名）。 */
@@ -132,5 +134,78 @@ class RootManagerDetectTest {
             "Magisk",
             RootManager.managerName("", "", null, available = true, magiskDirDetected = true),
         )
+    }
+
+    // ------------------------------------------------------------ FEAT-193 TPROXY
+
+    @Test fun tproxyPlanMarksOutputAndTproxiesPrerouting() {
+        val plan = RootManager.buildTproxyPlan(tproxyPort = 7893)
+        // 策略路由：带标流量回 lo 本地投递
+        assertTrue(plan.any { it.startsWith("ip rule add fwmark ") && it.contains("lookup ${RootManager.TPROXY_TABLE}") })
+        assertTrue(plan.any { it == "ip route add local default dev lo table ${RootManager.TPROXY_TABLE}" })
+        // PREROUTING 接管链：TCP/UDP 都 TPROXY 到 tproxy-port
+        assertTrue(plan.contains("iptables -t mangle -N ${RootManager.TPROXY_CHAIN}"))
+        assertTrue(plan.any { it.contains("-A ${RootManager.TPROXY_CHAIN} -p tcp") && it.contains("-j TPROXY --on-port 7893") })
+        assertTrue(plan.any { it.contains("-A ${RootManager.TPROXY_CHAIN} -p udp") && it.contains("-j TPROXY --on-port 7893") })
+        assertTrue(plan.contains("iptables -t mangle -A PREROUTING -p tcp -j ${RootManager.TPROXY_CHAIN}"))
+        assertTrue(plan.contains("iptables -t mangle -A PREROUTING -p udp -j ${RootManager.TPROXY_CHAIN}"))
+        // OUTPUT 打标链：root 内核出站与私网目的不接管，其余 TCP/UDP 打标
+        assertTrue(plan.any { it.contains("-A ${RootManager.TPROXY_OUTPUT_CHAIN} -m owner --uid-owner 0 -j RETURN") })
+        assertTrue(plan.any { it.contains("-d 127.0.0.0/8 -j RETURN") })
+        assertTrue(plan.any { it.contains("-d 192.168.0.0/16 -j RETURN") })
+        // CGNAT/Tailscale 内层流量豁免，防打标送 mihomo 断远控
+        assertTrue(plan.any { it.contains("-d 100.64.0.0/10 -j RETURN") })
+        assertTrue(plan.any { it.contains("-A ${RootManager.TPROXY_OUTPUT_CHAIN} -p tcp -j MARK") })
+        assertTrue(plan.any { it.contains("-A ${RootManager.TPROXY_OUTPUT_CHAIN} -p udp -j MARK") })
+        assertTrue(plan.contains("iptables -t mangle -A OUTPUT -p tcp -j ${RootManager.TPROXY_OUTPUT_CHAIN}"))
+        // TPROXY 目标绝不直接挂 OUTPUT（只在 PREROUTING 有效）
+        assertFalse(plan.any { it.contains("-A OUTPUT") && it.contains("-j TPROXY") })
+    }
+
+    @Test fun tproxyCleanupRemovesChainsAndPolicyRoutingIdempotently() {
+        val script = RootManager.buildTproxyCleanupScript()
+        assertTrue(script.contains("-D OUTPUT -p tcp -j ${RootManager.TPROXY_OUTPUT_CHAIN}"))
+        assertTrue(script.contains("-D PREROUTING -p udp -j ${RootManager.TPROXY_CHAIN}"))
+        assertTrue(script.contains("-F ${RootManager.TPROXY_CHAIN}"))
+        assertTrue(script.contains("-X ${RootManager.TPROXY_CHAIN}"))
+        assertTrue(script.contains("-F ${RootManager.TPROXY_OUTPUT_CHAIN}"))
+        assertTrue(script.contains("-X ${RootManager.TPROXY_OUTPUT_CHAIN}"))
+        assertTrue(script.contains("ip rule del fwmark"))
+        assertTrue(script.contains("ip route del local default dev lo table ${RootManager.TPROXY_TABLE}"))
+        assertTrue(script.trimEnd().endsWith("echo QINGYU_TPROXY_REMOVED"))
+        // 清理后复查：跳转/自建链残留时非零退出，不无条件报成功
+        assertTrue(script.contains("-S OUTPUT") && script.contains("grep -q QINGYU_TPROXY"))
+        assertTrue(script.contains("-S PREROUTING"))
+        assertTrue(script.contains("-S ${RootManager.TPROXY_CHAIN}"))
+        assertTrue(script.contains("-S ${RootManager.TPROXY_OUTPUT_CHAIN}"))
+        assertTrue(script.contains("QINGYU_TPROXY_REMOVE_FAILED; exit 1"))
+        // 每步容错：链不存在时重复清理也成功
+        assertTrue(script.lineSequence().filter { it.isNotBlank() && !it.startsWith("echo") }
+            .all { "|| true" in it || it.startsWith("while ") })
+    }
+
+    @Test fun tproxyApplyScriptCleansFirstThenFailsFast() {
+        val script = RootManager.buildTproxyApplyScript(tproxyPort = 7893)
+        val cleanupIdx = script.indexOf("-X ${RootManager.TPROXY_CHAIN}")
+        val setEIdx = script.indexOf("set -e")
+        val applyIdx = script.indexOf("-N ${RootManager.TPROXY_CHAIN}")
+        assertTrue(cleanupIdx in 0 until setEIdx)
+        assertTrue(setEIdx in 0 until applyIdx)
+        assertTrue(script.contains("--on-port 7893"))
+        assertTrue(script.trimEnd().endsWith("echo QINGYU_TPROXY_APPLIED"))
+    }
+
+    @Test fun tproxyResultRequiresExitZeroAndMarker() {
+        assertTrue(RootManager.tproxyResult(0, "QINGYU_TPROXY_APPLIED", "QINGYU_TPROXY_APPLIED", "规则下发").success)
+        // su/iptables 任一步失败（非零退出或缺成功标记）都判失败，调用方回滚开关
+        assertFalse(RootManager.tproxyResult(1, "iptables: No chain/target/match by that name", "QINGYU_TPROXY_APPLIED", "规则下发").success)
+        assertFalse(RootManager.tproxyResult(0, "", "QINGYU_TPROXY_APPLIED", "规则下发").success)
+        assertFalse(RootManager.tproxyResult(-1, "", "QINGYU_TPROXY_APPLIED", "规则下发").success)
+        assertTrue(RootManager.tproxyResult(1, "Permission denied", "QINGYU_TPROXY_APPLIED", "规则下发").detail.contains("Permission denied"))
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun tproxyPlanRejectsInvalidPort() {
+        RootManager.buildTproxyPlan(tproxyPort = 0)
     }
 }

@@ -10,8 +10,11 @@ import java.util.concurrent.TimeUnit
  * - [checkRoot]：只读检测 su 是否可用（状态展示 / 兜底）；
  * - [installSystemCa] / [uninstallSystemCa]（MITM-155）：用户显式开启 HTTPS 解密并确认后，
  *   经 su 把本机 CA 以临时 bind mount 挂入系统证书目录（不改系统分区，卸载 / 重启即恢复）；
- *   除此之外以下「计划文本」只生成命令，**不自动执行** iptables / TPROXY 规则
- *   （0.2.0 的 mihomo 真内核只在 Root 模式下直开 /dev/tun；TPROXY 仅写入 tproxy-port，规则未执行）：
+ * - [applyTproxy] / [removeTproxy]（FEAT-193）：用户在 Root 模式显式开启 TPROXY 后，
+ *   内核就绪时经 su 下发 mangle 规则（本机 OUTPUT 打标 → 策略路由回 lo →
+ *   PREROUTING TPROXY 交 mihomo tproxy-port），关闭 / 断开时完整清理自建链；
+ *   与 Root 直开 /dev/tun 互斥（二选一，见 MihomoEngine 运行时配置生成）。
+ *   除系统 CA 与 TPROXY 外，以下「计划文本」只生成命令、不自动执行：
  *
  * 1. 系统级 CA 自动挂载（Magisk / KernelSU 模块）：
  *    - 证书需要同时覆盖 `/system/etc/security/cacerts/<hash>.0` 与
@@ -299,23 +302,142 @@ object RootManager {
         return out
     }
 
-    /** 生成 TPROXY 透明代理计划（需要 Root 模式 + TPROXY 开启，mihomo 监听 tproxy-port）。 */
-    fun buildTproxyPlan(tproxyPort: Int = 7893, mark: Int = 0x2024): List<String> {
-        return listOf(
-            "ip rule add fwmark $mark/0xffffffff lookup 2024",
-            "ip route add local default dev lo table 2024",
-            "iptables -t mangle -N QINGYU_TPROXY",
-            "iptables -t mangle -A QINGYU_TPROXY -d 0.0.0.0/8 -j RETURN",
-            "iptables -t mangle -A QINGYU_TPROXY -d 10.0.0.0/8 -j RETURN",
-            "iptables -t mangle -A QINGYU_TPROXY -d 127.0.0.0/8 -j RETURN",
-            "iptables -t mangle -A QINGYU_TPROXY -d 172.16.0.0/12 -j RETURN",
-            "iptables -t mangle -A QINGYU_TPROXY -d 192.168.0.0/16 -j RETURN",
-            "iptables -t mangle -A QINGYU_TPROXY -p tcp -j TPROXY --on-port $tproxyPort --tproxy-mark $mark/0xffffffff",
-            "iptables -t mangle -A QINGYU_TPROXY -p udp -j TPROXY --on-port $tproxyPort --tproxy-mark $mark/0xffffffff",
-            "iptables -t mangle -A OUTPUT -p tcp -j QINGYU_TPROXY",
-            "iptables -t mangle -A OUTPUT -p udp -j QINGYU_TPROXY",
-            "# 退出时：iptables -t mangle -D OUTPUT -j QINGYU_TPROXY; iptables -t mangle -F QINGYU_TPROXY; iptables -t mangle -X QINGYU_TPROXY",
-        )
+    // ---------------------------------------------------------------- TPROXY（FEAT-193）
+    // 本机流量路径：mangle OUTPUT 自建链给非 root、非私网目的的 TCP/UDP 打 fwmark，
+    // ip rule 把带标流量送进本地路由表（local default dev lo），回环进入
+    // mangle PREROUTING 后由 QINGYU_TPROXY 链的 TPROXY 目标交给 mihomo
+    // tproxy-port（IP_TRANSPARENT 监听）。TPROXY 目标只在 PREROUTING 有效，
+    // 不能直接挂 OUTPUT，故本机流量必须走「OUTPUT 打标 + PREROUTING 接管」。
+    // 内核以 root 运行，uid-owner 0 直接 RETURN 防出站回环；私网 / 回环目的不接管。
+    // 只处理 IPv4（iptables）；IPv6 流量不经此链接管，界面文案须如实说明。
+
+    /** TPROXY 接管链（挂 mangle PREROUTING）。 */
+    const val TPROXY_CHAIN = "QINGYU_TPROXY"
+
+    /** TPROXY 本机打标链（挂 mangle OUTPUT）。 */
+    const val TPROXY_OUTPUT_CHAIN = "QINGYU_TPROXY_OUT"
+
+    /** TPROXY fwmark（与策略路由表号同值，便于真机排查）。 */
+    const val TPROXY_MARK = 0x2024
+
+    /** TPROXY 策略路由表号。 */
+    const val TPROXY_TABLE = 2024
+
+    /** 私网 / 回环 / 保留目的网段：不接管，直接 RETURN。 */
+    private val tproxyBypassCidrs = listOf(
+        "0.0.0.0/8", "10.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16",
+        "100.64.0.0/10", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4",
+    )
+
+    /** TPROXY 下发 / 清理结果；[success] 只认退出码 0 且输出含成功标记。 */
+    data class TproxyResult(
+        val success: Boolean,
+        val detail: String,
+    )
+
+    /**
+     * 生成 TPROXY 规则计划（实际下发命令清单，供日志 / 单测核对；
+     * [applyTproxy] 执行的是 [buildTproxyApplyScript]，内容与此一致并带清理前置）。
+     */
+    fun buildTproxyPlan(tproxyPort: Int = 7893, mark: Int = TPROXY_MARK): List<String> {
+        require(tproxyPort in 1..65535) { "invalid tproxy port: $tproxyPort" }
+        val out = ArrayList<String>()
+        out.add("ip rule add fwmark $mark/0xffffffff lookup $TPROXY_TABLE")
+        out.add("ip route add local default dev lo table $TPROXY_TABLE")
+        out.add("iptables -t mangle -N $TPROXY_CHAIN")
+        out.add("iptables -t mangle -A $TPROXY_CHAIN -p tcp -m mark --mark $mark/0xffffffff -j TPROXY --on-port $tproxyPort --tproxy-mark $mark/0xffffffff")
+        out.add("iptables -t mangle -A $TPROXY_CHAIN -p udp -m mark --mark $mark/0xffffffff -j TPROXY --on-port $tproxyPort --tproxy-mark $mark/0xffffffff")
+        out.add("iptables -t mangle -A PREROUTING -p tcp -j $TPROXY_CHAIN")
+        out.add("iptables -t mangle -A PREROUTING -p udp -j $TPROXY_CHAIN")
+        out.add("iptables -t mangle -N $TPROXY_OUTPUT_CHAIN")
+        // 内核以 root 运行：其出站绝不能被再次接管（防回环）；已带标流量同样放行。
+        out.add("iptables -t mangle -A $TPROXY_OUTPUT_CHAIN -m owner --uid-owner 0 -j RETURN")
+        out.add("iptables -t mangle -A $TPROXY_OUTPUT_CHAIN -m mark --mark $mark/0xffffffff -j RETURN")
+        tproxyBypassCidrs.forEach { cidr ->
+            out.add("iptables -t mangle -A $TPROXY_OUTPUT_CHAIN -d $cidr -j RETURN")
+        }
+        out.add("iptables -t mangle -A $TPROXY_OUTPUT_CHAIN -p tcp -j MARK --set-mark $mark/0xffffffff")
+        out.add("iptables -t mangle -A $TPROXY_OUTPUT_CHAIN -p udp -j MARK --set-mark $mark/0xffffffff")
+        out.add("iptables -t mangle -A OUTPUT -p tcp -j $TPROXY_OUTPUT_CHAIN")
+        out.add("iptables -t mangle -A OUTPUT -p udp -j $TPROXY_OUTPUT_CHAIN")
+        return out
+    }
+
+    /**
+     * 生成 TPROXY 清理脚本（纯文本，可单测）：只删自建链与自加的策略路由，
+     * 每步容错（链不存在也成功），可重复执行；成功输出 QINGYU_TPROXY_REMOVED。
+     */
+    fun buildTproxyCleanupScript(mark: Int = TPROXY_MARK): String = buildString {
+        appendLine("iptables -t mangle -D OUTPUT -p tcp -j $TPROXY_OUTPUT_CHAIN 2>/dev/null || true")
+        appendLine("iptables -t mangle -D OUTPUT -p udp -j $TPROXY_OUTPUT_CHAIN 2>/dev/null || true")
+        appendLine("iptables -t mangle -D PREROUTING -p tcp -j $TPROXY_CHAIN 2>/dev/null || true")
+        appendLine("iptables -t mangle -D PREROUTING -p udp -j $TPROXY_CHAIN 2>/dev/null || true")
+        appendLine("iptables -t mangle -F $TPROXY_OUTPUT_CHAIN 2>/dev/null || true")
+        appendLine("iptables -t mangle -X $TPROXY_OUTPUT_CHAIN 2>/dev/null || true")
+        appendLine("iptables -t mangle -F $TPROXY_CHAIN 2>/dev/null || true")
+        appendLine("iptables -t mangle -X $TPROXY_CHAIN 2>/dev/null || true")
+        appendLine("while ip rule del fwmark $mark/0xffffffff lookup $TPROXY_TABLE 2>/dev/null; do :; done")
+        appendLine("ip route del local default dev lo table $TPROXY_TABLE 2>/dev/null || true")
+        // 复查：OUTPUT/PREROUTING 无 QINGYU 跳转且自建链已不存在，全过才报成功，
+        // 链删失败（如仍被引用）非零退出，不假报已清理。
+        appendLine("iptables -t mangle -S OUTPUT 2>/dev/null | grep -q QINGYU_TPROXY && { echo QINGYU_TPROXY_REMOVE_FAILED; exit 1; } || true")
+        appendLine("iptables -t mangle -S PREROUTING 2>/dev/null | grep -q QINGYU_TPROXY && { echo QINGYU_TPROXY_REMOVE_FAILED; exit 1; } || true")
+        appendLine("iptables -t mangle -S $TPROXY_CHAIN >/dev/null 2>&1 && { echo QINGYU_TPROXY_REMOVE_FAILED; exit 1; } || true")
+        appendLine("iptables -t mangle -S $TPROXY_OUTPUT_CHAIN >/dev/null 2>&1 && { echo QINGYU_TPROXY_REMOVE_FAILED; exit 1; } || true")
+        appendLine("echo QINGYU_TPROXY_REMOVED")
+    }.trimEnd()
+
+    /**
+     * 生成 TPROXY 下发脚本（纯文本，可单测）：先幂等清理旧链（防残留叠加），
+     * 再 set -e 逐条下发 [buildTproxyPlan]，任一步失败整脚本非零退出，
+     * 调用方据此回滚开关并清理部分规则；成功输出 QINGYU_TPROXY_APPLIED。
+     */
+    fun buildTproxyApplyScript(tproxyPort: Int = 7893, mark: Int = TPROXY_MARK): String = buildString {
+        appendLine(buildTproxyCleanupScript(mark).removeSuffix("echo QINGYU_TPROXY_REMOVED").trimEnd())
+        appendLine("set -e")
+        buildTproxyPlan(tproxyPort, mark).forEach { appendLine(it) }
+        appendLine("echo QINGYU_TPROXY_APPLIED")
+    }.trimEnd()
+
+    /** 判定 su 脚本结果（纯函数，可单测）：退出码 0 且含成功标记才算成功。 */
+    internal fun tproxyResult(exit: Int, output: String, marker: String, action: String): TproxyResult {
+        val success = exit == 0 && marker in output
+        val detail = if (success) {
+            "TPROXY $action 成功"
+        } else {
+            val tail = output.lineSequence().lastOrNull { it.isNotBlank() } ?: "su 无响应或已超时"
+            "TPROXY $action 失败（exit=$exit）：$tail"
+        }
+        return TproxyResult(success, detail)
+    }
+
+    /**
+     * 经 su 下发 TPROXY 规则。调用前须内核已就绪且 tproxy-port 在监听，
+     * 否则被接管流量会打到无监听端口；失败时自动清理部分规则再返回，
+     * 调用方必须回滚开关状态，不得展示假开启。
+     */
+    fun applyTproxy(tproxyPort: Int = 7893): TproxyResult {
+        val script = runCatching { buildTproxyApplyScript(tproxyPort) }
+            .getOrElse { return TproxyResult(false, "TPROXY 参数不合法：${it.message}") }
+        DiagLog.add("ROOT", "正在下发 TPROXY 规则（$TPROXY_CHAIN → 127.0.0.1:$tproxyPort，IPv4）…")
+        val (exit, output) = runSuResult(listOf("su", "-c", script), timeoutSeconds = 15)
+        val result = tproxyResult(exit, output, "QINGYU_TPROXY_APPLIED", "规则下发")
+        if (result.success) {
+            DiagLog.add("ROOT", "TPROXY 规则已下发：OUTPUT 打标 → PREROUTING $TPROXY_CHAIN → tproxy-port $tproxyPort（与 /dev/tun 互斥）")
+            return result
+        }
+        val cleanup = removeTproxy()
+        val detail = result.detail + if (cleanup.success) "；部分规则已清理" else "；部分规则清理未确认：${cleanup.detail}"
+        DiagLog.add("ROOT", detail)
+        return TproxyResult(false, detail)
+    }
+
+    /** 经 su 清理 TPROXY 自建链与策略路由（幂等，链不存在也算成功）。 */
+    fun removeTproxy(): TproxyResult {
+        val (exit, output) = runSuResult(listOf("su", "-c", buildTproxyCleanupScript()), timeoutSeconds = 15)
+        val result = tproxyResult(exit, output, "QINGYU_TPROXY_REMOVED", "规则清理")
+        DiagLog.add("ROOT", if (result.success) "TPROXY 规则已清理（$TPROXY_CHAIN / $TPROXY_OUTPUT_CHAIN / 策略路由表 $TPROXY_TABLE）" else result.detail)
+        return result
     }
 
     // ---------------------------------------------------------------- 系统 CA（MITM-155）

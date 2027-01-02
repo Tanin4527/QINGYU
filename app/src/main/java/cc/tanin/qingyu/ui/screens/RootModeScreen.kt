@@ -90,7 +90,7 @@ fun RootModeScreen(
                 Spacer(Modifier.height(10.dp))
                 CapabilityRow(
                     title = "Root",
-                    desc = "以更高权限运行，不占用系统 VPN。MITM HTTPS 解密、系统级 CA、透明代理与银行 / 支付绕过均为规划中功能，当前不可用。",
+                    desc = "以更高权限运行，不占用系统 VPN。默认由 mihomo 直开 /dev/tun 接管流量；也可开启 TPROXY 透明代理（IPv4，与 TUN 互斥，连接时下发 iptables 规则）。MITM HTTPS 解密、系统级 CA 与银行 / 支付绕过仍为规划中功能。",
                     current = isRoot,
                 )
             }
@@ -99,27 +99,35 @@ fun RootModeScreen(
         SectionHeader(title = "Root 模式选项")
         GlassGroup(modifier = Modifier.animateContentSize()) {
             Defaults.rootOptMeta.forEachIndexed { index, (key, label, sub) ->
-                val tproxyUnimplemented = key == "tproxy"
-                // UI-87：MITM / 系统 CA / 银行绕过与 TPROXY 统一规划中模板——
-                // 尚未实现（未实现）的选项一律「规划中」徽标 + 禁用 + 灰字，
+                // FEAT-193：TPROXY 已真接通，不再规划中；MITM / 系统 CA /
+                // 银行绕过仍未实现（尚未实现），保持「规划中」徽标 + 禁用 + 灰字，
                 // 开关视觉回左（不展示已保存的开启态，避免误以为已生效）。
-                val planned = key in setOf("mitm", "sysCa", "tproxy", "pinBypass")
+                val planned = key in setOf("mitm", "sysCa", "pinBypass")
+                val isTproxy = key == "tproxy"
+                val rootGranted = rootStatus?.available == true
+                // 无 Root 授权时 TPROXY 禁用并明示降级，不静默失败；
+                // 已开启时允许关闭（清理规则不依赖授权状态展示）。
+                val tproxyEnabled = isRoot && (rootGranted || o.tproxy)
                 val checked = if (planned) {
                     false
                 } else when (key) {
                     "mitm" -> o.mitm
                     "sysCa" -> o.sysCa
+                    "tproxy" -> o.tproxy
                     "pinBypass" -> o.pinBypass
                     else -> false
                 }
                 GlassRow(
                     title = label,
                     sub = when {
-                        tproxyUnimplemented -> "规划中：当前不可用，流量通过系统隧道转发"
+                        isTproxy && !isRoot -> "仅 Root 模式可用；免 Root 请走本机代理端口模式"
+                        isTproxy && !rootGranted && !o.tproxy ->
+                            "未获得 Root 授权，已禁用：先点下方「授权」，或走 /dev/tun 直开 TUN"
+                        isTproxy -> sub
                         planned -> "规划中：当前不可用 · $sub"
                         else -> "$sub · 暂仅保存配置"
                     },
-                    titleColor = if (isRoot && !planned) c.text else c.text3,
+                    titleColor = if (isRoot && !planned && (!isTproxy || tproxyEnabled)) c.text else c.text3,
                     showDivider = index < Defaults.rootOptMeta.lastIndex,
                     trailing = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -129,7 +137,7 @@ fun RootModeScreen(
                             }
                             QySwitch(
                                 checked = checked,
-                                enabled = isRoot && !planned,
+                                enabled = if (isTproxy) tproxyEnabled else isRoot && !planned,
                                 onCheckedChange = { onSetRootOpt(key, it) },
                             )
                         }
@@ -139,7 +147,7 @@ fun RootModeScreen(
         }
         Spacer(Modifier.height(6.dp))
         InfoNote(
-            if (isRoot) "上方 Root 模式选项均为规划中功能，当前不可用，开关已禁用；此前保存的开启设置不会生效。"
+            if (isRoot) "TPROXY 与 /dev/tun 互斥：开启后连接时下发 iptables 规则接管 IPv4 流量，关闭或断开即清理；切换开关后需断开重连才切换接管路径。其余选项仍为规划中，开关已禁用。"
             else "当前为免 Root 模式，以上选项不可用；切换到 Root 后将请求 Root 授权。"
         )
 

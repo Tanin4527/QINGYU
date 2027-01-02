@@ -10,6 +10,7 @@ import cc.tanin.qingyu.core.model.AppState
 import cc.tanin.qingyu.core.model.GeneralConfig
 import cc.tanin.qingyu.core.model.RunMode
 import cc.tanin.qingyu.core.model.TailscaleConfig
+import cc.tanin.qingyu.core.root.RootManager
 import cc.tanin.qingyu.core.vpn.PerAppProxyStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -95,6 +96,21 @@ object MihomoRuntime {
     private val _lastError = MutableStateFlow("")
     val lastError: StateFlow<String> = _lastError.asStateFlow()
 
+    /**
+     * FEAT-193：TPROXY iptables 规则是否已实际下发（以 su 脚本成功标记为准）。
+     * 开关的持久化状态在 AppState.rootOpts.tproxy；本标记只表示规则真实在生效，
+     * 关闭开关 / 断开连接时清理规则并置 false，绝不拿开关状态冒充已生效。
+     */
+    private val _tproxyApplied = MutableStateFlow(false)
+    val tproxyApplied: StateFlow<Boolean> = _tproxyApplied.asStateFlow()
+
+    /**
+     * FEAT-193：最近一次 TPROXY 下发失败原因（空 = 无失败）。引擎下发失败时写入，
+     * ViewModel 观察到后回滚 rootOpts.tproxy 开关并提示，避免假开启态。
+     */
+    private val _tproxyFailure = MutableStateFlow("")
+    val tproxyFailure: StateFlow<String> = _tproxyFailure.asStateFlow()
+
     private val _traffic = MutableStateFlow(TrafficSnapshot())
     val traffic: StateFlow<TrafficSnapshot> = _traffic.asStateFlow()
 
@@ -123,6 +139,14 @@ object MihomoRuntime {
 
     internal fun setError(message: String) {
         _lastError.value = message
+    }
+
+    internal fun setTproxyApplied(applied: Boolean) {
+        _tproxyApplied.value = applied
+    }
+
+    internal fun setTproxyFailure(message: String) {
+        _tproxyFailure.value = message
     }
 
     internal fun setApi(client: MihomoApiClient?) {
@@ -260,7 +284,12 @@ class MihomoEngine(private val context: Context) : CoreEngine {
         val root = state.runMode == RunMode.ROOT
         val ports = runtimePorts(state.general.wifiHttpPort, state.general.wifiSocks5Port)
         MihomoRuntime.setMixedPort(ports.httpPort)
-        val modeLabel = if (root) "Root · 直开 /dev/tun" else "免 Root · 本机代理端口 ${ports.label}"
+        val useTproxy = root && state.rootOpts.tproxy
+        val modeLabel = when {
+            useTproxy -> "Root · TPROXY 透明代理"
+            root -> "Root · 直开 /dev/tun"
+            else -> "免 Root · 本机代理端口 ${ports.label}"
+        }
         val dir = workDir
         if (!dir.exists() && !dir.mkdirs()) {
             return failBeforeStop("无法创建内核工作目录：${dir.absolutePath}", wasActive)
@@ -438,10 +467,11 @@ class MihomoEngine(private val context: Context) : CoreEngine {
                 )
             }
         }
-        if (root && state.rootOpts.tproxy) {
+        if (useTproxy) {
             DiagLog.add(
                 "ENGINE",
-                "Root TPROXY 尚未实现：不写入 tproxy-port、不执行任何 iptables 规则；Root 模式流量一律由 mihomo 直开 /dev/tun 接管（直开 TUN）"
+                "FEAT-193 Root TPROXY：配置写入 tproxy-port ${MihomoRuntime.TPROXY_PORT} 且不启用 tun（与 /dev/tun 互斥）；" +
+                    "内核就绪后经 su 下发 iptables ${RootManager.TPROXY_CHAIN} 链，下发失败将停止内核并回滚开关"
             )
         }
 
@@ -489,6 +519,16 @@ class MihomoEngine(private val context: Context) : CoreEngine {
             )
         }
 
+        // FEAT-193：本次不用 TPROXY 时，先清掉可能残留的 TPROXY 链（上次崩溃 /
+        // 进程被杀时规则可能还在），避免与 TUN 双重接管；已下发状态由
+        // stopInternal 清理，这里只处理标记外的残留。预检已通过、旧隧道即将
+        // 停止，此时清理不会误伤仍在运行的旧 TPROXY 连接。
+        if (!useTproxy && root && !MihomoRuntime.tproxyApplied.value) {
+            val cleaned = RootManager.removeTproxy()
+            if (!cleaned.success) {
+                DiagLog.add("ENGINE", "FEAT-193 清理残留 TPROXY 链未确认：${cleaned.detail}；继续以 /dev/tun 启动")
+            }
+        }
         if (wasActive) stopInternal()
         val promoted = runCatching {
             if (configFile.exists()) configFile.delete()
@@ -537,6 +577,22 @@ class MihomoEngine(private val context: Context) : CoreEngine {
                 lastError = MihomoRuntime.lastError.value.ifBlank { "内核进程启动失败（$label）" }
                 stopInternal(keepError = true)
             } else if (waitUntilReady(api, root, dir, modeLabel, label, ports)) {
+                // FEAT-193：内核就绪（tproxy-port 已监听）后才下发 iptables，
+                // 避免被接管流量打到无监听端口；下发失败不假装已连接——
+                // 停内核、记录失败原因供 ViewModel 回滚开关，并如实报错。
+                if (useTproxy) {
+                    val applied = RootManager.applyTproxy(MihomoRuntime.TPROXY_PORT)
+                    if (!applied.success) {
+                        MihomoRuntime.setTproxyApplied(false)
+                        MihomoRuntime.setTproxyFailure(applied.detail)
+                        stopInternal(keepError = true)
+                        runCatching { api.close() }
+                        MihomoRuntime.setApi(null)
+                        return fail("TPROXY 规则下发失败，已停止内核并回滚开关：${applied.detail}")
+                    }
+                    MihomoRuntime.setTproxyApplied(true)
+                    MihomoRuntime.setTproxyFailure("")
+                }
                 activeBinaryLabel = label
                 // TUN-108：就绪后才转正出站接口计划并监听物理网络切换（Wi-Fi ↔ 蜂窝）；
                 // 切网时重检接口、物理接口变了才带最新 state 重启内核刷新绑定。
@@ -1169,6 +1225,15 @@ class MihomoEngine(private val context: Context) : CoreEngine {
     private fun stopInternal(keepError: Boolean = false) {
         val wasRunning = active || appProcess != null || rootProcess != null
         active = false
+        // FEAT-193：断开 / 重启先撤 TPROXY 规则再停内核，避免流量被送往
+        // 正在退出的 tproxy-port；清理失败如实记日志，下次 Root 连接会重试清理。
+        if (MihomoRuntime.tproxyApplied.value) {
+            val removed = RootManager.removeTproxy()
+            MihomoRuntime.setTproxyApplied(false)
+            if (!removed.success) {
+                DiagLog.add("ENGINE", "FEAT-193 断开时清理 TPROXY 链未确认：${removed.detail}")
+            }
+        }
         // TUN-108：停止即注销切网回调并递增代次，已排队的切网重启不得在停止后复活内核；
         // 重连路径（start 内 stopInternal）成功后会重新注册并回填 lastStartState。
         startGeneration++
@@ -1386,7 +1451,19 @@ class MihomoEngine(private val context: Context) : CoreEngine {
                 "；排除虚拟接口=${outboundPlan.excludedVirtualInterfaces.joinToString(",").ifBlank { "无" }}" +
                 "；tun auto-detect-interface=${outboundPlan.autoDetectInterface}",
         )
-        if (state.runMode == RunMode.ROOT) {
+        if (state.runMode == RunMode.ROOT && state.rootOpts.tproxy) {
+            // FEAT-193：TPROXY 与 TUN 互斥——开启 TPROXY 时不启用 tun，
+            // 写 tproxy-port 监听，流量由 iptables QINGYU_TPROXY 链送入；
+            // 分应用代理（tun include/exclude-package）在 TPROXY 下不适用。
+            sb.append("# FEAT-193 TPROXY 透明代理（IPv4）：与 /dev/tun 互斥，tun 不启用\n")
+            sb.append("tun:\n")
+            sb.append("  enable: false\n")
+            sb.append("tproxy-port: ${MihomoRuntime.TPROXY_PORT}\n")
+            DiagLog.add(
+                "ENGINE",
+                "FEAT-193 运行时配置：tproxy-port ${MihomoRuntime.TPROXY_PORT} 已写入，tun enable=false（TPROXY/TUN 互斥）",
+            )
+        } else if (state.runMode == RunMode.ROOT) {
             // 保留自定义 YAML 里原有的 exclude-package，并强制补入轻羽自身包名（防自断联）
             // AUDIT：Root TUN 同样遵守「分应用代理」三态（PerAppProxyStore），与免 Root VpnService 同源规划；
             // 修改后需重新连接才会重新生成配置（与分应用代理页提示一致）。
@@ -1446,9 +1523,6 @@ class MihomoEngine(private val context: Context) : CoreEngine {
                     "Root TUN 分应用代理：exclude-package ${tunPackages.exclude.size} 个应用（含自身）"
                 },
             )
-            if (state.rootOpts.tproxy) {
-                sb.append("  # TPROXY（iptables）尚未实现：不写入 tproxy-port，Root 流量一律由 /dev/tun 接管\n")
-            }
         } else {
             sb.append("# 免 Root：不启用 tun（官方 Android 二进制在非 Root 下无法读取 /data/system/packages.xml 构建 TUN 规则）；\n")
             sb.append("# 本机代理监听 ${ports.label}（开启局域网共享时对外网卡可访问）。\n")

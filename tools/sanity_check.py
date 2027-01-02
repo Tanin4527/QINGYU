@@ -1217,7 +1217,7 @@ else:
 
 for needle in [
     "RuntimeGuardrails.applyRuntimeGuardrails", "RuntimeGuardrails.SELF_PACKAGE",
-    "exclude-package", "RuntimeGuardrails.versionDisplay", "TPROXY 尚未实现", "防呆护栏已注入",
+    "exclude-package", "RuntimeGuardrails.versionDisplay", "FEAT-193 Root TPROXY：配置写入 tproxy-port", "防呆护栏已注入",
     "mihomo 实际将加载",
 ]:
     if needle not in engine_text:
@@ -1266,9 +1266,9 @@ for needle in ["NotificationPermissionBanner", "RuntimeGuardrails.versionDisplay
     if needle not in settings_text:
         errors.append(f"SettingsScreen.kt 缺少（v0.3.2）：{needle}")
 root_screen_text = (ROOT / "app/src/main/java/cc/tanin/qingyu/ui/screens/RootModeScreen.kt").read_text(encoding="utf-8")
-for needle in ["未实现", "尚未实现", "tproxyUnimplemented"]:
+for needle in ["未实现", "尚未实现", "TPROXY 已真接通"]:
     if needle not in root_screen_text:
-        errors.append(f"RootModeScreen.kt 缺少（v0.3.2 TPROXY 诚实提示）：{needle}")
+        errors.append(f"RootModeScreen.kt 缺少（FEAT-193 TPROXY 真接通 / 其余规划中诚实提示）：{needle}")
 
 banner_file = ROOT / "app/src/main/java/cc/tanin/qingyu/ui/components/NotificationPermissionBanner.kt"
 if not banner_file.exists():
@@ -1282,8 +1282,8 @@ else:
 if not (ROOT / "app/src/main/java/cc/tanin/qingyu/ui/components/ConnectPreflightDialog.kt").exists():
     errors.append("缺少 ui/components/ConnectPreflightDialog.kt（v0.3.2 启动前防呆弹窗）")
 
-if "TPROXY 透明代理" not in (ROOT / "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt").read_text(encoding="utf-8") or "尚未接入" not in (ROOT / "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt").read_text(encoding="utf-8"):
-    errors.append("Defaults.kt 缺少（v0.3.2 TPROXY 诚实说明）：尚未接入")
+if "TPROXY 透明代理" not in (ROOT / "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt").read_text(encoding="utf-8") or "下发失败自动回滚开关" not in (ROOT / "app/src/main/java/cc/tanin/qingyu/core/model/Defaults.kt").read_text(encoding="utf-8"):
+    errors.append("Defaults.kt 缺少（FEAT-193 TPROXY 说明）：下发失败自动回滚开关")
 
 guardrails_test = ROOT / "app/src/test/java/cc/tanin/qingyu/GuardrailsTest.kt"
 if not guardrails_test.exists():
