@@ -224,6 +224,18 @@ jobs:
             return 0
           }
 
+          # 进阶质检第一批：把当前屏的 uiautomator 控件树 XML 落到 artifacts/ui/<name>.xml（供硬断言与事后复核）
+          dump_screen() {
+            local name="$1"
+            mkdir -p artifacts/ui
+            if dump_ui "artifacts/ui/${name}.xml"; then
+              echo "ui-dump ${name}: $(wc -c < "artifacts/ui/${name}.xml") bytes"
+              return 0
+            fi
+            echo "::warning::控件树落盘失败：${name}"
+            return 1
+          }
+
           # 清理系统弹窗（ANR「isn't responding」/「Close app」/「Wait」等，packages=android）：
           # 优先点 Close app，找不到就按返回键 / 菜单键收起，最多重试 6 次
           dismiss_system_dialogs() {
@@ -296,21 +308,25 @@ jobs:
 
           # 01 仪表盘（首页）
           shot 01-dashboard
+          dump_screen 01-dashboard || true
 
           # 01b 仪表盘滚到底部，核验悬浮底栏 84dp 安全留白（末项不被底栏遮挡）
           scroll_down
           shot 01b-dashboard-bottom
+          dump_screen 01b-dashboard-bottom || true
           scroll_up
 
           # 02 策略（底栏）
           tap_text "策略" || echo "::warning::未找到「策略」入口，截图可能停留在首页"
           sleep 1
           shot 02-policy
+          dump_screen 02-policy || true
 
           # 03 设置（底栏）
           tap_text "设置" || echo "::warning::未找到「设置」入口"
           sleep 1
           shot 03-settings
+          dump_screen 03-settings || true
 
           # 04 节点 / 05 规则集：NODES-140 后不在底栏，从仪表盘三联统计卡（节点 / 策略组 / 规则集）进入子页
           tap_text "仪表盘" || true
@@ -318,6 +334,7 @@ jobs:
           if tap_text "节点"; then
             sleep 1
             shot 04-nodes
+            dump_screen 04-nodes || true
             adb shell input keyevent 4
             sleep 2
           else
@@ -329,14 +346,23 @@ jobs:
           if tap_text "规则集" || tap_text "规则"; then
             sleep 1
             shot 05-rules
+            dump_screen 05-rules || true
             # 05b 规则页滚到底部，确认手势导航条留白（末项不被遮挡）
             scroll_down
             scroll_down
             shot 05b-rules-bottom
+            dump_screen 05b-rules-bottom || true
             adb shell input keyevent 4
             sleep 1
           else
             echo "::warning::未找到「规则集」入口，跳过 05-rules"
+          fi
+
+          # 进阶质检第一批：控件树 3 条基础硬断言（关键文案非空 / 底部元素不与手势条·底栏重叠 / 目标导航节点可点击）
+          # 任一失败 exit 1，让冒烟变红；控件树 XML 已落盘在 artifacts/ui/ 供复核
+          if ! python3 /tmp/ui_assert.py "$PKG" "$W" "$H" artifacts/ui; then
+            echo "::error::控件树硬断言失败（进阶质检第一批），详见上方 [ERROR] 与 artifacts/ui/*.xml"
+            exit 1
           fi
 
           # 掉帧报告（framestats 原始行 + 汇总）与末尾日志
@@ -352,10 +378,294 @@ jobs:
           } > artifacts/device-state.txt || true
 
           test -s artifacts/screens/01-dashboard.png
-          ls -lh artifacts artifacts/screens
+          ls -lh artifacts artifacts/screens artifacts/ui
           SMOKE_EOF
           chmod +x /tmp/ui-smoke.sh
           bash -n /tmp/ui-smoke.sh
+
+      # 每行缩进会被 YAML 块标量去掉，脚本内这里的 python 代码最终从第 0 列开始执行
+      - name: Write UI tree assertion script
+        run: |
+          cat > /tmp/ui_assert.py <<'ASSERT_EOF'
+          #!/usr/bin/env python3
+          # 进阶质检第一批（轻量版）：uiautomator dump 控件树 3 条基础硬断言
+          #   1) 关键文案非空：每个目标页面控件树可解析、包名正确、非空文案达标、关键文案确实出现在节点文本里
+          #   2) 底部元素不与手势条/底栏重叠：底栏 3 个导航项都在手势条安全区之上且互不重叠；
+          #      滚到底的页面末项文案底边不压手势条安全区（顶层页还不得高进悬浮底栏）
+          #   3) 目标导航节点可点击：底栏 Tab、首页统计卡、子页入口按钮等目标节点自身或其祖先可点击
+          import os
+          import re
+          import sys
+          import xml.etree.ElementTree as ET
+
+          if len(sys.argv) != 5:
+              print("usage: ui_assert.py <pkg> <screen_w> <screen_h> <ui_xml_dir>")
+              sys.exit(2)
+
+          PKG = sys.argv[1]
+          W = int(sys.argv[2])
+          H = int(sys.argv[3])
+          UI_DIR = sys.argv[4]
+
+          # 底部手势条安全区：Pixel 6 API 35 手势条约 63px，这里按屏高 2.5% 取（下限 48px）
+          GESTURE_SAFE = max(48, int(H * 0.025))
+          BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
+
+
+          class Node:
+              __slots__ = ("text", "desc", "clickable", "pkg", "bounds", "parent", "children")
+
+              def __init__(self, el, parent):
+                  self.text = (el.get("text") or "").strip()
+                  self.desc = (el.get("content-desc") or "").strip()
+                  self.clickable = el.get("clickable") == "true"
+                  self.pkg = el.get("package") or ""
+                  self.parent = parent
+                  self.children = []
+                  m = BOUNDS_RE.match(el.get("bounds") or "")
+                  self.bounds = tuple(map(int, m.groups())) if m else None
+
+
+          def load(name):
+              path = os.path.join(UI_DIR, name + ".xml")
+              if not os.path.exists(path) or os.path.getsize(path) == 0:
+                  return None
+              try:
+                  root = ET.parse(path).getroot()
+              except Exception:
+                  return None
+              nodes = []
+
+              def walk(el, parent):
+                  cur = parent
+                  if el.tag == "node":
+                      n = Node(el, parent)
+                      nodes.append(n)
+                      cur = n
+                  for ch in el:
+                      walk(ch, cur)
+
+              walk(root, None)
+              return nodes
+
+
+          def label(n):
+              return n.text or n.desc
+
+
+          def clickable_ancestor(n):
+              cur = n
+              while cur is not None:
+                  if cur.clickable:
+                      return cur
+                  cur = cur.parent
+              return None
+
+
+          def is_clickable(n):
+              # Compose 常把点击语义放在文字节点的父节点上：自身 / 祖先 / 后代任一可点击即算可点击
+              if clickable_ancestor(n):
+                  return True
+              stack = list(n.children)
+              while stack:
+                  c = stack.pop()
+                  if c.clickable:
+                      return True
+                  stack.extend(c.children)
+              return False
+
+
+          def intersect(a, b):
+              ax1, ay1, ax2, ay2 = a
+              bx1, by1, bx2, by2 = b
+              return min(ax2, bx2) > max(ax1, bx1) and min(ay2, by2) > max(ay1, by1)
+
+
+          failures = []
+          passes = []
+
+
+          def check(cond, msg):
+              if cond:
+                  passes.append(msg)
+                  print("[PASS] " + msg)
+              else:
+                  failures.append(msg)
+                  print("[ERROR] " + msg)
+              return cond
+
+
+          SCREENS = [
+              "01-dashboard",
+              "01b-dashboard-bottom",
+              "02-policy",
+              "03-settings",
+              "04-nodes",
+              "05-rules",
+              "05b-rules-bottom",
+          ]
+
+          KEY_TEXTS = {
+              "01-dashboard": ["轻羽", "连接开关", "仪表盘"],
+              "01b-dashboard-bottom": ["仪表盘"],
+              "02-policy": ["策略", "全部测速", "策略组"],
+              "03-settings": ["设置", "常用连接", "通用参数"],
+              "04-nodes": ["所有节点", "本地节点", "全部测速"],
+              "05-rules": ["规则", "分流规则", "Final"],
+              "05b-rules-bottom": ["路由命中测试"],
+          }
+
+          TOP_LEVEL = ["01-dashboard", "01b-dashboard-bottom", "02-policy", "03-settings"]
+          SCROLLED_BOTTOM = ["01b-dashboard-bottom", "05b-rules-bottom"]
+          TABS = ["仪表盘", "策略", "设置"]
+
+          loaded = {}
+
+          # ---- 断言 1：关键文案非空 ----
+          for name in SCREENS:
+              nodes = load(name)
+              loaded[name] = nodes
+              if not check(nodes is not None, "[1] {}: 控件树 XML 已落盘且可解析".format(name)):
+                  continue
+              app_nodes = [n for n in nodes if n.pkg == PKG]
+              text_nodes = [n for n in app_nodes if label(n)]
+              check(len(app_nodes) >= 5 and len(text_nodes) >= 5,
+                    "[1] {}: 控件树非空（app 节点 {} 个，非空文案 {} 条）".format(name, len(app_nodes), len(text_nodes)))
+              blob = "\n".join("{}\n{}".format(n.text, n.desc) for n in app_nodes)
+              for kw in KEY_TEXTS[name]:
+                  check(kw in blob, "[1] {}: 关键文案非空/可见「{}」".format(name, kw))
+
+
+          # ---- 底栏 3 个导航项（只在含底栏的顶层页面检查）----
+          def nav_items(nodes):
+              items = {}
+              for tab in TABS:
+                  cands = [n for n in nodes if n.pkg == PKG and label(n) == tab
+                           and n.bounds and (n.bounds[1] + n.bounds[3]) / 2 > H * 0.72]
+                  cand = None
+                  for n in cands:
+                      if clickable_ancestor(n):
+                          cand = n
+                          break
+                  if cand is None and cands:
+                      cand = cands[0]
+                  if cand is not None:
+                      box = clickable_ancestor(cand)
+                      items[tab] = (cand, box.bounds if box is not None else cand.bounds)
+              return items
+
+
+          # ---- 断言 2：底部元素不与手势条/底栏重叠 ----
+          for name in TOP_LEVEL:
+              nodes = loaded.get(name)
+              if not nodes:
+                  check(False, "[2] {}: 缺少控件树，无法检查底栏几何".format(name))
+                  continue
+              items = nav_items(nodes)
+              for tab in TABS:
+                  if not check(tab in items, "[2] {}: 底栏导航项「{}」存在".format(name, tab)):
+                      continue
+                  node, box = items[tab]
+                  check(node.bounds is not None and node.bounds[3] <= H - GESTURE_SAFE,
+                        "[2] {}: 底栏「{}」文案底边 {}px 未进入手势条安全区（≤{}px）".format(
+                            name, tab, node.bounds[3] if node.bounds else "?", H - GESTURE_SAFE))
+                  check(box is not None and box[3] <= H - GESTURE_SAFE and box[2] <= W and box[1] >= 0,
+                        "[2] {}: 底栏「{}」点击区 {} 位于屏幕内且不压手势条（底边 ≤{}px）".format(
+                            name, tab, box, H - GESTURE_SAFE))
+              boxes = [(t, items[t][1]) for t in TABS if t in items]
+              overlap = []
+              for i in range(len(boxes)):
+                  for j in range(i + 1, len(boxes)):
+                      if boxes[i][1] and boxes[j][1] and intersect(boxes[i][1], boxes[j][1]):
+                          overlap.append((boxes[i][0], boxes[j][0]))
+              check(not overlap, "[2] {}: 底栏导航项互不重叠{}".format(
+                  name, "（重叠：{}）".format(overlap) if overlap else ""))
+
+          # ---- 断言 2 续：滚到底的页面，末项不与手势条 / 悬浮底栏重叠 ----
+          for name in SCROLLED_BOTTOM:
+              nodes = loaded.get(name)
+              if not nodes:
+                  continue
+              app_nodes = [n for n in nodes if n.pkg == PKG]
+              items = nav_items(nodes) if name in TOP_LEVEL else {}
+              nav_labels = set(TABS) if items else set()
+              content = []
+              for n in app_nodes:
+                  if not n.bounds or not label(n) or label(n) in nav_labels:
+                      continue
+                  x1, y1, x2, y2 = n.bounds
+                  if y1 >= H or y2 <= 0:
+                      continue
+                  content.append(n)
+              check(len(content) > 0, "[2] {}: 滚到底后仍能读到内容文本节点 {} 条".format(name, len(content)))
+              if content:
+                  max_bottom = max(n.bounds[3] for n in content)
+                  check(max_bottom <= H - GESTURE_SAFE,
+                        "[2] {}: 滚到底后末项文本底边 {}px 不压手势条/导航栏安全区（≤{}px）".format(
+                            name, max_bottom, H - GESTURE_SAFE))
+                  if items:
+                      nav_top = min(item[1][1] for item in items.values() if item[1])
+                      check(max_bottom <= nav_top,
+                            "[2] {}: 滚到底后末项文本底边 {}px 不高进悬浮底栏（底栏顶 {}px）".format(
+                                name, max_bottom, nav_top))
+
+
+          # ---- 断言 3：目标导航节点可点击 ----
+          def find_label_nodes(nodes, text, exact=True, y_min=0, y_max=None):
+              res = []
+              for n in nodes:
+                  if n.pkg != PKG or not n.bounds:
+                      continue
+                  val = label(n)
+                  hit = (val == text) if exact else (text in val)
+                  if not hit:
+                      continue
+                  cy = (n.bounds[1] + n.bounds[3]) / 2
+                  if cy < y_min or (y_max is not None and cy > y_max):
+                      continue
+                  res.append(n)
+              return res
+
+
+          for name in TOP_LEVEL:
+              nodes = loaded.get(name)
+              if not nodes:
+                  continue
+              items = nav_items(nodes)
+              for tab in TABS:
+                  node, _ = items.get(tab, (None, None))
+                  check(node is not None and is_clickable(node),
+                        "[3] {}: 底栏导航「{}」节点可点击".format(name, tab))
+
+          nodes = loaded.get("01-dashboard")
+          if nodes:
+              for txt, desc in [("节点", "首页统计卡「节点」可点进节点子页"),
+                                ("分流规则", "首页统计卡「分流规则」可点进规则子页")]:
+                  cands = find_label_nodes(nodes, txt, exact=True, y_min=H * 0.4, y_max=H * 0.72)
+                  check(any(is_clickable(n) for n in cands),
+                        "[3] 01-dashboard: {}（匹配 {} 个节点）".format(desc, len(cands)))
+
+          nodes = loaded.get("04-nodes")
+          if nodes:
+              cands = find_label_nodes(nodes, "添加节点或订阅", exact=True)
+              check(any(is_clickable(n) for n in cands),
+                    "[3] 04-nodes: 顶栏「添加节点或订阅」入口节点可点击（匹配 {} 个节点）".format(len(cands)))
+
+          nodes = loaded.get("05-rules")
+          if nodes:
+              cands = find_label_nodes(nodes, "+ 规则", exact=True)
+              check(any(is_clickable(n) for n in cands),
+                    "[3] 05-rules: 顶栏「+ 规则」节点可点击（匹配 {} 个节点）".format(len(cands)))
+
+          print("")
+          print("控件树硬断言完成：通过 {} 条，失败 {} 条".format(len(passes), len(failures)))
+          if failures:
+              for msg in failures:
+                  print("[FAILED] " + msg)
+              sys.exit(1)
+          print("ALL UI TREE ASSERTIONS PASSED")
+          ASSERT_EOF
+          python3 -m py_compile /tmp/ui_assert.py
 
       # reactivecircus/android-emulator-runner 会把 script 按行拆开、每行单独 sh -c 执行，
       # 多行 shell 变量 / 函数 / heredoc 必须在上一动作步骤写成脚本文件，这里只执行那一个文件。
