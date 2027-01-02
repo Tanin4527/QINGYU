@@ -153,6 +153,8 @@ class RootManagerDetectTest {
         assertTrue(plan.any { it.contains("-A ${RootManager.TPROXY_OUTPUT_CHAIN} -m owner --uid-owner 0 -j RETURN") })
         assertTrue(plan.any { it.contains("-d 127.0.0.0/8 -j RETURN") })
         assertTrue(plan.any { it.contains("-d 192.168.0.0/16 -j RETURN") })
+        // CGNAT/Tailscale 内层流量豁免，防打标送 mihomo 断远控
+        assertTrue(plan.any { it.contains("-d 100.64.0.0/10 -j RETURN") })
         assertTrue(plan.any { it.contains("-A ${RootManager.TPROXY_OUTPUT_CHAIN} -p tcp -j MARK") })
         assertTrue(plan.any { it.contains("-A ${RootManager.TPROXY_OUTPUT_CHAIN} -p udp -j MARK") })
         assertTrue(plan.contains("iptables -t mangle -A OUTPUT -p tcp -j ${RootManager.TPROXY_OUTPUT_CHAIN}"))
@@ -171,6 +173,12 @@ class RootManagerDetectTest {
         assertTrue(script.contains("ip rule del fwmark"))
         assertTrue(script.contains("ip route del local default dev lo table ${RootManager.TPROXY_TABLE}"))
         assertTrue(script.trimEnd().endsWith("echo QINGYU_TPROXY_REMOVED"))
+        // 清理后复查：跳转/自建链残留时非零退出，不无条件报成功
+        assertTrue(script.contains("-S OUTPUT") && script.contains("grep -q QINGYU_TPROXY"))
+        assertTrue(script.contains("-S PREROUTING"))
+        assertTrue(script.contains("-S ${RootManager.TPROXY_CHAIN}"))
+        assertTrue(script.contains("-S ${RootManager.TPROXY_OUTPUT_CHAIN}"))
+        assertTrue(script.contains("QINGYU_TPROXY_REMOVE_FAILED; exit 1"))
         // 每步容错：链不存在时重复清理也成功
         assertTrue(script.lineSequence().filter { it.isNotBlank() && !it.startsWith("echo") }
             .all { "|| true" in it || it.startsWith("while ") })

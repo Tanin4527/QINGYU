@@ -1228,7 +1228,9 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
                 if (wasApplied) {
                     viewModelScope.launch {
                         val removed = withContext(Dispatchers.IO) { RootManager.removeTproxy() }
-                        if (!removed.success) {
+                        if (removed.success) {
+                            MihomoRuntime.setTproxyApplied(false)
+                        } else {
                             addLog("ROOT", "TPROXY 关闭时清理规则未确认：${removed.detail}")
                             showToast("TPROXY 已关闭，但规则清理未确认：${removed.detail}")
                         }

@@ -326,7 +326,7 @@ object RootManager {
     /** 私网 / 回环 / 保留目的网段：不接管，直接 RETURN。 */
     private val tproxyBypassCidrs = listOf(
         "0.0.0.0/8", "10.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16",
-        "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4",
+        "100.64.0.0/10", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4",
     )
 
     /** TPROXY 下发 / 清理结果；[success] 只认退出码 0 且输出含成功标记。 */
@@ -378,6 +378,12 @@ object RootManager {
         appendLine("iptables -t mangle -X $TPROXY_CHAIN 2>/dev/null || true")
         appendLine("while ip rule del fwmark $mark/0xffffffff lookup $TPROXY_TABLE 2>/dev/null; do :; done")
         appendLine("ip route del local default dev lo table $TPROXY_TABLE 2>/dev/null || true")
+        // 复查：OUTPUT/PREROUTING 无 QINGYU 跳转且自建链已不存在，全过才报成功，
+        // 链删失败（如仍被引用）非零退出，不假报已清理。
+        appendLine("iptables -t mangle -S OUTPUT 2>/dev/null | grep -q QINGYU_TPROXY && { echo QINGYU_TPROXY_REMOVE_FAILED; exit 1; } || true")
+        appendLine("iptables -t mangle -S PREROUTING 2>/dev/null | grep -q QINGYU_TPROXY && { echo QINGYU_TPROXY_REMOVE_FAILED; exit 1; } || true")
+        appendLine("iptables -t mangle -S $TPROXY_CHAIN >/dev/null 2>&1 && { echo QINGYU_TPROXY_REMOVE_FAILED; exit 1; } || true")
+        appendLine("iptables -t mangle -S $TPROXY_OUTPUT_CHAIN >/dev/null 2>&1 && { echo QINGYU_TPROXY_REMOVE_FAILED; exit 1; } || true")
         appendLine("echo QINGYU_TPROXY_REMOVED")
     }.trimEnd()
 
