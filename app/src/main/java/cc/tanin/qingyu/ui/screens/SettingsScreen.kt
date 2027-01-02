@@ -167,7 +167,7 @@ fun SettingsScreen(
     // 从分应用代理页改完模式/勾选返回即刷新，不再显示旧示例开关的排除计数。
     val perAppProxy = PerAppProxyStore.load(context)
     val perAppProxySub = when (perAppProxy.mode) {
-        PerAppProxyMode.OFF -> "已关闭 · 黑白名单三态"
+        PerAppProxyMode.OFF -> "三态模式：代理 / 直连 / 绕过（当前未启用）"
         PerAppProxyMode.BYPASS -> "绕过勾选（黑名单）· 已勾选 ${perAppProxy.packages.size} 个应用"
         PerAppProxyMode.PROXY_ONLY -> "仅代理勾选（白名单）· 已勾选 ${perAppProxy.packages.size} 个应用"
     }
@@ -394,7 +394,7 @@ fun SettingsScreen(
             )
         }
 
-        InfoNote("轻羽 ${Defaults.APP_VERSION}")
+        InfoNote("轻羽 v${Defaults.APP_VERSION}")
     }
 
 }
@@ -420,8 +420,9 @@ private fun SettingsHeroCard(
     val thumbShape = RoundedCornerShape(14.dp)
     val isRoot = state.runMode == RunMode.ROOT
     val remoteOnline = state.remoteEnabled && RemoteRuntime.isConfigured(state) && remoteState.online
-    // v0.3.2：以二进制 GET /version 自报为准；未运行时才展示内置构建资产标签
-    val coreVersionText = RuntimeGuardrails.versionDisplay(engineVersion, MihomoRuntime.BUNDLED_CORE_VERSION)
+    // v0.3.2：以二进制 GET /version 自报为准；未运行时才展示内置构建资产标签。
+    // UI-188：界面文案统一称「内置内核」，不再把构建期叫法露给用户（见 settingsCoreVersionLabel）。
+    val coreVersionText = settingsCoreVersionLabel(engineVersion, MihomoRuntime.BUNDLED_CORE_VERSION)
 
     Column(
         modifier = Modifier
@@ -454,7 +455,7 @@ private fun SettingsHeroCard(
                             .padding(horizontal = 8.dp, vertical = 2.dp),
                     ) {
                         Text(
-                            text = Defaults.APP_VERSION,
+                            text = "v${Defaults.APP_VERSION}",
                             color = c.text2,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -463,7 +464,7 @@ private fun SettingsHeroCard(
                 }
                 Spacer(Modifier.height(3.dp))
                 Text(
-                    text = "内核 $coreVersionText",
+                    text = coreVersionText,
                     color = c.text2,
                     fontSize = 12.5.sp,
                     maxLines = 1,
@@ -533,6 +534,22 @@ internal fun remoteSubtitle(state: AppState, rs: RemoteRuntime.State): String = 
     !state.remoteEnabled -> "应用远程已关闭（默认）· 需自行填写中继与 Token"
     !RemoteRuntime.isConfigured(state) -> "应用远程已开启 · 未配置，请填写 Relay URL 与 Device Token"
     else -> "应用远程已开启 · ${RemoteRuntime.statusLabel(state, rs)}"
+}
+
+/**
+ * UI-188：设置页身份卡内核行文案。以 [RuntimeGuardrails.versionDisplay] 的诚实口径为准
+ * （二进制 /version 自报优先），仅把界面叫法统一为「内置内核」：
+ * 未运行 →「内置内核 vX」；自报与内置不一致 →「内核 vA（内置内核 vX）」；
+ * 一致 →「内核 vX」；无内置标签且未运行 →「内核未运行」。
+ * RuntimeGuardrails 本体与其余调用方不在本单白名单内，由维护者另单统一。
+ */
+internal fun settingsCoreVersionLabel(engineVersion: String, bundledVersion: String): String {
+    val display = RuntimeGuardrails.versionDisplay(engineVersion, bundledVersion)
+    return when {
+        display == "内核未运行" -> display
+        display.startsWith("构建资产 ") -> "内置内核 ${display.removePrefix("构建资产 ")}"
+        else -> "内核 ${display.replace("（构建资产 ", "（内置内核 ")}"
+    }
 }
 
 internal fun updateSubtitle(state: UpdateUiState): String = when (state) {
