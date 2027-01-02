@@ -811,6 +811,17 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
         return if (changed) state.copy(nodes = nodes) else state
     }
 
+    /** FIX-190：节点身份（id + name + builtin）是否变化；ms 等展示字段变化返回 false。 */
+    private fun nodeIdentityChanged(before: List<NodeItem>, after: List<NodeItem>): Boolean {
+        if (before === after) return false
+        if (before.size != after.size) return true
+        return before.indices.any { i ->
+            val a = before[i]
+            val b = after[i]
+            a !== b && (a.id != b.id || a.name != b.name || a.builtin != b.builtin)
+        }
+    }
+
     private fun mutate(transform: (AppState) -> AppState) {
         // 原子读改写：updateAndGet 内部用 CAS 循环，并发调用不会互相覆盖丢失更新。
         // transform 必须无副作用（CAS 冲突时可能被重复执行）。
@@ -833,10 +844,15 @@ class QingyuViewModel(application: Application) : AndroidViewModel(application) 
             _testNotice.value = null
         }
         // v0.3.2：档案 / 节点 / 策略组 / 订阅变化时刷新「当前内核档案」横幅
+        // FIX-190：节点只比身份（id + name + builtin），不比整表。此前测速逐个回写
+        // ms 也算「节点变化」，每个节点都触发一次 refreshCoreProfileInfo（IO 线程
+        // YAML 合并 + 审计 + 两次内核 HTTP 请求），回写后又以新横幅对象触发节点页
+        // 整屏重组；全部测速时形成重组 / 请求风暴。ms 等展示字段变化不影响横幅
+        // 口径（档案名 / 节点数 / 是否一致），无需刷新。
         if (next.useCustomYaml != current.useCustomYaml ||
             next.customYamlProfileId != current.customYamlProfileId ||
             next.customYamlName != current.customYamlName ||
-            next.nodes != current.nodes ||
+            nodeIdentityChanged(current.nodes, next.nodes) ||
             next.groups != current.groups ||
             next.subs != current.subs
         ) {
