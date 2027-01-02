@@ -18,6 +18,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -158,6 +159,19 @@ fun RootModeScreen(
                 sub = rootStatus?.detail ?: "点击后将弹出 Root 授权提示（最长等待 30 秒）",
                 showDivider = false,
                 trailing = { TopActionButton(text = "授权", onClick = onCheckRoot) },
+            )
+        }
+        // FIX-197：授权被拒 / 超时且可能未弹窗时，给出当前包名与 UID 并引导
+        // 手动开启（卸载重装后 UID 变化，旧授权记录对新 UID 不生效）。
+        val failure = rootStatus?.failure
+        if (rootStatus?.available == false &&
+            (failure == RootManager.RootFailure.DENIED || failure == RootManager.RootFailure.TIMEOUT)
+        ) {
+            Spacer(Modifier.height(6.dp))
+            InfoNote(
+                "若未弹出授权窗口：当前包名 ${LocalContext.current.packageName}，UID ${android.os.Process.myUid()}。" +
+                    "卸载重装后 UID 会变化，旧授权记录不生效（可删除旧条目）。" +
+                    "请打开 Magisk → 超级用户，找到轻羽手动开启授权（KernelSU / APatch 在其超级用户 / 授权管理中开启），然后再点「授权」。",
             )
         }
         Spacer(Modifier.height(6.dp))

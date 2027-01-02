@@ -31,11 +31,15 @@ import java.util.concurrent.TimeUnit
  */
 object RootManager {
 
+    /** FIX-197：Root 授权失败分类，界面据此给人话引导（如未弹窗时手动开启）。 */
+    enum class RootFailure { NONE, DENIED, TIMEOUT, SU_MISSING, UNKNOWN }
+
     data class RootStatus(
         val available: Boolean,
         val manager: String,
         val suPath: String,
         val detail: String,
+        val failure: RootFailure = RootFailure.NONE,
     )
 
     /** UI-110：Magisk 安装目录；su 不在 PATH / 版本输出为空时靠它识别 Magisk。 */
@@ -95,7 +99,8 @@ object RootManager {
         val found = suPaths.firstOrNull { path -> runCatching { java.io.File(path).exists() }.getOrDefault(false) }
         val versionOut = runSu(listOf("su", "-v"), timeoutSeconds = 2)
         val versionCodeOut = runSu(listOf("su", "-V"), timeoutSeconds = 2)
-        val idOut = runSu(listOf("su", "-c", "id"), timeoutSeconds = 2)
+        val idResult = runSuDetailed(listOf("su", "-c", "id"), timeoutSeconds = 2)
+        val idOut = idResult.output
         val hasId = idOut.contains("uid=0")
         val available = hasId || versionOut.isNotBlank()
 
@@ -118,7 +123,9 @@ object RootManager {
             else -> "未检测到可用的 su（Magisk / KernelSU / APatch 均未响应）"
         }
         DiagLog.add("ROOT", "su 检测：$detail")
-        return RootStatus(available, manager, found ?: "su", detail)
+        val failure = if (hasId) RootFailure.NONE
+            else classifyRootFailure(idResult.exit, idOut, idResult.timedOut, idResult.launchFailed)
+        return RootStatus(available, manager, found ?: "su", detail, failure)
     }
 
     /**
@@ -127,10 +134,17 @@ object RootManager {
      * 只有输出里出现 `uid=0` 才算授权成功；被拒绝 / 超时 / 无 su 都会如实返回 available=false 与原因。
      * 切换到 Root 模式、以 Root 模式启动应用、以及 Root 模式连接前都会调用它。
      */
-    fun requestRoot(): RootStatus {
+    // FIX-197：并发多次请求 su（切模式 / 启动 / 连接前）会让 Magisk 把后到请求
+    // 静默拒绝甚至记为拒绝；串行化后后到者等首个完成，已授权时立即 uid=0 返回。
+    private val requestLock = Any()
+
+    fun requestRoot(): RootStatus = synchronized(requestLock) { requestRootLocked() }
+
+    private fun requestRootLocked(): RootStatus {
         DiagLog.add("ROOT", "正在请求 Root 授权（su -c id，请留意 Magisk / KernelSU 弹窗）…")
         val found = suPaths.firstOrNull { path -> runCatching { java.io.File(path).exists() }.getOrDefault(false) }
-        val idOut = runSu(listOf("su", "-c", "id"), timeoutSeconds = 30)
+        val idResult = runSuDetailed(listOf("su", "-c", "id"), timeoutSeconds = 30)
+        val idOut = idResult.output
         val granted = idOut.contains("uid=0")
         val versionOut = if (granted) runSu(listOf("su", "-v"), timeoutSeconds = 5) else ""
         val versionCodeOut = if (granted) runSu(listOf("su", "-V"), timeoutSeconds = 5) else ""
@@ -151,11 +165,55 @@ object RootManager {
         } else if (granted) {
             "已获得 Root 权限（$manager${if (versionOut.isNotBlank()) " · ${versionOut.lineSequence().first()}" else ""}）"
         } else {
-            val reason = idOut.lineSequence().firstOrNull { it.isNotBlank() } ?: "su 无响应或已超时"
-            "Root 授权未通过：$reason"
+            rootFailureDetail(
+                classifyRootFailure(idResult.exit, idOut, idResult.timedOut, idResult.launchFailed),
+                idOut,
+            )
         }
         DiagLog.add("ROOT", "Root 授权结果：$detail")
-        return RootStatus(granted, manager, found ?: "su", detail)
+        val failure = if (granted) RootFailure.NONE
+            else classifyRootFailure(idResult.exit, idOut, idResult.timedOut, idResult.launchFailed)
+        return RootStatus(granted, manager, found ?: "su", detail, failure)
+    }
+
+    /**
+     * FIX-197：把 su 失败归类（纯函数，可 JVM 单测）。卸载重装后 UID 变化、
+     * 旧授权记录失效时 Magisk 常直接回 Permission denied 而不弹窗，须与
+     * 超时（弹窗未及时确认）、无 su 区分开，界面才能给对引导。
+     */
+    internal fun classifyRootFailure(
+        exit: Int,
+        output: String,
+        timedOut: Boolean = false,
+        launchFailed: Boolean = false,
+    ): RootFailure {
+        if (output.contains("uid=0")) return RootFailure.NONE
+        if (timedOut) return RootFailure.TIMEOUT
+        val text = output.lowercase()
+        return when {
+            launchFailed || "no such file" in text || "not found" in text ||
+                "cannot execute" in text -> RootFailure.SU_MISSING
+            "permission denied" in text || "not allowed" in text ||
+                "access denied" in text || "permission not granted" in text -> RootFailure.DENIED
+            else -> RootFailure.UNKNOWN
+        }
+    }
+
+    /** FIX-197：失败分类对应的人话说明（纯函数）；保留 su 原始尾行便于排查。 */
+    internal fun rootFailureDetail(failure: RootFailure, rawOutput: String): String {
+        val raw = rawOutput.lineSequence().lastOrNull { it.isNotBlank() }?.trim()
+        val base = when (failure) {
+            RootFailure.DENIED ->
+                "Root 授权被拒绝：若未弹出授权窗口，可能是卸载重装后 UID 变化、旧授权记录已失效。" +
+                    "请打开 Magisk → 超级用户，手动为轻羽开启授权（KernelSU / APatch 在其超级用户 / 授权管理中开启），再点「授权」"
+            RootFailure.TIMEOUT ->
+                "Root 授权超时：授权窗口可能未及时确认，或未弹窗。" +
+                    "请打开 Magisk → 超级用户，手动为轻羽开启授权（KernelSU / APatch 在其超级用户 / 授权管理中开启），再点「授权」"
+            RootFailure.SU_MISSING -> "未找到可用的 su：请确认已安装 Magisk / KernelSU / APatch 且 su 未被隐藏"
+            RootFailure.UNKNOWN -> "Root 授权未通过"
+            RootFailure.NONE -> "已获得 Root 权限"
+        }
+        return if (raw.isNullOrBlank() || raw in base) base else "$base（su 输出：$raw）"
     }
 
     /**
@@ -262,28 +320,64 @@ object RootManager {
     private fun runSu(cmd: List<String>, timeoutSeconds: Long = 2): String =
         runSuResult(cmd, timeoutSeconds).second
 
+    /** su 执行明细：退出码、合并后的 stdout+stderr、是否超时、是否根本没启动起来。 */
+    private data class SuResult(
+        val exit: Int,
+        val output: String,
+        val timedOut: Boolean = false,
+        val launchFailed: Boolean = false,
+    )
+
+    /**
+     * FIX-197：清理传给 su 的环境（纯函数，可单测）。应用进程继承的
+     * LD_LIBRARY_PATH / LD_PRELOAD / CLASSPATH 等变量带进 su 子进程可能让
+     * Magisk 静默拒绝或加载异常；只保留系统 PATH，其余敏感变量一律剔除。
+     */
+    internal fun cleanSuEnvironment(env: MutableMap<String, String>) {
+        listOf("LD_LIBRARY_PATH", "LD_PRELOAD", "CLASSPATH")
+            .forEach { env.remove(it) }
+        env["PATH"] = "/system/bin:/system/xbin:/sbin:/su/bin:/data/adb/magisk:/data/adb/ksu/bin:/data/adb/ap/bin"
+    }
+
     /** 同 [runSu]，但同时返回退出码（超时 / 启动失败为 -1）。 */
     private fun runSuResult(cmd: List<String>, timeoutSeconds: Long = 2): Pair<Int, String> {
-        return runCatching {
-            val process = ProcessBuilder(cmd).redirectErrorStream(true).start()
-            val output = StringBuilder()
-            val drain = Thread {
-                runCatching {
-                    process.inputStream.bufferedReader().use { reader ->
-                        reader.forEachLine { line -> output.appendLine(line) }
-                    }
+        val result = runSuDetailed(cmd, timeoutSeconds)
+        return result.exit to result.output
+    }
+
+    private fun runSuDetailed(cmd: List<String>, timeoutSeconds: Long = 2): SuResult {
+        val process = try {
+            val builder = ProcessBuilder(cmd).redirectErrorStream(true)
+            cleanSuEnvironment(builder.environment())
+            builder.start()
+        } catch (e: Exception) {
+            // su 不存在 / 不可执行：与「被拒绝」分开标记，界面引导才准确
+            return SuResult(-1, e.message.orEmpty(), launchFailed = true)
+        }
+        // su -c 不读 stdin；立即关闭，避免 Magisk 端等输入而迟迟不弹窗/不返回
+        runCatching { process.outputStream.close() }
+        val output = StringBuilder()
+        val drain = Thread {
+            runCatching {
+                process.inputStream.bufferedReader().use { reader ->
+                    reader.forEachLine { line -> synchronized(output) { output.appendLine(line) } }
                 }
             }
-            drain.isDaemon = true
-            drain.start()
-            val finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
-            if (!finished) {
-                process.destroy()
-                return@runCatching -1 to ""
-            }
+        }
+        drain.isDaemon = true
+        drain.start()
+        val finished = runCatching { process.waitFor(timeoutSeconds, TimeUnit.SECONDS) }
+            .getOrDefault(false)
+        if (!finished) {
+            process.destroy()
+            runCatching { process.waitFor(1, TimeUnit.SECONDS) }
+            if (process.isAlive) process.destroyForcibly()
             drain.join(800)
-            process.exitValue() to output.toString().trim()
-        }.getOrDefault(-1 to "")
+            // 超时也保留已捕捉的 stderr（如 Permission denied），供失败分类
+            return SuResult(-1, synchronized(output) { output.toString().trim() }, timedOut = true)
+        }
+        drain.join(800)
+        return SuResult(process.exitValue(), synchronized(output) { output.toString().trim() })
     }
 
     // ---------------------------------------------------------------- 计划文本
